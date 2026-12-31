@@ -1,6 +1,7 @@
 //! The aggregate's decisions (#3707). The golden cases are every aggregate-reviews.sh fixture
 //! case of `.conductor/tests/test-aggregate-reviews.sh` as of #3706, with the exact output the
-//! jq version printed: each must come out byte for byte the same.
+//! jq version printed: each must come out byte for byte the same. The cases after them, from
+//! #4689 on, were written for the Rust version.
 
 use std::collections::BTreeMap;
 
@@ -25,7 +26,15 @@ fn every_recorded_jq_output_is_reproduced_byte_for_byte() {
         let wb = case["warnings_block"].as_bool().expect("warnings_block");
         let want = case["output"].as_str().expect("output");
         let want_exit = case["exit"].as_i64().expect("exit") as i32;
-        let (got, exit) = match review_state_json(prior, wb, &HeadMap::default()) {
+        // The files at HEAD, path to content; none in the cases without the key.
+        let head = case["head"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .fold(HeadMap::default(), |h, (path, content)| {
+                h.with(path, content.as_str().expect("head content"))
+            });
+        let (got, exit) = match review_state_json(prior, wb, &head) {
             Ok(json) => (json, 0),
             Err(failure) => (failure.json, 1),
         };
@@ -260,6 +269,8 @@ fn strip_carry_undoes_every_carry_prefix() {
         CARRY_OPEN.to_string(),
         CARRY_UNCONFIRMED.to_string(),
         format!("{CARRY_UNCONFIRMED} (cut off)"),
+        CARRY_RULED.to_string(),
+        format!("{CARRY_RULED}: {}", partly_reason("a.rs still has it. So does b.rs.")),
     ] {
         let prefixed = format!("{}old message", carry_prefix("abcdef01", &how));
         assert_eq!(strip_carry(&prefixed), "old message", "how: {how}");
@@ -1782,6 +1793,352 @@ fn only_a_persons_reply_answers_a_previous_sign_off_finding() {
         assert_eq!(a.answered_findings.len(), usize::from(answers), "{author}");
         assert_eq!(a.blocking_findings.len(), usize::from(!answers), "{author}");
     }
+}
+
+// --- the reviewer's ruling (#4689) ---------------------------------------------------------
+
+/// A reviewer's entry with its rulings: `(file, line, status, reason)`.
+fn ruling(
+    step: &str,
+    approved: bool,
+    findings: Value,
+    previous: &[(&str, i64, &str, &str)],
+) -> Value {
+    let previous: Vec<Value> = previous
+        .iter()
+        .map(|(file, line, status, reason)| {
+            json!({"file": file, "line": line, "status": status, "reason": reason})
+        })
+        .collect();
+    let mut e = rev(step, approved, json!([]));
+    e["structured_output"] = json!(json!({
+        "approved": approved, "findings": findings, "previous": previous, "summary": "s"
+    })
+    .to_string());
+    e
+}
+
+const RULED_OPEN: &str =
+    "Still open from the previous review (abcdef01): the reviewer says it is still there";
+
+#[test]
+fn an_open_ruling_blocks_once() {
+    let open = [("src/a.rs", 5, "open", "x() still panics. See y().")];
+    // Reply-check's fixed or unverified doesn't matter.
+    for status in ["fixed", "unverified", "open"] {
+        let a = agg(vec![
+            ruling("review-architecture", false, json!([]), &open),
+            prev_round(json!(true), json!({"last_change": "1a2b3c4"})),
+            check(status, "why"),
+        ]);
+        assert!(!a.overall_approved, "{status}");
+        assert_eq!(a.blocking_findings.len(), 1, "{:?}", a.blocking_findings);
+        assert_eq!(
+            a.blocking_findings[0].message,
+            format!("{RULED_OPEN}: x[] still panics; See y[]. old"),
+            "{status}"
+        );
+    }
+    // Without a reason, and by a reviewer that approves.
+    let a = agg(vec![
+        ruling(
+            "review-architecture",
+            true,
+            json!([]),
+            &[("src/a.rs", 5, "open", " ")],
+        ),
+        prev_round(json!(true), json!({})),
+    ]);
+    assert_eq!(
+        a.blocking_findings[0].message,
+        format!("{RULED_OPEN}. old")
+    );
+    // Also listed in findings: the fresh finding covers it.
+    let a = agg(vec![
+        ruling(
+            "review-architecture",
+            false,
+            json!([finding("src/a.rs", 5, "warning")]),
+            &open,
+        ),
+        prev_round(json!(true), json!({})),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 1);
+    assert!(a.blocking_findings[0].carried_from.is_none());
+}
+
+#[test]
+fn an_open_ruling_on_no_previous_finding_keeps_the_no_finding_blocker() {
+    for entries in [
+        // Another line, another file, and no previous round at all.
+        vec![
+            ruling(
+                "review-architecture",
+                false,
+                json!([]),
+                &[("src/a.rs", 6, "open", "r"), ("src/b.rs", 5, "open", "r")],
+            ),
+            prev_round(json!(true), json!({})),
+            check("fixed", ""),
+        ],
+        vec![ruling(
+            "review-architecture",
+            false,
+            json!([]),
+            &[("src/a.rs", 5, "open", "r")],
+        )],
+        // Another reviewer's finding.
+        vec![
+            ruling(
+                "review-performance",
+                false,
+                json!([]),
+                &[("src/a.rs", 5, "open", "r")],
+            ),
+            prev_round(json!(true), json!({})),
+            check("fixed", ""),
+        ],
+    ] {
+        let a = agg(entries);
+        assert_eq!(a.blocking_findings.len(), 1, "{:?}", a.blocking_findings);
+        assert!(a.blocking_findings[0]
+            .message
+            .contains("did not approve but listed no finding"));
+    }
+}
+
+#[test]
+fn a_trusted_reply_answers_an_open_ruling_under_the_same_trust_rules() {
+    let run = |severity: &str, author: &str, assoc: &str, kind: &str| {
+        agg(vec![
+            ruling(
+                "review-architecture",
+                false,
+                json!([]),
+                &[("src/a.rs", 5, "open", "r")],
+            ),
+            prev_round(json!(true), json!({"severity": severity})),
+            replies(json!([reply(author, assoc, kind, "src/a.rs", "by design")])),
+            answered("review-architecture", "src/a.rs", 5, author),
+        ])
+    };
+    for (severity, author, assoc, kind, answers) in [
+        ("warning", "owner", "OWNER", "User", true),
+        ("warning", "triage[bot]", "NONE", "Bot", true),
+        ("warning", "stranger", "NONE", "User", false),
+        ("critical", "owner", "OWNER", "User", true),
+        ("critical", "triage[bot]", "NONE", "Bot", false),
+    ] {
+        let a = run(severity, author, assoc, kind);
+        assert_eq!(a.overall_approved, answers, "{severity} {author}: {a:?}");
+        assert_eq!(a.answered_findings.len(), usize::from(answers));
+    }
+}
+
+#[test]
+fn a_resolved_ruling_needs_a_change_since_the_review_that_raised_it() {
+    for (file_changed, other_files_changed, counts) in [
+        (json!(true), json!(false), true),
+        (json!(false), json!(true), true),
+        (json!(false), json!(false), false),
+        (json!(null), json!(true), false),
+    ] {
+        let a = agg(vec![
+            ruling(
+                "review-architecture",
+                true,
+                json!([]),
+                &[("src/a.rs", 5, "resolved", "gone (see b.rs)")],
+            ),
+            prev_round(
+                file_changed.clone(),
+                json!({"other_files_changed": other_files_changed}),
+            ),
+            check("open", "still there"),
+        ]);
+        assert_eq!(a.overall_approved, counts, "{file_changed}: {a:?}");
+        assert_eq!(a.resolved_findings.len(), usize::from(counts));
+        if counts {
+            let f = &a.resolved_findings[0];
+            assert_eq!(f.reason, "gone [see b.rs]");
+            assert_eq!(f.message, "old");
+            assert_eq!(f.carried_from, "abcdef01");
+            assert!(a
+                .summary
+                .contains("1 finding(s) from the previous review were fixed or answered."));
+        }
+    }
+}
+
+#[test]
+fn a_ruling_with_an_unknown_status_or_at_another_place_is_no_ruling() {
+    for (file, line, status) in [
+        ("src/a.rs", 5, "fixed"),
+        ("src/a.rs", 5, ""),
+        ("src/a.rs", 6, "resolved"),
+        ("a.rs", 5, "resolved"),
+    ] {
+        let a = agg(vec![
+            ruling(
+                "review-architecture",
+                true,
+                json!([]),
+                &[(file, line, status, "r")],
+            ),
+            prev_round(json!(true), json!({})),
+            check("open", ""),
+        ]);
+        assert!(!a.overall_approved, "{file}:{line} {status}");
+        assert!(a.resolved_findings.is_empty(), "{file}:{line} {status}");
+    }
+    // Another reviewer can't resolve it.
+    let a = agg(vec![
+        ruling(
+            "review-performance",
+            true,
+            json!([]),
+            &[("src/a.rs", 5, "resolved", "r")],
+        ),
+        prev_round(json!(true), json!({})),
+    ]);
+    assert!(!a.overall_approved);
+}
+
+#[test]
+fn an_open_ruling_wins_over_a_resolved_one_at_the_same_place() {
+    let a = agg(vec![
+        ruling(
+            "review-architecture",
+            false,
+            json!([]),
+            &[
+                ("src/a.rs", 5, "resolved", "one is gone"),
+                ("src/a.rs", 5, "open", "one is left"),
+            ],
+        ),
+        prev_round(json!(true), json!({})),
+        check("fixed", ""),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 1);
+    assert_eq!(
+        a.blocking_findings[0].message,
+        format!("{RULED_OPEN}: one is left. old")
+    );
+    assert!(a.resolved_findings.is_empty());
+}
+
+#[test]
+fn a_merged_finding_is_resolved_only_when_no_reviewer_that_raised_it_says_open() {
+    let run = |second: Value| {
+        agg(vec![
+            ruling(
+                "review-architecture",
+                true,
+                json!([]),
+                &[("src/a.rs", 5, "resolved", "mine is gone")],
+            ),
+            second,
+            prev_round(json!(true), json!({"also_raised_by": ["DRY Abstraction"]})),
+            check("fixed", ""),
+        ])
+    };
+    let a = run(ruling(
+        "review-dry-abstraction",
+        false,
+        json!([]),
+        &[("src/a.rs", 5, "open", "the copy is still there")],
+    ));
+    assert_eq!(a.blocking_findings.len(), 1, "{:?}", a.blocking_findings);
+    assert_eq!(
+        a.blocking_findings[0].message,
+        format!("{RULED_OPEN}: the copy is still there. old")
+    );
+    // The second reviewer gives no ruling: the lead's counts.
+    let a = run(rev("review-dry-abstraction", true, json!([])));
+    assert!(a.overall_approved);
+    assert_eq!(a.resolved_findings.len(), 1);
+}
+
+#[test]
+fn a_ruling_never_settles_a_sign_off_finding_and_an_open_one_keeps_it() {
+    for (status, list, approved) in [
+        ("resolved", "true", true),
+        ("resolved", "false", false),
+        ("open", "true", false),
+        ("open", "false", false),
+    ] {
+        let a = agg(vec![
+            ruling(
+                "review-test-coverage",
+                status != "open",
+                json!([]),
+                &[("src/t.rs", 4, status, "r")],
+            ),
+            listed(list),
+            prev_sign_off(),
+        ]);
+        assert_eq!(a.overall_approved, approved, "{status} {list}: {a:?}");
+        // The list settles it when it does, never the ruling.
+        assert!(a.resolved_findings.is_empty(), "{status} {list}");
+        assert_eq!(a.blocking_findings.len(), usize::from(!approved));
+        if !approved {
+            assert_eq!(a.blocking_findings[0].sign_off, Some(true));
+        }
+    }
+}
+
+#[test]
+fn a_finding_repeated_off_diff_is_not_let_go_even_when_its_file_changed() {
+    let off_diff = |file: &str| {
+        rev_off(
+            "review-architecture",
+            true,
+            json!([]),
+            json!([{"file": file, "line": 12, "severity": "warning", "title": "t", "body": "b"}]),
+        )
+    };
+    let a = agg(vec![
+        off_diff("src/a.rs"),
+        prev_round(json!(true), json!({})),
+        check("unverified", "cut off"),
+    ]);
+    assert!(!a.overall_approved);
+    assert!(a.unverified_findings.is_empty());
+    let a = agg(vec![
+        off_diff("src/b.rs"),
+        prev_round(json!(true), json!({})),
+        check("unverified", "cut off"),
+    ]);
+    assert!(a.overall_approved);
+    assert_eq!(a.unverified_findings.len(), 1);
+}
+
+#[test]
+fn a_ruled_open_prefix_is_replaced_not_stacked() {
+    let round = |message: &str, reason: &str| {
+        agg(vec![
+            ruling(
+                "review-architecture",
+                false,
+                json!([]),
+                &[("src/a.rs", 5, "open", reason)],
+            ),
+            prev_round(
+                json!(true),
+                json!({"carried_from": "abcdef01", "message": message}),
+            ),
+        ])
+        .blocking_findings[0]
+            .message
+            .clone()
+    };
+    let first = round("old", "Still there. Twice.");
+    let second = round(&first, "");
+    assert_eq!(second, format!("{RULED_OPEN}. old"));
+    assert_eq!(
+        round(&second, "once"),
+        format!("{RULED_OPEN}: once. old")
+    );
 }
 
 // --- accepted tests (#4312) ---------------------------------------------------------------

@@ -91,17 +91,24 @@ Rules for findings that touch the previous round (these apply to every scope):
   re-raise it as a blocking finding.
 - **Don't repeat an addressed finding.** If the new commits address a finding above,
   don't raise it again in other words.
-- **Do repeat your own unaddressed blocking finding.** This covers only the blocking
-  findings listed above, not the entries under "Answered by a reply in that round". If
-  one of them is yours (it names your reviewer) and the problem is still there, or only
-  partly fixed, raise it again. Your silence counts as support for calling it fixed,
-  including by a change in another file. Put it in `findings`, not `off_diff_findings`,
-  with the `file` and `line` listed above and the same severity, even if the commits you
-  are reviewing didn't change that file. This overrides the path verification rule below
-  and any rule, here or in your reviewer brief, about unchanged code or files outside the
-  diff; you may open the cited file to check. A fix elsewhere, such as a new test file,
-  does address it. Leave other reviewers' findings to them unless you have something new
-  to add.
+- **Rule on each of your own blocking findings.** This covers only the blocking findings
+  listed above, not the entries under "Answered by a reply in that round". A finding is
+  yours when it names your reviewer, also after "Also raised by". Give one entry in
+  `previous` for each, with the `file` and `line` copied exactly as listed above. You
+  decide whether it is settled, so open the cited file to check, even when the commits you
+  are reviewing didn't change it:
+  - `"status": "resolved"`: the problem is fixed, also by a change in another file such as a
+    new test file, or it is no longer worth a change. Say in `reason` what settled it.
+  - `"status": "open"`: the problem is still there, or only partly fixed. Say in `reason`
+    what is left. It blocks: set `approved: false`, and don't list it again in `findings` or
+    `off_diff_findings`.
+
+  When a person's answer at the review gate is shown with a finding, it says what the end
+  state should be. Code that matches it is `resolved`, even when your suggested fix asked
+  for something else. A finding you give no ruling on is not settled by your silence. A
+  finding that a removed or flipped test needs a sign-off is the exception: while it holds,
+  raise it again in `findings` as your brief says, since a ruling never settles it. Leave
+  other reviewers' findings to them unless you have something new to add.
 - **Leave answered findings alone.** An entry under "Answered by a reply in that round"
   was accepted, so its code is often unchanged on purpose. Raise it again only if you
   have something new that shows the answer doesn't hold, and say what that is in your
@@ -136,9 +143,10 @@ appears in the diff. The diff lists files via `diff --git a/<path> b/<path>`
 and `+++ b/<path>` headers. If you cannot find the path in those headers,
 **drop the finding** — it does not belong in `findings`.
 
-One exception: a re-raise of your own blocking finding listed under **Previous review
-round** is exempt, along with the locations that finding named. Its path was verified
-against the PR diff when it was first raised, and an incremental diff may not include it.
+One exception: your ruling in `previous` on your own blocking finding listed under
+**Previous review round**, and a sign-off finding you raise again, are exempt, along with the
+locations that finding named. Its path was verified against the PR diff when it was first
+raised, and an incremental diff may not include it.
 
 Recognising a common pattern (CORS configuration, error handling shape,
 logging idioms, etc.) is **not** evidence the code exists in this PR. The
@@ -195,6 +203,14 @@ Your `FLOW_OUTPUT` `context` field must be a **JSON object** (not plain text) so
       "body": "Detailed description of the pre-existing issue"
     }
   ],
+  "previous": [
+    {
+      "file": "src/baz.rs",
+      "line": 7,
+      "status": "resolved",
+      "reason": "What settled it, or what is still open"
+    }
+  ],
   "summary": "One-sentence summary of your review"
 }
 ```
@@ -203,6 +219,7 @@ Your `FLOW_OUTPUT` `context` field must be a **JSON object** (not plain text) so
 - `decision` (optional): only on a finding that just disputes a listed decision; omit it otherwise
 - `off_diff_findings`: issues in **unchanged/removed code** — never affect `approved`, filed as separate GitHub issues; only include `critical` or `warning` severity
 - Omit `off_diff_findings` entirely if there are none
+- `previous`: one ruling for each of your own blocking findings under **Previous review round**; an `open` one means `approved: false`. Omit it when none is yours
 
-If you find **critical** or **warning** `findings`, include `has_review_issues` in your FLOW_OUTPUT markers.
-If you find no findings, do NOT include that marker.
+If you find **critical** or **warning** `findings`, or rule a previous finding `open`, include `has_review_issues` in your FLOW_OUTPUT markers.
+Otherwise, do NOT include that marker.

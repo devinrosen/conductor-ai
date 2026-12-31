@@ -533,4 +533,53 @@ assert_exit 0
 assert_jq '.previous_blocking[0] | .evidence_complete == false and (.files_not_shown | length) == 21
   and .files_not_shown[0] == "src/f01.rs" and .files_not_shown[20] == "+5 more"'
 
+# --- a person's answer at the review gate, and the reviewers of a merged finding (#4689) ---
+TWO='[{"file":"src/a.rs","line":10,"severity":"warning","reviewer":"DRY Abstraction","message":"two copies","also_raised_by":["Architecture"]},
+      {"file":"src/b.rs","line":20,"severity":"critical","reviewer":"Security","message":"unquoted path"}]'
+GATE_LINE="  - A person's answer at the review gate: "
+two_findings() { new_case "$(review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$TWO")")")"; }
+
+case_begin "gate feedback is next to each finding: the text once, then a reference (#4689)"
+two_findings
+run_prev GATE_FEEDBACK=$'  One isRefused per enum;\nthe cases differ.\n'
+assert_exit 0
+assert_jq '.previous_blocking[0].gate_feedback == "One isRefused per enum;\nthe cases differ."'
+assert_jq '.previous_blocking[1].gate_feedback == "(same as the finding at src/a.rs:10 above)"'
+text=$(flow_output | jq -r .previous_round)
+assert_eq "${GATE_LINE}One isRefused per enum; the cases differ." "$(grep -A1 -F 'src/a.rs:10 — ' <<< "$text" | sed -n 2p)" "under the first finding"
+assert_eq "${GATE_LINE}(same as the finding at src/a.rs:10 above)" "$(grep -A1 -F 'src/b.rs:20 — ' <<< "$text" | sed -n 2p)" "under the second finding"
+
+case_begin "no gate feedback, or a blank one: no field and no line (#4689)"
+run_prev
+assert_exit 0
+plain=$(flow_output)
+assert_jq '.previous_blocking | length == 2 and all(has("gate_feedback") | not)'
+assert_jq '.previous_round | contains("review gate") | not'
+run_prev GATE_FEEDBACK=$' \n '
+assert_eq "$plain" "$(flow_output)" "a blank answer changes nothing"
+
+case_begin "a merged finding keeps its other reviewers in both outputs (#4689)"
+assert_jq '.previous_blocking[0].also_raised_by == ["Architecture"] and (.previous_blocking[1] | has("also_raised_by") | not)'
+assert_jq '.previous_round | contains("two copies (Also raised by: Architecture)")'
+
+case_begin "gate feedback is capped at 4000 characters (#4689)"
+run_prev GATE_FEEDBACK="$(printf 'x%.0s' $(seq 1 4100))"
+assert_exit 0
+assert_jq '.previous_blocking[0].gate_feedback | length == 4012 and endswith("x [truncated]")'
+
+case_begin "gate feedback with a first finding that has no file, or isn't an object, is still listed (#4689)"
+for first in '{"file":"","line":0,"severity":"warning","reviewer":"Security","message":"no output"}' '"odd"'; do
+  new_case "$(review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "[$first, {\"file\":\"src/b.rs\",\"line\":20,\"severity\":\"warning\",\"reviewer\":\"Security\",\"message\":\"m\"}]")")")"
+  run_prev GATE_FEEDBACK="keep it"
+  assert_exit 0
+  assert_jq '.previous_round | contains("review gate: keep it") and contains("(same as the first finding above)")'
+  assert_jq '(.previous_blocking | length) == 1 and .previous_blocking[0].gate_feedback == "keep it"'
+done
+
+case_begin "gate feedback without a previous finding is left out (#4689)"
+new_case "$(review 1 "$BOT" Bot NONE COMMENTED 2026-01-01T00:00:00Z "$(body "$(payload '[]')")")"
+run_prev GATE_FEEDBACK="keep it"
+assert_exit 0
+assert_jq '.previous_blocking == [] and (.previous_round | contains("keep it") | not)'
+
 finish

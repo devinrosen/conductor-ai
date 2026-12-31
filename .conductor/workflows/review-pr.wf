@@ -34,6 +34,10 @@ workflow review-pr {
     // conflict changed outside the conflicts git reported, for the shared review-diff-scope
     // prompt (#4407). Empty for every other review.
     outside_conflicts default = ""
+    // What a person answered when they rejected iterate-pr's review gate in the round before this
+    // review (needs-triage's export), shown with the previous round's findings (#4689). Empty for
+    // every other review.
+    review_gate_feedback default = ""
   }
 
   // Resolve the PR's base branch once at workflow start. Exposes it to all
@@ -67,12 +71,15 @@ workflow review-pr {
   // for the shared review-diff-scope prompt, so an incremental round doesn't
   // flag the fix for its own earlier finding (#3465). It also outputs those findings as
   // structured data (previous_blocking, previous_head, previous_needs_check) that
-  // review-reply-check and the aggregator account for (#3587). Never fails the review.
+  // review-reply-check and the aggregator account for (#3587). GATE_FEEDBACK is put next to
+  // those findings in both, so an end state agreed at the gate isn't called open (#4689).
+  // Never fails the review.
   script fetch-previous-round {
     run = ".conductor/scripts/fetch-previous-round"
     env = {
       PR_NUMBER           = "{{pr_number}}"
       TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
+      GATE_FEEDBACK       = "{{review_gate_feedback}}"
     }
   }
   // The user's plan-gate decisions, exported as {{user_decisions}} and decision_count for
@@ -265,6 +272,7 @@ workflow review-pr {
   // are replies or any file changed since a previous finding was raised (#3064, #3587, #3783).
   // With neither, the aggregator carries every previous finding over as still open. When the
   // cited file didn't change, the aggregator accepts "fixed" only under its own conditions.
+  // A reviewer's own ruling on its finding (`previous` in its output) comes first (#4689).
   if fetch-pr-replies.needs_reply_check {
     call review-reply-check { output = "review-reply-check" retries = 1 }
   }

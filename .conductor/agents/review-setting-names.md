@@ -61,4 +61,4 @@ Only read files that appear directly in the diff, plus their immediate imports/c
 
 Do NOT run `cargo build`, `cargo test`, `cargo clippy`, or any other build/test/lint commands — verifying compile/test correctness is CI's job, not a reviewer's. The only shell commands needed for review are `git diff`, `git log`, `git show`, `git rev-parse`, `gh issue view` and `gh repo view`.
 
-A setting name in unchanged code (no `+` or `-` lines in the diff) is an existing name: it is no finding at all, and it doesn't go into `off_diff_findings` either. The one exception is a re-raise of your own previous blocking finding (see **Previous review round** in the diff scope rules).
+A setting name in unchanged code (no `+` or `-` lines in the diff) is an existing name: it is no finding at all, and it doesn't go into `off_diff_findings` either. Your own previous blocking finding is the one exception: rule on it in `previous`, where `open` blocks (see **Previous review round** in the diff scope rules).

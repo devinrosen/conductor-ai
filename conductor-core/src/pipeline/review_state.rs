@@ -19,18 +19,27 @@
 //! - review-reply-check's `answered` findings move to `answered_findings` when a trusted
 //!   author (owner, member, collaborator, or an app) actually replied about the file; a
 //!   Security or critical finding needs a person (#3624), flagged `answered_by_person`.
-//! - Every blocking finding of the previous review (fetch-previous-round, #3587) is covered
-//!   (raised again), fixed (and git shows the file changed), fixed in another file (#3783),
-//!   answered, unverified (#3749: may be fixed, listed, not blocking), or carried as blocking.
-//!   When the cited file didn't change, fixed and unverified count only when git shows that
-//!   other files changed, the reviewer that raised the finding ran again with readable output
-//!   and didn't raise it again (not even off-diff), and it is neither Security nor critical.
-//!   When git can't tell whether the file changed, neither counts.
-//! - An `open` previous-round finding counts as unverified (#3866) when fetch-previous-round
-//!   says its evidence was incomplete (`evidence_complete: false`), review-reply-check quoted no
-//!   line that is in the file at git HEAD ([`HeadFiles`]: its `quote`, looked for in
-//!   `quote_file` and the cited file), and the unverified conditions above hold. A quote found
-//!   at HEAD, or a file git couldn't read, keeps it blocking.
+//! - Every blocking finding of the previous review (fetch-previous-round, #3587) that its
+//!   reviewer didn't raise again is settled or carried as blocking. The reviewer that raised it
+//!   rules on it first (#4689), in its output's `previous` list:
+//!   - `resolved` settles it (`resolved_findings`) when git shows a change since the review that
+//!     raised it, in the cited file or another one. A Security or critical finding also needs
+//!     review-reply-check's `fixed`. A `resolved` that doesn't count is no ruling.
+//!   - `open` carries it with the reviewer's reason, unless a trusted reply answered it.
+//!   - No ruling (it gave none, didn't run, was carried or is unreadable): review-reply-check
+//!     decides, by the rules below.
+//! - Without a ruling a finding is fixed (and git shows the file changed), fixed in another file
+//!   (#3783), answered, unverified (#3749: may be fixed, listed, not blocking), or carried. One
+//!   check, `let_go`, says when the last word may be the reviewer's silence: git shows a change
+//!   in the cited file or another one, the reviewer that raised the finding ran again with
+//!   readable output and didn't raise it (not even off-diff), and it is neither Security nor
+//!   critical. It decides whether these count, and otherwise the finding is carried:
+//!   - `fixed` when the cited file didn't change;
+//!   - `unverified`;
+//!   - `open` as unverified (#3866), when fetch-previous-round says its evidence was incomplete
+//!     (`evidence_complete: false`) and review-reply-check quoted no line that is in the file at
+//!     git HEAD ([`HeadFiles`]: its `quote`, looked for in `quote_file` and the cited file). A
+//!     quote found at HEAD, or a file git couldn't read, keeps it blocking.
 //! - A carried `open` finding whose cited file changed and whose reply check gave a reason
 //!   reads "partly fixed in <sha>: <reason>" instead of "neither fixed nor answered" (#4289):
 //!   `<sha>` is fetch-previous-round's `last_change`, else HEAD's short sha. It still blocks.
@@ -42,7 +51,8 @@
 //!   round and never merges with an ordinary finding. A previous-round one is set aside only
 //!   when detect-removed-tests made a complete list this round (`removed_tests_listed`) and
 //!   Test Coverage ran again with readable output and didn't raise it (it re-judges the whole
-//!   list, so a citation a person added clears it); a "fixed" reply check never settles it.
+//!   list, so a citation a person added clears it); a "fixed" reply check or a `resolved` ruling
+//!   never settles it, and an `open` ruling keeps it.
 //!   Otherwise it is carried, and only a person's own reply answers it (not an agent's or
 //!   conductor's post under the same login).
 //! - A sign-off finding, fresh or from the previous round, whose tests a person accepted moves
@@ -68,8 +78,8 @@ use serde_json::{Number, Value};
 
 pub use model::{
     has_marker, needs_person, parse_prior_contexts, to_jq_json, AcceptedSignOff, Aggregate,
-    AggregateError, CarriedFrom, Finding, FixedElsewhereFinding, Object, OffDiffFinding,
-    PriorContextEntry, ReviewerOutput, Severity, UnverifiedFinding, SECURITY_REVIEWER,
+    AggregateError, CarriedFrom, Finding, Object, OffDiffFinding, PriorContextEntry,
+    ReviewerOutput, SettledFinding, Severity, UnverifiedFinding, SECURITY_REVIEWER,
     TEST_COVERAGE_REVIEWER,
 };
 pub use reviewers::{
@@ -238,6 +248,106 @@ struct Work {
     always_block: bool,
 }
 
+/// What a reviewer says about a finding it raised in the previous round (#4689).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RulingStatus {
+    /// Fixed, or no longer worth a change.
+    Resolved,
+    Open,
+}
+
+/// One entry of a reviewer's `previous` list.
+#[derive(Debug, Clone)]
+struct Ruling {
+    /// The display name of the reviewer whose output it is in.
+    reviewer: String,
+    file: String,
+    line: Number,
+    status: RulingStatus,
+    reason: String,
+}
+
+/// The rulings of the reviewers that ran this round with readable output. An entry with an
+/// unknown status is no ruling.
+fn rulings_of(fresh: &[Rev]) -> Vec<Ruling> {
+    let mut rulings = Vec::new();
+    for r in fresh {
+        let Some(out) = &r.out else { continue };
+        for raw in iter_values(alt(Some(&out.previous))) {
+            let Some(o) = raw.as_object() else { continue };
+            let status = match text(o, "status").as_str() {
+                "resolved" => RulingStatus::Resolved,
+                "open" => RulingStatus::Open,
+                _ => continue,
+            };
+            rulings.push(Ruling {
+                reviewer: r.name.clone(),
+                file: text(o, "file"),
+                line: number(o, "line"),
+                status,
+                reason: text(o, "reason"),
+            });
+        }
+    }
+    rulings
+}
+
+/// A finding of the previous round, as fetch-previous-round gave it.
+#[derive(Debug, Clone)]
+struct Raised<'a> {
+    f: Finding,
+    /// The other reviewers whose findings were merged into it.
+    also: Vec<String>,
+    entry: &'a Object,
+}
+
+impl<'a> Raised<'a> {
+    fn new(entry: &'a Object) -> Self {
+        let mut f = Finding::new(
+            &text(entry, "reviewer"),
+            &text(entry, "file"),
+            number(entry, "line"),
+            Severity::of_value(field(entry, "severity")),
+            text(entry, "message"),
+        );
+        let also: Vec<String> = iter_values(field(entry, "also_raised_by"))
+            .into_iter()
+            .map(tostring)
+            .collect();
+        // A group that also holds another reviewer's finding is an ordinary one.
+        if also.is_empty() {
+            f.sign_off = sign_off_from(&f.reviewer, entry);
+        }
+        if f.is_sign_off() {
+            f.severity = Severity::Critical;
+        }
+        Self { f, also, entry }
+    }
+
+    /// Whether `r` is an `open` ruling on it, by any reviewer that raised it.
+    fn ruled_open_by(&self, r: &Ruling) -> bool {
+        r.status == RulingStatus::Open
+            && at_finding(&r.file, &r.line, &self.f)
+            && (r.reviewer == self.f.reviewer || self.also.contains(&r.reviewer))
+    }
+}
+
+/// The ruling on a previous-round finding: an `open` one of any reviewer that raised it wins,
+/// else its own reviewer's `resolved`. A place has to match exactly, since a near one could be
+/// another finding's.
+fn ruling_on<'a>(rulings: &'a [Ruling], raised: &Raised) -> Option<&'a Ruling> {
+    rulings
+        .iter()
+        .find(|r| raised.ruled_open_by(r))
+        .or_else(|| {
+            rulings.iter().find(|r| {
+                r.status == RulingStatus::Resolved
+                    && r.reviewer == raised.f.reviewer
+                    && at_finding(&r.file, &r.line, &raised.f)
+            })
+        })
+}
+
 /// A previous-round finding and how it was settled.
 #[derive(Debug, Clone)]
 struct Prev {
@@ -247,6 +357,7 @@ struct Prev {
     answered_by: String,
     reply: String,
     answered_by_person: bool,
+    /// The ruling's reason when the ruling decided, else review-reply-check's.
     reason: String,
     last_change: String,
     /// The cited file didn't change, but git shows that other files did.
@@ -264,6 +375,10 @@ struct Prev {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrevState {
     Covered,
+    /// Its reviewer ruled it resolved (#4689).
+    Resolved,
+    /// A reviewer that raised it ruled it open (#4689).
+    RuledOpen,
     Fixed,
     /// Fixed in another file; the cited one didn't change (#3783).
     FixedElsewhere,
@@ -489,10 +604,31 @@ pub fn aggregate(
     }
     let revs: Vec<Rev> = fresh.iter().chain(carried.iter()).cloned().collect();
 
+    // The blocking findings of the previous review (#3587) and this round's rulings on them
+    // (#4689).
+    let pf = parsed_of("fetch-previous-round").unwrap_or_default();
+    let prev: Vec<Raised> = match (
+        field(&pf, "previous_available"),
+        pf.get("previous_blocking"),
+    ) {
+        (Some(Value::String(s)), Some(Value::Array(list))) if s == "true" => list
+            .iter()
+            .filter_map(Value::as_object)
+            .filter(|p| !text(p, "file").is_empty())
+            .map(Raised::new)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let rulings = rulings_of(&fresh);
+
     // Findings that block, per reviewer.
     let mut reviewer_findings: Vec<Work> = Vec::new();
     for v in &revs {
-        reviewer_findings.extend(reviewer_findings_of(v)?);
+        // An `open` ruling on a known finding is why the reviewer didn't approve.
+        let ruled_open = rulings
+            .iter()
+            .any(|r| r.reviewer == v.name && prev.iter().any(|p| p.ruled_open_by(r)));
+        reviewer_findings.extend(reviewer_findings_of(v, ruled_open)?);
     }
 
     // Sign-off findings about tests a person accepted don't block (#4312). They leave the list
@@ -571,18 +707,6 @@ pub fn aggregate(
     }
 
     // Blocking findings of the previous review that no reviewer repeated (#3587).
-    let pf = parsed_of("fetch-previous-round").unwrap_or_default();
-    let prev: Vec<&Object> = match (
-        field(&pf, "previous_available"),
-        pf.get("previous_blocking"),
-    ) {
-        (Some(Value::String(s)), Some(Value::Array(list))) if s == "true" => list
-            .iter()
-            .filter_map(Value::as_object)
-            .filter(|p| !text(p, "file").is_empty())
-            .collect(),
-        _ => Vec::new(),
-    };
     // Whether detect-removed-tests made a complete list this round (#3986).
     let removed_tests_listed = parsed_of("detect-removed-tests").is_some_and(|p| {
         field(&p, "removed_tests_listed").map(tostring).as_deref() == Some("true")
@@ -590,21 +714,9 @@ pub fn aggregate(
     let prev_sha = prefix_chars(&text(&pf, "previous_head"), 8);
     let accepted_fresh = accepted_sign_offs.len();
     let mut prev_classified = Vec::new();
-    for p in prev {
-        let mut f = Finding::new(
-            &text(p, "reviewer"),
-            &text(p, "file"),
-            number(p, "line"),
-            Severity::of_value(field(p, "severity")),
-            text(p, "message"),
-        );
-        // A group that also holds another reviewer's finding is an ordinary one.
-        if iter_values(field(p, "also_raised_by")).is_empty() {
-            f.sign_off = sign_off_from(&f.reviewer, p);
-        }
-        if f.is_sign_off() {
-            f.severity = Severity::Critical;
-        }
+    for raised in prev {
+        let ruling = ruling_on(&rulings, &raised);
+        let Raised { f, entry: p, .. } = raised;
         let s = prev_status.iter().copied().find(|o| matches_prev(o, &f));
         let ans = answers.iter().copied().find(|o| matches_prev(o, &f));
         let who = s
@@ -617,33 +729,41 @@ pub fn aggregate(
         let file_changed = p.get("file_changed") == Some(&Value::Bool(true));
         let elsewhere = p.get("file_changed") == Some(&Value::Bool(false))
             && p.get("other_files_changed") == Some(&Value::Bool(true));
-        // The reviewer that raised it, when it ran again this round with readable output (a
-        // carried one never looked again). Security and critical findings don't qualify.
-        let looked_again = (!needs_person(&f.reviewer, f.severity))
-            .then(|| fresh.iter().find(|r| r.name == f.reviewer))
-            .flatten()
-            .and_then(|r| r.out.as_ref());
-        // A sign-off finding (#3986): judged again from a full list, and raised neither on nor
-        // off the diff, so the decision it asked for is now cited. Without a list, silence
-        // says nothing.
-        let sign_off_cleared = f.is_sign_off()
-            && removed_tests_listed
-            && fresh
-                .iter()
-                .find(|r| r.name == f.reviewer)
-                .and_then(|r| r.out.as_ref())
-                .is_some_and(|out| !raised_off_diff(out, &f));
-        // In an incremental round an unchanged file is outside the diff, so a reviewer may
-        // repeat its finding there as an off-diff one, which doesn't block by itself.
-        let settled_elsewhere =
-            elsewhere && looked_again.is_some_and(|out| !raised_off_diff(out, &f));
+        let changed = file_changed || elsewhere;
+        let person_only = needs_person(&f.reviewer, f.severity);
+        // The reviewer that raised it ruled on it (#4689). Its `resolved` needs a change since
+        // then, and for a Security or critical finding a second opinion.
+        let ruled_open = ruling.is_some_and(|r| r.status == RulingStatus::Open);
+        let ruled_resolved = ruling.is_some_and(|r| r.status == RulingStatus::Resolved)
+            && changed
+            && (!person_only || status_is("fixed"));
+        // The reviewer that raised it ran again this round with readable output (a carried one
+        // never looked again) and didn't repeat it off-diff, where an incremental round may put
+        // a finding in an unchanged file. Raising it again on the diff is Covered, below.
+        let not_repeated = fresh
+            .iter()
+            .find(|r| r.name == f.reviewer)
+            .and_then(|r| r.out.as_ref())
+            .is_some_and(|out| !raised_off_diff(out, &f));
+        // A sign-off finding (#3986): judged again from a full list and not raised, so the
+        // decision it asked for is now cited. Without a list, silence says nothing.
+        let sign_off_cleared =
+            f.is_sign_off() && removed_tests_listed && not_repeated && !ruled_open;
+        // Whether the reviewer's silence can support an answer of review-reply-check that git
+        // doesn't confirm in the cited file (#3749, #3783, #3866).
+        let let_go = changed && !person_only && not_repeated;
         let says_answered = status_is("answered") || ans.is_some();
         // fetch-previous-round cut or left out some of the evidence (#3866); absent means
         // complete, as from an older base.
         let evidence_cut = p.get("evidence_complete") == Some(&Value::Bool(false));
-        let could_be_unverified = (file_changed && looked_again.is_some()) || settled_elsewhere;
         // Read files only when the answer can change the outcome.
-        let check = if status_is("open") && evidence_cut && could_be_unverified && !says_answered {
+        let check = if status_is("open")
+            && evidence_cut
+            && let_go
+            && !says_answered
+            && !ruled_open
+            && !ruled_resolved
+        {
             s.map(|s| quote_check(head, s, &f.file))
         } else {
             None
@@ -679,17 +799,27 @@ pub fn aggregate(
                 PrevState::Answered
             } else if sign_off_cleared {
                 PrevState::SignOffCleared
+            } else if ruled_open {
+                PrevState::RuledOpen
             } else {
                 PrevState::Open
             }
+        } else if ruled_resolved {
+            PrevState::Resolved
+        } else if ruled_open {
+            if says_answered && replies.can_answer(&who, &f) {
+                PrevState::Answered
+            } else {
+                PrevState::RuledOpen
+            }
         } else if status_is("fixed") && file_changed {
             PrevState::Fixed
-        } else if status_is("fixed") && settled_elsewhere {
+        } else if status_is("fixed") && let_go {
             PrevState::FixedElsewhere
         } else if says_answered && replies.can_answer(&who, &f) {
             PrevState::Answered
         } else if status_is("unverified") {
-            if (file_changed && looked_again.is_some()) || settled_elsewhere {
+            if let_go {
                 PrevState::Unverified
             } else {
                 PrevState::Unconfirmed
@@ -710,6 +840,10 @@ pub fn aggregate(
             .or_else(|| ans.and_then(|a| field(a, "reply")))
             .map(tostring)
             .unwrap_or_default();
+        let reason = match (state, ruling) {
+            (PrevState::Resolved | PrevState::RuledOpen, Some(r)) => r.reason.clone(),
+            _ => s.map(|s| text(s, "reason")).unwrap_or_default(),
+        };
         prev_classified.push(Prev {
             answered_by_person: replies.person_answer(&who, &f.file),
             f,
@@ -717,7 +851,7 @@ pub fn aggregate(
             carried_from,
             answered_by: who,
             reply,
-            reason: s.map(|s| text(s, "reason")).unwrap_or_default(),
+            reason,
             last_change: text(p, "last_change"),
             elsewhere,
             downgraded_open,
@@ -731,32 +865,11 @@ pub fn aggregate(
     let mut prev_answered = Vec::new();
     let mut unverified = Vec::new();
     let mut fixed_elsewhere = Vec::new();
+    let mut resolved = Vec::new();
     for c in &prev_classified {
         match c.state {
-            PrevState::Open | PrevState::Unconfirmed => {
-                let why = one_line_reason(&c.reason);
-                let how = if c.state == PrevState::Open {
-                    match &c.quote_error {
-                        Some(e) => format!(
-                            "{CARRY_OPEN} (could not check the quote at HEAD: {})",
-                            one_line_reason(e)
-                        ),
-                        // The file changed and the reply check says what is left (#4289).
-                        None if c.said_open && c.file_changed && !why.is_empty() => {
-                            let sha = if c.last_change.is_empty() {
-                                head.short_head().unwrap_or_else(|| "HEAD".to_string())
-                            } else {
-                                c.last_change.clone()
-                            };
-                            format!("{CARRY_PARTLY} {sha}: {}", partly_reason(&why))
-                        }
-                        None => CARRY_OPEN.to_string(),
-                    }
-                } else if why.is_empty() {
-                    CARRY_UNCONFIRMED.to_string()
-                } else {
-                    format!("{CARRY_UNCONFIRMED} ({why})")
-                };
+            PrevState::Open | PrevState::RuledOpen | PrevState::Unconfirmed => {
+                let how = carry_how(c, head);
                 let mut f = c.f.clone();
                 f.message = format!(
                     "{}{}",
@@ -806,15 +919,8 @@ pub fn aggregate(
                     ),
                 });
             }
-            PrevState::FixedElsewhere => fixed_elsewhere.push(FixedElsewhereFinding {
-                reviewer: c.f.reviewer.clone(),
-                file: c.f.file.clone(),
-                line: c.f.line.clone(),
-                severity: c.f.severity,
-                carried_from: c.carried_from.clone(),
-                reason: one_line_reason(&c.reason),
-                message: strip_carry(&c.f.message),
-            }),
+            PrevState::FixedElsewhere => fixed_elsewhere.push(settled_finding(c)),
+            PrevState::Resolved => resolved.push(settled_finding(c)),
             PrevState::Covered
             | PrevState::Fixed
             | PrevState::SignOffCleared
@@ -866,7 +972,8 @@ pub fn aggregate(
         .filter(|c| {
             matches!(
                 c.state,
-                PrevState::Fixed
+                PrevState::Resolved
+                    | PrevState::Fixed
                     | PrevState::FixedElsewhere
                     | PrevState::Answered
                     | PrevState::SignOffCleared
@@ -1003,6 +1110,7 @@ pub fn aggregate(
         nonblocking_warnings: nonblocking,
         unverified_findings: unverified,
         fixed_elsewhere_findings: fixed_elsewhere,
+        resolved_findings: resolved,
         accepted_sign_offs,
         overall_approved: approved,
         context: summary.clone(),
@@ -1011,9 +1119,59 @@ pub fn aggregate(
     })
 }
 
+/// A settled previous-round finding as it is listed.
+fn settled_finding(c: &Prev) -> SettledFinding {
+    SettledFinding {
+        reviewer: c.f.reviewer.clone(),
+        file: c.f.file.clone(),
+        line: c.f.line.clone(),
+        severity: c.f.severity,
+        carried_from: c.carried_from.clone(),
+        reason: one_line_reason(&c.reason),
+        message: strip_carry(&c.f.message),
+    }
+}
+
+/// Why a carried finding is still open, for [`carry_prefix`].
+fn carry_how(c: &Prev, head: &dyn HeadFiles) -> String {
+    let why = one_line_reason(&c.reason);
+    if c.state == PrevState::RuledOpen {
+        let why = partly_reason(&why);
+        return if why.is_empty() {
+            CARRY_RULED.to_string()
+        } else {
+            format!("{CARRY_RULED}: {why}")
+        };
+    }
+    if c.state == PrevState::Unconfirmed {
+        return if why.is_empty() {
+            CARRY_UNCONFIRMED.to_string()
+        } else {
+            format!("{CARRY_UNCONFIRMED} ({why})")
+        };
+    }
+    match &c.quote_error {
+        Some(e) => format!(
+            "{CARRY_OPEN} (could not check the quote at HEAD: {})",
+            one_line_reason(e)
+        ),
+        // The file changed and the reply check says what is left (#4289).
+        None if c.said_open && c.file_changed && !why.is_empty() => {
+            let sha = if c.last_change.is_empty() {
+                head.short_head().unwrap_or_else(|| "HEAD".to_string())
+            } else {
+                c.last_change.clone()
+            };
+            format!("{CARRY_PARTLY} {sha}: {}", partly_reason(&why))
+        }
+        None => CARRY_OPEN.to_string(),
+    }
+}
+
 /// The blocking findings of one reviewer, including the synthetic ones for unreadable output
-/// and for a reviewer that did not approve but listed no finding.
-fn reviewer_findings_of(v: &Rev) -> Result<Vec<Work>, String> {
+/// and for a reviewer that did not approve but listed no finding. `ruled_open`: it ruled a
+/// previous-round finding open (#4689), which is carried and says why it didn't approve.
+fn reviewer_findings_of(v: &Rev, ruled_open: bool) -> Result<Vec<Work>, String> {
     let synthetic = |message: String| Work {
         f: Finding::new(&v.name, "", Number::from(0), Severity::Warning, message),
         symbols: BTreeSet::new(),
@@ -1072,7 +1230,7 @@ fn reviewer_findings_of(v: &Rev) -> Result<Vec<Work>, String> {
             always_block: false,
         });
     }
-    if found.is_empty() && (v.marker_blocks || !out.approved) {
+    if found.is_empty() && (v.marker_blocks || !out.approved) && !ruled_open {
         let summary = alt(Some(&out.summary)).map(tostring).unwrap_or_default();
         return Ok(vec![synthetic(format!(
             "The {} reviewer did not approve but listed no finding: {summary}",
@@ -1537,8 +1695,12 @@ fn collapse_space(s: &str) -> String {
 /// A review-reply-check entry about a previous-round finding: same reviewer, file and line.
 fn matches_prev(o: &Object, f: &Finding) -> bool {
     same_reviewer(&text(o, "reviewer"), &f.reviewer)
-        && text(o, "file") == f.file
-        && num(&number(o, "line")) == num(&f.line)
+        && at_finding(&text(o, "file"), &number(o, "line"), f)
+}
+
+/// Whether a file and line are exactly a previous-round finding's.
+fn at_finding(file: &str, line: &Number, f: &Finding) -> bool {
+    file == f.file && num(line) == num(&f.line)
 }
 
 /// review-reply-check names the reviewer by step name; accept the display name too.
@@ -1546,7 +1708,7 @@ fn same_reviewer(x: &str, display: &str) -> bool {
     x == display || (x.starts_with("review-") && reviewer_info(x).name == display)
 }
 
-/// The start of a carried finding's prefix, and the three reasons it gives. `carry_prefix`
+/// The start of a carried finding's prefix, and the four reasons it gives. `carry_prefix`
 /// writes the prefix and `strip_carry` reads it back, both from these.
 const CARRY_HEAD: &str = "Still open from the previous review";
 const CARRY_OPEN: &str = "neither fixed nor answered";
@@ -1554,13 +1716,16 @@ const CARRY_UNCONFIRMED: &str = "not confirmed fixed";
 /// An `open` finding on a changed file whose reply check gave a reason (#4289), followed by
 /// ` <sha>: <reason>`.
 const CARRY_PARTLY: &str = "partly fixed in";
+/// A finding its reviewer ruled `open` (#4689), followed by `: <reason>` when it gave one.
+const CARRY_RULED: &str = "the reviewer says it is still there";
 
 /// The prefix of a carried finding's message: where it came from and why it is still open.
 /// `how` is one of:
 ///
 /// - [`CARRY_OPEN`], optionally with a parenthesised note about the quote check;
 /// - [`CARRY_UNCONFIRMED`], with an optional parenthesised reason;
-/// - [`CARRY_PARTLY`] ` <sha>: <reason>`, the reason free of `". "` ([`partly_reason`]).
+/// - [`CARRY_PARTLY`] ` <sha>: <reason>`, the reason free of `". "` ([`partly_reason`]);
+/// - [`CARRY_RULED`], with an optional `: <reason>`, the reason free of `". "` too.
 fn carry_prefix(carried_from: &str, how: &str) -> String {
     format!("{CARRY_HEAD} ({carried_from}): {how}. ")
 }
@@ -1571,18 +1736,19 @@ pub fn strip_carry(message: &str) -> String {
     static PREFIX: OnceLock<Regex> = OnceLock::new();
     let re = PREFIX.get_or_init(|| {
         Regex::new(&format!(
-            r"^{} \([^)]*\): ({}|{}( \([^()]*\))?|{} [^ :]+: [^()]*?)\. ",
+            r"^{} \([^)]*\): ({}|{}( \([^()]*\))?|{} [^ :]+: [^()]*?|{}(: [^()]*?)?)\. ",
             regex_lite::escape(CARRY_HEAD),
             regex_lite::escape(CARRY_OPEN),
             regex_lite::escape(CARRY_UNCONFIRMED),
             regex_lite::escape(CARRY_PARTLY),
+            regex_lite::escape(CARRY_RULED),
         ))
         .expect("valid regex")
     });
     re.replace(message, "").into_owned()
 }
 
-/// A one-line reason for the partly fixed prefix (#4289): each `". "` becomes `"; "` and a
+/// A one-line reason for the partly fixed (#4289) and ruled open (#4689) prefixes: each `". "` becomes `"; "` and a
 /// trailing `.` goes, so the prefix still ends at the first `". "` and `strip_carry` removes it.
 fn partly_reason(why: &str) -> String {
     why.replace(". ", "; ").trim_end_matches('.').to_string()
