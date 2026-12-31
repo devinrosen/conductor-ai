@@ -7,3 +7,8 @@ version = "0.52.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/devinrosen/conductor-ai"
+
+[profile.dev]
+# Line tables are enough for a backtrace's file and line, and the build is faster and much
+# smaller (#4705). For a debugger: CARGO_PROFILE_DEV_DEBUG=full cargo build (docs/development.md).
+debug = "line-tables-only"
