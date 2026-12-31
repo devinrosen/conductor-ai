@@ -6,7 +6,7 @@ pub use runkon_runtimes::text_util::validate_run_id;
 
 /// Slugify a string: lowercase, replace non-alphanumeric chars with hyphens,
 /// collapse consecutive hyphens, trim leading/trailing hyphens.
-pub(crate) fn slugify(s: &str) -> String {
+pub fn slugify(s: &str) -> String {
     let mut slug = s
         .to_lowercase()
         .chars()
@@ -52,11 +52,11 @@ pub fn path_is_within_dir(dir: &Path, file: &Path) -> bool {
 /// The JSON Schema pattern of what [`parse_duration`] accepts. Change the two together.
 /// A number too large for `u64` fits the pattern but the parser refuses it for overflow, which a
 /// pattern can't say.
-pub(crate) const DURATION_PATTERN: &str = r"^[0-9]+[smh]$";
+pub const DURATION_PATTERN: &str = r"^[0-9]+[smh]$";
 
 /// A duration written as a whole number and a unit: `s`, `m` or `h` (`"90s"`, `"2m"`, `"1h"`).
 /// No space, no fraction, no other unit.
-pub(crate) fn parse_duration(value: &str) -> Option<Duration> {
+pub fn parse_duration(value: &str) -> Option<Duration> {
     let (digits, unit_secs) = [("s", 1), ("m", 60), ("h", 3600)]
         .into_iter()
         .find_map(|(unit, secs)| value.strip_suffix(unit).map(|digits| (digits, secs)))?;

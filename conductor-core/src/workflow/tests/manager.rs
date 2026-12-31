@@ -2810,7 +2810,7 @@ fn test_backfill_migration_sets_repo_id_on_historical_runs() {
 
     // Run the backfill SQL.
     conn.execute_batch(include_str!(
-        "../../db_base/migrations/048_backfill_workflow_run_repo_id.sql"
+        "../../../../conductor-base/src/db_base/migrations/048_backfill_workflow_run_repo_id.sql"
     ))
     .unwrap();
 
@@ -2843,7 +2843,7 @@ fn test_backfill_migration_skips_runs_with_existing_repo_id() {
 
     // Run the backfill — should not overwrite the existing repo_id.
     conn.execute_batch(include_str!(
-        "../../db_base/migrations/048_backfill_workflow_run_repo_id.sql"
+        "../../../../conductor-base/src/db_base/migrations/048_backfill_workflow_run_repo_id.sql"
     ))
     .unwrap();
 
@@ -2892,7 +2892,7 @@ fn test_backfill_migration_leaves_null_when_worktree_deleted() {
 
     // Run the backfill — should leave repo_id as NULL since worktree row is gone.
     conn.execute_batch(include_str!(
-        "../../db_base/migrations/048_backfill_workflow_run_repo_id.sql"
+        "../../../../conductor-base/src/db_base/migrations/048_backfill_workflow_run_repo_id.sql"
     ))
     .unwrap();
 

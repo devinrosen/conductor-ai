@@ -6,7 +6,7 @@ use crate::error::{ConductorError, Result, SubprocessFailure};
 ///
 /// Sets `GIT_TERMINAL_PROMPT=0` so git fails fast instead of blocking on
 /// interactive credential prompts (which would hang workflow execution).
-pub(crate) fn git_in(dir: impl AsRef<std::path::Path>) -> Command {
+pub fn git_in(dir: impl AsRef<std::path::Path>) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -14,23 +14,19 @@ pub(crate) fn git_in(dir: impl AsRef<std::path::Path>) -> Command {
 }
 
 /// Does the worktree at `dir` have no uncommitted changes, untracked files included?
-pub(crate) fn is_clean(dir: impl AsRef<std::path::Path>) -> Result<bool> {
+pub fn is_clean(dir: impl AsRef<std::path::Path>) -> Result<bool> {
     let status = check_output(git_in(dir).args(["status", "--porcelain"]))?;
     Ok(String::from_utf8_lossy(&status.stdout).trim().is_empty())
 }
 
 /// Run `cmd`, returning its `Output` on success or a `ConductorError::Git` on non-zero exit.
-pub(crate) fn check_output(cmd: &mut Command) -> Result<std::process::Output> {
+pub fn check_output(cmd: &mut Command) -> Result<std::process::Output> {
     run_command(cmd, ConductorError::Git)
 }
 
 /// The content of `path` at `git_ref` in the repo at `root`. `Ok(None)` when the ref doesn't
 /// have the file; a `ConductorError::Git` when the ref doesn't exist (exit code 1) or git fails.
-pub(crate) fn file_at_ref(
-    root: &std::path::Path,
-    git_ref: &str,
-    path: &str,
-) -> Result<Option<String>> {
+pub fn file_at_ref(root: &std::path::Path, git_ref: &str, path: &str) -> Result<Option<String>> {
     let spec = format!("{git_ref}:{path}");
     let exists = git_in(root)
         .args(["cat-file", "-e", &spec])
@@ -53,7 +49,7 @@ pub(crate) fn file_at_ref(
 }
 
 /// Run `cmd`, returning its `Output` on success or a `ConductorError::GhCli` on non-zero exit.
-pub(crate) fn check_gh_output(cmd: &mut Command) -> Result<std::process::Output> {
+pub fn check_gh_output(cmd: &mut Command) -> Result<std::process::Output> {
     run_command(cmd, ConductorError::GhCli)
 }
 
@@ -147,7 +143,7 @@ where
 
 /// Check if `branch` has been merged into `default_branch` using local refs
 /// (`git branch --merged`). Fast but may be stale if the remote has advanced.
-pub(crate) fn is_branch_merged_local(repo_path: &str, branch: &str, default_branch: &str) -> bool {
+pub fn is_branch_merged_local(repo_path: &str, branch: &str, default_branch: &str) -> bool {
     let output = git_in(repo_path)
         .args(["branch", &format!("--merged={default_branch}")])
         .output();

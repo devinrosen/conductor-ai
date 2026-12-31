@@ -128,7 +128,7 @@ impl Fixes {
 
     /// The value of `fixes` as a file writes it, a table of both parts. The error names the
     /// part that is missing, unknown or wrong.
-    pub(crate) fn from_value(value: &toml::Value) -> std::result::Result<Fixes, String> {
+    pub fn from_value(value: &toml::Value) -> std::result::Result<Fixes, String> {
         let Some(table) = value.as_table() else {
             return Err(not_a_fixes_value(value));
         };
@@ -835,7 +835,7 @@ pub const OLD_FIX_KEYS: [&str; 2] = ["fix_attempts", "fix_hours"];
 /// limits are the ones the two numbers gave before. Returns the old names found. Refuses an old
 /// name beside `fixes`, naming both, and a value that isn't a whole number of 0 or more. The
 /// caller adds the table to the error.
-pub(crate) fn read_old_fix_keys(
+pub fn read_old_fix_keys(
     table: &mut toml::Table,
     under: Option<&Fixes>,
 ) -> std::result::Result<Vec<&'static str>, String> {
@@ -891,7 +891,7 @@ pub(crate) fn read_old_fix_keys(
 
 /// `[queue.agent]` of a repo's pipeline.toml, with the old names of `fixes` read as `fixes`
 /// over `off` (#4629).
-pub(crate) fn deserialize_policy<'de, D: serde::Deserializer<'de>>(
+pub fn deserialize_policy<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<ModeOverride>, D::Error> {
     let mut value = toml::Value::deserialize(d)?;
@@ -1044,10 +1044,7 @@ pub fn current_mode(
 
 /// When the mode in force at `now` was set (RFC 3339), naming this time it is in force; `None`
 /// for `off` (#4473).
-pub(crate) fn current_set_at(
-    conn: &Connection,
-    status: &WatchModeStatus,
-) -> Result<Option<String>> {
+pub fn current_set_at(conn: &Connection, status: &WatchModeStatus) -> Result<Option<String>> {
     if status.mode == OFF {
         return Ok(None);
     }
@@ -1076,8 +1073,8 @@ fn read_stored(conn: &Connection) -> Result<Option<StoredMode>> {
 
 /// Set the mode `name` at `now`, for `duration` when given, else until it is changed. `off`
 /// clears it. Whether the caller may is the caller's to check first
-/// ([`crate::queue::watch::set_watch_mode`]).
-pub(crate) fn store_mode(
+/// (`conductor_core::queue::watch::set_watch_mode`).
+pub fn store_mode(
     conn: &Connection,
     modes: &WatchModes,
     name: &str,

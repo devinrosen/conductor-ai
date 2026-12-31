@@ -1713,6 +1713,7 @@ fn downstream_conductor_ai() {
     assert_eq!(
         c.crates,
         Some(v(&[
+            "conductor-base",
             "conductor-core",
             "conductor-cli",
             "conductor-tui",
@@ -1736,6 +1737,7 @@ fn downstream_conductor_ai() {
             kl(
                 ".config",
                 &[
+                    "conductor-base",
                     "conductor-core",
                     "conductor-cli",
                     "conductor-tui",
@@ -1745,6 +1747,17 @@ fn downstream_conductor_ai() {
             kl(
                 "rust-toolchain.toml",
                 &[
+                    "conductor-base",
+                    "conductor-core",
+                    "conductor-cli",
+                    "conductor-tui",
+                    "conductor-server"
+                ]
+            ),
+            kl(
+                "conductor-base",
+                &[
+                    "conductor-base",
                     "conductor-core",
                     "conductor-cli",
                     "conductor-tui",

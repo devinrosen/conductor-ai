@@ -1,5 +1,11 @@
 [workspace]
-members = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
+members = [
+    "conductor-base",
+    "conductor-core",
+    "conductor-cli",
+    "conductor-tui",
+    "conductor-server",
+]
 resolver = "2"
 
 [workspace.package]

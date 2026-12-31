@@ -1093,3 +1093,26 @@ fn a_commit_as_the_base_matches_only_the_device_entries_changed_since_it() {
         .collect();
     assert_eq!(device_matched, vec!["xcodebuild test"]);
 }
+
+/// With conductor-ai's own verify.toml, a change in conductor-base runs the whole suites of the
+/// crate and of every crate that depends on it (#4709).
+#[test]
+fn a_change_in_conductor_base_tests_every_crate_that_depends_on_it() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let config = root.join(".conductor/verify.toml");
+    let cfg = crate::pipeline::verify_config::load_verify_config(&config, "verify.toml").unwrap();
+    let dependencies = crate::pipeline::ci_steps::workspace_dependencies();
+    let crates: Vec<CrateDir> = dependencies
+        .keys()
+        .map(|name| CrateDir::new(name, name))
+        .collect();
+    let changed = paths(&["conductor-base/src/config.rs"]);
+    let plan = decide(Some(&changed), &cfg, &crates, &WorkflowIndex::default());
+    for (krate, uses) in &dependencies {
+        if krate == "conductor-base" || uses.contains("conductor-base") {
+            assert!(plan.crates.contains(krate), "{krate}: {:?}", plan.crates);
+            assert_eq!(plan.filter_for(krate), None, "{krate}");
+        }
+    }
+    assert!(plan.crates.len() > 1, "{:?}", plan.crates);
+}

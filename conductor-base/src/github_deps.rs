@@ -25,7 +25,7 @@ use crate::github::run_gh_graphql;
 use crate::ticket_input::TicketInput;
 
 /// Issues per GraphQL query.
-pub(crate) const GRAPHQL_CHUNK: usize = 50;
+pub const GRAPHQL_CHUNK: usize = 50;
 
 /// `(owner, repo)` of a GitHub repository.
 pub type RepoRef = (String, String);
@@ -145,7 +145,7 @@ impl IssueInfo {
         }
     }
 
-    pub(crate) fn not_an_issue() -> Self {
+    pub fn not_an_issue() -> Self {
         IssueInfo {
             state: IssueState::NotAnIssue,
             error: None,
@@ -154,7 +154,7 @@ impl IssueInfo {
     }
 
     /// From a GraphQL `Issue` with `state stateReason title`.
-    pub(crate) fn from_node(node: &serde_json::Value) -> Self {
+    pub fn from_node(node: &serde_json::Value) -> Self {
         let state = match (node["state"].as_str(), node["stateReason"].as_str()) {
             (Some("OPEN"), _) => IssueState::Open,
             (Some("CLOSED"), Some("COMPLETED")) => IssueState::Completed,
@@ -355,7 +355,7 @@ pub fn parse_body(body: &str) -> (Option<PartHeader>, Vec<DepRef>) {
 
 /// [`parse_body`] for a ticket in `own_repo`, so that the umbrella is also recognised when
 /// a clause writes the ticket's own repo in full.
-pub(crate) fn parse_body_in(
+pub fn parse_body_in(
     body: &str,
     own_repo: Option<(&str, &str)>,
 ) -> (Option<PartHeader>, Vec<DepRef>) {
@@ -584,11 +584,7 @@ fn build_issue_states_query(keys: &[IssueKey]) -> String {
 
 /// [`build_issue_states_query`] that also asks for `repo_fields` of each repository and
 /// `issue_fields` of each issue. Each starts with a space, or is empty.
-pub(crate) fn build_issues_query(
-    keys: &[IssueKey],
-    repo_fields: &str,
-    issue_fields: &str,
-) -> String {
+pub fn build_issues_query(keys: &[IssueKey], repo_fields: &str, issue_fields: &str) -> String {
     let fields: String = keys
         .iter()
         .enumerate()
@@ -615,7 +611,7 @@ fn parse_issue_states_response(
 
 /// What the response to [`build_issues_query`] says about the issue at place `i`. `NOT_FOUND` for
 /// a repo or its issue is [`IssueState::NotAnIssue`]; any other error leaves the state unknown.
-pub(crate) fn issue_info_at(json: &serde_json::Value, i: usize) -> IssueInfo {
+pub fn issue_info_at(json: &serde_json::Value, i: usize) -> IssueInfo {
     let alias = format!("r{i}");
     let node = &json["data"][&alias]["issue"];
     if node.is_object() {
@@ -631,7 +627,7 @@ pub(crate) fn issue_info_at(json: &serde_json::Value, i: usize) -> IssueInfo {
 
 /// `keys` as `(askable, too big)`: GraphQL's `Int` has 32 bits, and one number over it fails the
 /// whole query. No issue has such a number.
-pub(crate) fn split_too_big(keys: &[IssueKey]) -> (Vec<IssueKey>, Vec<IssueKey>) {
+pub fn split_too_big(keys: &[IssueKey]) -> (Vec<IssueKey>, Vec<IssueKey>) {
     keys.iter()
         .cloned()
         .partition(|key| i32::try_from(key.number).is_ok())

@@ -29,6 +29,7 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      base: ${{ steps.filter.outputs.base }}
       core: ${{ steps.filter.outputs.core }}
       cli: ${{ steps.filter.outputs.cli }}
       tui: ${{ steps.filter.outputs.tui }}
@@ -52,6 +53,7 @@ jobs:
               - 'rust-toolchain.toml'
               - '**/Cargo.toml'
               - 'Cargo.lock'
+              - 'conductor-base/**'
               - 'conductor-core/**'
               - 'conductor-cli/**'
               - 'conductor-tui/**'
@@ -64,12 +66,19 @@ jobs:
               - '.conductor/scripts/merged-suites.sh'
               - 'scripts/check-test-leftovers.sh'
               - '.github/workflows/ci.yml'
+            # Each crate filter has the folders of the workspace crates its crate depends on, so a
+            # change in conductor-base tests all of them (#4709; pipeline::ci_steps checks it).
             # .config/nextest.toml sets every test's time limit and rust-toolchain.toml the Rust
             # they are built with, so each crate filter has both. A conductor-core test compares
             # their versions with this file (#4370), so `core` has ci.yml too.
             # conductor-core's pipeline::ci_steps tests read ci.yml too (#4364), and one of
             # pipeline::verify_run reads merged-suites.sh (#4403). settings_schema's test fails when
             # the committed docs/schemas/ are out of date (#4425).
+            base:
+              - '.config/**'
+              - 'rust-toolchain.toml'
+              - 'conductor-base/**'
+              - 'Cargo.lock'
             core:
               - 'docs/schemas/**'
               - '.conductor/scripts/merged-suites.sh'
@@ -77,6 +86,7 @@ jobs:
               - '.config/**'
               - 'rust-toolchain.toml'
               - 'conductor-core/**'
+              - 'conductor-base/**'
               - 'Cargo.lock'
             # The CLI links conductor-server, and its tests/all/server.rs starts the server.
             cli:
@@ -89,12 +99,14 @@ jobs:
               - '.conductor/scripts/check-release-ready.sh'
               - '.conductor/scripts/merged-suites.sh'
               - 'conductor-core/**'
+              - 'conductor-base/**'
               - 'Cargo.lock'
             tui:
               - '.config/**'
               - 'rust-toolchain.toml'
               - 'conductor-tui/**'
               - 'conductor-core/**'
+              - 'conductor-base/**'
               - 'Cargo.lock'
             server:
               - '.config/**'
@@ -102,6 +114,7 @@ jobs:
               - 'conductor-server/**'
               - 'docs/api/**'
               - 'conductor-core/**'
+              - 'conductor-base/**'
               - 'Cargo.lock'
             workflows:
               - '.conductor/**'
@@ -109,7 +122,7 @@ jobs:
               - 'conductor-core/src/workflow/**'
               - 'conductor-cli/src/handlers/workflow.rs'
             migrations:
-              - 'conductor-core/src/db_base/migrations/**'
+              - 'conductor-base/src/db_base/migrations/**'
               # The diagram is generated: a hand edit must fail too, not only a new migration.
               - 'docs/diagrams/database-schema.mmd'
               - 'conductor-cli/src/bin/gen_schema_diagram.rs'
@@ -193,6 +206,9 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
       - run: cargo clippy --workspace --all-targets -- -D warnings
         if: needs.changes.outputs.rust == 'true'
+      - name: "ran: cargo clippy -p conductor-base"
+        if: needs.changes.outputs.rust == 'true'
+        run: echo "ran on this commit"
       - name: "ran: cargo clippy -p conductor-core"
         if: needs.changes.outputs.rust == 'true'
         run: echo "ran on this commit"
@@ -242,12 +258,14 @@ jobs:
         id: select
         env:
           RUST: ${{ needs.changes.outputs.rust }}
+          BASE: ${{ needs.changes.outputs.base }}
           CORE: ${{ needs.changes.outputs.core }}
           CLI: ${{ needs.changes.outputs.cli }}
           TUI: ${{ needs.changes.outputs.tui }}
           SERVER: ${{ needs.changes.outputs.server }}
         run: |
           pkgs=()
+          if [ "$BASE" = true ]; then pkgs+=(-p conductor-base); fi
           if [ "$CORE" = true ]; then pkgs+=(-p conductor-core); fi
           if [ "$CLI" = true ]; then pkgs+=(-p conductor-cli); fi
           if [ "$TUI" = true ]; then pkgs+=(-p conductor-tui); fi
@@ -261,7 +279,7 @@ jobs:
           cargo nextest archive "${pkgs[@]}" --archive-file nextest-archive.tar.zst
           echo "has_tests=true" >> "$GITHUB_OUTPUT"
           # Every crate's tests run, so Query Plans can tell a stale exception.
-          if [ ${#pkgs[@]} -eq 8 ]; then echo "full=true" >> "$GITHUB_OUTPUT"; fi
+          if [ ${#pkgs[@]} -eq 10 ]; then echo "full=true" >> "$GITHUB_OUTPUT"; fi
           # The archive of conductor-core's tests built check-query-plans too. Otherwise build it
           # with the same packages, so that few crates are compiled again.
           if [ "$CORE" != true ]; then
@@ -553,7 +571,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check migration count matches diagram header
         run: |
-          MIGRATION_COUNT=$(ls conductor-core/src/db_base/migrations/*.sql | wc -l | tr -d ' ')
+          MIGRATION_COUNT=$(ls conductor-base/src/db_base/migrations/*.sql | wc -l | tr -d ' ')
           DIAGRAM_COUNT=$(grep -o '[0-9]* migrations' docs/diagrams/database-schema.mmd | grep -o '[0-9]*')
           if [ "$MIGRATION_COUNT" != "$DIAGRAM_COUNT" ]; then
             echo "database-schema.mmd says $DIAGRAM_COUNT migrations but $MIGRATION_COUNT exist."
