@@ -4,7 +4,8 @@
 # migration files and not fixtures (#4158), and the gate note), release-bump.sh (bump.sh once, skipped when the
 # version commit is there, its refusals as a stop, and a dry run that leaves nothing),
 # release-version-checks.sh (the release_version tests on the release commit: a pass, each failure
-# as a stop before the push that names the test, and what to do next, #4322),
+# as a stop before the push that names the test, and what to do next, #4322; first the installed
+# conductor reads the commit's settings, and a refusal stops before any test, #4697),
 # release-test-smokes.sh (the ticket the smokes use, and each skip's reason, #3966),
 # release-test-downstream.sh (a copied home when only a runkon schema is raised, #4110),
 # release-test-suite.sh (every check runs, whatever passed before, #4364), the order and conditions
@@ -416,6 +417,21 @@ cat "${STUB_OUT:?}"
 exit "${STUB_RC:-0}"
 EOF
 chmod +x "$VC_STUBS/cargo"
+# A stub installed conductor: logs its arguments to $STUB_CONDUCTOR_LOG; `--version` reports
+# 0.31.0, and `workflow validate --path . release` prints $STUB_VALIDATE_OUT and exits
+# $STUB_VALIDATE_RC (0 by default).
+cat > "$VC_STUBS/conductor" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_CONDUCTOR_LOG:?}"
+case "$*" in
+  --version) echo "conductor 0.31.0 (abc1234 2026-01-01T00:00:00Z)" ;;
+  "workflow validate --path . release")
+    printf '%s\n' "${STUB_VALIDATE_OUT:-release: valid}"
+    exit "${STUB_VALIDATE_RC:-0}" ;;
+  *) echo "stub conductor: unexpected arguments: $*" >&2; exit 2 ;;
+esac
+EOF
+chmod +x "$VC_STUBS/conductor"
 
 # version_repo — new_repo with the release branch pushed, then the version commit, unpushed.
 version_repo() {
@@ -425,7 +441,7 @@ version_repo() {
 }
 
 # version_checks OUTPUT [ENV=VAL...] — release-version-checks.sh with a cargo that prints OUTPUT;
-# sets STUB_LOG, and STOP to the last stderr line.
+# sets STUB_LOG (cargo's calls), STUB_CONDUCTOR_LOG (conductor's) and STOP to the last stderr line.
 version_checks() {
   local d
   d=$(scratch_dir)
@@ -433,8 +449,11 @@ version_checks() {
   shift
   STUB_LOG="$d/calls"
   : > "$STUB_LOG"
+  STUB_CONDUCTOR_LOG="$d/conductor-calls"
+  : > "$STUB_CONDUCTOR_LOG"
   run_script release-version-checks.sh VERSION=0.32.0 RELEASE_BRANCH=release/0.32.0 DRY_RUN=false \
-    PATH="$VC_STUBS:$PATH" STUB_LOG="$STUB_LOG" STUB_OUT="$d/out" "$@"
+    PATH="$VC_STUBS:$PATH" STUB_LOG="$STUB_LOG" STUB_CONDUCTOR_LOG="$STUB_CONDUCTOR_LOG" \
+    STUB_OUT="$d/out" "$@"
   STOP=$(printf '%s\n' "$STDERR" | tail -n 1)
 }
 
@@ -465,6 +484,32 @@ version_repo
 version_checks "$NEXTEST_PASS"
 assert_exit 0
 assert_context_contains "6 version tests passed at 0.32.0"
+assert_eq "nextest run --workspace --no-fail-fast release_version::" "$(cat "$STUB_LOG")" "cargo args"
+
+SETTINGS_REFUSAL="error: .conductor/pipeline.toml: unknown field \`fixes\` in [queue.agent]
+  expected one of \`fix_limit\`, \`model\`"
+
+case_begin "release-version-checks: a conductor that refuses the release commit's settings stops the run, runs no test and pushes nothing"
+version_repo
+origin_before=$(git -C "$ORIGIN" rev-parse release/0.32.0)
+version_checks "$NEXTEST_PASS" STUB_VALIDATE_RC=1 STUB_VALIDATE_OUT="$SETTINGS_REFUSAL"
+assert_exit 1
+assert_stop_contains "release not pushed: the installed conductor 0.31.0 (abc1234 2026-01-01T00:00:00Z) can't read the release commit's settings:"
+assert_stop_contains "unknown field \`fixes\` in [queue.agent] expected one of \`fix_limit\`, \`model\`;"
+assert_stop_contains 'let the rename wait for the next release: see the setting that gets its new name with the release, under "Release commit" in docs/releasing.md'
+assert_stderr_contains "$SETTINGS_REFUSAL"
+assert_eq "" "$(cat "$STUB_LOG")" "cargo calls"
+grep -qx 'workflow validate --path . release' "$STUB_CONDUCTOR_LOG" \
+  || fail "the installed conductor wasn't asked to read the settings: $(cat "$STUB_CONDUCTOR_LOG")"
+assert_eq "$origin_before" "$(git -C "$ORIGIN" rev-parse release/0.32.0)" "origin's release branch"
+
+case_begin "release-version-checks: a conductor that reads them goes on to the version tests"
+version_repo
+version_checks "$NEXTEST_PASS"
+assert_exit 0
+assert_context_contains "6 version tests passed at 0.32.0"
+grep -qx 'workflow validate --path . release' "$STUB_CONDUCTOR_LOG" \
+  || fail "the installed conductor wasn't asked to read the settings: $(cat "$STUB_CONDUCTOR_LOG")"
 assert_eq "nextest run --workspace --no-fail-fast release_version::" "$(cat "$STUB_LOG")" "cargo args"
 
 case_begin "release-version-checks: a failure with nextest stops the run, names each test once and pushes nothing"
@@ -526,6 +571,12 @@ version_checks "$NEXTEST_FAIL" STUB_RC=100
 assert_exit 1
 assert_stop_contains "$HELP_TEST"
 assert_stop_contains '"A change that must land after the release commit" in docs/releasing.md'
+# A refusal of the settings, too.
+version_checks "$NEXTEST_PASS" STUB_VALIDATE_RC=1 STUB_VALIDATE_OUT="$SETTINGS_REFUSAL"
+assert_exit 1
+assert_stop_contains "can't read the release commit's settings"
+assert_stop_contains '"A change that must land after the release commit" in docs/releasing.md'
+assert_eq "" "$(cat "$STUB_LOG")" "cargo calls"
 
 case_begin "release-version-checks: without the release commit it stops and names the step to resume from"
 new_repo
@@ -534,12 +585,13 @@ assert_exit 1
 assert_stop_contains "--from-step workflow:hook-release-test"
 assert_eq "" "$(cat "$STUB_LOG")" "cargo calls"
 
-case_begin "release-version-checks: a dry run runs no cargo"
+case_begin "release-version-checks: a dry run runs nothing"
 new_repo
 version_checks "$NEXTEST_PASS" DRY_RUN=true
 assert_exit 0
 assert_context_contains "[dry run]"
 assert_eq "" "$(cat "$STUB_LOG")" "cargo calls"
+assert_eq "" "$(cat "$STUB_CONDUCTOR_LOG")" "conductor calls"
 
 case_begin "release-version-checks: a version that isn't X.Y.Z fails"
 version_checks "$NEXTEST_PASS" VERSION=0.32
