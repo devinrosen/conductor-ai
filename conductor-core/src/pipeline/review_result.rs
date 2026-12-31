@@ -45,9 +45,9 @@ impl Expected {
             Self::IdOrNull => value.is_null() || value.is_u64(),
             Self::UrlOrNull => value.is_null() || value.is_string(),
             Self::Event => value.as_str().is_some_and(|event| EVENTS.contains(&event)),
-            Self::Commit => value.as_str().is_some_and(|sha| {
-                sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
-            }),
+            Self::Commit => value
+                .as_str()
+                .is_some_and(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())),
             Self::Bool => value.is_boolean(),
         }
     }

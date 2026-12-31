@@ -463,7 +463,9 @@ fn only_sign_off_findings_ask_for_a_person() {
     for other in [finding(1, "m"), json!("no object")] {
         let both = answer(blocked(json!([sign_off, other])), json!({}));
         assert_eq!(both.event, ReviewEvent::RequestChanges);
-        assert!(both.body.contains("the other blocking findings are separate"));
+        assert!(both
+            .body
+            .contains("the other blocking findings are separate"));
     }
 }
 
@@ -657,10 +659,7 @@ fn a_warnings_title_is_its_first_sentence() {
 
 #[test]
 fn data_that_does_not_fit_is_left_out() {
-    let answer = answer(
-        blocked(json!([finding(1, &"é".repeat(40_000))])),
-        json!({}),
-    );
+    let answer = answer(blocked(json!([finding(1, &"é".repeat(40_000))])), json!({}));
     assert!(!answer.has_data);
     assert!(!answer.body.contains("conductor-review-data"));
     assert!(answer.body.ends_with(&commit_marker(SHA)));

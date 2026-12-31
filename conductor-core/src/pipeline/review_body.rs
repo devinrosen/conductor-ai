@@ -707,7 +707,10 @@ fn warning_title(message: &str) -> String {
     let sentence = first_line.char_indices().find_map(|(at, c)| {
         let end = at + c.len_utf8();
         let ends = matches!(c, '.' | '!' | '?')
-            && message[end..].chars().next().is_none_or(char::is_whitespace);
+            && message[end..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace);
         ends.then(|| &message[..end])
     });
     let title = sentence.unwrap_or(message).trim_end_matches('\n');

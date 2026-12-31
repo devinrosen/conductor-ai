@@ -82,9 +82,8 @@ pub(super) fn visible(review: &Review, notes: &mut Vec<String>) -> String {
     out += &warnings(review).unwrap_or_default();
     let filed = filed_lines(review, false);
     if !filed.is_empty() {
-        out += &format!(
-            "\n\n### Off-diff findings (filed as issues, not blocking this PR)\n{filed}"
-        );
+        out +=
+            &format!("\n\n### Off-diff findings (filed as issues, not blocking this PR)\n{filed}");
     }
     if !input.file_issues && !findings.off_diff.is_empty() {
         let list = off_diff_lines(&findings.off_diff, |f| {
@@ -176,9 +175,7 @@ pub(super) fn scope_line(
     let mut counted = |what: &str, result: Result<usize, String>| match result {
         Ok(n) => Some(n),
         Err(_) => {
-            notes.push(format!(
-                "Warning: could not count the {what} since {since}"
-            ));
+            notes.push(format!("Warning: could not count the {what} since {since}"));
             None
         }
     };
