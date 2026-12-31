@@ -74,6 +74,9 @@
 #     Fixed       in fixed_elsewhere_findings: fixed in another file, with the reply check's
 #                 reason (#3783), or a commit since the review changed the finding's own line
 #     Accepted    in accepted_sign_offs: a removed or flipped test a person accepted (#4312)
+#     Resolved    in resolved_findings: the reviewer that raised it ruled it resolved, with its
+#                 reason (#4689). Checked first, by its exact place: an open finding of the same
+#                 reviewer nearby is another one
 #     Resolved    no longer reported; says whether a commit changed other lines of the file,
 #                 none touched it, or the lookup failed
 
@@ -261,7 +264,9 @@ since_review_entry() {
     def near($x): (($x.line | num) - ($f.line | num)) | (if . < 0 then -. else . end) <= 10;
     def exact($x): ($x.file // "") == $f.file and (($x.line | num) == ($f.line | num))
       and (($x.reviewer | reviewer_key) == ($f.reviewer | reviewer_key));
-    if any((.blocking_findings // [])[]; (.file // "") == $f.file and same_reviewer(.) and near(.))
+    ([(.resolved_findings // [])[] | select(exact(.))] | first) as $r
+    | if $r != null then "ruled\t\(($r.reason // "") | tostring | gsub("\\s+"; " "))"
+    elif any((.blocking_findings // [])[]; (.file // "") == $f.file and same_reviewer(.) and near(.))
       then "open"
     elif any((.nonblocking_warnings // [])[]; (.file // "") == $f.file and same_reviewer(.) and near(.))
       then "warning"
@@ -286,6 +291,11 @@ since_review_entry() {
     return 0
   fi
   case "${state}" in
+    ruled*)
+      local ruling="${state#ruled}"
+      ruling="${ruling#$'\t'}"
+      echo "- **Resolved:** ${f_label} — the reviewer${ruling:+: }${ruling:- says so}"
+      return 0 ;;
     open)
       echo "- **Still open:** ${f_label}"
       return 0 ;;

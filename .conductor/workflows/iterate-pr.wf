@@ -169,6 +169,9 @@ workflow iterate-pr {
 
     // paths is review-scope's review_paths: a reused re-review after a base conflict keeps
     // its file limit, so a later round doesn't pull in the base's files (#4211).
+    // review_gate_feedback is the last cycle's needs-triage export: what a person answered when
+    // rejecting the review gate, for the reviewers and reply-check (#4689). It is unset in the
+    // first cycle, and the input is then left out.
     unless review-scope.reuse_review {
       call workflow review-pr {
         inputs {
@@ -176,6 +179,7 @@ workflow iterate-pr {
           since = "{{review_since}}"
           paths = "{{review_paths}}"
           plan_decisions = "{{plan_decisions}}"
+          review_gate_feedback = "{{review_gate_feedback}}"
         }
       }
     }
@@ -377,6 +381,7 @@ workflow iterate-pr {
               paths = "{{review_paths}}"
               plan_decisions = "{{plan_decisions}}"
               only_reviewers = "{{only_reviewers}}"
+              review_gate_feedback = "{{review_gate_feedback}}"
             }
           }
 

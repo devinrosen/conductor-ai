@@ -13,7 +13,7 @@ fields:
       message: string
       carried_from?:
         type: string
-        desc: "Commit of the previous review this finding is carried over from; it was neither fixed nor confirmed fixed, nor answered"
+        desc: "Commit of the previous review this finding is carried over from; it was neither resolved, fixed nor confirmed fixed, nor answered"
       also_raised_by?:
         type: array
         desc: "Other reviewers that raised the same problem; the finding counts once"
@@ -104,6 +104,17 @@ fields:
       file: string
       line: number
       severity: enum(warning)
+      message: string
+      carried_from: string
+      reason?: string
+  resolved_findings?:
+    type: array
+    desc: "Previous-round findings the reviewer that raised them ruled resolved, on a changed head; a Security or critical one only when review-reply-check says fixed too (#4689). Absent when empty; listed as resolved with the reviewer's reason"
+    items:
+      reviewer: string
+      file: string
+      line: number
+      severity: enum(critical, warning)
       message: string
       carried_from: string
       reason?: string

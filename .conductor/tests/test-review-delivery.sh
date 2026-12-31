@@ -215,8 +215,8 @@ rm -f "$stub/reviews_fail"
 
 case_begin "posted_reviews fails when the conductor doesn't know the command, and tries the fallback with the same input (#4125)"
 real="$VERIFY_CONFIG_CONDUCTOR"
-outer_fallback="${VERIFY_CONFIG_CONDUCTOR_FALLBACK:-}"
-unset VERIFY_CONFIG_CONDUCTOR_FALLBACK   # a fallback in the caller's environment would answer for the old conductor
+saved_fallback="${VERIFY_CONFIG_CONDUCTOR_FALLBACK:-}"
+unset VERIFY_CONFIG_CONDUCTOR_FALLBACK   # the environment may name a real one, which would answer
 printf '#!/bin/sh\ncat >/dev/null\necho "error: unrecognized subcommand" >&2\nexit 2\n' > "$stub/bin/conductor"
 chmod +x "$stub/bin/conductor"
 unset VERIFY_CONFIG_CONDUCTOR
@@ -228,7 +228,7 @@ VERIFY_CONFIG_CONDUCTOR_FALLBACK="$stub/bin/new-conductor"
 posted "$stub" review || fail "the fallback failed: $(cat "$stub/err")"
 assert_eq "3" "$(answer '.newest_id')" "the fallback read the reviews, not an empty stdin"
 unset VERIFY_CONFIG_CONDUCTOR_FALLBACK
-[ -z "$outer_fallback" ] || export VERIFY_CONFIG_CONDUCTOR_FALLBACK="$outer_fallback"
+[ -z "$saved_fallback" ] || export VERIFY_CONFIG_CONDUCTOR_FALLBACK="$saved_fallback"
 export VERIFY_CONFIG_CONDUCTOR="$real"
 
 # --- review_setting: the boolean [review] section settings (#3665) ---

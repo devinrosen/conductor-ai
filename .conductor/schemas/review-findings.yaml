@@ -24,6 +24,16 @@ fields:
       line: number
       severity: enum(critical, warning)
       body: string
+  previous?:
+    type: array
+    desc: "Your ruling on each of your own blocking findings listed under Previous review round, file and line copied exactly (#4689). Omit when none is yours"
+    items:
+      file: string
+      line: number
+      status: enum(resolved, open)
+      reason:
+        type: string
+        desc: "resolved: what fixed it, or why it no longer needs a change. open: what is still wrong. An open one blocks and needs no entry in findings"
   approved: boolean
   summary: string
 

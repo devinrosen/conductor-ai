@@ -1506,27 +1506,47 @@ coverage          = true   # the **Scope:** line
   (`decided_findings`), **Possibly fixed, not re-raised** (`unverified_findings`, see below),
   **Fixed** in another file (`fixed_elsewhere_findings`, see below) or in the commit that
   changed the finding's line (`git blame --reverse`), or
-  **Resolved**. Without a previous round, the section is left out.
-- **Possibly fixed, not re-raised.** A blocking finding of the previous round that no
+  **Resolved**, with the reviewer's reason when it ruled so (`resolved_findings`, see below).
+  Without a previous round, the section is left out.
+- <a id="rulings"></a>**The reviewer's ruling (#4689).** The reviewer that raised a blocking
+  finding decides in the next round whether it is resolved. It gets the finding under *Previous
+  review round* and returns one entry for it in the optional `previous` list of its
+  `review-findings` output: `file` and `line` copied exactly, `status` (`resolved` or `open`) and
+  `reason`. The aggregator decides each finding of the previous round in this order:
+  1. The reviewer raised it again in `findings`: that finding blocks, once.
+  2. It ruled `resolved`: the finding is settled and listed in `resolved_findings`. This needs a
+     change since the review that raised it, in the cited file or another one. A Security or
+     `critical` finding also needs reply-check's `fixed`. Otherwise the ruling doesn't count and
+     rule 4 applies, where a person's reply can still answer the finding.
+  3. It ruled `open`: the finding blocks with the reviewer's reason ("the reviewer says it is still
+     there"), whatever reply-check says. A trusted reply on the PR can still answer it.
+  4. There is no ruling, because the reviewer gave none, didn't run, was carried by a
+     disputed-only re-review or its output is unreadable: `review-reply-check` decides, as
+     described under the next point.
+
+  A finding that several reviewers raised (`also_raised_by`) stays open when any of them rules
+  `open`. A ruling never settles a removed or flipped test that needs a sign-off, and an `open` one
+  keeps it. What a person answers when rejecting the review gate is shown next to the previous
+  findings in the next round of the same `iterate-pr` run, to the reviewers and to reply-check
+  (`gate_feedback`), so an agreed end state isn't called open again. It is guidance and settles
+  nothing by itself.
+- **Possibly fixed, not re-raised.** This and the next paragraphs apply only without a
+  [ruling](#rulings). A blocking finding of the previous round that no
   reviewer raises again is carried over as blocking unless `review-reply-check` says it was
   fixed or a reply answered it. When the fix is out of its sight (the cited file's diff was cut
   off, or the code moved into another file), reply-check says `unverified` instead (#3749). The
   aggregator then lists the finding here, "may be fixed in <sha>; not re-raised", without
   blocking, when the file changed since the review that raised it, the reviewer that raised it
-  ran again this round (not carried by a disputed-only re-review) and didn't raise it, and it is
-  neither a Security nor a `critical` finding. Otherwise it keeps blocking, worded "not
+  ran again this round with readable output (not carried by a disputed-only re-review) and didn't
+  raise it, not even as an off-diff finding, and it is neither a Security nor a `critical` finding. Otherwise it keeps blocking, worded "not
   confirmed fixed" instead of "neither fixed nor answered". It isn't carried into the next
   round.
 
   The right fix can also be in another file while the cited one doesn't change, such as a new
   test file for a missing-test finding (#3783). Reply-check may then say `fixed`, or
   `unverified` when the fix is plausibly there but cut off. The aggregator accepts either only
-  when git shows that other files changed since the review that raised the finding
-  (`other_files_changed`), the reviewer that raised it ran again this round with readable output
-  and didn't raise it, not even as an off-diff finding, and it is neither a Security nor a
-  `critical` finding. Because that silence counts, the shared reviewer brief
-  (`review-diff-scope`) tells each reviewer to raise its own previous blocking finding again,
-  at the same file and line, while the problem is still there. A `fixed` one is output in `fixed_elsewhere_findings` and listed as
+  under the same conditions, with git showing that other files changed since the review that raised
+  the finding (`other_files_changed`). A `fixed` one is output in `fixed_elsewhere_findings` and listed as
   **Fixed** "in another file" under **Since the last review**; an `unverified` one is listed
   here. Otherwise the finding keeps blocking. When git can't compare the cited file
   (`file_changed: null`), neither ever counts.
@@ -1678,7 +1698,9 @@ hook adds is named `review-<something>`, emits the `review-findings` schema and 
 `prior_contexts`. Unreadable reviewer output still blocks, so a malformed hook reviewer fails
 the review closed instead of being dropped. A reviewer the aggregator's table doesn't list gets
 a name derived from its step name (`review-db-migrations` is "DB Migrations", words of two
-letters or fewer upper-cased) and the `enhancement` label for its off-diff findings. Never
+letters or fewer upper-cased) and the `enhancement` label for its off-diff findings. The schema's
+`previous` list is optional: a hook reviewer that sends none works as before, with
+`review-reply-check` deciding about its earlier findings ([rulings](#rulings)). Never
 name a step that isn't a reviewer `review-*` in `review-pr` or a reviewer hook. For a reviewer
 that should run when certain files change, declare its paths
 ([below](#reviewers-triggered-by-paths-reviewreviewers)) instead of writing a detect script.
@@ -1800,7 +1822,8 @@ ends the loop, and the prompt says so. The pushback gate (`human_review`) accept
 `stop-gate-rejected` step records the rejection where `needs-triage` can read it, and triage
 runs, with the rejection's feedback, if any, exported as `review_gate_feedback` and treated as
 authoritative for the findings it names: a finding it dismisses becomes pushback citing it, and
-anything else it asks for becomes an `address` entry. The feedback adds to the review and doesn't
+anything else it asks for becomes an `address` entry. The next round's review shows it next to the
+previous findings too ([rulings](#rulings), #4689). The feedback adds to the review and doesn't
 replace it: a finding it doesn't name is triaged as usual. A `triage-coverage` step
 (`triage-coverage.sh`, pure, #3737) after every `triage-reviews` checks that each blocking finding
 of the round has a finding entry (the same file and reviewer, or one of its `also_raised_by`, and
@@ -1844,7 +1867,8 @@ PR head at submit time and warns ([Review delivery](#review-delivery), #3860).
 **Making the verdict depend on `hook-before-review`.** No engine change is needed: a child's step
 contexts reach `review-pr`'s `prior_contexts`, so a step the hook names `review-<name>` (a script
 or an agent) that emits the `review-findings` shape (`approved`, `summary`, `findings`,
-`off_diff_findings`) is read as a reviewer and a blocking finding blocks the verdict. Give such a
+`off_diff_findings`, and optionally `previous`, its [rulings](#rulings) on its own earlier findings)
+is read as a reviewer and a blocking finding blocks the verdict. Give such a
 finding `file: ""` (whole PR): the aggregator doesn't carry a file-less finding over to the next
 round, so it clears once the check passes. Weaker routes: a hook step's exported top-level string
 fields become `{{var}}`s in `review-pr` (only a repo override of a script can read them), and its
