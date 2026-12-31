@@ -23,8 +23,9 @@ workflow hook-release-version {
   }
 
   // The tests in modules named release_version, built at the new version (#4322). A step of its
-  // own, so it also runs when release-bump found the commit already there. A failure stops the
-  // run before push-release.
+  // own, so it also runs when release-bump found the commit already there. First the installed
+  // conductor reads the release commit's settings (#4697). A failure stops the run before
+  // push-release.
   script release-version-checks {
     run     = ".conductor/scripts/release-version-checks"
     env     = {
