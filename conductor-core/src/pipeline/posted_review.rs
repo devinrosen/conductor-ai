@@ -478,4 +478,4 @@ pub fn review_body(visible: &str, commit: Option<&str>, data: Option<&ReviewCont
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

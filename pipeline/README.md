@@ -1159,6 +1159,79 @@ later, and the binary from the same release: older binaries refuse a `pipeline.t
 `[review]` table. Say how reviews are posted in your `developer-context.md` `### Reviews`
 section too, so `address-reviews` and `triage-reviews` read the right description.
 
+### Building the review: `conductor pipeline review-body`
+
+`submit-review.sh` asks GitHub, runs the repo's hook, checks for private names, files and posts. What
+the review says and how it is posted comes from `conductor pipeline review-body` (#4729, conductor
+0.53.0 or later), which a repo's own `submit-review` can call too, in any language. It reads one
+JSON object from stdin and git's history in the current directory, calls no GitHub, and prints one
+line of JSON. Its input:
+
+| Field | Value |
+|---|---|
+| `aggregate` | `review-aggregator`'s output |
+| `delivery` | `review` or `comment` |
+| `own_pr` | whether the account that posts opened the PR |
+| `base` | the PR's base branch; null: no finding is dropped for being outside the diff |
+| `reviewed_commit` | the commit the reviewers read (`REVIEW_HEAD`) |
+| `pr_head` | the PR's head now; null when it couldn't be read, which counts as moved |
+| `scope` | `{"kind": "full"}`, or `{"kind": "incremental", "since": "<commit>", "paths": null}`, with `paths` a list when only those files were covered |
+| `previous_round` | `fetch-previous-round`'s output, or null |
+| `detected` | `code`, `security` and `workflow`: whether the PR changes such files, null when the detector failed; `context`: `detect-file-types`' own words, which the skipped-reviewers section quotes (may be left out) |
+| `sections` | `skipped_reviewers`, `coverage` and `since_last_review`: the `[review]` [switches](#review-body-sections) |
+| `pipeline_notice` | `text` and `withhold_approval`: the [self-review notice](#the-self-review-notice-in-an-overriding-submit-reviewsh), or null |
+| `repo_sections` | what the repo's [own sections](#adding-a-repos-own-sections-review-body-sectionssh) say, or null |
+| `file_issues` | whether off-diff findings and warnings are filed as issues |
+| `filed` | `key`, `number` and `url` of each issue filed so far (may be left out) |
+
+A value that isn't known is null, not left out: a missing field is an error (exit 1, the reason on
+stderr), so a forgotten commit or notice never ends in an approval. The answer:
+
+| Field | Value |
+|---|---|
+| `body` | the text to post, with its markers and data. Post it whole; text added to it goes before the first marker |
+| `event` | `approve`, `request_changes` or `comment` |
+| `overall_approved` | the verdict, whatever the event |
+| `comment_reasons` | every reason the event is `comment`, the main one first: `delivery`, `pipeline_changed`, `stale`, `incomplete`, `needs_sign_off`, `own_pr` |
+| `issues` | the issues to file: `key` (`file:line`), `title`, `body` and `labels` |
+| `dropped` | the findings left out: `file`, `line`, `reviewer`, `severity`, `title`, `message` and `why` (`outside_diff`, or `already_blocking` for an off-diff finding that a blocking one covers) |
+| `has_data` | false when the body had no room for the data; the next round then reviews the whole PR |
+| `aggregate` | the aggregate without the dropped findings, which the `review-body-sections` hook gets |
+| `incomplete` | whether a reviewer that should have run didn't |
+| `stale` | whether the PR has commits the reviewers didn't read, or its head is unknown |
+
+Messages for the log go to stderr. After filing `issues`, call it again with `filed` to get the body
+that links them. The first of an issue's `labels` is conductor's own. The others come from a reviewer
+that read the PR, so they are **untrusted**: apply only labels you know, as `submit-review.sh` does.
+Check `body` and the issues for private names (`conductor github check-text`) before posting.
+
+**What the step prints.** `review-stop.sh` records the review from the step's `FLOW_OUTPUT`, and an
+acceptance at its gate counts only for that review and commit. The object must fit
+[`review-result.schema.json`](review-result.schema.json), and `review-stop.sh` checks it with
+`conductor pipeline review-result`:
+
+| Field | Needed | Value |
+|---|---|---|
+| `review_id` | yes | the id of the review or comment, a whole number; null when it couldn't be looked up |
+| `review_url` | no | its URL, or null |
+| `event` | no | `APPROVE`, `REQUEST_CHANGES` or `COMMENT` |
+| `reviewed_sha` | yes | the 40-character commit the reviewers read |
+| `incomplete` | yes | `true` or `false` |
+| `stale` | no | `true` or `false` |
+| `overall_approved` | no | `true` or `false` |
+
+**From 0.53.0 an override's result needs `review_id`, `reviewed_sha` and `incomplete`.** Before,
+without them an approval at the review stop accepted nothing, without a word. Now `review-stop` fails and names
+the script, its layer and the field:
+
+```
+submit-review.py (repo): `reviewed_sha`: expected a 40-character commit, got ""
+```
+
+A field that isn't needed is checked when it is there, and other fields are allowed. An output with
+none of the seven fields, as after a dry run or without a PR, isn't checked. An older conductor
+can't check, so the step warns and goes on.
+
 ### Warnings that don't block
 
 `aggregate-reviews.sh` blocks the review on any critical or warning finding. A repo that would
@@ -1391,15 +1464,17 @@ two env vars (#3641):
 
 A repo's own `submit-review.sh` (posting a comment, say) keeps the notice by appending
 `REVIEW_NOTICE` to its body and posting a comment instead of an approval while
-`REVIEW_NOTICE_WITHHOLD` is `"true"`; it needs nothing else from the base. Keep the notice's
+`REVIEW_NOTICE_WITHHOLD` is `"true"`, or by passing both as `pipeline_notice` to
+[`review-body`](#building-the-review-conductor-pipeline-review-body), which does the two. Keep the notice's
 wording: `check-pr-ready.sh` matches it in a posted review. The base `submit-review.sh` computes
 both itself when the flag isn't `"true"` or `"false"`, for a repo that overrides `review-pr.wf`
 without passing them.
 
 ### Review body sections
 
-The base `submit-review.sh` writes these sections into the review body (#3665), so a repo
-doesn't need its own copy for them. Three can be switched off in `[review]`; each defaults to
+`conductor pipeline review-body`, which the base `submit-review.sh` calls, writes these sections
+into the review body (#3665, #4729), so a repo doesn't need its own copy for them.
+`lib-review-sections.sh` has some of them in bash, only for an older override that loads it. Three can be switched off in `[review]`; each defaults to
 `true`, and a value other than `true` or `false` is a warning that keeps the default:
 
 ```toml
@@ -1677,7 +1752,7 @@ The Rust tests replay the old scripts' recorded outputs byte for byte, including
 for the same output: a multi-paragraph Summary loses its blank lines in the squash commit.
 
 **How scripts call `conductor pipeline`.** Script calls to the `verify-config`, `verify-plan`,
-`changed`, `review-state`, `posted-reviews`, `review-scope`, `hook-context`, `commit-message`, `pr-body`,
+`changed`, `review-state`, `posted-reviews`, `review-scope`, `review-body`, `review-result`, `hook-context`, `commit-message`, `pr-body`,
 `review-acceptance`, `removed-tests` and `accepted-tests` subcommands go through
 `pipeline_conductor` in `lib-pipeline-conductor.sh`. It runs `VERIFY_CONFIG_CONDUCTOR`
 (word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
@@ -1713,7 +1788,8 @@ The reviewer table and naming rules the scripts share are in `lib-reviewers.sh`.
 still blocks, a person decides at the [pushback gate](#pushback-gate).
 
 **Review stop (#3721).** After each cycle's review and before triage, `iterate-pr`'s
-`review-stop` step (`review-stop.sh`, pure: it reads only the run's contexts) stops at the
+`review-stop` step (`review-stop.sh`: it reads only the run's contexts, and fails when `submit-review`'s
+result [doesn't fit](#building-the-review-conductor-pipeline-review-body), #4729) stops at the
 `human_approval` gate (the pushback gate keeps `human_review`, so their names and feedback stay apart) instead of starting another round in two cases. **A repeat:** a blocking
 finding matches one that an earlier round's triage pushed back on, asked to clarify or addressed:
 the same reviewer (its `reviewer` or `also_raised_by`), the same file, and a line within 10 of the
@@ -3534,7 +3610,9 @@ with, so land config the newer base needs (a `verify.toml` table it adds) after 
    script, agent, schema or workflow the repo really changes (its own `verify.wf` ([above](#replaceable-workflows)), its own
    aggregator or `submit-review.sh`). A kept override shadows the base file of the same name. A
    kept `submit-review.sh` must append `REVIEW_NOTICE` to its body and not approve while
-   `REVIEW_NOTICE_WITHHOLD` is `"true"` ([above](#the-self-review-notice-in-an-overriding-submit-reviewsh)).
+   `REVIEW_NOTICE_WITHHOLD` is `"true"` ([above](#the-self-review-notice-in-an-overriding-submit-reviewsh)),
+   and from 0.53.0 its result needs `review_id`, `reviewed_sha` and `incomplete`
+   ([above](#building-the-review-conductor-pipeline-review-body)).
 5. Repo-only scripts, agents and detect steps the hooks use stay in the repo. Delete library
    copies (`lib-diff-range.sh`, `lib-branch-home.sh`, ...) kept only because an override
    sources them, and have the override load them with `lib_path` ([above](#scripts-and-libraries-in-overrides)).

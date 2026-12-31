@@ -33,6 +33,24 @@ STUB
   chmod +x "$1/bin/gh"
 }
 
+# assert_posted FIELD — the review built from the last script's output (an aggregate) has its FIELD
+# findings, unchanged, in the data the next round reads.
+assert_posted() {
+  local want got
+  want=$(flow_output | jq -cS --arg f "$1" '.[$f]')
+  # shellcheck disable=SC2086  # the conductor command is word-split, as in lib-pipeline-conductor.sh
+  got=$(flow_output | jq -c '{aggregate: ., delivery: "review", own_pr: false, base: null,
+      reviewed_commit: null, pr_head: null, scope: {kind: "full"}, previous_round: null,
+      detected: {code: false, security: false, workflow: false}, pipeline_notice: null,
+      sections: {skipped_reviewers: false, coverage: false, since_last_review: false},
+      repo_sections: null, file_issues: false}' \
+    | ${VERIFY_CONFIG_CONDUCTOR} pipeline review-body 2> /dev/null \
+    | jq -c '{id: 1, body: .body, user: {login: "owner", type: "User"}, author_association: "OWNER"}' \
+    | ${VERIFY_CONFIG_CONDUCTOR} pipeline posted-reviews --delivery review \
+    | jq -cS --arg f "$1" '.reviews[0].data[$f]')
+  assert_eq "$want" "$got" "$1 in the posted data"
+}
+
 BOT='conductor-ai-reviewer[bot]'
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 
@@ -91,8 +109,7 @@ assert_jq '(.blocking_findings | length) == 1 and .blocking_findings[0].reviewer
 assert_jq '.blocking_findings[0].message | startswith("Still open from the previous review")'
 
 # The carried finding travels into the next round's payload (submit-review passes the field on).
-grep -q 'blocking_findings: (.blocking_findings // \[\])' "$SCRIPTS/submit-review.sh" \
-  || fail "submit-review.sh no longer embeds blocking_findings verbatim in its payload"
+assert_posted blocking_findings
 
 case_begin "reuse path on the same head: the earlier review's blocking finding is handed on"
 run_script review-scope.sh "${ENVV[@]}"
@@ -229,8 +246,7 @@ assert_marker approved
 assert_jq '(.blocking_findings | length) == 0 and (.unverified_findings | length) == 1'
 assert_jq '.unverified_findings[0].message | ascii_downcase | contains("may be fixed in")'
 # submit-review would list it and carry it in its payload.
-grep -q 'unverified_findings: (.unverified_findings // \[\])' "$SCRIPTS/submit-review.sh" \
-  || fail "submit-review.sh no longer embeds unverified_findings in its payload"
+assert_posted unverified_findings
 
 case_begin "the same with a Security finding still blocks, as not confirmed fixed"
 uv_round "Security" warning unverified

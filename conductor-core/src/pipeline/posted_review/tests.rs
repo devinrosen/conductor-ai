@@ -9,19 +9,19 @@ use super::*;
 
 const GOLDEN: &str = include_str!("testdata/posted_reviews_golden.jsonl");
 const APP: &str = "conductor-ai-reviewer[bot]";
-const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+pub(in crate::pipeline) const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const OLDER_SHA: &str = "77ab000000000000000000000000000000000000";
 
 fn bots() -> Vec<String> {
     vec![APP.to_string()]
 }
 
-fn read(delivery: ReviewDelivery, posts: &[Value]) -> PostedReviews {
+pub(in crate::pipeline) fn read(delivery: ReviewDelivery, posts: &[Value]) -> PostedReviews {
     read_posted_reviews(delivery, &bots(), &json!(posts).to_string()).unwrap()
 }
 
 /// A formal review by the reviewer app.
-fn review(id: u64, at: &str, state: &str, body: &str) -> Value {
+pub(in crate::pipeline) fn review(id: u64, at: &str, state: &str, body: &str) -> Value {
     json!({
         "id": id, "user": {"login": APP, "type": "Bot"}, "author_association": "NONE",
         "state": state, "commit_id": SHA, "submitted_at": at, "body": body,
@@ -30,7 +30,7 @@ fn review(id: u64, at: &str, state: &str, body: &str) -> Value {
 }
 
 /// A comment by the reviewer app, as GraphQL gives it.
-fn comment(id: u64, at: &str, body: &str) -> Value {
+pub(in crate::pipeline) fn comment(id: u64, at: &str, body: &str) -> Value {
     json!({
         "id": format!("IC_{id}"), "databaseId": id, "isMinimized": false, "createdAt": at,
         "url": format!("https://example/c/{id}"), "body": body, "authorAssociation": "NONE",
@@ -209,27 +209,28 @@ fn a_recorded_review_written_again_has_the_same_payload() {
 
 // --- written and read back ---------------------------------------------------------------
 
-/// A small seeded generator (xorshift), so a failure can be run again from its seed.
-struct Random(u64);
+/// A small seeded generator (xorshift), so a failure can be run again from its seed. The tests of
+/// `review_body` use it too.
+pub(in crate::pipeline) struct Random(u64);
 
 impl Random {
-    fn new(seed: u64) -> Self {
+    pub(in crate::pipeline) fn new(seed: u64) -> Self {
         Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(in crate::pipeline) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 16) as usize % n
     }
 
-    fn flag(&mut self) -> bool {
+    pub(in crate::pipeline) fn flag(&mut self) -> bool {
         self.below(2) == 0
     }
 
     /// Text that looks like what the reader looks for.
-    fn text(&mut self) -> String {
+    pub(in crate::pipeline) fn text(&mut self) -> String {
         let forged = data_marker(&content(true));
         let commit = commit_marker(OLDER_SHA);
         let fragments = [
@@ -261,13 +262,13 @@ impl Random {
             .collect()
     }
 
-    fn sha(&mut self) -> String {
+    pub(in crate::pipeline) fn sha(&mut self) -> String {
         (0..40)
             .map(|_| char::from(b"0123456789abcdef"[self.below(16)]))
             .collect()
     }
 
-    fn findings(&mut self) -> Vec<Value> {
+    pub(in crate::pipeline) fn findings(&mut self) -> Vec<Value> {
         (0..self.below(4))
             .map(|_| match self.below(6) {
                 0 => json!(self.text()),
@@ -280,7 +281,7 @@ impl Random {
             .collect()
     }
 
-    fn content(&mut self) -> ReviewContent {
+    pub(in crate::pipeline) fn content(&mut self) -> ReviewContent {
         let paths: Vec<String> = (0..self.below(3))
             .map(|i| format!("{i}{}", self.text()))
             .collect();
