@@ -301,6 +301,7 @@ fn two_finished_milestones_with_a_known_answer() {
                 cost_usd: 2.0,
                 run_ids: vec!["run-21".to_string(), "merge-21".to_string()],
                 parts_ms: parts(20, 10, 0, 0, 0, 5),
+                kind: None,
             },
             TicketTrends {
                 ticket: "22".to_string(),
@@ -309,6 +310,7 @@ fn two_finished_milestones_with_a_known_answer() {
                 cost_usd: 0.625,
                 run_ids: vec!["run-22".to_string(), "merge-22".to_string()],
                 parts_ms: parts(10, 0, 0, 0, 0, 15),
+                kind: None,
             },
         ],
     };
@@ -339,6 +341,7 @@ fn two_finished_milestones_with_a_known_answer() {
             cost_usd: 1.75,
             run_ids: vec!["run-11".to_string(), "merge-11".to_string()],
             parts_ms: parts(20, 18, 10, 5, 10, 7),
+            kind: None,
         }],
     };
     assert_eq!(got.milestones, vec![newest, oldest]);
@@ -864,4 +867,62 @@ fn kept_figures_read_back_as_they_were_written() {
     cache::write(&conn, "r1", "x", &print, &first, now()).unwrap();
     assert_eq!(cache::read(&conn, "r1", "x", &print).unwrap(), Some(first));
     assert_eq!(cache::read(&conn, "r1", "x", "another").unwrap(), None);
+}
+
+fn kinds(trends: &RepoTrends) -> Vec<(String, Option<TicketKind>)> {
+    trends
+        .milestones
+        .iter()
+        .flat_map(|m| m.tickets.iter())
+        .map(|t| (t.ticket.clone(), t.kind))
+        .collect()
+}
+
+fn label(conn: &Connection, number: &str, labels: &str) {
+    let changed = conn
+        .execute(
+            "UPDATE tickets SET labels = ?1 WHERE repo_id = 'r1' AND source_id = ?2",
+            [labels, number],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+#[test]
+fn each_ticket_has_the_kind_of_its_labels_as_they_are_now() {
+    let conn = two_milestones();
+    label(&conn, "21", r#"["bug","enhancement"]"#);
+    label(&conn, "11", r#"["documentation"]"#);
+    let first = alpha(&conn);
+    assert_eq!(
+        kinds(&first),
+        vec![
+            ("21".to_string(), Some(TicketKind::Bug)),
+            ("22".to_string(), None),
+            ("11".to_string(), Some(TicketKind::Upkeep)),
+        ]
+    );
+    let json = serde_json::to_value(&first).unwrap();
+    assert_eq!(json["milestones"][0]["tickets"][0]["kind"], "bug");
+    assert!(json["milestones"][0]["tickets"][1]["kind"].is_null());
+
+    // A label changed later: the figures come from the cache, the kind is the new one.
+    label(&conn, "22", r#"["enhancement"]"#);
+    let computed_before = computed();
+    let again = alpha(&conn);
+    assert_eq!(computed(), computed_before, "from the cache");
+    assert_eq!(
+        again.milestones[0].tickets[1].kind,
+        Some(TicketKind::Feature)
+    );
+}
+
+#[test]
+fn a_cached_ticket_without_a_kind_still_reads() {
+    let json = serde_json::json!({
+        "ticket": "1", "title": null, "url": null, "cost_usd": 0.0, "run_ids": [],
+        "parts_ms": { "agent": 0, "tests": 0, "ci": 0, "pool": 0, "person": 0, "other": 0 }
+    });
+    let ticket: TicketTrends = serde_json::from_value(json).unwrap();
+    assert_eq!(ticket.kind, None);
 }

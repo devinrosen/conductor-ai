@@ -1105,6 +1105,12 @@ fn a_database_of_0_36_opens_with_its_queue_pools_and_runs_unchanged() {
         let added = row.split_off(run_columns);
         assert_eq!(added, vec![Value::Null; 3]);
     }
+    // Migration 125 adds `filed_at`, `closed_at` and `closed_as` to tickets, NULL on every row of 0.36.
+    let ticket_columns = before[5][0].len();
+    for row in &mut after[5] {
+        let added = row.split_off(ticket_columns);
+        assert_eq!(added, vec![Value::Null; 3]);
+    }
     // The pool tables of runkon's schema gained `unlimited` and `external`, 0 on every row of 0.36.
     let spec_columns = before[4][0].len();
     for row in &mut after[4] {

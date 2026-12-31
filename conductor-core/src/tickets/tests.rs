@@ -1232,6 +1232,7 @@ fn make_ticket_with_body(source_id: &str, title: &str, body: &str) -> TicketInpu
         children: vec![],
         parent: None,
         github_deps: None,
+        issue_dates: None,
     }
 }
 
@@ -3893,4 +3894,390 @@ fn deleting_a_ticket_takes_it_out_of_the_queue_and_forgets_its_check() {
         .map(|i| i.id.to_string())
         .collect();
     assert_eq!(items, [kept]);
+}
+
+/// The read of the closed GitHub issues at each sync (#4632), through [`StubTicketFetch`] and
+/// the real pager.
+mod closed_reads {
+    use super::*;
+    use crate::config::Config;
+    use crate::repo::RepoManager;
+    use crate::test_helpers::{closed_issue_node, StubTicketFetch};
+    use chrono::{DateTime, Duration, SecondsFormat, Utc};
+    use rusqlite::OptionalExtension;
+
+    /// The GitHub repo of `setup_db`'s `test-repo`.
+    const GH: &str = "test/repo";
+
+    fn ago(days: i64) -> String {
+        (Utc::now() - Duration::days(days)).to_rfc3339_opts(SecondsFormat::Secs, true)
+    }
+
+    fn parse(at: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(at)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn sync(conn: &Connection, fetch: &StubTicketFetch) -> Vec<SourceSync> {
+        let config = Config::default();
+        let repo = RepoManager::new(conn, &config)
+            .get_by_slug("test-repo")
+            .unwrap();
+        let synced = sync_repo(conn, &config, &repo, fetch);
+        assert_eq!(synced.len(), 1);
+        assert!(synced[0].result.is_ok(), "{:?}", synced[0].result);
+        synced
+    }
+
+    /// `(state, closed_at, closed_as)` of the ticket `number`, or `None` when it isn't stored.
+    fn stored(conn: &Connection, number: &str) -> Option<(String, Option<String>, Option<String>)> {
+        conn.query_row(
+            "SELECT state, closed_at, closed_as FROM tickets WHERE repo_id = 'r1' AND source_id = ?1",
+            [number],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    /// `(counting_from, read_at)` of `test-repo`, or `None` before its first read.
+    fn reads(conn: &Connection) -> Option<(String, String)> {
+        conn.query_row(
+            "SELECT counting_from, read_at FROM ticket_closed_reads WHERE repo_id = 'r1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn flow(conn: &Connection) -> RepoFlow {
+        let mut flow = ticket_flow(
+            conn,
+            &Config::default(),
+            Some("test-repo"),
+            8,
+            Utc::now(),
+            &Utc,
+        )
+        .unwrap();
+        flow.repos.remove(0)
+    }
+
+    fn done(flow: &RepoFlow) -> usize {
+        flow.weeks
+            .iter()
+            .map(|w| w.done.bug + w.done.feature + w.done.upkeep + w.done.none)
+            .sum()
+    }
+
+    fn not_planned(flow: &RepoFlow) -> usize {
+        flow.weeks
+            .iter()
+            .map(|w| {
+                w.not_planned.bug
+                    + w.not_planned.feature
+                    + w.not_planned.upkeep
+                    + w.not_planned.none
+            })
+            .sum()
+    }
+
+    /// The tickets done in the week that holds `at`.
+    fn done_in_week_of(flow: &RepoFlow, at: &str) -> usize {
+        let at = parse(at);
+        let w = flow
+            .weeks
+            .iter()
+            .find(|w| parse(&w.starts_at) <= at && at < parse(&w.ends_at))
+            .expect("a week holds it");
+        w.done.bug + w.done.feature + w.done.upkeep + w.done.none
+    }
+
+    fn open_total(flow: &RepoFlow) -> usize {
+        let open = flow.open.unwrap();
+        open.bug + open.feature + open.upkeep + open.none
+    }
+
+    #[test]
+    fn an_issue_filed_and_closed_between_two_syncs_is_counted() {
+        let conn = setup_db();
+        sync(&conn, &StubTicketFetch::default().with_tickets(GH, &["1"]));
+        let (counting_from, first_read) = reads(&conn).expect("the first read is recorded");
+        assert_eq!(stored(&conn, "2"), None);
+
+        let closed_at = ago(2);
+        let fetch = StubTicketFetch::default()
+            .with_tickets(GH, &["1"])
+            .with_closed_page(
+                GH,
+                vec![closed_issue_node(
+                    2,
+                    &ago(5),
+                    &closed_at,
+                    Some("COMPLETED"),
+                    &["bug"],
+                )],
+            );
+        sync(&conn, &fetch);
+
+        assert_eq!(
+            fetch.closed_since(),
+            vec![parse(&first_read)],
+            "the second read starts where the first one did"
+        );
+        assert_eq!(
+            stored(&conn, "2"),
+            Some((
+                "closed".to_string(),
+                Some(closed_at.clone()),
+                Some("done".to_string())
+            ))
+        );
+        let flow = flow(&conn);
+        assert_eq!(done(&flow), 1);
+        assert_eq!(done_in_week_of(&flow, &closed_at), 1);
+        assert_eq!(flow.weeks.iter().map(|w| w.filed.bug).sum::<usize>(), 1);
+        assert_eq!(
+            reads(&conn).unwrap().0,
+            counting_from,
+            "counting start never moves"
+        );
+    }
+
+    #[test]
+    fn the_first_read_goes_back_26_weeks() {
+        let conn = setup_db();
+        let before = Utc::now();
+        let fetch = StubTicketFetch::default();
+        sync(&conn, &fetch);
+        let since = fetch.closed_since();
+        assert_eq!(since.len(), 1);
+        let back = before - since[0];
+        assert!(
+            back >= Duration::weeks(26) - Duration::seconds(5)
+                && back <= Duration::weeks(26) + Duration::seconds(5),
+            "{back}"
+        );
+        let (counting_from, read_at) = reads(&conn).unwrap();
+        assert_eq!(parse(&read_at) - parse(&counting_from), Duration::weeks(26));
+    }
+
+    #[test]
+    fn an_issue_closed_reopened_and_closed_again_is_counted_once_at_the_last_date() {
+        let conn = setup_db();
+        let first_close = ago(20);
+        sync(
+            &conn,
+            &StubTicketFetch::default().with_closed_page(
+                GH,
+                vec![closed_issue_node(
+                    3,
+                    &ago(30),
+                    &first_close,
+                    Some("COMPLETED"),
+                    &[],
+                )],
+            ),
+        );
+        // Reopened and closed again before the next sync: the read gives it once, with its
+        // last closing date.
+        let last_close = ago(2);
+        sync(
+            &conn,
+            &StubTicketFetch::default().with_closed_page(
+                GH,
+                vec![closed_issue_node(
+                    3,
+                    &ago(30),
+                    &last_close,
+                    Some("COMPLETED"),
+                    &[],
+                )],
+            ),
+        );
+
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tickets WHERE repo_id = 'r1' AND source_id = '3'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(stored(&conn, "3").unwrap().1, Some(last_close.clone()));
+        let flow = flow(&conn);
+        assert_eq!(done(&flow), 1);
+        assert_eq!(done_in_week_of(&flow, &last_close), 1);
+        assert_eq!(done_in_week_of(&flow, &first_close), 0);
+    }
+
+    #[test]
+    fn an_issue_closed_and_open_again_at_the_next_sync_counts_as_open() {
+        let conn = setup_db();
+        sync(
+            &conn,
+            &StubTicketFetch::default().with_closed_page(
+                GH,
+                vec![closed_issue_node(
+                    4,
+                    &ago(10),
+                    &ago(3),
+                    Some("NOT_PLANNED"),
+                    &["bug"],
+                )],
+            ),
+        );
+        assert_eq!(not_planned(&flow(&conn)), 1);
+
+        sync(&conn, &StubTicketFetch::default().with_tickets(GH, &["4"]));
+
+        assert_eq!(stored(&conn, "4"), Some(("open".to_string(), None, None)));
+        let flow = flow(&conn);
+        assert_eq!(open_total(&flow), 1);
+        assert_eq!(done(&flow), 0);
+        assert_eq!(not_planned(&flow), 0);
+    }
+
+    #[test]
+    fn an_issue_closed_without_a_reason_counts_as_done() {
+        let conn = setup_db();
+        sync(
+            &conn,
+            &StubTicketFetch::default().with_closed_page(
+                GH,
+                vec![
+                    closed_issue_node(5, &ago(10), &ago(3), None, &[]),
+                    closed_issue_node(6, &ago(10), &ago(3), Some("NOT_PLANNED"), &[]),
+                    closed_issue_node(7, &ago(10), &ago(3), Some("DUPLICATE"), &[]),
+                    closed_issue_node(8, &ago(10), &ago(3), Some("REOPENED"), &[]),
+                ],
+            ),
+        );
+        let how = |n: &str| stored(&conn, n).unwrap().2;
+        assert_eq!(how("5").as_deref(), Some("done"));
+        assert_eq!(how("6").as_deref(), Some("not_planned"));
+        assert_eq!(how("7").as_deref(), Some("not_planned"));
+        assert_eq!(how("8").as_deref(), Some("done"));
+        let flow = flow(&conn);
+        assert_eq!(done(&flow), 2);
+        assert_eq!(not_planned(&flow), 2);
+    }
+
+    #[test]
+    fn a_first_read_of_more_than_one_page_counts_them_all() {
+        let conn = setup_db();
+        let fetch = StubTicketFetch::default()
+            .with_closed_page(
+                GH,
+                vec![
+                    closed_issue_node(10, &ago(10), &ago(4), Some("COMPLETED"), &[]),
+                    closed_issue_node(11, &ago(10), &ago(4), Some("COMPLETED"), &[]),
+                ],
+            )
+            .with_closed_page(
+                GH,
+                vec![closed_issue_node(
+                    12,
+                    &ago(10),
+                    &ago(3),
+                    Some("COMPLETED"),
+                    &[],
+                )],
+            );
+        sync(&conn, &fetch);
+        assert_eq!(fetch.closed_pages_read(), 2);
+        for n in ["10", "11", "12"] {
+            assert_eq!(stored(&conn, n).unwrap().0, "closed", "#{n}");
+        }
+        let flow = flow(&conn);
+        assert!(flow.synced_at.is_some());
+        assert_eq!(done(&flow), 3);
+    }
+
+    #[test]
+    fn a_read_that_fails_on_its_second_page_writes_nothing_and_leaves_synced_at() {
+        let conn = setup_db();
+        // A first read that fails: no ticket of it, and still never read.
+        let fetch = StubTicketFetch::default()
+            .with_tickets(GH, &["1"])
+            .with_closed_page(
+                GH,
+                vec![closed_issue_node(
+                    20,
+                    &ago(10),
+                    &ago(4),
+                    Some("COMPLETED"),
+                    &[],
+                )],
+            )
+            .failing_closed_page(GH, "page 2 broke");
+        let synced = sync(&conn, &fetch);
+        assert_eq!(fetch.closed_pages_read(), 2);
+        let warnings = &synced[0].result.as_ref().unwrap().warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("reading the closed issues failed")
+                    && w.contains("page 2 broke")),
+            "{warnings:?}"
+        );
+        assert_eq!(stored(&conn, "20"), None);
+        assert_eq!(
+            stored(&conn, "1").unwrap().0,
+            "open",
+            "the open sync stands"
+        );
+        assert_eq!(reads(&conn), None);
+        assert_eq!(flow(&conn).synced_at, None);
+
+        // A later read that fails: `read_at`, the route's `synced_at`, stays as it was.
+        let last = ago(1);
+        conn.execute(
+            "INSERT INTO ticket_closed_reads (repo_id, counting_from, read_at)
+             VALUES ('r1', ?1, ?2)",
+            [ago(200), last.clone()],
+        )
+        .unwrap();
+        let before = reads(&conn);
+        let synced_at = flow(&conn).synced_at;
+        assert!(synced_at.is_some());
+        sync(&conn, &fetch);
+        assert_eq!(fetch.closed_since().last(), Some(&parse(&last)));
+        assert_eq!(reads(&conn), before);
+        assert_eq!(flow(&conn).synced_at, synced_at);
+        assert_eq!(stored(&conn, "20"), None);
+    }
+
+    #[test]
+    fn a_jira_source_reads_no_closed_issues() {
+        let conn = setup_db();
+        crate::issue_source::IssueSourceManager::new(&conn)
+            .add(
+                "r1",
+                "jira",
+                r#"{"jql":"project = PROJ","url":"https://jira.example.com"}"#,
+                "test-repo",
+            )
+            .unwrap();
+        let fetch = StubTicketFetch::default();
+        let config = Config::default();
+        let repo = RepoManager::new(&conn, &config)
+            .get_by_slug("test-repo")
+            .unwrap();
+        sync_repo(&conn, &config, &repo, &fetch);
+        assert!(fetch.closed_since().is_empty());
+        assert_eq!(reads(&conn), None);
+        assert_eq!(flow(&conn).synced_at, None);
+    }
+}
+
+#[test]
+fn closed_as_reads_back_what_it_writes_and_nothing_else() {
+    for closed_as in [ClosedAs::Done, ClosedAs::NotPlanned] {
+        assert_eq!(ClosedAs::from_stored(closed_as.as_str()), Some(closed_as));
+    }
+    assert_eq!(ClosedAs::from_stored("duplicate"), None);
+    assert_eq!(ClosedAs::from_stored(""), None);
 }

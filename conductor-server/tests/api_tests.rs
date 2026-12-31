@@ -1906,6 +1906,259 @@ async fn contract_queue_trends_is_cores() {
     }
 }
 
+// ── Tickets filed and closed per week (#4632) ───────────────────────
+
+/// `days` days before now, as the sync stores a GitHub date.
+fn days_ago(days: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::days(days))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// The closed issues of `repo_id` were read: counting starts 26 weeks ago, and the last read was
+/// an hour ago.
+fn seed_closed_read(conn: &Connection, repo_id: &str) {
+    let now = chrono::Utc::now();
+    let at =
+        |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute(
+        "INSERT INTO ticket_closed_reads (repo_id, counting_from, read_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            repo_id,
+            at(now - chrono::Duration::weeks(26)),
+            at(now - chrono::Duration::hours(1))
+        ],
+    )
+    .unwrap();
+}
+
+/// A GitHub ticket `number` of `repo_id` as the sync stores it.
+fn seed_flow_ticket(
+    conn: &Connection,
+    repo_id: &str,
+    number: &str,
+    labels: &str,
+    filed_at: Option<&str>,
+    closed: Option<(&str, &str)>,
+) {
+    conn.execute(
+        "INSERT INTO tickets (id, repo_id, source_type, source_id, title, state, labels, synced_at,
+                              filed_at, closed_at, closed_as)
+         VALUES (?1, ?2, 'github', ?3, 'title', ?4, ?5, ?6, ?7, ?8, ?9)",
+        rusqlite::params![
+            conductor_core::new_id(),
+            repo_id,
+            number,
+            if closed.is_some() { "closed" } else { "open" },
+            labels,
+            days_ago(0),
+            filed_at,
+            closed.map(|(at, _)| at),
+            closed.map(|(_, how)| how),
+        ],
+    )
+    .unwrap();
+}
+
+fn flow_sum(weeks: &Value, field: &str) -> u64 {
+    weeks
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| {
+            ["bug", "feature", "upkeep", "none"]
+                .iter()
+                .map(|k| w[field][k].as_u64().unwrap())
+                .sum::<u64>()
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn route_ticket_flow_gives_each_repos_open_pace_and_weeks() {
+    let server = TestServer::spawn(|conn| {
+        conductor_core::test_helpers::insert_test_repo(conn, "r1", "alpha", "/tmp/flow-a");
+        seed_closed_read(conn, "r1");
+        let filed = days_ago(4);
+        seed_flow_ticket(conn, "r1", "1", r#"["bug"]"#, Some(filed.as_str()), None);
+        seed_flow_ticket(
+            conn,
+            "r1",
+            "2",
+            r#"["enhancement"]"#,
+            Some(filed.as_str()),
+            None,
+        );
+        seed_flow_ticket(conn, "r1", "3", "[]", None, None);
+        let done = days_ago(3);
+        seed_flow_ticket(
+            conn,
+            "r1",
+            "4",
+            r#"["enhancement"]"#,
+            None,
+            Some((done.as_str(), "done")),
+        );
+        let dropped = days_ago(5);
+        seed_flow_ticket(
+            conn,
+            "r1",
+            "5",
+            r#"["bug"]"#,
+            None,
+            Some((dropped.as_str(), "not_planned")),
+        );
+    })
+    .await;
+    let url = |query: &str| format!("{}/api/tickets/flow?{query}", server.base);
+
+    let (status, body) = get_json(url("repo=alpha")).await;
+    assert_eq!(status, 200, "{body}");
+    let repo = &body["repos"][0];
+    assert_eq!(body["repos"].as_array().unwrap().len(), 1);
+    assert_eq!(repo["repo"], "alpha");
+    let synced_at = repo["synced_at"].as_str().expect("synced_at is a time");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(synced_at).is_ok(),
+        "{synced_at}"
+    );
+    assert_eq!(
+        repo["open"],
+        json!({ "bug": 1, "feature": 1, "upkeep": 0, "none": 1 })
+    );
+    // 2 filed and 2 closed in the last 14 whole days; 3 open / (2 / 14) = 21 days.
+    assert_eq!(
+        repo["pace"],
+        json!({ "days": 14, "filed_per_day": 0.1, "closed_per_day": 0.1, "days_left": 21.0 })
+    );
+    let weeks = &repo["weeks"];
+    assert_eq!(
+        weeks.as_array().unwrap().len(),
+        9,
+        "the week still going and 8 more"
+    );
+    for w in weeks.as_array().unwrap() {
+        for field in ["starts_at", "ends_at"] {
+            let at = w[field].as_str().unwrap();
+            assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok(), "{at}");
+        }
+    }
+    let ends = chrono::DateTime::parse_from_rfc3339(weeks[0]["ends_at"].as_str().unwrap()).unwrap();
+    assert!(ends > chrono::Utc::now(), "the first week is still going");
+    assert_eq!(weeks[1]["ends_at"], weeks[0]["starts_at"]);
+    assert_eq!(flow_sum(weeks, "filed"), 2);
+    assert_eq!(flow_sum(weeks, "done"), 1);
+    assert_eq!(flow_sum(weeks, "not_planned"), 1);
+
+    let (status, body) = get_json(url("repo=alpha&weeks=1")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["repos"][0]["weeks"].as_array().unwrap().len(), 2);
+    let (status, body) = get_json(url("repo=alpha&weeks=52")).await;
+    assert_eq!(status, 200, "{body}");
+    // Counting started 26 weeks ago, so the weeks before it are left out.
+    let n = body["repos"][0]["weeks"].as_array().unwrap().len();
+    assert!((26..=27).contains(&n), "{n}");
+}
+
+#[tokio::test]
+async fn route_ticket_flow_days_left_is_null_when_nothing_was_closed() {
+    let server = TestServer::spawn(|conn| {
+        conductor_core::test_helpers::insert_test_repo(conn, "r1", "alpha", "/tmp/flow-b");
+        seed_closed_read(conn, "r1");
+        let filed = days_ago(2);
+        seed_flow_ticket(conn, "r1", "1", "[]", Some(filed.as_str()), None);
+    })
+    .await;
+    let (status, body) = get_json(format!("{}/api/tickets/flow?repo=alpha", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["repos"][0]["pace"],
+        json!({ "days": 14, "filed_per_day": 0.1, "closed_per_day": 0.0, "days_left": null })
+    );
+}
+
+#[tokio::test]
+async fn route_ticket_flow_of_a_repo_never_read_is_null_and_has_no_weeks() {
+    let server = TestServer::spawn(|conn| {
+        conductor_core::test_helpers::insert_test_repo(conn, "r1", "alpha", "/tmp/flow-c");
+        conductor_core::test_helpers::insert_test_repo(conn, "r2", "beta", "/tmp/flow-d");
+        seed_closed_read(conn, "r2");
+        // Only Jira tickets: never read.
+        conn.execute(
+            "INSERT INTO tickets (id, repo_id, source_type, source_id, title, state, synced_at)
+             VALUES ('j1', 'r1', 'jira', 'PROJ-1', 'title', 'open', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    })
+    .await;
+    let (status, body) = get_json(format!("{}/api/tickets/flow", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    let repos = body["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 2, "every repo, by slug");
+    assert_eq!(
+        repos[0],
+        json!({ "repo": "alpha", "synced_at": null, "open": null, "pace": null, "weeks": [] })
+    );
+    assert_eq!(repos[1]["repo"], "beta");
+    assert!(repos[1]["synced_at"].is_string());
+}
+
+#[tokio::test]
+async fn route_ticket_flow_refuses_an_unknown_repo_and_weeks_out_of_range() {
+    let server = TestServer::spawn(|conn| {
+        conductor_core::test_helpers::insert_test_repo(conn, "r1", "alpha", "/tmp/flow-e");
+    })
+    .await;
+    let url = |query: &str| format!("{}/api/tickets/flow?{query}", server.base);
+    let (status, body) = get_json(url("repo=nope")).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(
+        body,
+        json!({ "code": "not_found", "message": "repo not found: nope", "ids": [],
+                "error": "repo not found: nope" })
+    );
+    let (status, body) = get_json(url("weeks=60")).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body,
+        json!({ "code": "invalid_request",
+                "message": "invalid input: weeks must be from 1 to 52, not 60", "ids": [],
+                "error": "invalid input: weeks must be from 1 to 52, not 60" })
+    );
+    let (status, body) = get_json(url("weeks=0")).await;
+    assert_eq!(status, 400, "{body}");
+    for query in ["weeks=many", "other=1"] {
+        let response = reqwest::get(url(query)).await.unwrap();
+        assert_eq!(response.status(), 400, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn route_queue_trends_gives_each_ticket_its_kind() {
+    let server = TestServer::spawn(|conn| {
+        conductor_core::test_helpers::insert_test_repo(conn, "r1", "alpha", "/tmp/trends-kind");
+        let queued = utc("2026-01-10T10:00:00Z");
+        queue::insert_merged_ticket(conn, "r1", "7", "release/1.2.0", queued);
+        queue::insert_merged_ticket(conn, "r1", "8", "release/1.2.0", queued);
+        conn.execute(
+            "UPDATE tickets SET labels = '[\"bug\",\"enhancement\"]' WHERE source_id = '7'",
+            [],
+        )
+        .unwrap();
+    })
+    .await;
+    let (status, body) = get_json(format!("{}/api/queue/trends?repo=alpha", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    let tickets = body["repos"][0]["milestones"][0]["tickets"]
+        .as_array()
+        .unwrap();
+    let kinds: Vec<(&str, &Value)> = tickets
+        .iter()
+        .map(|t| (t["ticket"].as_str().unwrap(), &t["kind"]))
+        .collect();
+    assert_eq!(kinds, vec![("7", &json!("bug")), ("8", &Value::Null)]);
+}
+
 #[tokio::test]
 async fn contract_queue_recap_is_cores() {
     let server = TestServer::spawn(|conn| {
@@ -3257,6 +3510,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("delete", "/api/push/devices/{token}"),
     ("get", "/api/debug/timings"),
     ("post", "/api/tickets/sync"),
+    ("get", "/api/tickets/flow"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),
     ("get", "/api/workflows/runs/{id}/steps"),

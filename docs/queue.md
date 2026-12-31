@@ -1136,7 +1136,11 @@ item doesn't hold it back. The milestones are listed by their last merge, newest
 | `wall_ms`, `pool_waits_recorded`, `chain` | As in the report |
 | `merged_tickets` | How many of its tickets the queue merged |
 | `totals` | Over its merged tickets: `cost_usd`, `parts_ms` and `steps_ms`. Totals, not averages: divide by `merged_tickets` |
-| `tickets` | Each merged ticket, in queue order: `ticket` (its number), `title`, `url`, `cost_usd`, `run_ids` (its top-level runs) and `parts_ms` |
+| `tickets` | Each merged ticket, in queue order: `ticket` (its number), `title`, `url`, `cost_usd`, `run_ids` (its top-level runs), `parts_ms` and `kind` |
+
+A ticket's `kind` is `bug`, `feature` or `upkeep` by [the table of kinds](#the-kind-of-a-ticket),
+from its labels or Jira issue type as they are now, also for figures that were kept: a label changed
+later changes it. It is `null` when nothing in the table fits or the ticket is no longer known.
 
 A ticket's runs are those the report counts for it, so a run that stopped or was replaced counts too,
 with its child runs. Its cost is the run-tree cost of each of them. `steps_ms` has, for each step,
@@ -1196,6 +1200,76 @@ milestone now: a hash of its items (state, last change, runs) and of its tickets
 request; a failed write is logged, and the answer is the same.
 
 **Refresh.** There is no event of its own: a client asks again on `queue_changed`.
+
+### Tickets filed and closed per week
+
+`GET /api/tickets/flow?repo=<slug>&weeks=<n>` says how fast a repo's GitHub tickets come in and get
+finished, how many days of work are open, and how much of it is bugs, features and upkeep (#4632).
+It is read-only and answered from the database, which each ticket sync updates. There is no CLI
+command or MCP tool for it.
+
+- **`repo`** is a slug. Without it, every registered repo, by slug. A repo that isn't registered is a
+  404.
+- **`weeks`** is how many finished weeks, 8 by default, from 1 to 52. Another value is a 400. The week
+  still going comes before them as one entry more, so `weeks=8` gives up to 9 entries.
+
+**For each repo:** `repo`, `synced_at` (when the last read of its closed issues that succeeded
+started), `open` (the tickets open now), `pace` and `weeks`. `open` and each week's `filed`, `done`
+and `not_planned` count tickets by kind: `bug`, `feature`, `upkeep` and `none`, which counts those
+without a kind.
+
+**Weeks** start on Monday at midnight in the server's time zone, so a week with a change of clocks is
+an hour longer or shorter. They come newest first: the week still going, whose `ends_at` is the next
+Monday like that of every week, then the finished weeks. A ticket counts in the week of its filed
+date (`filed`) and of its closing date (`done` or `not_planned`), by GitHub's dates, never the time
+of the sync.
+
+**Pace** covers the last 14 whole days: the 14 calendar days in the server's time zone that end at
+the last midnight, so today doesn't count, and a day with a change of clocks is one day like the
+others. `filed_per_day` is the tickets filed in those days divided by 14, `closed_per_day` those
+closed, done and not planned together, divided by 14. `days_left` is the open tickets divided by
+`closed_per_day` before it is rounded, and `null` when nothing was closed. All three are rounded to
+one decimal; `days` is always 14.
+
+**Done and not planned.** An issue closed as `not_planned` or `duplicate` is not planned. Anything
+else is done: `completed`, and an old issue that GitHub gives no reason for.
+
+**When counting starts.** The ticket sync reads the open issues and, for each GitHub source, the
+issues closed since its last read of them: the first time, those of the last 26 weeks. It reads page
+by page, with no limit. Counting starts 26 weeks before a repo's first read, and that date is kept
+(`ticket_closed_reads`, migration 125) and never moves. A week that begins before it is left out,
+never shown as 0, so the answer can have fewer weeks than asked for. When a page fails, nothing of
+that read is kept and `synced_at` stays as it was: the next sync reads from the same point again.
+
+**Open again.** An issue that the sync sees open again loses its stored closing date and reason. It
+counts as open, and no longer as done or not planned in the week it was closed.
+
+**What isn't counted:**
+
+- **Jira tickets.** Conductor reads only the Jira issues that the owner's query returns, so it can't
+  tell which were closed. A repo with only Jira tickets gets the answer of a repo whose closed
+  issues were never read: `synced_at`, `open` and `pace` `null`, and no weeks.
+- **Umbrellas**, in no number, open or closed, by the rule of the milestones: a ticket with the label
+  `umbrella`, or one that a stored ticket names in its `Part k/M of #U` header.
+- **Tickets without dates.** Tickets synced before migration 125 have no filed or closing date until
+  the next sync, and count in no week. Before a repo's first read, the answer has no counts at all.
+
+A label changed later changes the counts of earlier weeks: the kind is that of the labels now.
+
+### The kind of a ticket
+
+A ticket's kind is the first row that fits, top to bottom: a GitHub ticket by its labels (any case),
+a Jira ticket by its issue type. Anything else has no kind. The table is `KINDS` in
+`conductor-core/src/tickets/kind.rs`.
+
+| Kind | GitHub labels | Jira issue types |
+|---|---|---|
+| `bug` | `bug` | Bug |
+| `feature` | `enhancement` | Story, New Feature, Improvement |
+| `upkeep` | `upkeep`, `documentation`, `refactor`, `performance` | Task |
+
+So a ticket labelled both `bug` and `enhancement` is a bug. A Jira ticket synced before conductor
+read the issue type has no kind until its next sync.
 
 ## What happened since
 

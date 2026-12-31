@@ -466,9 +466,10 @@ impl<'a> TicketSyncer<'a> {
                     .cloned()
                     .unwrap_or_else(|| "{}".to_string()),
             };
+            let dates = ticket.issue_dates.as_ref();
             let ticket_id: String = tx.query_row(
-                "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, assignee, priority, url, synced_at, raw_json)
-                 VALUES (:id, :repo_id, :source_type, :source_id, :title, :body, :state, :labels, :assignee, :priority, :url, :synced_at, :raw_json)
+                "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, assignee, priority, url, synced_at, raw_json, filed_at, closed_at, closed_as)
+                 VALUES (:id, :repo_id, :source_type, :source_id, :title, :body, :state, :labels, :assignee, :priority, :url, :synced_at, :raw_json, :filed_at, :closed_at, :closed_as)
                  ON CONFLICT(repo_id, source_type, source_id) DO UPDATE SET
                      title = excluded.title,
                      body = excluded.body,
@@ -478,7 +479,10 @@ impl<'a> TicketSyncer<'a> {
                      priority = excluded.priority,
                      url = excluded.url,
                      synced_at = excluded.synced_at,
-                     raw_json = excluded.raw_json
+                     raw_json = excluded.raw_json,
+                     filed_at = CASE WHEN :has_dates THEN excluded.filed_at ELSE tickets.filed_at END,
+                     closed_at = CASE WHEN :has_dates THEN excluded.closed_at ELSE tickets.closed_at END,
+                     closed_as = CASE WHEN :has_dates THEN excluded.closed_as ELSE tickets.closed_as END
                  RETURNING id",
                 named_params! {
                     ":id": id,
@@ -494,6 +498,10 @@ impl<'a> TicketSyncer<'a> {
                     ":url": ticket.url,
                     ":synced_at": now,
                     ":raw_json": raw_json,
+                    ":filed_at": dates.and_then(|d| d.filed_at.as_deref()),
+                    ":closed_at": dates.and_then(|d| d.closed_at.as_deref()),
+                    ":closed_as": dates.and_then(|d| d.closed_as).map(super::ClosedAs::as_str),
+                    ":has_dates": dates.is_some(),
                 },
                 |row| row.get("id"),
             )?;

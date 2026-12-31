@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 124;
+pub const LATEST_SCHEMA_VERSION: u32 = 125;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -151,6 +151,19 @@ fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
     )
     .map(|n| n > 0)
     .map_err(Into::into)
+}
+
+/// Add each `(column, definition)` of `columns` that `table` doesn't have yet, so a database an
+/// earlier build left with some of them recovers.
+fn add_columns_if_missing(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    for (column, definition) in columns {
+        if !column_exists(conn, table, column)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -531,6 +544,7 @@ pub(crate) const LATER_MIGRATIONS: &[LaterMigration] = &[
     (122, add_turn_limits),
     (123, add_agent_stuck_signs),
     (124, add_server_keys),
+    (125, add_ticket_flow),
 ];
 
 /// Migration 118: `conductor_milestone_trends`, the figures of each finished milestone that
@@ -582,13 +596,33 @@ fn add_agent_stuck_signs(tx: &Connection) -> Result<()> {
 fn add_server_keys(tx: &Connection) -> Result<()> {
     tx.execute_batch(include_str!("migrations/124_server_keys.sql"))?;
     if table_exists(tx, "queue_actions")? {
-        for column in ["key_id", "key_name"] {
-            if !column_exists(tx, "queue_actions", column)? {
-                tx.execute_batch(&format!(
-                    "ALTER TABLE queue_actions ADD COLUMN {column} TEXT"
-                ))?;
-            }
-        }
+        add_columns_if_missing(
+            tx,
+            "queue_actions",
+            &[("key_id", "TEXT"), ("key_name", "TEXT")],
+        )?;
+    }
+    Ok(())
+}
+
+/// Migration 125 (#4632): on `tickets` the GitHub issue's filed date (`filed_at`), closing date
+/// (`closed_at`) and closing reason (`closed_as`, `done` or `not_planned`), all NULL for the rows
+/// there before, and the per-repo record of the closed-issue reads (`ticket_closed_reads`).
+fn add_ticket_flow(tx: &Connection) -> Result<()> {
+    tx.execute_batch(include_str!("migrations/125_ticket_flow.sql"))?;
+    if table_exists(tx, "tickets")? {
+        add_columns_if_missing(
+            tx,
+            "tickets",
+            &[
+                ("filed_at", "TEXT"),
+                ("closed_at", "TEXT"),
+                (
+                    "closed_as",
+                    "TEXT CHECK (closed_as IN ('done', 'not_planned'))",
+                ),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -741,7 +775,7 @@ fn rebuild_workflow_tables(conn: &Connection) -> Result<()> {
 /// rows are copied, a link that can be NULL and names a row that is gone is set to NULL and logged
 /// ([`null_dangling_links`]): the old table may not have had that foreign key. It fails when it
 /// adds any other foreign key violation; one that was there before is left alone. A table that is
-/// missing (a partial schema, in a test) is skipped. Migrations 118 to 124 add no foreign key to
+/// missing (a partial schema, in a test) is skipped. Migrations 118 to 125 add no foreign key to
 /// an existing column, so this is the only place such links need it.
 fn rebuild_workflow_tables_to(conn: &Connection, sql: &str) -> Result<()> {
     if read_schema_version(conn)? >= 117 {
@@ -2522,17 +2556,15 @@ fn run_to_106(conn: &Connection) -> Result<()> {
             // Add only the columns still missing, so a database an earlier build left with
             // some of them recovers; the transaction rolls back on error.
             let tx = conn.unchecked_transaction()?;
-            for column in [
-                "pipeline_base_version",
-                "pipeline_base_sha256",
-                "pipeline_overrides",
-            ] {
-                if !column_exists(&tx, "workflow_runs", column)? {
-                    tx.execute_batch(&format!(
-                        "ALTER TABLE workflow_runs ADD COLUMN {column} TEXT"
-                    ))?;
-                }
-            }
+            add_columns_if_missing(
+                &tx,
+                "workflow_runs",
+                &[
+                    ("pipeline_base_version", "TEXT"),
+                    ("pipeline_base_sha256", "TEXT"),
+                    ("pipeline_overrides", "TEXT"),
+                ],
+            )?;
             tx.commit()?;
         }
         bump_version(conn, 98)?;
@@ -6530,6 +6562,9 @@ mod tests {
                 true
             } else if object.0.starts_with("runkon_") {
                 schema_after.iter().any(|(name, _)| *name == object.0)
+            } else if object.0 == "tickets" {
+                // Migration 125 adds columns to it.
+                schema_after.iter().any(|(name, _)| *name == object.0)
             } else if REBUILT_WORKFLOW_TABLES.contains(&object.0.as_str()) {
                 // Migration 115 adds columns and migration 117 rebuilds the table.
                 schema_after.iter().any(|(name, _)| *name == object.0)
@@ -6996,18 +7031,27 @@ mod tests {
                 "{column}"
             );
         }
-        assert_eq!(read_schema_version(&conn).unwrap(), 124);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
         // Again with the table and the columns there.
         set_version(&conn, 123);
         run(&conn).expect("124 must tolerate what is there");
-        assert_eq!(read_schema_version(&conn).unwrap(), 124);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
     }
 
     #[test]
     fn migration_124_keeps_the_rows_of_queue_actions() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
-        let before_124 = &LATER_MIGRATIONS[..LATER_MIGRATIONS.len() - 1];
+        let before_124 = &LATER_MIGRATIONS[..LATER_MIGRATIONS
+            .iter()
+            .position(|(version, _)| *version == 124)
+            .unwrap()];
         assert_eq!(before_124.last().map(|(version, _)| *version), Some(123));
         run_own_with(&conn, &RUNKON_FLOW, before_124).expect("migrate to 123");
         assert_eq!(read_schema_version(&conn).unwrap(), 123);
@@ -7039,7 +7083,10 @@ mod tests {
 
         run(&conn).expect("124 must migrate a database at 123");
 
-        assert_eq!(read_schema_version(&conn).unwrap(), 124);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
         assert_eq!(rows(&conn), before, "the rows stay as they were");
         let keys: Vec<(Option<String>, Option<String>)> = conn
             .prepare("SELECT key_id, key_name FROM queue_actions ORDER BY id")
@@ -7049,6 +7096,56 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(keys, vec![(None, None), (None, None)]);
+    }
+
+    // ── Migration 125 (ticket flow) ─────────────────────────────────────────
+
+    #[test]
+    fn migration_125_leaves_the_old_tickets_without_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        let before_125 = &LATER_MIGRATIONS[..LATER_MIGRATIONS
+            .iter()
+            .position(|(version, _)| *version == 125)
+            .unwrap()];
+        run_own_with(&conn, &RUNKON_FLOW, before_125).expect("migrate to 124");
+        assert_eq!(read_schema_version(&conn).unwrap(), 124);
+        assert!(!table_exists(&conn, "ticket_closed_reads").unwrap());
+        conn.execute_batch(
+            "INSERT INTO tickets (id, repo_id, source_type, source_id, title, state, synced_at)
+             VALUES ('t125', '01MAJBC97WK7MXY3DV0E8FTYFZ', 'github', '9125', 'old', 'closed',
+                     '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+
+        run(&conn).expect("125 must migrate a database at 124");
+
+        assert_eq!(read_schema_version(&conn).unwrap(), 125);
+        assert!(table_exists(&conn, "ticket_closed_reads").unwrap());
+        for column in ["repo_id", "counting_from", "read_at"] {
+            assert!(
+                column_exists(&conn, "ticket_closed_reads", column).unwrap(),
+                "{column}"
+            );
+        }
+        let dates: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT filed_at, closed_at, closed_as FROM tickets WHERE id = 't125'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(dates, (None, None, None));
+        let reads: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ticket_closed_reads", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(reads, 0, "no repo counts as read");
+        // Again with the table and the columns there.
+        set_version(&conn, 124);
+        run(&conn).expect("125 must tolerate what is there");
+        assert_eq!(read_schema_version(&conn).unwrap(), 125);
     }
 }
 
