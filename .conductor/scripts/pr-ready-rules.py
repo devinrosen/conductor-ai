@@ -402,10 +402,9 @@ def required_checks(facts: PrFacts, pr: Pr) -> Optional[Outcome]:
 
 def base_contained(facts: PrFacts, pr: Pr) -> Optional[Outcome]:
     """The branch has all of its base. Otherwise the base is merged in first, and with auto_rereview
-    an agent resolves a conflict (#3869). With defer_base merge-prepared does that later (#3855).
-
-    An agent's resolution needs a new review, which would raise accepted findings again. So those
-    rule it out, unless the merge gate can ask about all of them once more (#4301).
+    an agent resolves a conflict (#3869), also when a person accepted findings: a new review follows,
+    and an acceptance holds while the finding's file stays the same (#4655). With defer_base
+    merge-prepared does that later (#3855).
     """
     base, request, name = facts["base"], facts["request"], pr["base"]
     review = facts["review"]
@@ -414,14 +413,8 @@ def base_contained(facts: PrFacts, pr: Pr) -> Optional[Outcome]:
         and review is not None
         and next_step(facts, review) is None
     )
-    automatic = request["auto_rereview"] and not request["dry_run"]
-    again = review is not None and request["ask_sign_off"] and only_tests(review)
-    agent_resolves = automatic and (not accepted or again)
+    agent_resolves = request["auto_rereview"] and not request["dry_run"]
     hint = "; run rebase-and-fix"
-    if automatic and not agent_resolves:
-        hint += (
-            "; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
-        )
     # GitHub's report can lag behind a push, so where a merge is tried, that decides.
     reported = pr["mergeable"] == "conflicting" and not request["defer_base"]
     report = f"PR #{pr['number']} has merge conflicts with {name}"
@@ -656,13 +649,8 @@ def asked_finding(finding: Dict[str, Any]) -> AskedFinding:
     }
 
 
-def only_tests(review: Review) -> bool:
-    """Every blocking finding is about a removed or flipped test, and names its file (#3986)."""
-    findings = review["blocking_findings"]
-    return bool(findings) and all(is_test(finding) for finding in findings)
-
-
 def is_test(finding: Any) -> bool:
+    """The finding is about a removed or flipped test, and names its file (#3986)."""
     return (
         isinstance(finding, dict)
         and finding.get("sign_off") is True

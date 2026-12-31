@@ -14,13 +14,14 @@
 #     accepted findings still cover the new head (the decision's review is null, #3853). Otherwise
 #     it refuses.
 #   - It conflicts: the merge is aborted, so nothing is committed or pushed. With AUTO_REREVIEW=true
-#     and a review in the decision, base_conflicts with conflict_files (at most 20): an agent
-#     resolves it and the resolution is reviewed (#3869). Otherwise it refuses.
+#     base_conflicts with conflict_files (at most 20): an agent resolves it and the resolution is
+#     reviewed (#3869), since the reviewed commit when the decision has no review because accepted
+#     findings covered a plain merge (#4655). Otherwise it refuses.
 #
 # rereview_scope
-#   Prints the scope of the review that the decision names, as review-pr's input has it.
-#   `resolution` is what `[review] rereview_after_conflict` says (#4211), and an unknown value there
-#   gives its error and status 1.
+#   Prints the scope of the review that the decision names, as review-pr's input has it. Without one
+#   it is `resolution`, which is what `[review] rereview_after_conflict` says (#4211), and an unknown
+#   value there gives its error and status 1.
 #
 # find_merged_from
 #   Sets MERGED_FROM to the head before the branch's first merge of the base, read from its history,
@@ -31,7 +32,7 @@ MERGED_FROM=""
 
 rereview_scope() {
   local kind
-  kind=$(decided '.review.kind')
+  kind=$(decided '.review.kind // "resolution"')
   if [ "${kind}" = resolution ]; then review_rereview_after_conflict 2>&1; else printf '%s\n' "${kind}"; fi
 }
 
@@ -84,20 +85,20 @@ bring_in_base() {
 
 # _merge_failed OUTPUT — aborts the merge and ends the script.
 _merge_failed() {
-  local conflicted files scope since then_review suffix=""
+  local conflicted files scope since then_review
   # Unmerged paths mean a real conflict; anything else (no git identity, a hook, unrelated
   # histories, a dirty index) keeps git's own message.
   conflicted=$(git ls-files -u | awk 'NR == 1') || conflicted=""
   files=$(git diff --name-only --diff-filter=U | awk 'NR <= 20' | paste -sd, - | sed 's/,/, /g') || files=""
   git merge --abort >/dev/null 2>&1 || true
   [ -n "${conflicted}" ] || fail "merging origin/${BASE_BRANCH} failed: $(printf '%s' "$1" | tr '\n' ' ' | head -c 300)"
-  if ! is_true "${AUTO_REREVIEW}" || [ "$(decided '.review == null')" = true ]; then
-    ! is_true "${AUTO_REREVIEW}" \
-      || suffix="; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
-    refuse "branch conflicts with ${BASE_BRANCH}; run rebase-and-fix${suffix}"
-  fi
+  is_true "${AUTO_REREVIEW}" || refuse "branch conflicts with ${BASE_BRANCH}; run rebase-and-fix"
   scope=$(rereview_scope) || fail "${scope}"
-  since=$(decided '.review.since // ""')
+  if [ "$(decided '.review == null')" = true ]; then
+    since=$(fact '.review.commit // ""')
+  else
+    since=$(decided '.review.since // ""')
+  fi
   since="${since:-${PR_HEAD}}"
   then_review="a review of the resolution and the PR's files changed since ${since:0:7}"
   [ "${scope}" != full ] || then_review="a full review"

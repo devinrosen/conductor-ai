@@ -731,21 +731,25 @@ class TheBase(RulesTest):
             "branch conflicts with main; run rebase-and-fix",
         )
         self.refuses(
-            blocked(base=self.CONFLICTS, acceptance=accepted()),
+            blocked(base=self.CONFLICTS, acceptance=accepted(), request__auto_rereview=False),
             "base_contained",
-            "branch conflicts with main; run rebase-and-fix; the accepted findings don't cover a "
-            "conflict resolved by an agent, run iterate-pr",
+            "branch conflicts with main; run rebase-and-fix",
         )
 
-    def test_accepted_removed_tests_can_be_asked_about_again(self) -> None:
-        document = blocked(
-            [removed_test()],
-            base=self.CONFLICTS,
-            acceptance=accepted(),
-            request__ask_sign_off=True,
-        )
-        got = self.check(document, "bring_in_base", "base_contained")
-        self.assertEqual(got["review"], {"kind": "resolution", "since": HEAD})
+    def test_accepted_findings_do_not_keep_an_agent_from_resolving_a_conflict_4655(self) -> None:
+        for findings in ([finding()], [removed_test()], [finding(), removed_test()]):
+            for ask in (False, True):
+                changes: Json = {"acceptance": accepted(), "request__ask_sign_off": ask}
+                document = blocked(findings, base=self.CONFLICTS, **changes)
+                got = self.check(document, "bring_in_base", "base_contained")
+                self.assertEqual(got["review"], {"kind": "resolution", "since": HEAD})
+                # The acceptance covers a plain merge, so that needs no review.
+                got = self.check(
+                    blocked(findings, base=self.BEHIND, **changes),
+                    "bring_in_base",
+                    "base_contained",
+                )
+                self.assertIsNone(got["review"])
 
     def test_githubs_report_of_a_conflict_4075(self) -> None:
         """#4075: a merge is tried where one is allowed, and GitHub's report decides elsewhere."""

@@ -1596,7 +1596,7 @@ pub fn handle_review_scope(
 /// the input can't be read. Anything else that can't be read is part of the answer.
 pub fn handle_pr_facts(input: &Path) -> Result<i32> {
     let input: pipeline::PrFactsInput = read_json_file(input)?;
-    let conn = match input.run_id.as_ref().or(input.shown_run_id.as_ref()) {
+    let conn = match &input.run_id {
         Some(_) => open_db_read_only(),
         None => Ok(None),
     };

@@ -38,9 +38,9 @@ resolve_start() {
   git push -q origin feature
   set_pr ".headRefOid = \"$resolved\""
 }
-# run_start_recheck — check-pr-ready as recheck-after-start-conflicts runs it.
+# run_start_recheck — check-pr-ready as recheck-after-rereview runs it after a conflict.
 run_start_recheck() {
-  run_ready SIGNED_OFF=false AUTO_REREVIEW=false WAIT_FOR_CHECKS=false DEFER_BASE=true EMPTY_CHECKS_POLLS=0 POST_CONFLICT=true "$@"
+  run_recheck recheck-after-rereview POST_CONFLICT=true "$@"
 }
 
 case_begin "a conflict at the start, AUTO_REREVIEW=true: base_conflicts with the files, nothing merged or pushed (#3869)"
@@ -235,15 +235,21 @@ assert_exit 0
 assert_jq '.markers == ["base_conflicts"] and .review_withheld == "true"'
 resolve_start
 echo "[$(review 2 MEMBER COMMENTED "$resolved" "$WITHHELD" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
-# The queue's sign-off was given before the agent's merge: the recheck runs without it.
-run_start_recheck
-assert_exit 1
-assert_stop_marker
-assert_stderr_contains "a person must approve"
+# The queue's sign-off was given before the agent's merge: the recheck doesn't count it.
+for signed_off in false true; do
+  run_start_recheck SIGNED_OFF=$signed_off
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "a person must approve"
+done
 run_start_recheck ASK_SIGN_OFF=true
 assert_exit 0
 assert_marker pr_ready
 assert_jq ".review_withheld == \"true\" and .head_sha == \"$resolved\""
+# Nor does it leave the question out when the gate can ask.
+run_start_recheck ASK_SIGN_OFF=true SIGNED_OFF=true
+assert_exit 0
+assert_jq '.review_withheld == "true"'
 
 # --- check-pr-ready.sh: findings a person accepted at the review stop (#3853) ---
 
@@ -306,36 +312,34 @@ for id in ""; do
   assert_exit 1
   assert_stderr_contains "not All Clear"
 done
-# Outside the post-conflict recheck the reason stays the generic one (#4210).
 assert_stderr_contains "no acceptance can be looked up without a workflow run ID and the reviewed commit"
 
-case_begin "accepted findings: after a conflict an agent resolved, the review must be All Clear (#4210)"
+case_begin "accepted findings: an acceptance at the head an agent resolved a conflict on counts (#4655)"
 start_conflict_case
 run_ready AUTO_REREVIEW=true
 assert_jq '.markers == ["base_conflicts"]'
 resolve_start
 echo "[$(review 2 MEMBER CHANGES_REQUESTED "$resolved" "$(blocked_body "[$F1,$F2]")" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
-# Even an acceptance of these very findings on the resolved head doesn't count here.
 case_database
-so_accept "$resolved" "[$F1,$F2]" 2
 db_env
 run_start_recheck "${DB_ENV[@]}"
 assert_exit 1
 assert_stop_marker
-assert_stderr_contains "is not All Clear, and its findings are not accepted: after a conflict an agent resolved"
-assert_stderr_contains "must be All Clear"
-assert_stderr_contains "iterate-pr"
-case "$STDERR" in *"without a workflow run ID"*) fail "the post-conflict refusal names a missing run ID: $STDERR" ;; esac
+assert_stderr_contains "is not All Clear, and its findings are not accepted: no review stop was approved"
+# iterate-pr's review stop in the fix round asked about them.
+so_accept "$resolved" "[$F1,$F2]" 2
+run_start_recheck "${DB_ENV[@]}"
+assert_exit 0
+assert_marker pr_ready
+assert_context_contains "its findings accepted by devin"
 
-case_begin "accepted findings: the same flags without POST_CONFLICT still name the missing run ID (#4210)"
-start_conflict_case
-run_ready AUTO_REREVIEW=true
-resolve_start
-echo "[$(review 2 MEMBER CHANGES_REQUESTED "$resolved" "$(blocked_body "[$F1,$F2]")" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
-run_start_recheck POST_CONFLICT=false
+case_begin "accepted findings: an older prepare-merge passes only SHOWN_RUN_ID after a conflict, and it counts as the run ID (#4655)"
+run_start_recheck "${DB_ENV[@]}" WORKFLOW_RUN_ID= SHOWN_RUN_ID=01VM
+assert_exit 0
+assert_marker pr_ready
+run_start_recheck "${DB_ENV[@]}" WORKFLOW_RUN_ID=
 assert_exit 1
 assert_stderr_contains "no acceptance can be looked up without a workflow run ID and the reviewed commit"
-case "$STDERR" in *"after a conflict an agent resolved"*) fail "a call without POST_CONFLICT got the post-conflict refusal: $STDERR" ;; esac
 
 case_begin "accepted findings: what pushback-disputed.sh records covers the review, and nothing more (#3865)"
 accepted_case
@@ -382,22 +386,93 @@ run_accepted
 assert_exit 1
 assert_stderr_contains "merge conflicts"
 
-case_begin "accepted findings: a conflict with AUTO_REREVIEW=true refuses and points to iterate-pr (#3869)"
-accepted_case
-git push -q origin feature
-base_commit .conductor/verify-recipe.md
-run_accepted AUTO_REREVIEW=true
-assert_exit 1
-assert_stop_marker
-assert_stderr_contains "branch conflicts with release/0.22.2; run rebase-and-fix; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
-assert_eq "" "$(flow_output 2>/dev/null)" "flow output"
-assert_eq "$head" "$(git rev-parse HEAD)" "local head unchanged"
-assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
+# accepted_conflict_case — start_conflict_case whose review asks for changes: F1, accepted at $accepted.
+# F1 is about src/a.rs, which only the branch has.
+accepted_conflict_case() {
+  start_conflict_case
+  commit_file "$repo" src/a.rs "slow" "feature: a.rs"
+  review_head
+  accepted=$head
+  set_review "$(blocked_body "[$F1]")"
+  case_database
+  so_accept "$accepted" "[$F1]"
+}
+
+case_begin "accepted findings: a conflict is given to an agent and not refused (#4655)"
+accepted_conflict_case
+for ask in false true; do
+  run_accepted AUTO_REREVIEW=true ASK_SIGN_OFF=$ask
+  assert_exit 0
+  assert_jq ".markers == [\"base_conflicts\"] and .conflict_files == \"$START_FILES\""
+  assert_jq ".rereview_since == \"$accepted\" and .rereview_scope == \"resolution\""
+  assert_nothing_merged
+  assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
+done
 set_pr '.mergeable = "CONFLICTING"'
 run_accepted AUTO_REREVIEW=true
+assert_exit 0
+assert_jq '.markers == ["base_conflicts"]'
+set_pr '.mergeable = "MERGEABLE"'
+run_accepted AUTO_REREVIEW=false
+assert_exit 1
+assert_last_stderr "FLOW_STOP: not merged: branch conflicts with release/0.22.2; run rebase-and-fix"
+
+case_begin "accepted findings: a conflict that only the merge itself shows is reviewed since the accepted commit (#4655)"
+accepted_conflict_case
+# A git older than 2.38 can't tell before.
+cat > "$stub/bin/git" <<SHIM
+#!/usr/bin/env bash
+case " \$* " in *" merge-tree "*) echo "error: unknown option \\\`write-tree'" >&2; exit 129 ;; esac
+exec "$(command -v git)" "\$@"
+SHIM
+chmod +x "$stub/bin/git"
+run_accepted AUTO_REREVIEW=true
+assert_exit 0
+assert_jq ".markers == [\"base_conflicts\"] and .conflict_files == \"$START_FILES\""
+assert_jq ".rereview_since == \"$accepted\" and .rereview_scope == \"resolution\""
+assert_nothing_merged
+
+# accepted_payload — a review's record of F1 as accepted at $accepted.
+accepted_payload() {
+  jq -nc --argjson f "$F1" --arg c "$accepted" '{v: 1, overall_approved: true, incomplete: false, blocking_findings: [], summary: "s",
+    accepted_findings: [$f + {accepted_by: "devin", accepted_at: "2026-01-02T01:00:00Z", commit: $c, via: "review_stop"}]}'
+}
+
+case_begin "accepted findings: a conflict resolved in other files keeps them, and the run goes on (#4655)"
+accepted_conflict_case
+run_accepted AUTO_REREVIEW=true
+assert_jq '.markers == ["base_conflicts"]'
+resolve_start
+# What conductor says at the resolved head, which the review goes by: F1 still holds.
+assert_eq "" "$(git diff --name-only "$accepted" "$resolved" -- src/a.rs)" "the finding's file after the resolution"
+echo "[$(review 1 MEMBER CHANGES_REQUESTED "$accepted" "$(blocked_body "[$F1]")"),$(review 2 MEMBER COMMENTED "$resolved" "$(printf '## Conductor Review Swarm — All Clear\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 %s -->' "$(b64 "$(accepted_payload)")")" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_start_recheck "${DB_ENV[@]}"
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".head_sha == \"$resolved\" and .sign_off_findings == \"[]\""
+
+case_begin "accepted findings: a resolution that changes the finding's file ends the acceptance: asked with ask_sign_off, refused without (#4655)"
+accepted_conflict_case
+base_commit src/a.rs
+run_accepted AUTO_REREVIEW=true
+assert_jq '.markers == ["base_conflicts"] and (.conflict_files | contains("src/a.rs"))'
+git fetch -q origin
+git merge -q --no-commit "origin/release/0.22.2" >/dev/null 2>&1
+for f in .conductor/verify-recipe.md shared.txt src/a.rs; do printf 'both\n' > "$f"; done
+git add -A && git commit -q --no-edit
+resolved=$(git rev-parse HEAD)
+git push -q origin feature
+set_pr ".headRefOid = \"$resolved\""
+echo "[$(review 1 MEMBER CHANGES_REQUESTED "$accepted" "$(blocked_body "[$F1]")"),$(review 2 MEMBER CHANGES_REQUESTED "$resolved" "$(blocked_body "[$F1]")" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_start_recheck "${DB_ENV[@]}"
 assert_exit 1
 assert_stop_marker
-assert_stderr_contains "PR #7 has merge conflicts with release/0.22.2; run rebase-and-fix; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
+assert_stderr_contains "last conductor review (${resolved:0:7}) is not All Clear, and its findings are not accepted"
+assert_stderr_contains "blocking: Performance src/a.rs:10"
+run_start_recheck "${DB_ENV[@]}" ASK_SIGN_OFF=true
+assert_marker pr_ready
+assert_asks 1
+assert_jq ".sign_off_findings | fromjson | .[0] | .kind == \"accepted_finding\" and .earlier.commit == \"$accepted\" and .earlier.changed_files == [\"src/a.rs\"]"
 
 case_begin "accepted findings: a finding that can't be compared is an error, not an unshown finding"
 accepted_case
@@ -710,18 +785,23 @@ case_database
 reviewed=$head
 resolve_start
 so_accept "$reviewed" "[$BF_SO]"
-so_accept "$resolved" "[$BF_SO]"
 echo "[$(blocked_review "$reviewed" "[$BF_SO]"), $(blocked_review "$resolved" "[$BF_SO]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
-run_start_recheck ASK_SIGN_OFF=true SHOWN_RUN_ID=01VM CONDUCTOR_HOME="$DB_HOME" CONDUCTOR_DB_PATH="$DB_HOME/conductor.db"
+so_env
+run_start_recheck "${SO_ENV[@]}"
 assert_marker pr_ready
 assert_asks 1
-# SHOWN_RUN_ID only shows the earlier one; the acceptance at the resolved head doesn't count.
 assert_jq ".sign_off_findings | fromjson | .[0].earlier.commit == \"$reviewed\""
 run_start_recheck
 so_refused "ask_sign_off off after a conflict"
 echo "[$(blocked_review "$resolved" "[$BF_SO,$BF1]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
 run_start_recheck ASK_SIGN_OFF=true
 so_refused "a mixed review after a conflict"
+# Accepted at the resolved head: nothing is left to ask (#4655).
+echo "[$(blocked_review "$reviewed" "[$BF_SO]"), $(blocked_review "$resolved" "[$BF_SO]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+so_accept "$resolved" "[$BF_SO]" 2
+run_start_recheck "${SO_ENV[@]}"
+assert_marker pr_ready
+assert_asks 0
 
 case_begin "accepted, then a conflict resolved by hand in other files: re-reviewed, and only sign-off findings then go to the gate (#4301)"
 new_case
@@ -749,19 +829,17 @@ run_recheck recheck-after-rereview "${SO_ENV[@]}"
 assert_marker pr_ready
 assert_asks 1
 
-case_begin "accepted sign-off findings and a base conflict: resolved by an agent when the gate can ask again (#4301)"
+case_begin "accepted sign-off findings and a base conflict: resolved by an agent, whether or not the gate can ask again (#4301, #4655)"
 sign_off_case
 case_database
 git push -q origin feature
 so_accept "$head" "[$BF_SO]"
 base_commit .conductor/verify-recipe.md
-run_so AUTO_REREVIEW=true
-assert_exit 0
-assert_jq '.markers == ["base_conflicts"] and .sign_off_findings == "[]"'
-run_so AUTO_REREVIEW=true ASK_SIGN_OFF=false
-assert_exit 1
-assert_stop_marker
-assert_stderr_contains "the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
+for ask in true false; do
+  run_so AUTO_REREVIEW=true ASK_SIGN_OFF=$ask
+  assert_exit 0
+  assert_jq '.markers == ["base_conflicts"] and .sign_off_findings == "[]"'
+done
 
 # --- check-pr-ready.sh: an accepted finding at a later commit (#4520) ---
 

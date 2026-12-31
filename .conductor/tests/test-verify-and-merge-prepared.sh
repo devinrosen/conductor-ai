@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# verify-and-merge in two parts (#4216): prepare-merge's structural checks (its block for a
-# conflict at the start, #3869, the one fix after a failed verification, #3876, and the order of
+# verify-and-merge in two parts (#4216): prepare-merge's structural checks (its one way back to a
+# clean review, #4655, the one fix after a failed verification, #3876, and the order of
 # its checks), and record-prepared.sh, read-prepared.sh, prepared-outcome.sh, post-prepared.sh,
 # stop-prepare-again.sh and sync-base.sh with PREPARE_AGAIN end to end against the stub gh of
 # lib-verify-and-merge.sh, with merge-prepared's and the verify-and-merge wrapper's structural checks.
@@ -36,40 +36,47 @@ unwrapped() {
     w { sub(/^  /, "") } { print }' "$1" > "$out"
   printf '%s\n' "$out"
 }
-case_begin "prepare-merge: a conflict at the start has its own block, rechecked without a sign-off (#3869)"
+# env_of FILE STEP — the env line of the script step STEP of FILE.
+env_of() { awk -v s="$2" '$0 ~ "^ *script " s " \\{" { p = 1 } p && /^ *env *=/ { print; exit } p && /^ *\}$/ { exit }' "$1"; }
+case_begin "prepare-merge: a changed head has one way back: a review, one fix round, one wait and one recheck (#4655)"
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   # The template is not in the pipeline base.
   [ -f "$wf" ] || continue
+  # The first steps and blocks at the top level, in order.
+  order=$(wf_body "$wf" | grep -oE '^  (script|if) [a-z_.-]+' | awk '{ print $2 }' | head -6 | paste -sd ' ' -)
+  assert_eq "check-pr-ready check-pr-ready.needs_rereview check-pr-ready.base_conflicts fix-round fix-round.fix_round fix-round.new_head" \
+    "$order" "$wf: the way back"
+
+  # The one round: iterate-pr is called once, in this block, and nothing here loops.
+  assert_eq 1 "$(wf_body "$wf" | grep -cE '^ *call workflow iterate-pr( |$)')" "$wf: the calls of iterate-pr"
+  if grep -qE '^ *(while|do|foreach)[ {]' <<< "$(wf_body "$wf")"; then fail "$wf has a loop"; fi
+  fix=$(awk '/^  if fix-round\.fix_round \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  assert_eq "iterate-pr" "$(steps_of "$fix")" "$wf: the fix round's steps"
+  grep -qF 'skip_start_hook = "true"' <<< "$fix" || fail "$wf: the fix round runs hook-at-start"
+
   block=$(awk '/^  if check-pr-ready\.base_conflicts \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
-  if [ -z "$block" ]; then
-    fail "$wf has no if check-pr-ready.base_conflicts block"
-    continue
-  fi
-  grep -q 'call workflow resolve-base-conflict' <<< "$block" \
-    || fail "$wf: the block doesn't call resolve-base-conflict"
-  grep -q 'conflict_files *= *"{{conflict_files}}"' <<< "$block" \
-    || fail "$wf: the block doesn't pass conflict_files"
-  grep -q 'rereview_scope *= *"{{rereview_scope}}"' <<< "$block" \
-    || fail "$wf: the block doesn't pass rereview_scope (#4211)"
-  grep -q 'rereview_since *= *"{{rereview_since}}"' <<< "$block" \
-    || fail "$wf: the block doesn't pass rereview_since (#4211)"
-  grep -q 'script wait-for-start-conflict-checks' <<< "$block" \
-    || fail "$wf: the block doesn't wait for the checks"
-  recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-start-conflicts/ { p = 1 } p && /env *=/ { print; exit }')
-  [ -n "$recheck" ] || { fail "$wf: the block has no recheck-after-start-conflicts env"; continue; }
-  grep -q 'ask_sign_off *= *"{{ask_sign_off}}"' <<< "$block" \
-    || fail "$wf: the block doesn't pass ask_sign_off (#4301)"
-  for want in 'SHOWN_RUN_ID = "{{workflow_run_id}}"' 'SIGNED_OFF = "false"' 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'DEFER_BASE = "true"' 'EMPTY_CHECKS_POLLS = "0"' 'ASK_SIGN_OFF = "{{ask_sign_off}}"'; do
+  assert_eq "resolve-base-conflict" "$(steps_of "$block")" "$wf: the steps on base_conflicts"
+  # rereview_scope and rereview_since: #4211; ask_sign_off: #4301.
+  for input in conflict_files rereview_scope rereview_since ask_sign_off; do
+    grep -qE "^ *$input += \"\\{\\{$input\\}\\}\"" <<< "$block" || fail "$wf: resolve-base-conflict doesn't get $input"
+  done
+  block=$(awk '/^  if check-pr-ready\.needs_rereview \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  assert_eq "review-pr" "$(steps_of "$block")" "$wf: the steps on needs_rereview"
+  grep -qF 'scope = "{{rereview_scope}}"' <<< "$block" || fail "$wf: review-pr doesn't take check-pr-ready's rereview_scope (#4141)"
+
+  round=$(env_of "$wf" fix-round)
+  for want in 'PRIOR_CONTEXTS = "{{prior_contexts}}"' 'PR_NUMBER = "{{pr_number}}"' 'ASK_SIGN_OFF = "{{ask_sign_off}}"' \
+    'WORKFLOW_RUN_ID = "{{workflow_run_id}}"' 'TICKET_SOURCE_ID = "{{ticket_source_id}}"' 'DRY_RUN = "{{dry_run}}"'; do
+    case "$round" in *"$want"*) ;; *) fail "$wf: the env of fix-round lacks $want" ;; esac
+  done
+  recheck=$(env_of "$wf" recheck-after-rereview)
+  for want in 'WORKFLOW_RUN_ID = "{{workflow_run_id}}"' 'SIGNED_OFF = "{{sign_off}}"' 'ASK_SIGN_OFF = "{{ask_sign_off}}"' 'AUTO_REREVIEW = "false"' \
+    'WAIT_FOR_CHECKS = "false"' 'DEFER_BASE = "true"' 'EMPTY_CHECKS_POLLS = "0"' 'POST_CONFLICT = "{{post_conflict}}"'; do
     case "$recheck" in *"$want"*) ;; *) fail "$wf: the recheck env lacks $want" ;; esac
   done
-  for unwanted in WORKFLOW_RUN_ID AFTER_GATE SIGNED_OFF_SHA; do
+  for unwanted in SHOWN_RUN_ID AFTER_GATE SIGNED_OFF_SHA; do
     case "$recheck" in *"$unwanted"*) fail "$wf: the recheck env passes $unwanted" ;; esac
   done
-done
-for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
-  [ -f "$wf" ] || continue
-  block=$(awk '/^  if check-pr-ready\.needs_rereview \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
-  grep -qF 'scope = "{{rereview_scope}}"' <<< "$block" || fail "$wf: review-pr doesn't take check-pr-ready's rereview_scope (#4141)"
 done
 
 child="$REPO_ROOT/.conductor/workflows/resolve-base-conflict.wf"
@@ -78,7 +85,7 @@ grep -q 'call resolve-base-merge' "$child" || fail "resolve-base-conflict.wf doe
 grep -q 'RESTORE_ON_REFUSE = "true"' "$child" || fail "resolve-base-conflict.wf doesn't pass RESTORE_ON_REFUSE"
 grep -q 'CONFLICT_FILES = "{{conflict_files}}"' "$child" || fail "resolve-base-conflict.wf doesn't pass CONFLICT_FILES"
 
-case_begin "resolve-base-conflict: reviews what changed since the last review, then one iterate-pr round on a blocking finding (#4211)"
+case_begin "resolve-base-conflict: reviews what changed since the last review, and leaves the fix round to prepare-merge (#4211)"
 grep -qE '^    rereview_scope default = "full"$' "$child" || fail "resolve-base-conflict.wf: no rereview_scope input defaulting to full"
 grep -qE '^    rereview_since default = ""$' "$child" || fail "resolve-base-conflict.wf: no rereview_since input"
 grep -qE '^    ask_sign_off default = "false"$' "$child" || fail "resolve-base-conflict.wf: no ask_sign_off input defaulting to false (#4301)"
@@ -86,14 +93,6 @@ grep -qF 'ASK_SIGN_OFF = "{{ask_sign_off}}"' "$child" || fail "resolve-base-conf
 review=$(awk '/^  call workflow review-pr \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$child")
 grep -qE 'scope += "\{\{rereview_scope\}\}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_scope"
 grep -qE 'since += "\{\{rereview_since\}\}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_since"
-for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
-  [ -f "$wf" ] || continue
-  # resolve-base-conflict's own marker: review-aggregator is two levels down, which a caller can't read.
-  fix=$(awk '/^    if resolve-base-conflict\.rereview_blocking \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
-  [ -n "$fix" ] || fail "$wf has no if resolve-base-conflict.rereview_blocking block"
-  grep -q 'call workflow iterate-pr' <<< "$fix" || fail "$wf: the fix round doesn't call iterate-pr"
-  grep -qF 'skip_start_hook = "true"' <<< "$fix" || fail "$wf: the fix round runs hook-at-start"
-done
 # The fix round is in prepare-merge, not here: iterate-pr under resolve-base-conflict is past the depth limit of 5.
 ! grep -q 'call workflow iterate-pr' "$child" || fail "resolve-base-conflict.wf calls iterate-pr: past the workflow depth limit"
 order=$(grep -oE '^  (call workflow [a-z-]+|call [a-z-]+|script [a-z-]+|if [a-z_.-]+)' "$child" | awk '{ print $NF }' | paste -sd ' ' -)
@@ -131,7 +130,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.17.0 since #4520, the gate for a finding accepted before its code changed (1.16.0 was #4649, a sign-off that holds when a PR is prepared again; 1.15.0 was #4628, the end of a preparation whose PR starts to conflict; 1.14.0 was #4521, the wait for a check a criterion depends on; 1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+# prepare-merge is 1.18.0 since #4655, the one way back to a clean review (1.17.0 was #4520, the gate for a finding accepted before its code changed; 1.16.0 was #4649, a sign-off that holds when a PR is prepared again; 1.15.0 was #4628, the end of a preparation whose PR starts to conflict; 1.14.0 was #4521, the wait for a check a criterion depends on; 1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
 # criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.7.0 since #4617, the wait for CI apart from the checks (1.6.0 was #4594, the
@@ -139,7 +138,7 @@ done
 # #4269, the retry after a refused merge; 1.2.0 #4367, the branch where CI tests the merged head;
 # 1.3.0 #4410, each suite once, and nothing after a failed one; 1.4.0 #4492, the device suites
 # left to the base branch; 1.5.0 #4595, the build before the suites).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.17.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.18.0 merge-prepared:1.7.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -394,7 +393,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$uw")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.17.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.18.0 merge-prepared:1.7.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done
@@ -1187,29 +1186,25 @@ pm_waits() {
 # conflict_cover FILE WAITS — "checked NAME" for each step after the first of WAITS, and "uncovered
 # NAME after WAIT" for one that can run after WAIT reported base_conflict: one not inside an `unless
 # WAIT.base_conflict` or `unless conflict-ends-prepare.base_conflict` (nor, for conflict-ends-prepare,
-# inside `if WAIT.base_conflict`). check-pr-ready emits only one of base_merged, needs_rereview and
-# base_conflicts, so a wait in one of those blocks doesn't cover the steps of another.
+# inside `if WAIT.base_conflict`).
 conflict_cover() {
   wf_body "$1" | awk -v waits="$2" '
     BEGIN { n = split(waits, ws, " "); for (i = 1; i <= n; i++) iswait[ws[i]] = 1 }
     function has(f,   i) { for (i = 1; i <= d; i++) if (st[i] == f) return 1; return 0 }
-    function excl(l) { return l ~ /^if check-pr-ready\.(base_merged|needs_rereview|base_conflicts) \{$/ }
     { line = $0; sub(/^ +/, "", line) }
     line ~ /^(script|call workflow|call|gate) [a-z0-9_-]+/ {
       name = (line ~ /^call workflow /) ? $3 : $2
-      if (d == 1) top = line
       if (seen) {
         print "checked " name
-        for (w in wexcl) {
-          if (wexcl[w] != "" && excl(top) && top != wexcl[w]) continue
+        for (w in past) {
           if (has("unless " w ".base_conflict {") || has("unless conflict-ends-prepare.base_conflict {")) continue
           if (name == "conflict-ends-prepare" && has("if " w ".base_conflict {")) continue
           print "uncovered " name " after " w
         }
       }
-      if (name in iswait) { seen = 1; wexcl[name] = excl(top) ? top : "" }
+      if (name in iswait) { seen = 1; past[name] = 1 }
     }
-    line ~ /\{$/ { if (d == 1 && line !~ /^(script|call|gate) /) top = line; st[++d] = line; next }
+    line ~ /\{$/ { st[++d] = line; next }
     line == "}" { d-- }'
 }
 
@@ -1217,7 +1212,7 @@ case_begin "prepare-merge: every wait-for-pr-checks step leads to a new preparat
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
   waits=$(pm_waits "$wf")
-  assert_eq "wait-for-pr-checks wait-for-rereview-checks wait-for-start-conflict-checks wait-for-note-fix-checks wait-for-device-checks wait-for-pending-checks wait-for-fix-checks" \
+  assert_eq "wait-for-rereview-checks wait-for-note-fix-checks wait-for-device-checks wait-for-pending-checks wait-for-fix-checks" \
     "$waits" "$wf: the waits for checks"
   for w in $waits; do
     env_line=$(awk -v s="$w" '$0 ~ "script " s " \\{" { p = 1 } p && /env *=/ { print; exit }' "$wf")
@@ -1238,7 +1233,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   cover=$(conflict_cover "$wf" "$waits")
   uncovered=$(grep '^uncovered ' <<< "$cover")
   [ -z "$uncovered" ] || fail "$wf: steps that run after a conflict: $(paste -sd ',' - <<< "$uncovered")"
-  for name in iterate-pr review-pr resolve-base-conflict fix-failed-verification verify-at-approval-review \
+  for name in fix-failed-verification verify-at-approval-review \
     verify-acceptance refresh-summary reverify-acceptance-fix post-verification merge-gate human_review \
     record-rejection record-approval record-prepared; do
     grep -qx "checked $name" <<< "$cover" || fail "$wf: $name wasn't checked"

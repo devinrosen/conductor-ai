@@ -5,8 +5,9 @@
 # A caller reads a called workflow's markers from its last step, and its direct child's steps by
 # name, but not a grandchild's: prepare-merge can't read review-pr's review-aggregator through
 # resolve-base-conflict. This step reads review-aggregator's entry in PRIOR_CONTEXTS, which holds
-# the called review-pr's steps, and emits rereview_blocking when the review has a blocking finding,
-# so prepare-merge's one iterate-pr fix round reads `resolve-base-conflict.rereview_blocking`.
+# the called review-pr's steps, and emits rereview_blocking when the review has a blocking finding.
+# It is for a repo's own prepare-merge older than 1.18.0, whose fix round after a conflict reads
+# `resolve-base-conflict.rereview_blocking`; since then fix-round.sh decides (#4655).
 #
 # No review-aggregator entry (review-pr reused an earlier review, or a dry run) emits nothing, as
 # the missing marker did before. PRIOR_CONTEXTS that can't be read emits nothing too, with a
@@ -15,8 +16,7 @@
 #
 # With ASK_SIGN_OFF=true, a complete review blocked only by sign-off findings with a file (removed or
 # flipped tests, #4301) emits nothing: a person decides those at prepare-merge's human_review gate,
-# and a fix round would ask at iterate-pr's review stop first, whose answer doesn't count after an
-# agent's resolution (#4210).
+# and a fix round would ask at iterate-pr's review stop first.
 #
 # Env: PRIOR_CONTEXTS (the engine's JSON array of earlier step results), ASK_SIGN_OFF (the caller's
 # ask_sign_off input; anything but "true" is off).

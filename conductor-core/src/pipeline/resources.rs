@@ -96,7 +96,8 @@ pub const BASE_EXTERNAL_STEPS: &[&str] = &[
     "wait-for-ci-merged-checks",
     "wait-for-merged-results",
     "wait-for-refused-checks",
-    // prepare-merge.wf
+    // prepare-merge.wf (wait-for-pr-checks and wait-for-start-conflict-checks: a repo's copy older
+    // than template 1.18.0)
     "wait-for-pr-checks",
     "wait-for-pending-checks",
     "wait-for-device-checks",

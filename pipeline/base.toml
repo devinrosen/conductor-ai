@@ -52,6 +52,7 @@ version = "0.52.3"
 # Raise it to "0.53.0" with the 0.53.0 release: check-pr-ready.sh calls conductor pipeline pr-facts through lib-pr-facts.sh (#4730; with an older conductor check-pr-ready.sh fails).
 # Raise it to "0.53.0" with the 0.53.0 release: check-pr-ready.sh calls conductor pipeline pr-ready-check through lib-pr-ready.sh, and reads new facts from pr-facts (#4126; with an older conductor check-pr-ready.sh fails).
 # Raise it to "0.53.0" with the 0.53.0 release: accepted-tests.sh, aggregate-reviews.sh and check-pr-ready.sh rely on accepted_findings and ended_acceptances from conductor pipeline accepted-tests, review-state and pr-facts (#4520; with an older conductor an accepted finding blocks again after any commit, and the merge refuses instead of asking).
+# Raise it to "0.53.0" with the 0.53.0 release: check-pr-ready.sh and fix-round.sh rely on conductor pipeline pr-facts counting an acceptance after a resolved conflict (#4655).
 min_conductor = "0.51.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.

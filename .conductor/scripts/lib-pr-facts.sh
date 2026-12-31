@@ -99,18 +99,17 @@ _checks_input() {
 # _facts_input — the input of `pipeline pr-facts`, as its --help describes it. Everything of any
 # length goes through files: a PR can have more file names than an argument list holds.
 _facts_input() {
-  local name run="" shown="" args=()
+  local name run="" args=()
   for name in pr default_branch reviews gh_checks base_fetch replies; do
     [ -f "${FACTS_DIR}/${name}.rc" ] || continue
     args+=(--rawfile "${name}_out" "${FACTS_DIR}/${name}.out" --rawfile "${name}_err" "${FACTS_DIR}/${name}.err"
       --argjson "${name}_rc" "$(cat "${FACTS_DIR}/${name}.rc")")
   done
   if [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]]; then run="${WORKFLOW_RUN_ID}"; fi
-  if [[ "${SHOWN_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]]; then shown="${SHOWN_RUN_ID}"; fi
   jq -n "${args[@]}" --arg delivery "$(review_delivery 2>/dev/null || echo review)" \
     --arg bots "${TRUSTED_REVIEW_BOTS:-}" --arg recipe "${RECIPE_PATH}" --arg pattern "${REVIEW_PIPELINE_RE}" \
     --arg ticket "${TICKET_SOURCE_ID:-}" --arg run "${run}" \
-    --arg shown_run "${shown}" --arg signed_off_sha "${SIGNED_OFF_SHA}" --arg signed_off "${SIGNED_OFF}" \
+    --arg signed_off_sha "${SIGNED_OFF_SHA}" --arg signed_off "${SIGNED_OFF}" \
     --arg confirm "${CONFIRM}" --arg ask_sign_off "${ASK_SIGN_OFF}" --arg after_gate "${AFTER_GATE}" \
     --arg auto_rereview "${AUTO_REREVIEW}" --arg wait_for_checks "${WAIT_FOR_CHECKS}" \
     --arg defer_base "${DEFER_BASE}" --arg after_conflict "${POST_CONFLICT}" --arg dry_run "${DRY_RUN}" '
@@ -122,7 +121,7 @@ _facts_input() {
        base_fetch: held("base_fetch"), replies: held("replies"),
        delivery: $delivery, trusted_bots: $bots, recipe_path: $recipe, pipeline_file_pattern: $pattern,
        ticket: ($ticket | set), run_id: ($run | set),
-       shown_run_id: ($shown_run | set), signed_off_sha: ($signed_off_sha | set),
+       signed_off_sha: ($signed_off_sha | set),
        request: (["confirm", "ask_sign_off", "after_gate", "signed_off", "auto_rereview", "wait_for_checks", "defer_base",
                   "after_conflict", "dry_run"] | map({key: ., value: ($v[.] == "true")}) | from_entries)}'
 }

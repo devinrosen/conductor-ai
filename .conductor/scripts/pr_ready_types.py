@@ -274,6 +274,8 @@ class Reason(TypedDict):
 
 # The step's inputs, which the document repeats.
 class Request(TypedDict):
+    # An agent resolved a conflict with the base in this run: an earlier run's sign-off of the
+    # review pipeline's changes doesn't count.
     after_conflict: bool
     # The merge gate is over: nobody can be asked any more.
     after_gate: bool

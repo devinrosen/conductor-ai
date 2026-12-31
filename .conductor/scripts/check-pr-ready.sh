@@ -29,11 +29,13 @@
 #                     empty when they weren't asked
 #   DEFER_BASE*       "true" on every recheck in prepare-merge (#3855, #4331): a base that moved or
 #                     conflicts doesn't refuse, and merge-prepared brings it in before the merge
-#   POST_CONFLICT*    "true" on the recheck after an agent resolved a conflict: the review must be All
-#                     Clear, and no earlier acceptance counts (#4210)
+#   POST_CONFLICT*    "true" on the recheck after an agent resolved a conflict: a sign-off of the
+#                     review pipeline's changes from before it doesn't cover the resolution, so
+#                     SIGNED_OFF counts as false and an earlier run's sign-off isn't looked up. An
+#                     accepted finding holds as after any other commit (#4655)
 #   WORKFLOW_RUN_ID   this run, whose repo is searched for acceptances and sign-offs
-#   SHOWN_RUN_ID      the same for the acceptances that are only shown, for the one recheck that leaves
-#                     WORKFLOW_RUN_ID out
+#   SHOWN_RUN_ID      what counts when WORKFLOW_RUN_ID is empty: a repo's prepare-merge older than
+#                     1.18.0 passes only this one after a conflict
 #   DRY_RUN           "true" merges, pushes, polls and reruns nothing
 #   TICKET_SOURCE_ID  the linked issue of a PR that closes none
 #   RECIPE_PATH       default .conductor/verify-recipe.md
@@ -137,6 +139,8 @@ must_be_boolean ASK_SIGN_OFF ask_sign_off
 must_be_boolean AFTER_GATE
 must_be_boolean DEFER_BASE
 must_be_boolean POST_CONFLICT
+if is_true "${POST_CONFLICT}"; then SIGNED_OFF=false; fi
+WORKFLOW_RUN_ID="${WORKFLOW_RUN_ID:-${SHOWN_RUN_ID:-}}"
 SIGNED_OFF_SHA="${SIGNED_OFF_SHA:-}"
 [[ "${SIGNED_OFF_SHA}" =~ ^([0-9a-f]{40})?$ ]] || fail "SIGNED_OFF_SHA is not a commit: '${SIGNED_OFF_SHA}'"
 # dry_run is an engine built-in, always set when run by the workflow engine.

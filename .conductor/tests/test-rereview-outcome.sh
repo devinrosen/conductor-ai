@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # rereview-outcome.sh (#4211): resolve-base-conflict's last step passes the re-review's verdict up
-# as its own marker, rereview_blocking, which prepare-merge's one iterate-pr fix round reads.
+# as its own marker, rereview_blocking. prepare-merge reads it no more (fix-round.sh asks the merge
+# check, #4655); a copy of an older prepare-merge does.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -67,17 +68,18 @@ assert_exit 0
 assert_no_markers
 assert_stderr_contains "could not be read"
 
-case_begin "rereview-outcome: resolve-base-conflict ends with it, and prepare-merge reads its marker"
+case_begin "rereview-outcome: resolve-base-conflict ends with it, and prepare-merge goes by fix-round instead (#4655)"
 wf="$REPO_ROOT/.conductor/workflows"
 last_step=$(grep -E '^\s*(script|call)\s' "$wf/resolve-base-conflict.wf" | tail -n 1)
 assert_eq "script rereview-outcome {" "$(echo "$last_step" | sed 's/^ *//')" "resolve-base-conflict's last step"
 for f in "$wf/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   # The template isn't in the extracted pipeline base, which runs these tests on its own.
   [ -f "$f" ] || continue
-  grep -q 'if resolve-base-conflict.rereview_blocking {' "$f" || fail "$f doesn't read resolve-base-conflict.rereview_blocking"
-  if grep -q 'review-aggregator.has_blocking_findings' "$f"; then
-    fail "$f still reads review-aggregator, two levels down"
-  fi
+  grep -q 'if fix-round.fix_round {' "$f" || fail "$f doesn't read fix-round.fix_round"
+  # review-aggregator is two levels down, which a caller can't read.
+  for marker in resolve-base-conflict.rereview_blocking review-aggregator.has_blocking_findings; do
+    if grep -qF "if $marker" "$f"; then fail "$f reads $marker"; fi
+  done
 done
 
 finish
