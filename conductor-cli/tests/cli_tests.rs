@@ -8839,13 +8839,13 @@ fn plan_shows_the_milestones_in_order_and_never_runs_gh() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let plan = |args: &[&str]| {
+    let conductor = |args: &[&str]| {
         let mut cmd = Command::cargo_bin("conductor").unwrap();
         common::apply_fixed_env(&mut cmd, home.path(), &[bin.path()]);
-        cmd.arg("plan").args(args).assert()
+        cmd.args(args).assert()
     };
 
-    let out = plan(&[]).success().get_output().clone();
+    let out = conductor(&["plan"]).success().get_output().clone();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "my-app (synced 12 minutes ago, new sync requested)\n\
@@ -8878,7 +8878,10 @@ fn plan_shows_the_milestones_in_order_and_never_runs_gh() {
         "{stderr}"
     );
 
-    let out = plan(&["--json"]).success().get_output().clone();
+    let out = conductor(&["plan", "--json"])
+        .success()
+        .get_output()
+        .clone();
     // The warnings are in the JSON only.
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("Warnings:"), "{stderr}");
@@ -8970,11 +8973,14 @@ fn plan_shows_the_milestones_in_order_and_never_runs_gh() {
         std::fs::read_to_string(&marker)
     );
 
-    // An unknown repo is refused as `queue status --repo` refuses it.
-    let refused = plan(&["--repo", "nope"]).code(1).get_output().clone();
-    let queue = conductor_cmd(home.path())
-        .args(["queue", "status", "--repo", "nope"])
-        .assert()
+    // An unknown repo is refused as `queue status --repo` refuses it. Both commands get the same
+    // `PATH`, with the stand-in `gh`, so the startup check for missing prerequisites says the
+    // same in both wherever the real `gh` is installed.
+    let refused = conductor(&["plan", "--repo", "nope"])
+        .code(1)
+        .get_output()
+        .clone();
+    let queue = conductor(&["queue", "status", "--repo", "nope"])
         .code(1)
         .get_output()
         .clone();
