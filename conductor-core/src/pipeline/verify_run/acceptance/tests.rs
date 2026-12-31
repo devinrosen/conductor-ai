@@ -53,6 +53,24 @@ impl Case {
     }
 }
 
+/// Part `part` of `sc`'s checks, outside a workflow step and without evidence.
+fn options(sc: &Scratch, part: Part) -> AcceptanceOptions {
+    AcceptanceOptions {
+        repo: sc.repo.clone(),
+        config: sc.repo.join(".conductor/verify.toml"),
+        config_display: ".conductor/verify.toml".to_string(),
+        base: "main".to_string(),
+        part,
+        since: None,
+        evidence: None,
+        proof_tests: None,
+        list: false,
+        compute_places: Some(2),
+        step: None,
+        run_id: None,
+    }
+}
+
 fn outcome(
     sc: &Scratch,
     part: Part,
@@ -60,27 +78,26 @@ fn outcome(
     evidence: Option<Value>,
     list: bool,
 ) -> AcceptanceOutcome {
+    let opts = AcceptanceOptions {
+        since,
+        list,
+        ..options(sc, part)
+    };
+    outcome_of(opts, evidence)
+}
+
+fn outcome_of(opts: AcceptanceOptions, evidence: Option<Value>) -> AcceptanceOutcome {
     let dir = tempfile::tempdir().unwrap();
     let file = evidence.map(|e| {
         let p = dir.path().join("evidence.json");
         std::fs::write(&p, e.to_string()).unwrap();
         p
     });
-    run_acceptance_with(
-        &AcceptanceOptions {
-            repo: sc.repo.clone(),
-            config: sc.repo.join(".conductor/verify.toml"),
-            config_display: ".conductor/verify.toml".to_string(),
-            base: "main".to_string(),
-            part,
-            since,
-            evidence: file,
-            proof_tests: None,
-            list,
-            compute_places: Some(2),
-        },
-        Reporter::silent(),
-    )
+    let opts = AcceptanceOptions {
+        evidence: file,
+        ..opts
+    };
+    run_acceptance_with(&opts, Reporter::silent())
 }
 
 fn result(
@@ -244,16 +261,9 @@ fn proof(sc: &Scratch, part: Part, tests: &[(&str, &str)]) -> Vec<String> {
         .collect();
     std::fs::write(&file, Value::from(list).to_string()).unwrap();
     let opts = |list| AcceptanceOptions {
-        repo: sc.repo.clone(),
-        config: sc.repo.join(".conductor/verify.toml"),
-        config_display: ".conductor/verify.toml".to_string(),
-        base: "main".to_string(),
-        part,
-        since: None,
-        evidence: None,
         proof_tests: Some(file.clone()),
         list,
-        compute_places: Some(2),
+        ..options(sc, part)
     };
     let run = |list| match run_acceptance_with(&opts(list), Reporter::silent()) {
         AcceptanceOutcome::Result(r) => serde_json::to_value(r.proof_tests).unwrap(),
@@ -345,16 +355,8 @@ fn a_swift_test_is_never_said_to_have_passed() {
 fn an_unreadable_list_of_proof_tests_doesnt_fail_the_checks() {
     let sc = Scratch::new();
     let opts = AcceptanceOptions {
-        repo: sc.repo.clone(),
-        config: sc.repo.join(".conductor/verify.toml"),
-        config_display: ".conductor/verify.toml".to_string(),
-        base: "main".to_string(),
-        part: Part::Checks,
-        since: None,
-        evidence: None,
         proof_tests: Some(sc.repo.join("absent.json")),
-        list: false,
-        compute_places: Some(2),
+        ..options(&sc, Part::Checks)
     };
     match run_acceptance_with(&opts, Reporter::silent()) {
         AcceptanceOutcome::Result(r) => assert!(r.passed && r.proof_tests.is_empty()),
@@ -373,20 +375,252 @@ fn a_check_that_fails_on_a_full_disk_is_named_as_that() {
          test = [\"true\"]\n",
     );
     sc.commit("a full disk");
-    let opts = AcceptanceOptions {
-        repo: sc.repo.clone(),
-        config: sc.repo.join(".conductor/verify.toml"),
-        config_display: ".conductor/verify.toml".to_string(),
-        base: "main".to_string(),
-        part: Part::Checks,
-        since: None,
-        evidence: None,
-        proof_tests: None,
-        list: false,
-        compute_places: Some(2),
-    };
-    match run_acceptance_with(&opts, Reporter::silent()) {
+    match outcome(&sc, Part::Checks, None, None, false) {
         AcceptanceOutcome::DiskFull { command } => assert!(command.contains("exit 1"), "{command}"),
         other => panic!("acceptance-checks ended {other:?}"),
     }
+}
+
+// --- what an earlier step passed on the same commit (#4706) ---------------------------------
+
+/// `opts` as the workflow step `step` of the run `run of <step>`.
+fn in_step(opts: AcceptanceOptions, step: &str) -> AcceptanceOptions {
+    AcceptanceOptions {
+        step: Some(step.to_string()),
+        run_id: Some(format!("run of {step}")),
+        ..opts
+    }
+}
+
+fn done(opts: AcceptanceOptions, evidence: Option<Value>) -> AcceptanceResult {
+    match outcome_of(opts, evidence) {
+        AcceptanceOutcome::Result(r) => *r,
+        other => panic!("acceptance-checks ended {other:?}"),
+    }
+}
+
+/// Part `part` in the step `step`, without evidence.
+fn step(c: &Case, part: Part, step: &str) -> AcceptanceResult {
+    done(in_step(options(&c.sc, part), step), None)
+}
+
+/// The names in the record of HEAD.
+fn kept(sc: &Scratch) -> Vec<String> {
+    let store = Store::open(&sc.repo).unwrap();
+    store.read_checks(&sc.head()).checks.into_keys().collect()
+}
+
+#[test]
+fn a_pass_of_an_earlier_step_on_this_commit_is_reused() {
+    let c = Case::new();
+    let first = step(&c, Part::Checks, "approval-checks");
+    let k = check(&first, &c.lint);
+    assert_eq!(
+        (k.source.as_str(), k.step.as_str(), k.run_id.as_str()),
+        ("ran", "", "")
+    );
+    step(&c, Part::Device, "approval-checks");
+    assert_eq!(c.ran(), (1, 1, 1));
+
+    let listed = c.list(Part::Checks, None);
+    assert!(listed.left.is_empty(), "{:?}", listed.left);
+    assert!(listed.device_left.is_empty(), "{:?}", listed.device_left);
+    let r = step(&c, Part::Checks, "acceptance-checks");
+    assert!(r.passed);
+    assert_eq!(c.ran(), (1, 1, 1), "nothing ran again");
+    for name in [&c.lint, &c.test, &c.device] {
+        let k = check(&r, name);
+        assert_eq!(
+            (k.status.as_str(), k.source.as_str()),
+            ("pass", "earlier_step")
+        );
+        assert_eq!(k.step, "approval-checks");
+        assert_eq!(k.run_id, "run of approval-checks");
+        assert_eq!(k.commit, c.sc.head());
+        let want = format!("passed in approval-checks on {}: ok", &c.sc.head()[..7]);
+        assert_eq!((k.summary.as_str(), k.seconds), (want.as_str(), 0));
+    }
+    // A reused pass isn't written again: a third step still names the first.
+    let r = step(&c, Part::Checks, "fixed-checks");
+    assert_eq!(check(&r, &c.lint).step, "approval-checks");
+}
+
+#[test]
+fn a_new_commit_runs_every_check_again() {
+    let c = Case::new();
+    step(&c, Part::Checks, "approval-checks");
+    c.sc.write("README.md", "# changed\n");
+    c.sc.commit("only a document");
+    let r = step(&c, Part::Checks, "acceptance-checks");
+    assert_eq!(c.ran(), (2, 2, 0));
+    assert_eq!(check(&r, &c.lint).source, "ran");
+}
+
+#[test]
+fn a_dirty_tree_neither_uses_nor_keeps_a_pass() {
+    // A changed tracked file, then an untracked one.
+    for path in ["src/x.c", "stray.txt"] {
+        let c = Case::new();
+        c.sc.write(path, "int x = 7;\n");
+        step(&c, Part::Checks, "approval-checks");
+        assert!(kept(&c.sc).is_empty(), "{path}: a dirty run kept a pass");
+        let clean = || {
+            c.sc.git(&["checkout", "-q", "--", "."]);
+            c.sc.git(&["clean", "-qfd"]);
+        };
+        clean();
+        step(&c, Part::Checks, "approval-checks");
+        assert_eq!(c.ran(), (2, 2, 0), "{path}");
+        c.sc.write(path, "int x = 7;\n");
+        step(&c, Part::Checks, "acceptance-checks");
+        assert_eq!(c.ran(), (3, 3, 0), "{path}: a dirty tree used a pass");
+        clean();
+        step(&c, Part::Checks, "acceptance-checks");
+        assert_eq!(c.ran(), (3, 3, 0), "{path}: the clean tree's pass holds");
+    }
+}
+
+#[test]
+fn a_check_that_leaves_a_file_behind_is_not_kept() {
+    let sc = Scratch::new();
+    let config = sc
+        .config_text("")
+        .replace("lint = [\"", "lint = [\"echo x > left-behind.txt; ");
+    sc.write(
+        ".conductor/verify.toml",
+        &format!("conductor = \"true\"\n{config}"),
+    );
+    sc.commit("a lint that writes");
+    done(in_step(options(&sc, Part::Checks), "approval-checks"), None);
+    // The build stage, before it, may have kept its own.
+    let kept = kept(&sc);
+    assert!(!kept.iter().any(|n| n.starts_with("lint: ")), "{kept:?}");
+}
+
+#[test]
+fn changed_deciders_run_the_check_and_a_failure_forgets_its_pass() {
+    let c = Case::new();
+    // Outside the repo, so the commit and the tree stay the same.
+    let config = c.sc.repo.parent().unwrap().join("verify.toml");
+    let text = c.sc.config_text("");
+    let device = |name: &str| {
+        let opts = AcceptanceOptions {
+            config: config.clone(),
+            ..options(&c.sc, Part::Device)
+        };
+        done(in_step(opts, name), None)
+    };
+    std::fs::write(&config, &text).unwrap();
+    device("one");
+    device("two");
+    assert_eq!(c.sc.ran("device"), 1);
+
+    std::fs::write(&config, format!("{text}# a comment\n")).unwrap();
+    assert!(device("three").passed);
+    assert_eq!(c.sc.ran("device"), 2, "changed deciders");
+    let r = device("four");
+    assert_eq!(check(&r, &c.device).step, "three", "the entry is replaced");
+
+    std::fs::write(&config, &text).unwrap();
+    std::fs::write(&c.sc.fail_flag, "").unwrap();
+    assert!(!device("five").passed);
+    assert_eq!(c.sc.ran("device"), 3);
+    assert!(kept(&c.sc).is_empty(), "the failure removed the entry");
+    std::fs::remove_file(&c.sc.fail_flag).unwrap();
+    assert!(device("six").passed);
+    assert_eq!(c.sc.ran("device"), 4, "a failure is never reused");
+}
+
+#[test]
+fn verifys_record_goes_before_an_earlier_step_and_that_before_ci() {
+    let c = Case::new();
+    step(&c, Part::Checks, "approval-checks");
+    let ci = json!({"result": "pass", "job": "Checks", "url": "https://ci/1"});
+    let e = c.evidence(
+        json!([c.lint]),
+        json!({"checks": {(c.lint.as_str()): ci, (c.test.as_str()): ci}}),
+    );
+    let r = done(
+        in_step(options(&c.sc, Part::Checks), "acceptance-checks"),
+        Some(e),
+    );
+    assert_eq!(check(&r, &c.lint).source, "verify");
+    assert_eq!(check(&r, &c.test).source, "earlier_step");
+    assert_eq!(c.ran(), (1, 1, 0));
+}
+
+#[test]
+fn a_result_of_verify_or_ci_and_a_run_by_hand_are_not_kept() {
+    let c = Case::new();
+    c.run(Part::Checks, None);
+    assert!(kept(&c.sc).is_empty(), "a run by hand");
+    let ci = json!({"result": "pass", "job": "Checks", "url": "https://ci/1"});
+    let e = c.evidence(json!([c.lint]), json!({"checks": {(c.test.as_str()): ci}}));
+    let opts = in_step(options(&c.sc, Part::Checks), "approval-checks");
+    assert!(done(opts, Some(e)).passed);
+    assert_eq!(c.ran(), (1, 1, 0));
+    assert!(kept(&c.sc).is_empty(), "{:?}", kept(&c.sc));
+}
+
+#[test]
+fn a_record_of_another_version_or_an_unreadable_one_counts_as_none() {
+    let c = Case::new();
+    step(&c, Part::Checks, "approval-checks");
+    let git_dir = c.sc.git(&["rev-parse", "--absolute-git-dir"]);
+    let file = std::path::Path::new(&git_dir)
+        .join("conductor-verify")
+        .join(c.sc.head())
+        .join("checks.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut record: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(record["version"], 1);
+    record["version"] = json!(2);
+    for (i, bad) in [record.to_string(), "not json".to_string()]
+        .iter()
+        .enumerate()
+    {
+        std::fs::write(&file, bad).unwrap();
+        step(&c, Part::Checks, "acceptance-checks");
+        assert_eq!(c.ran(), (2 + i, 2 + i, 0));
+        assert_eq!(kept(&c.sc).len(), 2, "a new record replaced it");
+    }
+}
+
+#[test]
+fn a_pass_in_another_worktree_isnt_found() {
+    let c = Case::new();
+    step(&c, Part::Checks, "approval-checks");
+    let other = c.sc.repo.parent().unwrap().join("other");
+    c.sc.git(&["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+    let opts = AcceptanceOptions {
+        repo: other.clone(),
+        config: other.join(".conductor/verify.toml"),
+        ..options(&c.sc, Part::Checks)
+    };
+    let r = done(in_step(opts, "acceptance-checks"), None);
+    assert_eq!(r.head, c.sc.head());
+    assert_eq!(c.ran(), (2, 2, 0));
+}
+
+#[test]
+fn a_full_disk_keeps_what_passed_before_it() {
+    let sc = Scratch::new();
+    let config = sc.config_text("").replace(
+        "test = [\"echo test",
+        "test = [\"echo 'No space left on device' >&2; exit 1; echo test",
+    );
+    sc.write(
+        ".conductor/verify.toml",
+        &format!("conductor = \"true\"\n{config}"),
+    );
+    sc.commit("a full disk in the tests");
+    for _ in 0..2 {
+        let opts = in_step(options(&sc, Part::Checks), "acceptance-checks");
+        assert!(matches!(
+            outcome_of(opts, None),
+            AcceptanceOutcome::DiskFull { .. }
+        ));
+    }
+    assert_eq!(sc.ran("lint"), 1);
+    assert!(!kept(&sc).iter().any(|n| n.starts_with("test: ")));
 }

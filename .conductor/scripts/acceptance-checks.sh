@@ -15,8 +15,12 @@
 #     or the runs have ended, at most ACCEPTANCE_CI_WAIT seconds (default 1800; at most
 #     ACCEPTANCE_CI_GRACE, default 300, when the commit has no run at all). Whatever CI has no
 #     result for by then runs here.
-# Neither counts for a PR from a fork, or when gh can't say: a fork can edit both. Everything
-# runs then.
+# Neither counts for a PR from a fork, or when gh can't say: a fork can edit both.
+#
+# conductor itself also takes what an earlier step in this worktree ran and passed on this commit
+# (#4706), after verify's record and before CI's results, whatever that step is called:
+# <git dir>/conductor-verify/<sha>/checks.json. That counts for every PR. What none of them covers
+# runs.
 #
 # PART says which checks:
 #   checks  every stage but `device`. Also says whether a device check is left (marker
@@ -482,7 +486,7 @@ else
   gather
   if [ "${SPLIT}" = "wait" ]; then
     [ "${TRUSTED}" -eq 1 ] \
-      || handover "Nothing counts as already run on ${HEAD:0:7} (${VERIFIED_NOTE}): the checks step runs every check."
+      || handover "Neither verify's record nor CI counts on ${HEAD:0:7} (${VERIFIED_NOTE}): the checks step runs every check that no earlier step here passed on it."
     # With CI's results, the checks still left; the last list holds when CI wasn't read.
     [ "${READ_CI}" -eq 0 ] || run_checks "${work}/list.json" --list
     if [ "$(jq -r '(.left // []) | length' "${work}/list.json")" -gt 0 ]; then
@@ -537,7 +541,10 @@ REPORT=$(jq -r '
 
 counts=$(jq -r '
   [.checks[]] as $c
-  | "\([$c[] | select(.source == "ran")] | length) ran here, \([$c[] | select(.source == "verify")] | length) passed in verify on this commit, \([$c[] | select(.source == "ci")] | length) taken from CI"' \
+  | def n(s): [$c[] | select(.source == s)] | length;
+  "\(n("ran")) ran here, \(n("verify")) passed in verify on this commit, "
+  + (if n("earlier_step") > 0 then "\(n("earlier_step")) passed in an earlier step on this commit, " else "" end)
+  + "\(n("ci")) taken from CI"' \
   "${work}/result.json")
 CONTEXT="Checks (${PART}) on ${HEAD:0:7}: ${counts}."
 

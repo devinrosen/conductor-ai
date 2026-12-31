@@ -317,11 +317,12 @@ workflow prepare-merge {
   // Skipped when a wait above ended the preparation on a conflict (#4628).
   unless conflict-ends-prepare.base_conflict {
     // Every check of verify.toml the PR needs, run by a script before the criteria (#4364), so the
-    // agent runs no suite. A check that verify passed or CI ran on exactly this head is skipped,
-    // and its result taken. merged_from is the head before the branch's first merge of the base
-    // (check-pr-ready reads it from the history, so a new run after a failure still has it): the
-    // files the merge brought in count as changed too, because a test from the base can fail
-    // against this PR when neither is wrong on its own (#3980). Two steps run the script (#4400):
+    // agent runs no suite. A check that verify or an earlier step in this worktree passed (#4706),
+    // or that CI ran, on exactly this head is skipped, and its result taken. merged_from is the
+    // head before the branch's first merge of the base (check-pr-ready reads it from the history,
+    // so a new run after a failure still has it): the files the merge brought in count as changed
+    // too, because a test from the base can fail against this PR when neither is wrong on its own
+    // (#3980). Two steps run the script (#4400):
     // wait-for-acceptance-checks (the `external` pool) reads verify's record and waits up to 30
     // minutes for CI's results, and acceptance-checks (the `compute` pool) runs what is left with
     // the evidence the wait gathered (ci_evidence), without waiting again. When nothing is left the
