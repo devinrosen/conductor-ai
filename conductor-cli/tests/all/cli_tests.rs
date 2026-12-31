@@ -4641,8 +4641,10 @@ fn pr_facts_input(head: &str, run_id: Option<&str>) -> serde_json::Value {
         "pipeline_file_pattern": "^\\.conductor/",
         "ticket": "42",
         "run_id": run_id,
+        "shown_run_id": null,
+        "signed_off_sha": null,
         "request": {
-            "confirm": false, "ask_sign_off": false, "after_gate": false, "auto_rereview": false,
+            "signed_off": false, "confirm": false, "ask_sign_off": false, "after_gate": false, "auto_rereview": false,
             "wait_for_checks": false, "defer_base": false, "after_conflict": false,
             "dry_run": true,
         },
@@ -4705,6 +4707,91 @@ fn pipeline_pr_facts_prints_one_document() {
             .assert()
             .code(2);
     }
+}
+
+#[test]
+fn pipeline_pr_ready_check_prints_the_decision_that_counts() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    git_fixture(repo.path(), &["init", "-q"]);
+    git_fixture(repo.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
+    git_fixture(
+        repo.path(),
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    let head = conductor_core::test_helpers::git_rev(repo.path(), "HEAD");
+    let file = |name: &str| home.path().join(name);
+    let input = pr_facts_input(&head, None);
+    write_fixture(home.path(), "input.json", input.to_string());
+    let facts = conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .args(["pipeline", "pr-facts", "--input"])
+        .arg(file("input.json"))
+        .output()
+        .unwrap();
+    assert_eq!(facts.status.code(), Some(0), "{facts:?}");
+    let mut facts: serde_json::Value = serde_json::from_slice(&facts.stdout).unwrap();
+    write_fixture(home.path(), "facts.json", facts.to_string());
+    facts["pr"]["draft"] = serde_json::json!(true);
+    write_fixture(home.path(), "draft.json", facts.to_string());
+    let ready = serde_json::json!({
+        "decision": "ready", "reasons": [{"rule": "always", "text": "fine"}],
+    });
+    write_fixture(home.path(), "ready.json", ready.to_string());
+    write_fixture(home.path(), "nothing.json", "");
+    write_fixture(base.path(), "scripts/pr-ready-rules.py", "");
+    write_fixture(repo.path(), ".conductor/scripts/pr-ready-rules.sh", "");
+    let run = |facts: &str, decision: &str, rules: &std::path::Path, exit: &str| {
+        conductor_cmd(home.path())
+            .env("CONDUCTOR_PIPELINE_BASE", base.path())
+            .args(["pipeline", "pr-ready-check", "--facts"])
+            .arg(file(facts))
+            .arg("--decision")
+            .arg(file(decision))
+            .arg("--rules")
+            .arg(rules)
+            .args(["--rules-exit", exit])
+            .output()
+            .unwrap()
+    };
+    let of_base = base.path().join("scripts/pr-ready-rules.py");
+    let of_repo = repo.path().join(".conductor/scripts/pr-ready-rules.sh");
+    let answer = |out: std::process::Output| -> serde_json::Value {
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let v = answer(run("facts.json", "ready.json", &of_base, "0"));
+    assert_eq!(v, serde_json::json!({"decision": ready, "floor": []}));
+
+    let v = answer(run("draft.json", "ready.json", &of_base, "0"));
+    assert_eq!(v["decision"]["decision"], "refuse");
+    assert_eq!(v["decision"]["reasons"][0]["rule"], "floor");
+    assert_eq!(v["floor"][0]["code"], "pr_not_open");
+
+    for (rules, name) in [
+        (&of_base, "pr-ready-rules.py (base)"),
+        (&of_repo, "pr-ready-rules.sh (repo)"),
+    ] {
+        let v = answer(run("facts.json", "nothing.json", rules, "3"));
+        assert_eq!(v["floor"][0]["code"], "rules_failed");
+        let message = format!("{name} exited 3 and gave no decision");
+        assert_eq!(v["floor"][0]["message"], message);
+    }
+
+    // Not the facts: exit 1, the reason on stderr and nothing on stdout.
+    for (facts, decision, named) in [
+        ("ready.json", "ready.json", "ready.json"),
+        ("gone.json", "ready.json", "gone.json"),
+        ("facts.json", "gone.json", "gone.json"),
+    ] {
+        let out = run(facts, decision, &of_base, "0");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(named));
+    }
+    assert!(!home.path().join("conductor.db").exists());
 }
 
 #[test]

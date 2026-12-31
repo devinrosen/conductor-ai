@@ -36,8 +36,8 @@
 //! The merge gate has a fourth use, in [`withheld_sign_off_for_pr`] (#4649): its answer about a
 //! withheld review, when `merge-gate` asked a person to sign off a PR that changes the review
 //! pipeline. A later `prepare-merge` run of the same PR reads it, so that a sign-off holds for its
-//! head and the clean base merges after it (`lib-sign-off.sh` decides that) and isn't asked again.
-//! Only a gate whose `merge-gate` row recorded `asked_sign_off`, `sign_off_pr` and
+//! head and the clean base merges after it (the merge check's rules decide that) and isn't asked
+//! again. Only a gate whose `merge-gate` row recorded `asked_sign_off`, `sign_off_pr` and
 //! `sign_off_head` counts; one that asked only about a criterion is passed over.
 
 use std::collections::BTreeSet;

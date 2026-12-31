@@ -19,6 +19,12 @@ name = "gen-config-schemas"
 path = "src/bin/gen_config_schemas.rs"
 test = false
 
+# Writes the types of the merge check's documents (`pipeline::pipeline_types`).
+[[bin]]
+name = "gen-pipeline-types"
+path = "src/bin/gen_pipeline_types.rs"
+test = false
+
 [dependencies]
 # The basic modules, which this crate re-exports.
 conductor-base = { path = "../conductor-base" }
@@ -62,7 +68,8 @@ flate2 = "1"
 tar = "0.4"
 similar = "2"
 rust-embed = { version = "8", features = ["include-exclude"] }
-# The JSON Schemas of pipeline.toml, verify.toml and config.toml (`settings_schema`).
+# The JSON Schemas of pipeline.toml, verify.toml and config.toml (`settings_schema`), and of the
+# merge check's documents (`pipeline::pipeline_types`).
 schemars = "1"
 utoipa = { version = "5", optional = true }
 # The query plan check (`db::query_plan`) and the recording of the SQL the tests run (`db::record`).

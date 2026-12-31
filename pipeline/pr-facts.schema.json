@@ -1,0 +1,800 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Acceptance": {
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "covers_head": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CoversHead"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "by",
+        "at",
+        "commit",
+        "covers_head"
+      ],
+      "type": "object"
+    },
+    "ApprovalWithheld": {
+      "oneOf": [
+        {
+          "const": "pipeline_changed",
+          "description": "The PR changes the pipeline that reviewed it.",
+          "type": "string"
+        },
+        {
+          "const": "unchecked",
+          "description": "The review couldn't check whether it does.",
+          "type": "string"
+        }
+      ]
+    },
+    "Base": {
+      "oneOf": [
+        {
+          "description": "The branch has all of it.",
+          "properties": {
+            "kind": {
+              "const": "contained",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "It moved, and merges in without a conflict.",
+          "properties": {
+            "kind": {
+              "const": "behind",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "files": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "conflicts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "files"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Checks": {
+      "oneOf": [
+        {
+          "description": "None is reported, and the base says that the repo's PRs run no CI (#3812).",
+          "properties": {
+            "kind": {
+              "const": "none_expected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The checks GitHub reports. All three are empty when it reports none.",
+          "properties": {
+            "failed": {
+              "items": {
+                "$ref": "#/definitions/FailedCheck"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "reported",
+              "type": "string"
+            },
+            "passed": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "running": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "passed",
+            "running",
+            "failed"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CoversHead": {
+      "description": "What came after a commit up to the PR's head.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "exact",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Only merges of the base, each exactly what git makes of its two parents.",
+          "properties": {
+            "kind": {
+              "const": "plain_base_merges",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Only merges of the base, and someone changed at least one by hand, in these files.",
+          "properties": {
+            "files": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "hand_changed_base_merges",
+              "type": "string"
+            },
+            "pipeline_files": {
+              "description": "Those of the review pipeline.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "files",
+            "pipeline_files"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "count": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "new_commits",
+              "type": "string"
+            },
+            "pipeline_files": {
+              "description": "The review-pipeline files the PR's own commits change, newest commit first.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "count",
+            "pipeline_files"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The branch was rebased or force-pushed.",
+          "properties": {
+            "kind": {
+              "const": "not_an_ancestor",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DataState": {
+      "oneOf": [
+        {
+          "enum": [
+            "readable",
+            "unreadable"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "missing",
+          "description": "The review has none, as when it would have grown past GitHub's size limit.",
+          "type": "string"
+        }
+      ]
+    },
+    "EarlierAcceptance": {
+      "additionalProperties": false,
+      "description": "An acceptance that is only shown to the person who is asked again.",
+      "properties": {
+        "accepted_at": {
+          "type": "string"
+        },
+        "accepted_by": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "file_changed": {
+          "description": "Whether the finding's file changed since; null when git can't tell.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "commit",
+        "accepted_by",
+        "accepted_at",
+        "file_changed"
+      ],
+      "type": "object"
+    },
+    "FailedCheck": {
+      "properties": {
+        "infrastructure_error": {
+          "description": "Its failed jobs all hit one, by the rules of `lib-ci-rerun.sh`; `None` when nobody could\ntell yet.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "infrastructure_error"
+      ],
+      "type": "object"
+    },
+    "GateSignOff": {
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "covers_head": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CoversHead"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "commit",
+        "covers_head"
+      ],
+      "type": "object"
+    },
+    "GithubApproval": {
+      "properties": {
+        "by": {
+          "description": "The newest approver; `None` when GitHub names nobody.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "by"
+      ],
+      "type": "object"
+    },
+    "Mergeable": {
+      "oneOf": [
+        {
+          "enum": [
+            "mergeable",
+            "conflicting"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "GitHub hasn't worked it out yet, or didn't say.",
+          "type": "string"
+        }
+      ]
+    },
+    "Pr": {
+      "properties": {
+        "base": {
+          "type": "string"
+        },
+        "draft": {
+          "type": "boolean"
+        },
+        "head": {
+          "type": "string"
+        },
+        "head_branch": {
+          "type": "string"
+        },
+        "linked_issues": {
+          "description": "The same-repo issues its text closes, else the ticket's.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "mergeable": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Mergeable"
+            }
+          ],
+          "description": "GitHub's own report of conflicts with the base, which can lag behind a push."
+        },
+        "number": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "release_pr": {
+          "description": "It merges a `release/*` branch into the default branch, which a person does.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/definitions/PrState"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "url",
+        "title",
+        "state",
+        "draft",
+        "head",
+        "base",
+        "head_branch",
+        "mergeable",
+        "release_pr",
+        "linked_issues"
+      ],
+      "type": "object"
+    },
+    "PrState": {
+      "enum": [
+        "open",
+        "closed",
+        "merged"
+      ],
+      "type": "string"
+    },
+    "Request": {
+      "additionalProperties": false,
+      "description": "The step's inputs, which the document repeats.",
+      "properties": {
+        "after_conflict": {
+          "type": "boolean"
+        },
+        "after_gate": {
+          "description": "The merge gate is over: nobody can be asked any more.",
+          "type": "boolean"
+        },
+        "ask_sign_off": {
+          "description": "The merge gate asks a person about a withheld review and removed tests.",
+          "type": "boolean"
+        },
+        "auto_rereview": {
+          "type": "boolean"
+        },
+        "confirm": {
+          "description": "A person looks at the merge gate before the merge, whatever the rules ask.",
+          "type": "boolean"
+        },
+        "defer_base": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "signed_off": {
+          "description": "A person approved the withheld review with `queue approve`.",
+          "type": "boolean"
+        },
+        "wait_for_checks": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "confirm",
+        "ask_sign_off",
+        "after_gate",
+        "signed_off",
+        "auto_rereview",
+        "wait_for_checks",
+        "defer_base",
+        "after_conflict",
+        "dry_run"
+      ],
+      "type": "object"
+    },
+    "Review": {
+      "properties": {
+        "approval_withheld": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApprovalWithheld"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why its approval doesn't count without a person's; null when it does."
+        },
+        "blocking_findings": {
+          "description": "As the review has them, in any shape; empty unless `data` is readable.",
+          "items": true,
+          "type": "array"
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "covers_head": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CoversHead"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "data": {
+          "$ref": "#/definitions/DataState"
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "incomplete": {
+          "description": "A reviewer that should have run didn't.",
+          "type": "boolean"
+        },
+        "overall_approved": {
+          "description": "The verdict of its data, else of its heading.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "commit",
+        "overall_approved",
+        "incomplete",
+        "data",
+        "blocking_findings",
+        "approval_withheld",
+        "covers_head"
+      ],
+      "type": "object"
+    },
+    "SignOff": {
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "covers_head": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CoversHead"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_id": {
+          "description": "The run whose gate asked.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "by",
+        "at",
+        "commit",
+        "covers_head",
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "Unreadable": {
+      "description": "A fact that is null because it couldn't be read.",
+      "properties": {
+        "fact": {
+          "description": "The path of the null field: `checks`, `review.covers_head`.",
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "fact",
+        "message"
+      ],
+      "type": "object"
+    },
+    "VerifyRecipe": {
+      "oneOf": [
+        {
+          "enum": [
+            "present",
+            "missing"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "arrives_with_base",
+          "description": "The base gained it after the branch forked, so a merge of the base brings it in (#3780).",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "description": "The answer of `conductor pipeline pr-facts`.",
+  "properties": {
+    "acceptance": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Acceptance"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A person's acceptance of that review's blocking findings."
+    },
+    "acceptance_gap": {
+      "description": "Why the review's findings don't count as accepted; null when they do, and when the review\nhas none to accept.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "answered_by": {
+      "description": "The people who replied to every removed-test finding of the review.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "base": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Base"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "checks": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Checks"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The required checks."
+    },
+    "earlier_acceptances": {
+      "description": "For each blocking finding of the review, in its order, the newest acceptance of a finding\nabout the same test at an earlier commit, to show at the merge gate. Nothing is accepted by\nit. Null without one, and for a finding that the gate can't ask about.",
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/EarlierAcceptance"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "type": "array"
+    },
+    "gate_sign_off": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/GateSignOff"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A person's sign-off at this run's own merge gate."
+    },
+    "github_approval": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/GithubApproval"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "local_head": {
+      "description": "The commit checked out.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pipeline_files": {
+      "description": "The review-pipeline files the whole PR changes.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "pr": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Pr"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "request": {
+      "$ref": "#/definitions/Request"
+    },
+    "review": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Review"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The standing review: the newest one by a trusted author that isn't dismissed."
+    },
+    "sign_off": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SignOff"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A person's sign-off of the PR's withheld review in an earlier `prepare-merge` run."
+    },
+    "unreadable": {
+      "description": "The facts above that couldn't be read.",
+      "items": {
+        "$ref": "#/definitions/Unreadable"
+      },
+      "type": "array"
+    },
+    "verify_recipe": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/VerifyRecipe"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "verify_recipe_path": {
+      "description": "Where the repo's verify recipe belongs, from the root of the checkout.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "pr",
+    "local_head",
+    "verify_recipe",
+    "verify_recipe_path",
+    "review",
+    "acceptance",
+    "acceptance_gap",
+    "sign_off",
+    "gate_sign_off",
+    "github_approval",
+    "answered_by",
+    "earlier_acceptances",
+    "checks",
+    "pipeline_files",
+    "base",
+    "request",
+    "unreadable"
+  ],
+  "title": "PrFacts",
+  "type": "object"
+}

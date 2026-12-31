@@ -148,6 +148,12 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             trusted_bots,
         } => handle_posted_reviews(delivery, &trusted_bots),
         PipelineCommands::PrFacts { input } => handle_pr_facts(&input),
+        PipelineCommands::PrReadyCheck {
+            facts,
+            decision,
+            rules,
+            rules_exit,
+        } => handle_pr_ready_check(&facts, &decision, &rules, rules_exit),
         PipelineCommands::ReviewBody => handle_review_body(),
         PipelineCommands::ReviewResult => handle_review_result(),
         PipelineCommands::ReviewScope {
@@ -1565,7 +1571,7 @@ pub fn handle_review_scope(
 /// the input can't be read. Anything else that can't be read is part of the answer.
 pub fn handle_pr_facts(input: &Path) -> Result<i32> {
     let input: pipeline::PrFactsInput = read_json_file(input)?;
-    let conn = match input.run_id {
+    let conn = match input.run_id.as_ref().or(input.shown_run_id.as_ref()) {
         Some(_) => open_db_read_only(),
         None => Ok(None),
     };
@@ -1579,6 +1585,35 @@ pub fn handle_pr_facts(input: &Path) -> Result<i32> {
         eprintln!("Note: {note}");
     }
     println!("{}", collected.facts.to_json());
+    Ok(0)
+}
+
+/// Print the merge check's decision after the floor (#4126). Exit 1, with the reason on stderr,
+/// when a file can't be read. What is wrong with the rules' answer is part of the answer.
+fn handle_pr_ready_check(
+    facts: &Path,
+    decision: &Path,
+    rules: &Path,
+    rules_exit: i32,
+) -> Result<i32> {
+    let facts: pipeline::PrFacts = read_json_file(facts)?;
+    let stdout =
+        std::fs::read(decision).with_context(|| format!("could not read {}", decision.display()))?;
+    // The same folder can have two names, as /tmp does on macOS.
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let base_scripts = std::env::var_os("CONDUCTOR_PIPELINE_BASE")
+        .filter(|base| !base.is_empty())
+        .map(|base| real(&Path::new(&base).join("scripts")));
+    let checked = pipeline::check_pr_ready(
+        &facts,
+        &pipeline::PrRulesRun {
+            stdout: &String::from_utf8_lossy(&stdout),
+            exit: rules_exit,
+            file: &real(rules),
+            base_scripts: base_scripts.as_deref(),
+        },
+    );
+    println!("{}", checked.to_json());
     Ok(0)
 }
 

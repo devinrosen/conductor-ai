@@ -129,10 +129,13 @@ impl Checkout {
             pipeline_file_pattern: pipeline_file_pattern(),
             ticket: None,
             run_id: None,
+            shown_run_id: None,
+            signed_off_sha: None,
             request: Request {
                 confirm: false,
                 ask_sign_off: true,
                 after_gate: false,
+                signed_off: false,
                 auto_rereview: true,
                 wait_for_checks: true,
                 defer_base: false,
@@ -260,24 +263,30 @@ fn the_document_has_the_documented_shape() {
             "pr": {
                 "number": 7, "url": "https://github.test/o/r/pull/7", "title": "Add a feature",
                 "state": "open", "draft": false, "head": head, "base": "main",
+                "head_branch": "feat", "mergeable": "mergeable",
                 "release_pr": false, "linked_issues": [],
             },
             "local_head": head,
             "verify_recipe": "present",
+            "verify_recipe_path": RECIPE,
             "review": {
                 "id": 55, "commit": head, "overall_approved": true, "incomplete": false,
-                "data": "readable", "blocking_findings": [], "covers_head": {"kind": "exact"},
+                "data": "readable", "blocking_findings": [], "approval_withheld": null,
+                "covers_head": {"kind": "exact"},
             },
             "acceptance": null,
+            "acceptance_gap": null,
             "sign_off": null,
+            "gate_sign_off": null,
             "github_approval": null,
             "answered_by": [],
+            "earlier_acceptances": [],
             "checks": {"kind": "reported", "passed": ["Test"], "running": [], "failed": []},
             "pipeline_files": [],
             "base": {"kind": "contained"},
             "request": {
                 "confirm": false, "ask_sign_off": true, "after_gate": false,
-                "auto_rereview": true, "wait_for_checks": true, "defer_base": false,
+                "signed_off": false, "auto_rereview": true, "wait_for_checks": true, "defer_base": false,
                 "after_conflict": false, "dry_run": false,
             },
             "unreadable": [],
@@ -291,7 +300,8 @@ fn every_kind_has_its_documented_name() {
     let kinds = json!([
         CoversHead::PlainBaseMerges,
         CoversHead::HandChangedBaseMerges {
-            files: files.clone()
+            files: files.clone(),
+            pipeline_files: vec![],
         },
         CoversHead::NewCommits {
             count: 2,
@@ -310,7 +320,7 @@ fn every_kind_has_its_documented_name() {
         kinds,
         json!([
             {"kind": "plain_base_merges"},
-            {"kind": "hand_changed_base_merges", "files": ["a"]},
+            {"kind": "hand_changed_base_merges", "files": ["a"], "pipeline_files": []},
             {"kind": "new_commits", "count": 2, "pipeline_files": ["a"]},
             {"kind": "not_an_ancestor"},
             {"kind": "none_expected"},
@@ -331,8 +341,10 @@ fn the_input_needs_every_key_and_no_other() {
         "pr": read, "default_branch": read, "reviews": read, "delivery": "comment",
         "checks": read, "replies": null, "base_fetch": read, "trusted_bots": "",
         "recipe_path": RECIPE, "pipeline_file_pattern": "x", "ticket": null, "run_id": null,
+        "shown_run_id": null, "signed_off_sha": null,
         "request": {
             "confirm": false, "ask_sign_off": false, "after_gate": false, "auto_rereview": false,
+            "signed_off": false,
             "wait_for_checks": false, "defer_base": false, "after_conflict": false,
             "dry_run": false,
         },
@@ -351,6 +363,52 @@ fn the_input_needs_every_key_and_no_other() {
 }
 
 // --- the PR ------------------------------------------------------------------------------
+
+#[test]
+fn githubs_report_of_a_conflict_is_read_and_unknown_without_one() {
+    let repo = Checkout::new();
+    for (said, expected) in [
+        (json!("MERGEABLE"), Mergeable::Mergeable),
+        (json!("CONFLICTING"), Mergeable::Conflicting),
+        (json!("UNKNOWN"), Mergeable::Unknown),
+        (json!(null), Mergeable::Unknown),
+    ] {
+        let mut input = repo.input();
+        let mut pr = repo.pr();
+        pr["mergeable"] = said;
+        input.pr = answer(&pr);
+        assert_eq!(repo.facts(&input).pr.unwrap().mergeable, expected);
+    }
+}
+
+/// Rules that always say `ready` don't get a PR past an answer of GitHub that is empty, cut off or
+/// failed (#3782).
+#[test]
+fn an_answer_that_is_empty_or_cut_off_is_never_ready() {
+    let repo = Checkout::new();
+    let rules = crate::pipeline::PrRulesRun {
+        stdout: r#"{"decision": "ready", "reasons": [{"rule": "x", "text": "x"}]}"#,
+        exit: 0,
+        file: Path::new("pr-ready-rules.py"),
+        base_scripts: None,
+    };
+    let checked = |input: &Input| crate::pipeline::check_pr_ready(&repo.facts(input), &rules);
+    let whole = repo.input();
+    assert_eq!(checked(&whole).floor, []);
+    let reads: [(&str, fn(&mut Input) -> &mut Read); 3] = [
+        ("pr", |input| &mut input.pr),
+        ("reviews", |input| &mut input.reviews),
+        ("checks", |input| &mut input.checks),
+    ];
+    for (name, read) in reads {
+        let mut input = whole.clone();
+        for unreadable in no_answers(read(&mut input)) {
+            let mut input = whole.clone();
+            *read(&mut input) = unreadable.clone();
+            assert_ne!(checked(&input).floor, [], "{name}: {unreadable:?}");
+        }
+    }
+}
 
 #[test]
 fn each_state_of_the_pr_is_read() {
@@ -555,10 +613,12 @@ fn a_file_changed_by_hand_in_a_merge_of_the_base_is_named() {
     repo.amend("by-hand.txt", "added in the merge\n");
     repo.commit_on_base("base-2.txt", "new\n");
     repo.merge_base_in();
-    let files = vec!["by-hand.txt".to_string()];
     assert_eq!(
         repo.since(&reviewed),
-        CoversHead::HandChangedBaseMerges { files }
+        CoversHead::HandChangedBaseMerges {
+            files: vec!["by-hand.txt".to_string()],
+            pipeline_files: vec![],
+        }
     );
 }
 
@@ -568,10 +628,28 @@ fn a_conflict_that_was_resolved_is_a_change_by_hand() {
     let reviewed = repo.head();
     // One side taken whole is a resolution too.
     repo.git(&["merge", "-q", "--no-edit", "-X", "theirs", "main"]);
-    let files = vec!["shared.txt".to_string()];
     assert_eq!(
         repo.since(&reviewed),
-        CoversHead::HandChangedBaseMerges { files }
+        CoversHead::HandChangedBaseMerges {
+            files: vec!["shared.txt".to_string()],
+            pipeline_files: vec![],
+        }
+    );
+}
+
+#[test]
+fn a_pipeline_file_changed_by_hand_in_a_merge_is_named_and_not_the_bases_own() {
+    let repo = Checkout::new();
+    let reviewed = repo.head();
+    repo.commit_on_base(".conductor/agents/review-performance.md", "base\n");
+    repo.merge_base_in();
+    repo.amend(REVIEWER, "added in the merge\n");
+    assert_eq!(
+        repo.since(&reviewed),
+        CoversHead::HandChangedBaseMerges {
+            files: vec![REVIEWER.to_string()],
+            pipeline_files: vec![REVIEWER.to_string()],
+        }
     );
 }
 
@@ -658,6 +736,25 @@ fn a_merge_of_three_commits_cannot_be_checked() {
     assert!(why.contains("is not a merge of two commits"), "{why}");
 }
 
+#[test]
+fn a_review_says_whether_its_approval_is_withheld() {
+    let repo = Checkout::new();
+    let withheld = |text: &str| {
+        let body = review_body(&format!("{ALL_CLEAR}\n\n{text}"), None, None);
+        let facts = repo.facts(&repo.input_with(&review_with_body(&repo.head(), &body)));
+        facts.review.unwrap().approval_withheld
+    };
+    assert_eq!(withheld("Nothing found."), None);
+    assert_eq!(
+        withheld("This PR changes the review pipeline that reviewed it."),
+        Some(ApprovalWithheld::PipelineChanged)
+    );
+    assert_eq!(
+        withheld("Couldn't check whether this PR changes the review pipeline."),
+        Some(ApprovalWithheld::Unchecked)
+    );
+}
+
 // --- failures of git ---------------------------------------------------------------------
 
 #[test]
@@ -721,6 +818,23 @@ fn a_pattern_that_is_no_regex_names_the_facts_that_need_it() {
     input.pipeline_file_pattern = "(".to_string();
     let facts = repo.facts(&input);
     assert_eq!(names_of(&facts), ["pipeline_files"]);
+}
+
+/// The rules tell these messages apart by how they start, so both must have the same words.
+#[test]
+fn the_rules_know_how_each_message_starts() {
+    let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.conductor/scripts/pr-ready-rules.py");
+    let rules = std::fs::read_to_string(rules).unwrap();
+    let not_checkable = format!("the {LAST_REVIEW}");
+    for start in [
+        FETCH_FAILED,
+        MERGE_NOT_REDONE,
+        HAND_CHANGES_UNKNOWN,
+        FINDINGS_NOT_COMPARED,
+        &not_checkable,
+    ] {
+        assert!(rules.contains(&format!("\"{start}\"")), "no {start:?}");
+    }
 }
 
 // --- the base ----------------------------------------------------------------------------
@@ -1034,6 +1148,8 @@ fn an_acceptance_counts_once_posted_with_what_it_covers() {
     let blocked = content(false, vec![shown_finding()]);
     let facts = repo.asked(&Database::Open(&conn), &reviewed, &blocked);
     assert_eq!((facts.acceptance, facts.unreadable), (None, vec![]));
+    let gap = "the acceptance at the review stop is not posted on the PR; resume its iterate-pr run";
+    assert_eq!(facts.acceptance_gap.as_deref(), Some(gap));
 
     post_acceptance(&conn);
     repo.commit_on_base("base.txt", "new\n");
@@ -1048,7 +1164,7 @@ fn an_acceptance_counts_once_posted_with_what_it_covers() {
             covers_head: Some(CoversHead::PlainBaseMerges),
         })
     );
-    assert_eq!(facts.unreadable, []);
+    assert_eq!((facts.acceptance_gap, facts.unreadable), (None, vec![]));
 }
 
 #[test]
@@ -1063,14 +1179,16 @@ fn an_acceptance_covers_only_the_findings_the_gate_showed() {
     other["message"] = json!("something else");
     let mut incomplete = content(false, vec![shown_finding()]);
     incomplete.incomplete = true;
-    for content in [
-        content(false, vec![shown_finding(), other]),
-        content(false, vec![]),
-        content(true, vec![shown_finding()]),
-        incomplete,
+    let not_shown = Some("it has a blocking finding that the approved review stop didn't show");
+    for (content, gap) in [
+        (content(false, vec![shown_finding(), other]), not_shown),
+        (content(false, vec![]), not_shown),
+        (content(true, vec![shown_finding()]), None),
+        (incomplete, None),
     ] {
         let facts = repo.asked(&db, &head, &content);
         assert_eq!((facts.acceptance, facts.unreadable), (None, vec![]));
+        assert_eq!(facts.acceptance_gap.as_deref(), gap);
     }
     let facts = repo.asked(&db, &head, &content(false, vec![json!("text")]));
     assert_eq!(facts.acceptance, None);
@@ -1092,11 +1210,51 @@ fn a_review_without_data_must_be_the_one_the_gate_was_about() {
         input.run_id = Some("now".to_string());
         let facts = collect(repo.path(), &input, &Database::Open(&conn)).facts;
         assert_eq!(facts.unreadable, []);
+        let gap = "the review has no readable data and is not the one the gate showed";
+        let expected = facts.acceptance.is_none().then_some(gap);
+        assert_eq!(facts.acceptance_gap.as_deref(), expected);
         facts.acceptance.is_some()
     };
     assert!(accepted(55, changes));
     assert!(!accepted(56, changes));
     assert!(!accepted(55, "## Conductor Review Swarm — Incomplete"));
+}
+
+#[test]
+fn a_gap_says_why_nobody_can_have_accepted() {
+    let repo = Checkout::new();
+    let head = repo.head();
+    let blocked = content(false, vec![shown_finding()]);
+    let conn = with_run(setup_db());
+    let gap = |change: &dyn Fn(&mut Input), db: &Database| {
+        let mut input = repo.input_with(&review(&head, &blocked));
+        input.run_id = Some("now".to_string());
+        change(&mut input);
+        let facts = collect(repo.path(), &input, db).facts;
+        assert_eq!(facts.acceptance, None);
+        facts.acceptance_gap.unwrap()
+    };
+    let open = Database::Open(&conn);
+    let resolved = gap(&|input| input.request.after_conflict = true, &open);
+    assert!(resolved.starts_with("after a conflict an agent resolved, the review on the"));
+    assert_eq!(
+        gap(&|input| input.run_id = None, &open),
+        "no acceptance can be looked up without a workflow run ID and the reviewed commit"
+    );
+    assert_eq!(
+        gap(&|_| {}, &open),
+        "no review stop was approved for PR #7 at this commit"
+    );
+    assert!(gap(&|input| input.run_id = Some("other".to_string()), &open)
+        .starts_with("the run that asks is not in the database"));
+    assert_eq!(
+        gap(&|_| {}, &Database::Missing),
+        "there is no conductor database"
+    );
+    assert_eq!(
+        gap(&|_| {}, &Database::Unreadable("broken".to_string())),
+        "looking up an acceptance failed: conductor's database can't be read: broken"
+    );
 }
 
 #[test]
@@ -1137,6 +1295,94 @@ fn a_sign_off_of_a_commit_that_is_gone_is_named() {
     assert_eq!(facts.sign_off.as_ref().unwrap().covers_head, None);
     let why = message(&facts, "sign_off.covers_head");
     assert!(why.starts_with("the sign-off's commit aaaaaaa"), "{why}");
+}
+
+/// The notes for the run `now` about a review that carries the notice.
+fn sign_off_notes(repo: &Checkout, db: &Database, change: &dyn Fn(&mut Input)) -> Vec<String> {
+    let text = format!("{ALL_CLEAR}\n\nThis PR {PIPELINE_CHANGED_NOTICE}.");
+    let body = review_body(&text, None, None);
+    let mut input = repo.input_with(&review_with_body(&repo.head(), &body));
+    input.run_id = Some("now".to_string());
+    change(&mut input);
+    collect(repo.path(), &input, db).notes
+}
+
+#[test]
+fn a_note_says_whether_the_gate_asks_about_the_pipeline_again() {
+    let repo = Checkout::new();
+    let signed = repo.head();
+    let conn = with_run(setup_db());
+    let db = Database::Open(&conn);
+    let asks = |why: &str| {
+        let head = repo.head();
+        let start = "no earlier sign-off of the review-pipeline changes covers head";
+        format!("{start} {} ({why}); the gate asks about them.", short(&head))
+    };
+    let not_asked = "no earlier prepare-merge run asked about the withheld review of this PR";
+    assert_eq!(sign_off_notes(&repo, &db, &|_| {}), [asks(not_asked)]);
+
+    sign_off(&conn, &signed);
+    let notes = sign_off_notes(&repo, &db, &|_| {});
+    let covered = "the changes to the review pipeline were signed off at";
+    assert!(notes[0].starts_with(covered), "{notes:?}");
+
+    // Nobody asks, or a person has answered.
+    let quiet: [&dyn Fn(&mut Input); 5] = [
+        &|input| input.request.ask_sign_off = false,
+        &|input| input.request.after_gate = true,
+        &|input| input.request.dry_run = true,
+        &|input| input.request.signed_off = true,
+        &|input| input.run_id = None,
+    ];
+    for change in quiet {
+        assert_eq!(sign_off_notes(&repo, &db, change), Vec::<String>::new());
+    }
+
+    repo.commit_on_base("base.txt", "new\n");
+    repo.merge_base_in();
+    let notes = sign_off_notes(&repo, &db, &|_| {});
+    assert!(notes[0].starts_with(covered), "{notes:?}");
+    let merge = repo.amend(REVIEWER, "added in the merge\n");
+    let why = format!(
+        "the merge of main ({}) changed review-pipeline files by hand ({REVIEWER}), which the \
+         sign-off for {} doesn't cover",
+        short(&merge),
+        short(&signed)
+    );
+    assert_eq!(sign_off_notes(&repo, &db, &|_| {}), [asks(&why)]);
+
+    let head = repo.commit("feature.txt", "more\n");
+    let why = format!(
+        "the sign-off was given for {}, and head {} has more than merges of main since then",
+        short(&signed),
+        short(&head)
+    );
+    assert_eq!(sign_off_notes(&repo, &db, &|_| {}), [asks(&why)]);
+}
+
+#[test]
+fn a_sign_off_at_this_runs_gate_has_what_it_covers() {
+    let repo = Checkout::new();
+    let signed = repo.head();
+    let head = repo.commit("feature.txt", "more\n");
+    let mut input = repo.input_with(&review(&head, &content(true, vec![])));
+    input.signed_off_sha = Some(signed.clone());
+    let facts = repo.facts(&input);
+    assert_eq!(
+        facts.gate_sign_off,
+        Some(GateSignOff {
+            commit: signed,
+            covers_head: Some(CoversHead::NewCommits {
+                count: 1,
+                pipeline_files: vec![]
+            }),
+        })
+    );
+    input.signed_off_sha = Some("a".repeat(40));
+    assert_eq!(
+        names_of(&repo.facts(&input)),
+        ["gate_sign_off.covers_head"]
+    );
 }
 
 #[test]
@@ -1185,6 +1431,70 @@ fn reply(author: &str, body: &str) -> serde_json::Value {
         "author": author, "author_type": "User", "author_association": "MEMBER",
         "at": "2026-01-03T00:00:00Z", "path": "", "body": body, "url": "",
     })
+}
+
+/// The facts and notes for the run `now` about a review of the head, blocked by a removed test, and
+/// `also`, an earlier review.
+fn with_earlier_review(repo: &Checkout, db: &Database, also: &str, message: &str) -> Collected {
+    let mut finding = shown_finding();
+    finding["sign_off"] = json!(true);
+    finding["message"] = json!(message);
+    let blocked = content(false, vec![finding]);
+    let mut earlier = review(also, &blocked);
+    earlier["id"] = json!(54);
+    earlier["submitted_at"] = json!("2026-01-01T00:00:00Z");
+    let mut input = repo.input();
+    input.reviews = answer(&json!([earlier, review(&repo.head(), &blocked)]));
+    input.shown_run_id = Some("now".to_string());
+    collect(repo.path(), &input, db)
+}
+
+#[test]
+fn an_earlier_acceptance_of_the_same_finding_is_shown_and_accepts_nothing() {
+    let repo = Checkout::new();
+    let earlier = repo.head();
+    // What the gate showed.
+    let (file, message) = ("src/a.rs", "allocates");
+    let conn = with_run(setup_db());
+    accept(&conn, &earlier);
+    let db = Database::Open(&conn);
+    repo.commit("feature.txt", "more\n");
+    // Not posted, so it doesn't count.
+    let facts = with_earlier_review(&repo, &db, &earlier, message).facts;
+    assert_eq!(facts.earlier_acceptances, [None]);
+
+    post_acceptance(&conn);
+    let mut expected = EarlierAcceptance {
+        commit: earlier.clone(),
+        accepted_by: "devin".to_string(),
+        accepted_at: "2026-01-01T00:02:30Z".to_string(),
+        file_changed: Some(false),
+    };
+    let facts = with_earlier_review(&repo, &db, &earlier, message).facts;
+    assert_eq!(facts.earlier_acceptances, [Some(expected.clone())]);
+    assert_eq!((facts.acceptance, facts.unreadable), (None, vec![]));
+
+    repo.commit(file, "changed\n");
+    expected.file_changed = Some(true);
+    let facts = with_earlier_review(&repo, &db, &earlier, message).facts;
+    assert_eq!(facts.earlier_acceptances, [Some(expected)]);
+
+    let facts = with_earlier_review(&repo, &db, &earlier, "about something else").facts;
+    assert_eq!(facts.earlier_acceptances, [None]);
+}
+
+#[test]
+fn a_failed_lookup_of_earlier_acceptances_is_only_a_note() {
+    let repo = Checkout::new();
+    let earlier = repo.head();
+    repo.commit("feature.txt", "more\n");
+    let broken = Database::Unreadable("broken".to_string());
+    let collected = with_earlier_review(&repo, &broken, &earlier, "m");
+    assert_eq!(collected.facts.earlier_acceptances, [None]);
+    assert_eq!(collected.facts.unreadable, []);
+    let note = "could not look up earlier acceptances of the sign-off findings (conductor's \
+                database can't be read: broken); the gate won't name one.";
+    assert_eq!(collected.notes, [note]);
 }
 
 /// Who answered a review whose findings are about removed tests in `src/a.rs` and `src/b.rs`.

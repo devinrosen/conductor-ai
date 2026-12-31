@@ -3,7 +3,9 @@
 //!
 //! `check-pr-ready.sh` asks GitHub, and passes on what `gh` returned ([`Input`]). [`collect`] reads
 //! that, the git history of the checkout and conductor's own database, and returns [`PrFacts`]. It
-//! calls no GitHub and changes nothing. It decides nothing either: that is the script's part.
+//! calls no GitHub and changes nothing. It decides nothing either: that is the part of the rules,
+//! `pr-ready-rules.py`, which a repo can replace, and of the fixed floor under them,
+//! [`super::pr_ready`] (#4126).
 //!
 //! **Not readable is never the same as "none".** A fact that can't be read is `None`, and
 //! [`PrFacts::unreadable`] names it, by its path in the document, with the reason. A `None` that
@@ -16,10 +18,12 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use regex_lite::Regex;
+use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use super::accepted_tests::short;
 use super::pin::ReviewDelivery;
 use super::posted_review::{body_of, is_sha, read_posted_reviews, ConductorReview, ReviewData};
 use super::review_state::model::{prefix_chars, to_jq_json};
@@ -36,8 +40,22 @@ const PR_UNREADABLE: &str = "the PR can't be read";
 const REVIEW_UNREADABLE: &str = "the PR's reviews can't be read";
 /// What a message calls the standing review.
 const LAST_REVIEW: &str = "last conductor review";
+/// What a message calls a person's sign-off.
+const SIGN_OFF: &str = "sign-off";
 /// The first line of an All Clear review.
 const ALL_CLEAR: &str = "## Conductor Review Swarm — All Clear";
+/// What a review says when its approval doesn't count (`lib-review-notice.sh`): either that the PR
+/// changes the review pipeline, or that this couldn't be checked, which the first phrase is part of.
+const PIPELINE_NOTICE: &str = "changes the review pipeline";
+/// The part of the first notice that the second one lacks.
+const PIPELINE_CHANGED_NOTICE: &str = "changes the review pipeline that reviewed it";
+
+// How the messages begin that `pr-ready-rules.py` tells apart: whether a fact that can't be read
+// ends the check as an error or as a refusal depends on the reason.
+const FETCH_FAILED: &str = "could not fetch ";
+const MERGE_NOT_REDONE: &str = "could not redo the merge ";
+const HAND_CHANGES_UNKNOWN: &str = "could not tell which files were changed by hand ";
+const FINDINGS_NOT_COMPARED: &str = "could not compare the review ";
 
 // --- input -------------------------------------------------------------------------------
 
@@ -47,7 +65,7 @@ const ALL_CLEAR: &str = "## Conductor Review Swarm — All Clear";
 #[serde(deny_unknown_fields)]
 pub struct Input {
     /// `gh pr view --json number,title,body,isDraft,state,baseRefName,headRefName,headRefOid,
-    /// reviewDecision,latestReviews,url`.
+    /// mergeable,reviewDecision,latestReviews,url`.
     pub pr: Read,
     /// The name of the repo's default branch.
     pub default_branch: Read,
@@ -75,6 +93,13 @@ pub struct Input {
     /// The workflow run that asks. Its repo is searched for acceptances and sign-offs.
     #[serde(deserialize_with = "nullable")]
     pub run_id: Option<String>,
+    /// The run whose repo is searched for the acceptances that are only shown to a person, when it
+    /// isn't `run_id`: a recheck that must not accept anything leaves that one out.
+    #[serde(deserialize_with = "nullable")]
+    pub shown_run_id: Option<String>,
+    /// The head a person signed off at this run's own merge gate; `null` when nobody was asked.
+    #[serde(deserialize_with = "nullable")]
+    pub signed_off_sha: Option<String>,
     pub request: Request,
 }
 
@@ -122,12 +147,17 @@ impl Read {
 }
 
 /// The step's inputs, which the document repeats.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
+    /// A person looks at the merge gate before the merge, whatever the rules ask.
     pub confirm: bool,
+    /// The merge gate asks a person about a withheld review and removed tests.
     pub ask_sign_off: bool,
+    /// The merge gate is over: nobody can be asked any more.
     pub after_gate: bool,
+    /// A person approved the withheld review with `queue approve`.
+    pub signed_off: bool,
     pub auto_rereview: bool,
     pub wait_for_checks: bool,
     pub defer_base: bool,
@@ -138,21 +168,32 @@ pub struct Request {
 // --- the document ------------------------------------------------------------------------
 
 /// The answer of `conductor pipeline pr-facts`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PrFacts {
     pub pr: Option<Pr>,
     /// The commit checked out.
     pub local_head: Option<String>,
     pub verify_recipe: Option<VerifyRecipe>,
+    /// Where the repo's verify recipe belongs, from the root of the checkout.
+    pub verify_recipe_path: String,
     /// The standing review: the newest one by a trusted author that isn't dismissed.
     pub review: Option<Review>,
     /// A person's acceptance of that review's blocking findings.
     pub acceptance: Option<Acceptance>,
+    /// Why the review's findings don't count as accepted; null when they do, and when the review
+    /// has none to accept.
+    pub acceptance_gap: Option<String>,
     /// A person's sign-off of the PR's withheld review in an earlier `prepare-merge` run.
     pub sign_off: Option<SignOff>,
+    /// A person's sign-off at this run's own merge gate.
+    pub gate_sign_off: Option<GateSignOff>,
     pub github_approval: Option<GithubApproval>,
     /// The people who replied to every removed-test finding of the review.
     pub answered_by: Option<Vec<String>>,
+    /// For each blocking finding of the review, in its order, the newest acceptance of a finding
+    /// about the same test at an earlier commit, to show at the merge gate. Nothing is accepted by
+    /// it. Null without one, and for a finding that the gate can't ask about.
+    pub earlier_acceptances: Vec<Option<EarlierAcceptance>>,
     /// The required checks.
     pub checks: Option<Checks>,
     /// The review-pipeline files the whole PR changes.
@@ -171,14 +212,14 @@ impl PrFacts {
 }
 
 /// A fact that is null because it couldn't be read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Unreadable {
     /// The path of the null field: `checks`, `review.covers_head`.
     pub fact: String,
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Pr {
     pub number: u64,
     pub url: String,
@@ -187,21 +228,33 @@ pub struct Pr {
     pub draft: bool,
     pub head: String,
     pub base: String,
+    pub head_branch: String,
+    /// GitHub's own report of conflicts with the base, which can lag behind a push.
+    pub mergeable: Mergeable,
     /// It merges a `release/*` branch into the default branch, which a person does.
     pub release_pr: Option<bool>,
     /// The same-repo issues its text closes, else the ticket's.
     pub linked_issues: Vec<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all(serialize = "snake_case", deserialize = "UPPERCASE"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum PrState {
     Open,
     Closed,
     Merged,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Mergeable {
+    Mergeable,
+    Conflicting,
+    /// GitHub hasn't worked it out yet, or didn't say.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyRecipe {
     Present,
@@ -210,7 +263,7 @@ pub enum VerifyRecipe {
     Missing,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Review {
     pub id: u64,
     pub commit: Option<String>,
@@ -221,10 +274,21 @@ pub struct Review {
     pub data: DataState,
     /// As the review has them, in any shape; empty unless `data` is readable.
     pub blocking_findings: Vec<Value>,
+    /// Why its approval doesn't count without a person's; null when it does.
+    pub approval_withheld: Option<ApprovalWithheld>,
     pub covers_head: Option<CoversHead>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalWithheld {
+    /// The PR changes the pipeline that reviewed it.
+    PipelineChanged,
+    /// The review couldn't check whether it does.
+    Unchecked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DataState {
     Readable,
@@ -234,7 +298,7 @@ pub enum DataState {
 }
 
 /// What came after a commit up to the PR's head.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CoversHead {
     Exact,
@@ -243,6 +307,8 @@ pub enum CoversHead {
     /// Only merges of the base, and someone changed at least one by hand, in these files.
     HandChangedBaseMerges {
         files: Vec<String>,
+        /// Those of the review pipeline.
+        pipeline_files: Vec<String>,
     },
     NewCommits {
         count: u64,
@@ -253,7 +319,7 @@ pub enum CoversHead {
     NotAnAncestor,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Acceptance {
     pub by: String,
     pub at: String,
@@ -261,7 +327,7 @@ pub struct Acceptance {
     pub covers_head: Option<CoversHead>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SignOff {
     pub by: String,
     pub at: String,
@@ -271,13 +337,30 @@ pub struct SignOff {
     pub run_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GateSignOff {
+    pub commit: String,
+    pub covers_head: Option<CoversHead>,
+}
+
+/// An acceptance that is only shown to the person who is asked again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EarlierAcceptance {
+    pub commit: String,
+    pub accepted_by: String,
+    pub accepted_at: String,
+    /// Whether the finding's file changed since; null when git can't tell.
+    pub file_changed: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GithubApproval {
     /// The newest approver; `None` when GitHub names nobody.
     pub by: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Checks {
     /// None is reported, and the base says that the repo's PRs run no CI (#3812).
@@ -290,7 +373,7 @@ pub enum Checks {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FailedCheck {
     pub name: String,
     /// Its failed jobs all hit one, by the rules of `lib-ci-rerun.sh`; `None` when nobody could
@@ -298,7 +381,7 @@ pub struct FailedCheck {
     pub infrastructure_error: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Base {
     /// The branch has all of it.
@@ -362,8 +445,8 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
         .map(|standing| {
             let covers = history
                 .clone()
-                .and_then(|h| h.covers_head(LAST_REVIEW, standing.review.commit.as_deref()));
-            let covers_head = gaps.known("review.covers_head", covers);
+                .and_then(|h| h.since(LAST_REVIEW, standing.review.commit.as_deref()));
+            let covers_head = gaps.known("review.covers_head", covers.map(CoversHead::from));
             standing.facts(covers_head)
         });
     let standing = standing
@@ -375,23 +458,46 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
         run_id: input.run_id.as_deref().filter(|id| !id.is_empty()),
         pr: pr.as_ref(),
     };
+    let after_conflict = input.request.after_conflict;
     let accepted = standing.clone().and_then(|s| match s {
-        Some((standing, review)) => asked.acceptance(&standing, &review),
-        None => Ok(None),
+        Some((standing, review)) => asked.acceptance(&standing, &review, after_conflict),
+        None => Ok(people::Answer::NotAsked),
     });
-    let acceptance = gaps.known("acceptance", accepted).flatten();
+    let mut acceptance_gap = match &accepted {
+        Ok(people::Answer::No(reason)) => Some(reason.clone()),
+        _ => None,
+    };
+    if let Err(why) = &accepted {
+        // Without a review there is nothing to accept.
+        acceptance_gap = review
+            .is_some()
+            .then(|| format!("looking up an acceptance failed: {why}"));
+    }
+    let acceptance = gaps
+        .known("acceptance", accepted)
+        .and_then(people::Answer::yes);
     if acceptance.as_ref().is_some_and(|a| a.covers_head.is_none()) {
         let why = "what it covers can't be told: see review.covers_head";
         gaps.known::<()>("acceptance.covers_head", Err(why.to_string()));
     }
+
+    let signed = asked.sign_off();
+    let mut sign_off_gap = match &signed {
+        Ok(people::Answer::No(reason)) => Some(reason.clone()),
+        Err(why) => Some(format!("looking it up failed: {why}")),
+        Ok(_) => None,
+    };
     let sign_off = gaps
-        .known("sign_off", asked.sign_off())
-        .flatten()
+        .known("sign_off", signed)
+        .and_then(people::Answer::yes)
         .map(|sign_off| {
             let covers = history
                 .clone()
-                .and_then(|h| h.covers_head("sign-off", Some(&sign_off.head_sha)));
-            let covers_head = gaps.known("sign_off.covers_head", covers);
+                .and_then(|h| h.since(SIGN_OFF, Some(&sign_off.head_sha)));
+            if let Ok(history) = &history {
+                sign_off_gap = history.sign_off_gap(&sign_off.head_sha, &covers);
+            }
+            let covers_head = gaps.known("sign_off.covers_head", covers.map(CoversHead::from));
             SignOff {
                 by: sign_off.accepted_by,
                 at: sign_off.accepted_at,
@@ -400,6 +506,14 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
                 run_id: sign_off.run_id,
             }
         });
+    let signed_off_sha = input.signed_off_sha.as_deref().filter(|c| !c.is_empty());
+    let gate_sign_off = signed_off_sha.map(|commit| {
+        let covers = history.clone().and_then(|h| h.since(SIGN_OFF, Some(commit)));
+        GateSignOff {
+            commit: commit.to_string(),
+            covers_head: gaps.known("gate_sign_off.covers_head", covers.map(CoversHead::from)),
+        }
+    });
     let approval = raw.as_ref().map(people::github_approval);
     let github_approval = gaps
         .known(
@@ -408,11 +522,26 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
         )
         .flatten();
     let replies = input.replies.as_ref();
-    let answered = standing.and_then(|s| match s {
+    let answered = standing.clone().and_then(|s| match s {
         Some((standing, review)) => people::answered_by(&standing, &review, replies),
         None => Ok(Vec::new()),
     });
     let answered_by = gaps.known("answered_by", answered);
+    let earlier_acceptances = match (standing, &history) {
+        (Ok(Some((standing, review))), Ok(history)) if acceptance.is_none() => {
+            let shown = people::Asked {
+                run_id: input
+                    .shown_run_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .or(asked.run_id),
+                ..asked
+            };
+            shown.earlier_acceptances(&standing, &review, &input.request, history, &mut notes)
+        }
+        (Ok(Some((_, review))), _) => vec![None; review.blocking_findings.len()],
+        _ => Vec::new(),
+    };
 
     let checks = gaps
         .known("checks", read_checks(&input.checks))
@@ -422,16 +551,31 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
         history.clone().and_then(|h| h.pr_pipeline_files()),
     );
     let base = gaps.known("base", history.and_then(|h| h.base()));
+    let withheld = review
+        .as_ref()
+        .is_some_and(|r| r.approval_withheld.is_some())
+        || pipeline_files.as_ref().is_some_and(|files| !files.is_empty());
+    let request = &input.request;
+    // Only a gate that is still to come asks again.
+    let gate_asks = request.ask_sign_off && !request.after_gate && !request.dry_run;
+    let approved = request.signed_off || github_approval.is_some();
+    if let (true, Some(pr), Some(_)) = (withheld && gate_asks && !approved, &pr, asked.run_id) {
+        notes.push(sign_off_note(pr, sign_off.as_ref(), sign_off_gap.as_deref()));
+    }
     Collected {
         facts: PrFacts {
             pr,
             local_head,
             verify_recipe,
+            verify_recipe_path: input.recipe_path.clone(),
             review,
             acceptance,
+            acceptance_gap,
             sign_off,
+            gate_sign_off,
             github_approval,
             answered_by,
+            earlier_acceptances,
             checks,
             pipeline_files,
             base,
@@ -439,6 +583,24 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
             unreadable: gaps.0,
         },
         notes,
+    }
+}
+
+/// Whether the merge gate asks about the review pipeline's changes again, and why.
+fn sign_off_note(pr: &Pr, sign_off: Option<&SignOff>, gap: Option<&str>) -> String {
+    let head = short(&pr.head);
+    match (sign_off, gap) {
+        (Some(sign_off), None) => format!(
+            "the changes to the review pipeline were signed off at {} in run {}, and that covers \
+             head {head}; the gate doesn't ask about them again.",
+            short(&sign_off.commit),
+            sign_off.run_id
+        ),
+        (_, gap) => format!(
+            "no earlier sign-off of the review-pipeline changes covers head {head} ({}); the gate \
+             asks about them.",
+            one_line(gap.unwrap_or_default())
+        ),
     }
 }
 
@@ -450,13 +612,22 @@ struct RawPr {
     title: String,
     url: Option<String>,
     body: Option<String>,
-    state: PrState,
+    state: RawState,
     is_draft: bool,
     base_ref_name: String,
     head_ref_name: String,
     head_ref_oid: String,
+    mergeable: Option<String>,
     review_decision: Option<String>,
     latest_reviews: Option<Vec<RawReview>>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum RawState {
+    Open,
+    Closed,
+    Merged,
 }
 
 /// A reviewer's latest review, as `gh pr view` prints it.
@@ -491,10 +662,20 @@ fn pr_facts(raw: &RawPr, input: &Input, gaps: &mut Gaps) -> Pr {
         number: raw.number,
         url: raw.url.clone().unwrap_or_default(),
         title: raw.title.clone(),
-        state: raw.state,
+        state: match raw.state {
+            RawState::Open => PrState::Open,
+            RawState::Closed => PrState::Closed,
+            RawState::Merged => PrState::Merged,
+        },
         draft: raw.is_draft,
         head: raw.head_ref_oid.clone(),
         base: raw.base_ref_name.clone(),
+        head_branch: raw.head_ref_name.clone(),
+        mergeable: match raw.mergeable.as_deref() {
+            Some("MERGEABLE") => Mergeable::Mergeable,
+            Some("CONFLICTING") => Mergeable::Conflicting,
+            _ => Mergeable::Unknown,
+        },
         release_pr: default_branch.map(|default| from_release && raw.base_ref_name == default),
         linked_issues: linked_issues(
             raw.body.as_deref().unwrap_or_default(),
@@ -528,6 +709,8 @@ fn linked_issues(body: &str, ticket: Option<&str>) -> Vec<u64> {
 struct Standing {
     review: ConductorReview,
     body: String,
+    /// The commits conductor reviewed, the newest review first.
+    reviewed: Vec<String>,
 }
 
 fn standing_review(input: &Input) -> Result<Option<Standing>, String> {
@@ -543,17 +726,37 @@ fn standing_review(input: &Input) -> Result<Option<Standing>, String> {
     let Some(id) = posted.standing_id else {
         return Ok(None);
     };
+    let mut reviewed: Vec<String> = Vec::new();
+    for commit in posted.reviews.iter().filter_map(|r| r.commit.as_ref()) {
+        if !reviewed.contains(commit) {
+            reviewed.push(commit.clone());
+        }
+    }
     let Some(review) = posted.reviews.into_iter().find(|r| r.id == id) else {
         return Err(format!("review {id} is not in the answer"));
     };
     let body = body_of(input.delivery, text, id)?.unwrap_or_default();
-    Ok(Some(Standing { review, body }))
+    Ok(Some(Standing {
+        review,
+        body,
+        reviewed,
+    }))
 }
 
 impl Standing {
     /// The first line of its text. The rest holds agents' text, which may quote a heading (#3835).
     fn heading(&self) -> &str {
         self.body.lines().next().unwrap_or_default()
+    }
+
+    fn approval_withheld(&self) -> Option<ApprovalWithheld> {
+        if self.body.contains(PIPELINE_CHANGED_NOTICE) {
+            Some(ApprovalWithheld::PipelineChanged)
+        } else if self.body.contains(PIPELINE_NOTICE) {
+            Some(ApprovalWithheld::Unchecked)
+        } else {
+            None
+        }
     }
 
     fn facts(&self, covers_head: Option<CoversHead>) -> Review {
@@ -572,6 +775,7 @@ impl Standing {
             incomplete: content.is_some_and(|c| c.incomplete),
             data,
             blocking_findings: content.map_or_else(Vec::new, |c| c.blocking_findings.clone()),
+            approval_withheld: self.approval_withheld(),
             covers_head,
         }
     }
