@@ -175,8 +175,9 @@ impl<'a> AgentManager<'a> {
         Ok(map)
     }
 
-    /// Record a GitHub issue created by an agent run.
-    pub fn record_created_issue(
+    /// Record a GitHub issue created by an agent run. Only
+    /// [`create_issue`](crate::agent::create_issue()) calls it.
+    pub(crate) fn record_created_issue(
         &self,
         agent_run_id: &str,
         repo_id: &str,

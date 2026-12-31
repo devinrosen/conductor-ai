@@ -184,6 +184,11 @@ pub enum ConductorError {
     /// repo (#4176). The message names each match. Nothing was posted.
     #[error("{}", .0.message())]
     PrivateNamesInText(Box<crate::private_names::PrivateNamesRefusal>),
+
+    /// An agent of a run asked for an issue in a repo that doesn't allow agent issues (#4735).
+    /// Nothing was posted.
+    #[error("agents may not create issues in {repo}. Don't create it another way: put what you wanted to file in your result. The owner can allow it with `conductor repo allow-agent-issues {repo}`.")]
+    AgentIssuesNotAllowed { repo: String },
 }
 
 impl From<runkon_runtimes::RuntimeError> for ConductorError {
@@ -273,7 +278,9 @@ impl ConductorError {
     ///   1      = unspecified / anyhow fallthrough
     ///   10-19  = infrastructure (DB, I/O)
     ///   20-29  = user input / entity-not-found errors
-    ///   30-39  = subprocess / external tool failures (33 = entity state / precondition error)
+    ///   30-39  = subprocess / external tool failures (33 = entity state / precondition error,
+    ///            35 = an agent's issue in a repo that doesn't allow them; the command exits 1, so
+    ///            no process returns it)
     ///   40-49  = configuration errors (43 = unknown/invalid config value type)
     ///   50-59  = agent subsystem
     ///   60-69  = workflow subsystem
@@ -305,6 +312,7 @@ impl ConductorError {
             Self::TicketSync(_) => 32,
             Self::QueueRecheckRefused(_) => 33,
             Self::Service(_) => 34,
+            Self::AgentIssuesNotAllowed { .. } => 35,
             Self::Config(_) => 40,
             Self::AgentConfig(_) => 41,
             Self::Schema(_) => 42,
@@ -415,6 +423,7 @@ mod tests {
                     visibility_unknown: false,
                 },
             )),
+            ConductorError::AgentIssuesNotAllowed { repo: "r".into() },
         ]
     }
 
