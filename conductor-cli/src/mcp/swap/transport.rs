@@ -181,7 +181,15 @@ impl SwapTransport {
         match message {
             JsonRpcMessage::Request(request) => {
                 if let ClientRequest::InitializeRequest(init) = &request.request {
-                    self.peer_info = serde_json::to_value(&init.params).ok();
+                    self.peer_info = match serde_json::to_value(&init.params) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            eprintln!(
+                                "conductor mcp serve: cannot keep the client's initialize params for the next build: {e}; going on without them"
+                            );
+                            None
+                        }
+                    };
                 }
                 lock(&self.in_flight).insert(request.id.clone());
             }

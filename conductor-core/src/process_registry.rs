@@ -127,16 +127,21 @@ fn started_at_for(pid: u32) -> String {
     process_started_at_rfc3339(pid).unwrap_or_else(|| chrono::Utc::now().to_rfc3339())
 }
 
-/// Record describing the calling process, built from its build metadata.
-fn current_record(kind: ProcessKind) -> Result<ProcessRecord> {
-    let pid = std::process::id();
+/// Path of the running executable, where its file is now: Linux names a replaced file
+/// `… (deleted)`, and the path itself is where the new build is. Canonicalized when it can be.
+pub fn current_exe_path() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
-    // Linux names a replaced file `… (deleted)`; the path itself is where the new build is.
     let exe = match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
         Some(path) => PathBuf::from(path),
         None => exe,
     };
-    let exe = exe.canonicalize().unwrap_or(exe);
+    Ok(exe.canonicalize().unwrap_or(exe))
+}
+
+/// Record describing the calling process, built from its build metadata.
+fn current_record(kind: ProcessKind) -> Result<ProcessRecord> {
+    let pid = std::process::id();
+    let exe = current_exe_path()?;
     let build_info = crate::build_info::get();
     Ok(ProcessRecord {
         pid,

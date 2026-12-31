@@ -130,8 +130,7 @@ impl Swapper {
             return None;
         }
         // Read now: once the file is replaced, Linux names it `… (deleted)`.
-        let exe = std::env::current_exe().ok()?;
-        let exe = exe.canonicalize().unwrap_or(exe);
+        let exe = conductor_core::process_registry::current_exe_path().ok()?;
         let args: Vec<OsString> = std::env::args_os().collect();
         if args.is_empty() {
             return None;
@@ -342,10 +341,19 @@ pub async fn serve(
             subscriptions: Vec::new(),
         }
     });
-    let peer_info: Option<rmcp::model::ClientInfo> = handoff
-        .peer_info
-        .clone()
-        .and_then(|v| serde_json::from_value(v).ok());
+    let peer_info: Option<rmcp::model::ClientInfo> =
+        handoff
+            .peer_info
+            .clone()
+            .and_then(|v| match serde_json::from_value(v) {
+                Ok(info) => Some(info),
+                Err(e) => {
+                    eprintln!(
+                        "conductor mcp serve: cannot restore the client's initialize params from the handoff: {e}; going on without them"
+                    );
+                    None
+                }
+            });
     let transport = SwapTransport::new(
         reader,
         writer,
