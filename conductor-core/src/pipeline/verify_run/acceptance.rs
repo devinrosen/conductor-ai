@@ -323,6 +323,8 @@ pub(super) fn run_acceptance_with(
         near: None,
         passed: Default::default(),
         ran_early: Vec::new(),
+        scripts_store: None,
+        script_memo: None,
     };
     let left_status = if opts.list { "left" } else { "not_run" };
     let stages: Vec<Stage> = cfg

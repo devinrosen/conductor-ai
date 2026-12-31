@@ -11,6 +11,11 @@
 //! [`Memo`]: the commit the checks ran on and what decided them ([`super::memo`]). A failure,
 //! a dirty run and a result an override kept with `record_result` have none.
 //!
+//! A test stage's record may also hold `script_tests` (#4696): a pass of `pipeline script tests`
+//! on a clean, unmoved tree, kept whether the stage passed or failed, with the commit it ran on
+//! and the key of what the tests read ([`super::script_memo`]). It is kept raw, so a memo that
+//! can't be read leaves the rest of the record readable; a record without it reads as before.
+//!
 //! `--summary` takes each stage's result from `PRIOR_CONTEXTS` (the engine sets it) when a
 //! `verify-<stage>` step left one, so an override that never calls conductor still counts, and
 //! from the records otherwise.
@@ -53,6 +58,10 @@ pub struct StageRecord {
     /// Set only on a pass that may skip the stage later (#4116).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo: Option<Memo>,
+    /// The test stage's kept pass of `pipeline script tests` (#4696), as written: read it with
+    /// [`super::script_memo::find`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_tests: Option<Value>,
 }
 
 /// The records of one repo.
@@ -91,6 +100,19 @@ impl Store {
         clean: bool,
         memo: Option<&Memo>,
     ) -> Result<(), String> {
+        self.write_with(sha, stage, result, clean, memo, None)
+    }
+
+    /// [`Store::write`], with the test stage's kept pass of the script tests (#4696).
+    pub fn write_with(
+        &self,
+        sha: &str,
+        stage: Stage,
+        result: &VerifyResult,
+        clean: bool,
+        memo: Option<&Memo>,
+        script_tests: Option<Value>,
+    ) -> Result<(), String> {
         if sha.is_empty() {
             return Err("no commit to record the result for".to_string());
         }
@@ -101,6 +123,7 @@ impl Store {
             clean,
             recorded_at: chrono::Utc::now().to_rfc3339(),
             memo: memo.cloned(),
+            script_tests,
         };
         let json = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
         let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;

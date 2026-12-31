@@ -58,6 +58,17 @@
 //! as a stage that ran. Failures, dirty runs and results an override kept are never used; a
 //! skip keeps the memo it stood on.
 //!
+//! Keeping a pass of the script tests (#4696): `pipeline script tests` has a memo of its own
+//! ([`script_memo`]), kept in the test stage's record also when the stage failed for another
+//! reason. Before run.sh runs, verify builds the conductor the tests run (`cargo build --bin`
+//! of a `cargo run --bin` conductor, else the caller's `VERIFY_CONFIG_CONDUCTOR`, else
+//! `conductor` on `PATH`), passes it to run.sh as `VERIFY_CONFIG_CONDUCTOR` and hashes what the
+//! tests read. When a kept pass has the same key, the check passes again with 0 seconds and
+//! the summary `passed at <sha>, what the tests read unchanged; <its summary>`, and run.sh
+//! doesn't run. Only a pass on a clean, unmoved tree is kept, and a reuse keeps the memo it
+//! stood on. Only plain verify keeps or reads one: the acceptance checks and the quick check
+//! run the tests as before.
+//!
 //! Deferring (#4117, decision 9): with `defer` (`--defer`, only with `--stage device`) a device
 //! stage that would run checks, because a file it covers changed since it last passed, runs
 //! nothing. It is reported as `deferred`, a pass, with `passed_on` set to the commit of the
@@ -123,6 +134,7 @@ pub mod quick;
 pub mod readers;
 pub mod result;
 pub mod schema;
+pub mod script_memo;
 pub mod script_select;
 pub mod store;
 pub mod test_list;
@@ -429,8 +441,12 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
         near: None,
         passed: passed.unwrap_or_default(),
         ran_early: Vec::new(),
+        scripts_store: None,
+        script_memo: None,
     };
     let store = Store::open(&opts.repo);
+    // Only plain verify keeps and reads a pass of the script tests (#4696).
+    run.scripts_store = store.clone();
     if matches!(opts.stage, Some(Stage::Test | Stage::Device)) {
         if let Some(Ok(rec)) = store
             .as_ref()
@@ -516,12 +532,17 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
             None
         };
         let mut on_base_note: Option<String> = None;
+        // The test record's kept pass of the script tests (#4696): a skip keeps the one of the
+        // record it replays; a run sets it in `script_tests`.
+        let mut script_tests: Option<serde_json::Value> = None;
+        run.script_memo = None;
         if skip.is_some() {
             // Nothing matched (a match clears the plan's skip), but the skips are reported.
             run.test_when_skips(stage, &mut rec);
         } else if let Some(found) = found {
             // Its covered files haven't changed since it passed: nothing runs, no tripwire.
             rec = memo::replay(&found);
+            script_tests = found.record.script_tests.clone();
             if stage == Stage::Build {
                 run.validate_status = rec
                     .status_of("conductor workflow validate")
@@ -613,12 +634,20 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
                 plan_key: key.clone(),
                 covers_key: memo::covers_key(stage, &cfg),
             });
-            if let Err(e) = store.write(
+            // A pass of the script tests, or the one a reuse stood on, is kept when the tree was
+            // clean and HEAD didn't move, whether the stage passed or not (#4696).
+            if let Some(m) = run.script_memo.take() {
+                if !stage_common.tested_sha.is_empty() {
+                    script_tests = script_memo::to_value(&m);
+                }
+            }
+            if let Err(e) = store.write_with(
                 &tested.sha,
                 stage,
                 &stage_result,
                 !stage_common.tested_sha.is_empty(),
                 stage_memo.as_ref(),
+                script_tests,
             ) {
                 run.progress
                     .warn(&format!("could not keep the {stage} result: {e}"));
@@ -917,6 +946,13 @@ struct Run<'a> {
     /// The device entries that ran their early check (#4470), `(run_early, run)`, in this
     /// run's stage; empty without `early`.
     ran_early: Vec<(String, String)>,
+    /// Where a pass of `pipeline script tests` is kept and found (#4696): the store in plain
+    /// verify, `None` in the acceptance checks and the quick check, which run the tests as
+    /// before.
+    scripts_store: Option<Store>,
+    /// The pass of the script tests the test stage's record keeps (#4696): one that ran in this
+    /// stage, or the one a reuse stood on.
+    script_memo: Option<script_memo::ScriptTestsMemo>,
 }
 
 impl Run<'_> {
@@ -1945,12 +1981,50 @@ impl Run<'_> {
         if let Some(note) = places_note {
             suffix.push_str(&format!(" ({note})"));
         }
+        self.begin(NAME);
+        // A kept pass that still holds (#4696): plain verify only.
+        let mut key: Option<String> = None;
+        let tested_on = head_sha(&self.opts.repo);
+        if let Some(store) = self.scripts_store.clone() {
+            let binary = self.script_binary();
+            if self.cancelled {
+                return;
+            }
+            if let Some(b) = binary {
+                if b.set_env {
+                    env.retain(|(k, _)| k != script_memo::CONDUCTOR_ENV);
+                    env.push((
+                        script_memo::CONDUCTOR_ENV.into(),
+                        b.path.clone().into_os_string(),
+                    ));
+                }
+                key = script_memo::key(&script_memo::KeyInputs {
+                    repo: self.opts.repo.clone(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    selection: selection.clone(),
+                    binary: b.path,
+                });
+            }
+            if let Some(k) = &key {
+                let mut warnings: Vec<String> = Vec::new();
+                let found = script_memo::find(&store, k, |w| warnings.push(w.to_string()));
+                for w in &warnings {
+                    self.progress.warn(w);
+                }
+                if let Some(m) = found {
+                    let summary =
+                        format!("{}{}", script_memo::reuse_prefix(&m.passed_on), m.summary);
+                    rec.pass(NAME, &summary, 0);
+                    self.script_memo = Some(m);
+                    return;
+                }
+            }
+        }
         let log = self.log("script-tests");
         let mut spec =
             Spec::bash_file(".conductor/tests/run.sh", &self.opts.repo, env, log.clone())
                 .with_timeout(self.timeout(None));
         spec.args.extend(selection.args().iter().cloned());
-        self.begin(NAME);
         let t0 = Instant::now();
         let ended = self.exec(&spec);
         if self.cancelled {
@@ -1964,7 +2038,15 @@ impl Run<'_> {
             } else {
                 summary
             };
-            rec.pass(NAME, &format!("{s}; {suffix}"), secs);
+            let s = format!("{s}; {suffix}");
+            rec.pass(NAME, &s, secs);
+            if let (Some(key), false) = (key, tested_on.is_empty()) {
+                self.script_memo = Some(script_memo::ScriptTestsMemo {
+                    passed_on: tested_on,
+                    key,
+                    summary: s,
+                });
+            }
         } else {
             let s = if summary.is_empty() {
                 format!("run.sh {}; {suffix}", ended.describe())
@@ -1981,6 +2063,63 @@ impl Run<'_> {
                 &names,
             );
         }
+    }
+
+    /// The conductor the script tests run (#4696), the one their kept pass is keyed on: for a
+    /// `cargo run --bin` conductor the binary `cargo build --bin` makes (verify passes it to
+    /// run.sh, which would build the same one), else the caller's `VERIFY_CONFIG_CONDUCTOR`,
+    /// else `conductor` on `PATH`, as run.sh picks it. `None` when the build fails or nothing
+    /// can be found.
+    fn script_binary(&mut self) -> Option<script_memo::Binary> {
+        let (path, set_env) = match cargo_run_bin_args(&self.cfg.conductor) {
+            Some(args) => {
+                let bin = script_memo::bin_name(&args)?.to_string();
+                let out = self.log("script-tests-bin");
+                let err = self.log("script-tests-bin-err");
+                let mut a = vec!["build".to_string(), "-q".to_string()];
+                a.extend(args);
+                a.push("--message-format=json-render-diagnostics".to_string());
+                let spec = Spec {
+                    program: "cargo".to_string(),
+                    args: a,
+                    cwd: self.opts.repo.clone(),
+                    env: self.env.clone(),
+                    timeout: self.timeout(None).map(std::time::Duration::from_secs),
+                    capture: Capture::Split { out: out.clone(), err },
+                };
+                if !self.exec(&spec).success() {
+                    return None;
+                }
+                let stdout = std::fs::read_to_string(&out).ok()?;
+                (script_memo::artifact_executable(&stdout, &bin)?, true)
+            }
+            None => {
+                let var = |name: &str| {
+                    self.env
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .map(|(_, v)| v.clone())
+                };
+                let given = var(script_memo::CONDUCTOR_ENV)
+                    .map(|v| v.to_string_lossy().trim().to_string())
+                    .filter(|v| !v.is_empty());
+                let path_var = var("PATH").unwrap_or_default();
+                match given {
+                    Some(v) => {
+                        let first = v.split_whitespace().next()?.to_string();
+                        let p = if first.contains('/') {
+                            self.opts.repo.join(first)
+                        } else {
+                            script_memo::on_path(&path_var, &first)?
+                        };
+                        (p, false)
+                    }
+                    None => (script_memo::on_path(&path_var, "conductor")?, true),
+                }
+            }
+        };
+        let path = std::fs::canonicalize(self.opts.repo.join(path)).ok()?;
+        Some(script_memo::Binary { path, set_env })
     }
 
     // --- device -------------------------------------------------------------------------
