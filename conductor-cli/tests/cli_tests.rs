@@ -8878,7 +8878,10 @@ fn plan_shows_the_milestones_in_order_and_never_runs_gh() {
         "{stderr}"
     );
 
-    let out = conductor(&["plan", "--json"]).success().get_output().clone();
+    let out = conductor(&["plan", "--json"])
+        .success()
+        .get_output()
+        .clone();
     // The warnings are in the JSON only.
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("Warnings:"), "{stderr}");
