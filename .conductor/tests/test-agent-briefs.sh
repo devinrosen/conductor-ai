@@ -17,6 +17,8 @@
 # criterion asks for, and the schemas and pipeline/README.md have them (#4522).
 # review-architecture flags a stand-in value for "none" or "no limit" with its four exceptions, and
 # the implement and implement-ticket briefs carry the same line (#4625).
+# The plan brief asks for existing code first and for the lists Reuse, Placement and Tests removed or
+# reversed, and the implement brief uses the Reuse list (#4724).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -324,5 +326,31 @@ check_phrases "$AGENTS/review-architecture.md" 'stands for "none", "no limit" or
 STAND_IN='When a new type, field or return value needs to say "none", "no limit" or "unknown", use the type your language has for it'
 check_phrases "$AGENTS/implement.md" "$STAND_IN"
 check_phrases "$AGENTS/implement-ticket.md" "$STAND_IN"
+
+# Most review findings were duplicated code that the plan had already decided on (#4724). The section
+# is cut out, because its words also occur elsewhere in the brief.
+case_begin "the plan brief asks for existing code first and the three lists, and implement uses the Reuse list (#4724)"
+reuse=$(awk '$0 == "## Reuse, placement and removed tests" { on = 1; next } on && /^## / { exit } on { print }' "$AGENTS/plan.md")
+if [ -z "$reuse" ]; then
+  fail "plan.md has no '## Reuse, placement and removed tests' section"
+else
+  for phrase in 'search the code for one that already does the job' 'Search by what it does' \
+    'three headings in `PLAN.md`, each with "None"' '**Reuse:**' '**Placement:**' '**Tests removed or reversed:**' \
+    "the ticket doesn't say" 'keep them out of `summary`'; do
+    grep -F -- "$phrase" <<< "$reuse" >/dev/null \
+      || fail "plan.md's reuse section does not say '$phrase'"
+  done
+fi
+check_phrases "$AGENTS/plan.md" '## Removed and flipped tests'
+use_reuse=$(grep -F '**Reuse** list' "$AGENTS/implement.md")
+if [ -z "$use_reuse" ]; then
+  fail "implement.md does not mention the plan's **Reuse** list"
+else
+  grep -F 'in the change report' <<< "$use_reuse" >/dev/null \
+    || fail "implement.md does not say to name a Reuse entry that didn't fit in the change report"
+fi
+# Both briefs ship to other repos.
+grep -iE 'conductor|runkon' <<< "$reuse$use_reuse" >/dev/null \
+  && fail "the reuse text of plan.md or implement.md names a conductor-ai crate or path"
 
 finish
