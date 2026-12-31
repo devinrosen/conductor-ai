@@ -1554,7 +1554,7 @@ mod tests {
                     "pause".to_string(),
                     actor.to_string(),
                     Some("0.52.0 starts after 0.51.0 is installed".to_string()),
-                    Some(format!("until {until}")),
+                    Some(serde_json::json!({ "until": until }).to_string()),
                 )]
             );
 
