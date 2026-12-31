@@ -38,7 +38,13 @@ fn labels_at_60(conn: &Connection) -> Vec<(DateTime<Utc>, DateTime<Utc>, String)
         .unwrap()
         .idle
         .into_iter()
-        .map(|s| (parse_time(&s.from).unwrap(), parse_time(&s.to).unwrap(), s.label))
+        .map(|s| {
+            (
+                parse_time(&s.from).unwrap(),
+                parse_time(&s.to).unwrap(),
+                s.label,
+            )
+        })
         .collect()
 }
 
@@ -95,7 +101,11 @@ fn a_pause_with_a_reason_labels_the_stretch_with_it() {
     resume_row(&conn, 60 * 60);
     assert_eq!(
         labels_at_60(&conn),
-        [stretch(0, 60, "paused: 0.52.0 starts after 0.51.0 is installed")]
+        [stretch(
+            0,
+            60,
+            "paused: 0.52.0 starts after 0.51.0 is installed"
+        )]
     );
 }
 
@@ -199,7 +209,10 @@ fn a_second_pause_with_another_reason_is_a_second_stretch() {
     resume_row(&conn, 60 * 60);
     assert_eq!(
         labels_at_60(&conn),
-        [stretch(0, 25, "paused: one"), stretch(25, 60, "paused: two")]
+        [
+            stretch(0, 25, "paused: one"),
+            stretch(25, 60, "paused: two")
+        ]
     );
 }
 

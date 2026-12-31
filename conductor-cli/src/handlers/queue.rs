@@ -1602,8 +1602,7 @@ mod tests {
             .unwrap()
             .is_some());
 
-        let message =
-            crate::queue_host::resume_at(&conn, &queue::Caller::person(), t0()).unwrap();
+        let message = crate::queue_host::resume_at(&conn, &queue::Caller::person(), t0()).unwrap();
         assert!(message.starts_with("Queue resumed"), "{message}");
         assert!(queue::read_pause_at(&conn, t0()).unwrap().is_none());
         assert_eq!(

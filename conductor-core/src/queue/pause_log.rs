@@ -113,7 +113,11 @@ pub(crate) fn pause_spans(conn: &Connection, until: DateTime<Utc>) -> Result<Vec
     let mut open: Option<PauseSpan> = None;
     for row in pause_actions_until(conn, until)? {
         let Some(at) = parse_time(&row.at) else {
-            tracing::warn!(id = row.id, at = row.at, "queue: a pause row's time can't be read");
+            tracing::warn!(
+                id = row.id,
+                at = row.at,
+                "queue: a pause row's time can't be read"
+            );
             continue;
         };
         if let Some(mut span) = open.take() {
@@ -220,7 +224,10 @@ mod tests {
             paused_runs: Vec::new(),
         };
         let detail = pause_detail(&pause);
-        assert_eq!(parse_detail(detail.as_deref()), (Some(t(30)), vec!["7".into()]));
+        assert_eq!(
+            parse_detail(detail.as_deref()),
+            (Some(t(30)), vec!["7".into()])
+        );
         assert_eq!(parse_detail(None), (None, Vec::new()));
         assert_eq!(parse_detail(Some("nonsense")), (None, Vec::new()));
     }

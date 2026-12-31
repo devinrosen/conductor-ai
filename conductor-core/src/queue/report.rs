@@ -547,7 +547,11 @@ fn label_stretches(
     for labelled in labelled {
         let (span, cause) = match labelled {
             Labelled::Split(parts) => {
-                idle.extend(parts.into_iter().map(|(part, label)| stretch(part, label, None)));
+                idle.extend(
+                    parts
+                        .into_iter()
+                        .map(|(part, label)| stretch(part, label, None)),
+                );
                 continue;
             }
             Labelled::Whole(span, cause) => (span, cause),

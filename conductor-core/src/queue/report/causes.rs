@@ -90,7 +90,10 @@ pub(super) fn release_waits(waits: &[ItemWait], tickets: &[Ticket], window: Inte
     for wait in waits {
         bounds.push(wait.queued);
         bounds.extend(merged(wait));
-        if let ReleaseWait::Waits { until: Some(until), .. } = &wait.wait {
+        if let ReleaseWait::Waits {
+            until: Some(until), ..
+        } = &wait.wait
+        {
             bounds.push(*until);
         }
     }
