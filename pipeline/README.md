@@ -37,7 +37,10 @@ Excluded, and why:
   `release-*.sh` scripts only they run and their tests (#3842, #4368);
 - the test of conductor-ai's size check of its bash scripts (`test-script-size.sh`, #4426). The
   check and its list are in the root `scripts/` folder, which the base never holds:
-  [Which language a piece belongs in](#which-language-a-piece-belongs-in).
+  [Which language a piece belongs in](#which-language-a-piece-belongs-in);
+- the test that conductor-ai's `developer-context.md` and `repo-context.md` name the rule for
+  actions in its `docs/interfaces.md` (`test-action-rule.sh`, #4736). The base ships neutral
+  prompts and no such doc.
 
 **Adding a conductor-ai-specific file** under one of the six directories means adding it to
 `exclude` in the same change, or it ships to every repo that pins the base. That includes a

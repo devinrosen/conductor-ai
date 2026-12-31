@@ -8,6 +8,7 @@ Read `CLAUDE.md` at the repository root before writing code. It holds the archit
 - `scripts/release/` or the release process: `docs/releasing.md`.
 - Milestones, release branches or per-issue PR rules: `docs/milestones.md`.
 - Tests that need more than the rules in `CLAUDE.md`: *Test isolation* in `docs/development.md`.
+- An action of the CLI, the MCP server or the API server, new or changed: *One function for each action* in `docs/interfaces.md`. The plan names the function, says which interfaces call it, and which copies of the steps go.
 
 ### Which language a piece of the pipeline belongs in
 
