@@ -881,7 +881,7 @@ fn snap_new_files(root: &Path) -> Vec<PathBuf> {
 
 /// The integration tests that write the snapshots with one prefix.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum SnapshotTests {
+pub(crate) enum SnapshotTests {
     /// A test program of its own.
     Program(String),
     /// A module of a test program that holds several files (#4707).
@@ -891,7 +891,7 @@ enum SnapshotTests {
 /// The tests that write `<krate>/tests/snapshots/<prefix>__*.snap`: module `<prefix>` of program
 /// `<p>` when only `tests/<p>/<prefix>.rs` beside a `tests/<p>/main.rs` has that name, otherwise
 /// the program `<prefix>`.
-fn snapshot_tests(krate: &Path, prefix: &str) -> SnapshotTests {
+pub(crate) fn snapshot_tests(krate: &Path, prefix: &str) -> SnapshotTests {
     let tests = krate.join("tests");
     let file = format!("{prefix}.rs");
     if !tests.join(&file).is_file() && !tests.join(prefix).join("main.rs").is_file() {

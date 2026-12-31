@@ -160,16 +160,14 @@ impl Goldens {
         );
     }
 
-    /// The command that rewrites these files: their test binary, or their module of `tests/all`.
+    /// The command that rewrites these files: their test binary, or their module of a program
+    /// that holds several files. The test file is resolved as the verify run resolves it.
     fn update_command(&self) -> String {
-        let module = self
-            .dir
-            .with_file_name("all")
-            .join(format!("{}.rs", self.test_file));
-        let tests = if module.is_file() {
-            format!("all {}::", self.test_file)
-        } else {
-            self.test_file.clone()
+        use crate::pipeline::verify_run::{snapshot_tests, SnapshotTests};
+        let krate_dir = self.dir.parent().and_then(Path::parent).unwrap_or(&self.dir);
+        let tests = match snapshot_tests(krate_dir, &self.test_file) {
+            SnapshotTests::Program(name) => name,
+            SnapshotTests::Module { program, module } => format!("{program} {module}::"),
         };
         format!(
             "UPDATE_GOLDEN=1 cargo test -p {} --test {tests}",
@@ -475,6 +473,12 @@ mod tests {
         assert_eq!(
             command(),
             "UPDATE_GOLDEN=1 cargo test -p some-crate --test all bin::"
+        );
+        // A program of its own with the same name wins over the module, as in the verify run.
+        std::fs::write(krate.join("tests/bin.rs"), "").unwrap();
+        assert_eq!(
+            command(),
+            "UPDATE_GOLDEN=1 cargo test -p some-crate --test bin"
         );
     }
 
