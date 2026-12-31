@@ -15,7 +15,7 @@ use super::launcher::QueueLauncher;
 use super::passes::QueueDriver;
 use super::pool_store::{pool_store_on, reset_unlisted_pools, RunPoolStore};
 use crate::config::Config;
-use crate::db;
+use crate::db::{self, Gone, Look, Watcher};
 use crate::error::{ConductorError, Result};
 use crate::process_utils::awake_for;
 use crate::queue::outside::ensure_server_beside;
@@ -42,7 +42,7 @@ pub(super) const MIN_POLL_GAP: Duration = Duration::from_millis(500);
 pub(super) const WAKE_CHECK: Duration = Duration::from_millis(100);
 
 /// How the runner's loop ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoopEnd {
     /// It was asked to stop.
     Stopped,
@@ -50,10 +50,17 @@ pub enum LoopEnd {
     LostClaim,
     /// Another runner is live, so this one didn't start.
     AlreadyRunning { pid: Option<u32> },
+    /// The database file it opened is gone, or another file replaced it, at two looks in a row
+    /// (#4701). The runner touched nothing after the first: the process ends.
+    DatabaseGone(Gone),
 }
 
 /// Be the queue runner of `conn`'s database, as process `pid` of conductor `build`, until
 /// `conductor queue stop` or another runner takes over. Runs go on after it.
+///
+/// Before each poll it calls `look` ([`db::DatabaseFile::look`]), and when the database is gone it
+/// returns [`LoopEnd::DatabaseGone`] at once: it waits for no base check, keeps its lease and
+/// starts no `queue serve-outside`, because each of those writes to, or opens, the database.
 ///
 /// The runner opens connections of its own on that file, so an in-memory database is refused.
 pub fn run_loop(
@@ -62,13 +69,17 @@ pub fn run_loop(
     launcher: Arc<dyn QueueLauncher>,
     pid: u32,
     build: &str,
+    look: &mut dyn FnMut() -> Look,
 ) -> Result<LoopEnd> {
     let lookup = Box::new(GhMergeLookup::new());
     let mut driver = match start_driver(conn, config, launcher, lookup, pid, build)? {
         Started::Runner(driver) => driver,
         Started::AlreadyRunning { pid } => return Ok(LoopEnd::AlreadyRunning { pid }),
     };
-    let end = drive(&mut driver, &awake_for);
+    let end = drive(&mut driver, &awake_for, look);
+    if matches!(end, LoopEnd::DatabaseGone(_)) {
+        return Ok(end);
+    }
     finish(&mut driver);
     if let Err(e) = driver.runner().shutdown(Utc::now()) {
         tracing::warn!("queue runner: giving its lease up: {e}");
@@ -87,7 +98,15 @@ pub fn run_loop(
 /// that moved an item it waits only the gap. `awake` says how
 /// long the machine has been awake; no poll runs until live engines had time to renew their
 /// leases after a wake from sleep ([`settled`]).
-pub(super) fn drive(driver: &mut QueueDriver, awake: &dyn Fn() -> Option<Duration>) -> LoopEnd {
+///
+/// Right before each poll it calls `look`. After a first failed look it skips that poll, which
+/// could open the path again and make a new database there, and waits for the next; after a
+/// second in a row it returns [`LoopEnd::DatabaseGone`].
+pub(super) fn drive(
+    driver: &mut QueueDriver,
+    awake: &dyn Fn() -> Option<Duration>,
+    look: &mut dyn FnMut() -> Look,
+) -> LoopEnd {
     let interval = driver.runner().config().poll_interval;
     loop {
         let since_wake = awake();
@@ -98,6 +117,18 @@ pub(super) fn drive(driver: &mut QueueDriver, awake: &dyn Fn() -> Option<Duratio
         // Taken before the poll, so an event written during it starts the next one.
         let mark = driver.runner().wake_mark();
         let started = Instant::now();
+        match look() {
+            Look::Same => {}
+            Look::Missed(miss) => {
+                tracing::warn!("{}", miss.warning(Watcher::QueueRunner));
+                // A stop asked for meanwhile is seen after the next look: it may not hand
+                // anything over before that.
+                let _stop_seen_after_the_next_look =
+                    driver.runner().wait_for_next_poll(&mark, started);
+                continue;
+            }
+            Look::Gone(gone) => return LoopEnd::DatabaseGone(gone),
+        }
         let mut advanced = false;
         match driver.poll(Utc::now()) {
             Ok(report) if report.poll.stop => return LoopEnd::Stopped,

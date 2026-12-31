@@ -1769,7 +1769,9 @@ seconds. The merge holds of an approved item (`[[queue.hold_merge]]`) are read w
 first sees it approved, then at most once a minute.
 
 Right after the machine wakes from sleep every lease looks expired, so the runner skips its polls
-until live engines had time to renew theirs, whatever wakes it. Then, at each poll:
+until live engines had time to renew theirs, whatever wakes it. Before each poll it also looks
+whether its database file is still there ([When the database is gone](#when-the-database-is-gone)).
+Then, at each poll:
 
 1. **Merges made outside the queue.** Marks `merged` an item parked at merge (`verify-and-merge`
    refused it, it needs a sign-off, or it is held for a person to merge), or `handed_off`, whose PR
@@ -2234,6 +2236,38 @@ once its lease has run out, unless it is a queue item's run
   and one that waits for a usage-limit reset (its own waiter resumes it).
 
 There is no new admission check: the run was admitted when it started.
+
+## When the database is gone
+
+SQLite goes on working on a database file that was deleted, or that another file replaced at its
+path, without an error. A runner whose home was removed would otherwise go on polling a file nobody
+sees, for good (#4701). So the runner ends itself:
+
+- **What is compared.** When the process opens its first connection, it notes the file at the
+  path: its device and inode. Later connections open the path again, so one look covers them all.
+- **When.** Right before each poll, so once every `[queue] poll_secs` at most.
+- **Two looks.** A look fails when the path is missing, can't be read, or leads to another file.
+  After one failed look the runner skips that poll, which could open the path again and make a new
+  database there, and looks again at the next. When the file is back, nothing changed. After a
+  second failed look in a row it ends: it touches no run, waits for no base check, keeps its lease
+  and starts no `queue serve-outside`, so it writes nothing to a database that is new at the path.
+- **The line and the exit code.** It writes one line in its log
+  (`~/.conductor/logs/queue-runner.log` for the detached runner) and on stderr, and exits with
+  code 77:
+
+  ```
+  the database /home/me/.conductor/conductor.db is gone: queue runner (pid 4711) ends. Start it again with `conductor queue run`
+  the database /home/me/.conductor/conductor.db was replaced by another file: queue runner (pid 4711) ends. Start it again with `conductor queue run`
+  ```
+
+- **A restored backup** ends the runner too: it would otherwise go on with the old file. Start it
+  again with `conductor queue run`.
+- **`queue serve-outside`** ([Runs outside the queue in a pool](#runs-outside-the-queue-in-a-pool))
+  looks the same way before each poll, opens nothing after a failed look, and ends with the same
+  exit code 77. Its line ends after "ends.", since conductor starts it again when it is needed:
+  `the database … is gone: queue serve-outside (pid 4713) ends.`
+- **The API server** does the same every 30 seconds
+  ([Run it as a service](user-guides/getting-started-web.md#run-it-as-a-service)).
 
 ## Merging
 
