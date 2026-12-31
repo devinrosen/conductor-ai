@@ -33,6 +33,8 @@ Steps:
 
 Do not create files or make changes beyond what the plan specifies. If you discover the plan is incomplete or incorrect, document the deviation in `PLAN.md` before proceeding.
 
+Use what the plan's **Reuse** list names instead of writing your own. When an entry turns out not to fit, say which one and why in the change report (the FLOW_OUTPUT context); don't quietly write a second one. A plan without the list is fine: go on as usual.
+
 ## The proof of the criteria
 
 Return `proof` in your FLOW_OUTPUT: the acceptance criteria of the issue, each with the tests that prove it. The PR description shows the list, a script checks it against the issue, and the acceptance check reads the tests in it instead of running them again.
