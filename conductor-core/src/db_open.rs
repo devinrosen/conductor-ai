@@ -135,8 +135,6 @@ pub mod query_plan {
 
     use runkon_sql_check::CheckConfig;
 
-    pub use crate::db_base::query_plan::*;
-
     /// The check's configuration for the workspace at `root`.
     pub fn config(root: &Path) -> CheckConfig {
         crate::db_base::query_plan::config(root, super::MIGRATION_STEPS)
