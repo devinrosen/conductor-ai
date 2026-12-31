@@ -472,14 +472,20 @@ pub fn describe_pause(pause: &queue::QueuePause) -> String {
 }
 
 /// `queue pause` (#4040): store the pause and say what it does. The one path the CLI and
-/// `conductor_queue_pause` share. Returns the message to print.
-pub fn pause(conn: &Connection, request: &queue::PauseRequest) -> anyhow::Result<String> {
-    pause_at(conn, request, Utc::now())
+/// `conductor_queue_pause` share. The pause is recorded as `caller`'s in `queue_actions` (#4700).
+/// Returns the message to print.
+pub fn pause(
+    conn: &Connection,
+    caller: &queue::Caller,
+    request: &queue::PauseRequest,
+) -> anyhow::Result<String> {
+    pause_at(conn, caller, request, Utc::now())
 }
 
 /// [`pause`] at `now`.
 pub fn pause_at(
     conn: &Connection,
+    caller: &queue::Caller,
     request: &queue::PauseRequest,
     now: DateTime<Utc>,
 ) -> anyhow::Result<String> {
@@ -489,6 +495,7 @@ pub fn pause_at(
         kept,
         unknown_except,
     } = queue::pause_queue_reporting(conn, request, now)?;
+    queue::record_pause(conn, caller, now);
     let merges = if pause.let_merges_finish {
         "approved items still merge"
     } else {
@@ -542,14 +549,23 @@ pub fn pause_at(
 }
 
 /// `queue resume` (#4040): end the pause. The one path the CLI and `conductor_queue_resume`
-/// share. Returns the message to print.
-pub fn resume(conn: &Connection) -> anyhow::Result<String> {
-    resume_at(conn, Utc::now())
+/// share. A resume that ended a pause or resumed runs is recorded as `caller`'s in
+/// `queue_actions` (#4700); one of a queue that wasn't paused is no action. Returns the message to
+/// print.
+pub fn resume(conn: &Connection, caller: &queue::Caller) -> anyhow::Result<String> {
+    resume_at(conn, caller, Utc::now())
 }
 
 /// [`resume`] at `now`.
-pub fn resume_at(conn: &Connection, now: DateTime<Utc>) -> anyhow::Result<String> {
+pub fn resume_at(
+    conn: &Connection,
+    caller: &queue::Caller,
+    now: DateTime<Utc>,
+) -> anyhow::Result<String> {
     let resumed = queue::resume_queue_reporting(conn, now)?;
+    if resumed.pause.is_some() || !resumed.resumed_runs.is_empty() {
+        queue::record_resume(conn, caller, now);
+    }
     let mut message = match &resumed.pause {
         Some(pause) => format!(
             "Queue resumed (it was paused {}); the runner's next poll starts the next item.",

@@ -31,6 +31,7 @@ impl Fixture {
                 version: after.into(),
                 shipped: false,
                 open_at_ship: Vec::new(),
+                shipped_at: None,
             })
         });
     }
@@ -196,6 +197,7 @@ fn once_the_release_ships_the_branch_is_created_and_the_first_item_starts_from_i
     assert_eq!(f.runs(), 0);
 
     f.ship("0.30.0");
+    let before = f.now.get();
     f.watch_again();
     // Created once for both items, from the default branch.
     assert_eq!(f.ensured(), ["release/0.30.1"]);
@@ -209,6 +211,14 @@ fn once_the_release_ships_the_branch_is_created_and_the_first_item_starts_from_i
     assert_eq!(f.item(1).base_branch, "release/0.30.1");
     assert!(f.item(1).after_release.unwrap().shipped);
     assert!(f.entry_of("alpha#2").waiting_for_release.is_none());
+    // When the runner saw it ship, at one of the polls since (#4700).
+    for n in [1, 2] {
+        let shipped_at = f.item(n).after_release.unwrap().shipped_at;
+        assert!(
+            shipped_at.is_some_and(|at| at > before && at <= f.now.get()),
+            "{shipped_at:?}"
+        );
+    }
 }
 
 #[test]

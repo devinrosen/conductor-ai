@@ -1392,6 +1392,7 @@ fn after_release_waits_only_while_unshipped_and_unfinished() {
         version: "0.30.0".into(),
         shipped: false,
         open_at_ship: Vec::new(),
+        shipped_at: None,
     };
     assert!(wait.waiting(false));
     assert!(!wait.waiting(true), "a finished item no longer waits");

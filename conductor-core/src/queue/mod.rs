@@ -121,6 +121,7 @@ pub mod ops;
 pub mod outside;
 pub mod parking;
 pub mod pause;
+pub(crate) mod pause_log;
 pub mod person;
 pub mod pool_run;
 pub(crate) mod pool_wait;
@@ -187,6 +188,7 @@ pub use parking::{
     hold_reason, park_kind, park_kind_at, person_merges, ParkKind, MERGE_HOLD_PREFIX,
 };
 pub use pause::{read_pause, read_pause_at, PauseRequest, QueuePause, PAUSE_REASON_MAX_CHARS};
+pub use pause_log::{record_pause, record_resume};
 pub use person::{
     needs_person, needs_person_reason, person_request, recommended_command, NeedsPerson,
 };

@@ -507,6 +507,10 @@ fn insert_action(
     Ok(())
 }
 
+/// The columns [`read_actions`] reads, in its order.
+const ACTION_COLUMNS: &str = "id, at, actor, kind, repo_id, item_id, ticket, run_id, step_id, \
+                              step_name, detail, note, key_id, key_name";
+
 /// The actions taken in `[from, to]`, oldest first, of the repo `repo_id` when one is given.
 pub fn actions_between(
     conn: &Connection,
@@ -514,40 +518,66 @@ pub fn actions_between(
     to: DateTime<Utc>,
     repo_id: Option<&str>,
 ) -> Result<Vec<StoredAction>> {
-    type ActionRow = (String, String, String, String, [Option<String>; 10]);
-    let rows: Vec<ActionRow> = query_collect(
+    read_actions(
         conn,
-        "SELECT id, at, actor, kind, repo_id, item_id, ticket, run_id, step_id, step_name, \
-                detail, note, key_id, key_name \
-         FROM queue_actions \
-         WHERE at >= :from AND at <= :to AND (:repo IS NULL OR repo_id = :repo) \
-         ORDER BY at, id",
+        &format!(
+            "SELECT {ACTION_COLUMNS} FROM queue_actions \
+             WHERE at >= :from AND at <= :to AND (:repo IS NULL OR repo_id = :repo) \
+             ORDER BY at, id"
+        ),
         named_params! {
             ":from": stored_time(from),
             ":to": stored_time(to),
             ":repo": repo_id,
         },
-        |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                [
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                    r.get(10)?,
-                    r.get(11)?,
-                    r.get(12)?,
-                    r.get(13)?,
-                ],
-            ))
-        },
-    )?;
+    )
+}
+
+/// Every pause and resume of the queue up to `to`, oldest first (#4700): what
+/// [`super::pause_log`] folds into the times the queue was paused.
+pub(crate) fn pause_actions_until(
+    conn: &Connection,
+    to: DateTime<Utc>,
+) -> Result<Vec<StoredAction>> {
+    read_actions(
+        conn,
+        &format!(
+            "SELECT {ACTION_COLUMNS} FROM queue_actions \
+             WHERE at <= :to AND kind IN ('pause', 'resume') \
+             ORDER BY at, id"
+        ),
+        named_params! { ":to": stored_time(to) },
+    )
+}
+
+/// The actions that `sql`, which selects [`ACTION_COLUMNS`], reads with `params`. A row that
+/// can't be read (an actor or a kind this build doesn't know) is logged and left out.
+fn read_actions(
+    conn: &Connection,
+    sql: &str,
+    params: &[(&str, &dyn rusqlite::ToSql)],
+) -> Result<Vec<StoredAction>> {
+    type ActionRow = (String, String, String, String, [Option<String>; 10]);
+    let rows: Vec<ActionRow> = query_collect(conn, sql, params, |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            [
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+                r.get(12)?,
+                r.get(13)?,
+            ],
+        ))
+    })?;
     let mut actions = Vec::with_capacity(rows.len());
     for (id, at, actor, kind, fields) in rows {
         let (Ok(actor), Some(kind)) = (actor.parse::<Actor>(), QueueActionKind::parse(&kind))

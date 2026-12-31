@@ -32,9 +32,14 @@ use crate::workflow::{
     get_steps_for_runs, queue_root_runs, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
 };
 
-/// How far a usage hold may start after a stretch with nothing running, or end before it, and
-/// still cover it; and how long before the stretch a run may have ended to be its cause. The
-/// runner acts only at its polls, so neither is exact.
+mod causes;
+
+use causes::{ItemWait, Pieces, USAGE_LIMIT};
+
+/// How far a usage hold, a pause or a wait for a release may start after a stretch with nothing
+/// running, or end before it, and still cover it, and how long a gap between two of them may be;
+/// and how long before the stretch a run may have ended to be its cause. The runner acts only at
+/// its polls, so neither is exact.
 const TOLERANCE: Duration = Duration::seconds(60);
 
 /// How long a milestone took and where the time went, as `conductor queue milestone-report --json`,
@@ -104,8 +109,12 @@ pub struct IdleStretch {
     pub from: String,
     /// When it ended (RFC 3339).
     pub to: String,
-    /// Why nothing ran: `usage limit`, `after #<ticket> <status> at <step>`,
-    /// `#<ticket> attempt failed: <why>`, `#<ticket> attempt expired` or `unknown`.
+    /// Why nothing ran, the first of these that applies: `usage limit`; `paused: <reason>`, or
+    /// `paused` for a pause without a reason; `waits for release <version>`, when every ticket of
+    /// the milestone that hadn't merged waited for that release to ship;
+    /// `after #<ticket> <status> at <step>`; `#<ticket> attempt failed: <why>`;
+    /// `#<ticket> attempt expired`; or `unknown`. A stretch that the first three cover together
+    /// is split where the cause changes, so each part has its own label.
     pub label: String,
     /// The ticket the label names; `null` when it names none.
     pub item: Option<String>,
@@ -164,6 +173,8 @@ pub(super) struct Milestone {
     broken: Vec<BrokenRun>,
     attempts: Vec<EndedAttempt>,
     run_starts: Vec<DateTime<Utc>>,
+    /// What each item of the milestone waited for before it could start (#4700).
+    waits: Vec<ItemWait>,
     /// The top-level runs counted for the tickets, oldest first: their ID, status and end.
     pub(super) root_runs: Vec<(String, String, Option<String>)>,
 }
@@ -233,8 +244,15 @@ pub(super) fn report_of(
     let idle = match window {
         Some(window) => {
             let stretches = interval::subtract(&[window], &set.running);
-            let holds = window_holds.unwrap_or_default();
-            label_stretches(conn, &stretches, &holds, found)?
+            let holds: Pieces = window_holds
+                .unwrap_or_default()
+                .into_iter()
+                .map(|hold| (hold, USAGE_LIMIT.to_string()))
+                .collect();
+            let spans = super::pause_log::pause_spans(conn, window.end)?;
+            let pauses = causes::pause_pieces(&spans, &repo.slug, &found.tickets, window);
+            let releases = causes::release_waits(&found.waits, &found.tickets, window);
+            label_stretches(conn, &stretches, [&holds, &pauses, &releases], found)?
         }
         None => Vec::new(),
     };
@@ -311,6 +329,12 @@ pub(super) fn read_milestone_from(
         }
         let ticket = found.ticket(&item.ticket_id, &item.ticket_source_id);
         ticket.queued = earliest(ticket.queued, Some(row.item.created_at));
+        found.waits.extend(ItemWait::of(
+            &item.ticket_id,
+            row.item.created_at,
+            item.after_release.as_ref(),
+            item.state,
+        ));
         let key = (item.ticket_id.clone(), item.ticket_source_id.clone());
         for run in item.run_ids() {
             item_runs.insert(run, key.clone());
@@ -474,60 +498,86 @@ fn covers(holds: &[Interval], stretch: Interval) -> bool {
         })
 }
 
+/// How a stretch is labelled: split by the causes that cover it together, or whole.
+enum Labelled<'a> {
+    Split(Pieces),
+    Whole(Interval, IdleCause<'a>),
+}
+
+/// The stretches with their labels, oldest first. `layers` are the usage holds, the pauses and
+/// the waits for a release, in that order ([`causes::layered`]); a stretch that they cover
+/// together is split where the cause changes, and any other is labelled by [`idle_cause`].
 fn label_stretches(
     conn: &Connection,
     stretches: &[Interval],
-    holds: &[Interval],
+    layers: [&Pieces; 3],
     found: &Milestone,
 ) -> Result<Vec<IdleStretch>> {
-    let causes: Vec<IdleCause<'_>> = stretches
+    let holds: Vec<Interval> = layers[0].iter().map(|(hold, _)| *hold).collect();
+    let layers = layers.map(Vec::as_slice);
+    let labelled: Vec<Labelled<'_>> = stretches
         .iter()
-        .map(|stretch| idle_cause(*stretch, holds, &found.broken, &found.attempts))
+        .map(|stretch| {
+            let pieces = causes::layered(*stretch, &layers);
+            match causes::split(*stretch, &pieces) {
+                Some(parts) => Labelled::Split(parts),
+                None => Labelled::Whole(
+                    *stretch,
+                    idle_cause(*stretch, &holds, &found.broken, &found.attempts),
+                ),
+            }
+        })
         .collect();
     let mut broken: Vec<&BrokenRun> = Vec::new();
-    for cause in &causes {
-        if let IdleCause::Run(run) = cause {
+    for labelled in &labelled {
+        if let Labelled::Whole(_, IdleCause::Run(run)) = labelled {
             if !broken.iter().any(|seen| seen.id == run.id) {
                 broken.push(run);
             }
         }
     }
     let steps = broken_steps(conn, &broken)?;
-    Ok(stretches
-        .iter()
-        .zip(causes)
-        .map(|(stretch, cause)| {
-            let (label, item) = match cause {
-                IdleCause::UsageLimit => ("usage limit".to_string(), None),
-                IdleCause::Run(run) => {
-                    let step = steps
-                        .get(&run.id)
-                        .map(|step| format!(" at {step}"))
-                        .unwrap_or_default();
-                    let label = format!("after #{} {}{step}", run.ticket, run.status);
-                    (label, Some(run.ticket.clone()))
-                }
-                IdleCause::Attempt(attempt) => {
-                    let ended = match &attempt.why {
-                        Some(why) => {
-                            let why: Vec<&str> = why.split_whitespace().collect();
-                            format!("failed: {}", why.join(" "))
-                        }
-                        None => "expired".to_string(),
-                    };
-                    let label = format!("#{} attempt {ended}", attempt.ticket);
-                    (label, Some(attempt.ticket.clone()))
-                }
-                IdleCause::Unknown => ("unknown".to_string(), None),
-            };
-            IdleStretch {
-                from: stretch.start.to_rfc3339(),
-                to: stretch.end.to_rfc3339(),
-                label,
-                item,
+    let stretch = |span: Interval, label: String, item: Option<String>| IdleStretch {
+        from: span.start.to_rfc3339(),
+        to: span.end.to_rfc3339(),
+        label,
+        item,
+    };
+    let mut idle = Vec::with_capacity(labelled.len());
+    for labelled in labelled {
+        let (span, cause) = match labelled {
+            Labelled::Split(parts) => {
+                idle.extend(parts.into_iter().map(|(part, label)| stretch(part, label, None)));
+                continue;
             }
-        })
-        .collect())
+            Labelled::Whole(span, cause) => (span, cause),
+        };
+        let (label, item) = match cause {
+            IdleCause::UsageLimit => (USAGE_LIMIT.to_string(), None),
+            IdleCause::Run(run) => {
+                let step = steps
+                    .get(&run.id)
+                    .map(|step| format!(" at {step}"))
+                    .unwrap_or_default();
+                let label = format!("after #{} {}{step}", run.ticket, run.status);
+                (label, Some(run.ticket.clone()))
+            }
+            IdleCause::Attempt(attempt) => {
+                let ended = match &attempt.why {
+                    Some(why) => {
+                        let why: Vec<&str> = why.split_whitespace().collect();
+                        format!("failed: {}", why.join(" "))
+                    }
+                    None => "expired".to_string(),
+                };
+                let label = format!("#{} attempt {ended}", attempt.ticket);
+                (label, Some(attempt.ticket.clone()))
+            }
+            IdleCause::Unknown => ("unknown".to_string(), None),
+        };
+        idle.push(stretch(span, label, item));
+    }
+    Ok(idle)
 }
 
 /// The step at which each of `runs` broke, by run ID: the deepest failed or stopped one, or, for
@@ -689,3 +739,6 @@ pub fn format_report(report: &QueueReport) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cause_tests;

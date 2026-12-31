@@ -1740,6 +1740,7 @@ impl QueueDriver {
             return;
         };
         let host = self.host.clone();
+        let now = host.now();
         let mut branches: Vec<&str> = Vec::new();
         for (_, view) in waiting {
             if !branches.contains(&view.base_branch.as_str()) {
@@ -1762,6 +1763,7 @@ impl QueueDriver {
                         let marked = host.edit(&item.id, |p| {
                             if let Some(wait) = p.after_release.as_mut() {
                                 wait.shipped = true;
+                                wait.shipped_at = Some(now);
                                 wait.open_at_ship = open_issues.to_vec();
                             }
                         });
