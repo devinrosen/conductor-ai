@@ -9,5 +9,8 @@ fn backtrace_names_file_and_line_of_own_code() {
     #[rustfmt::skip]
     let (bt, line) = (std::backtrace::Backtrace::force_capture().to_string(), line!());
     let at = format!("{}:{}", file!(), line);
-    assert!(bt.contains(&at), "backtrace should name {at}; it was:\n{bt}");
+    assert!(
+        bt.contains(&at),
+        "backtrace should name {at}; it was:\n{bt}"
+    );
 }
