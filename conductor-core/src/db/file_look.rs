@@ -53,7 +53,7 @@ pub(crate) fn open_guard(path: &Path) -> crate::error::Result<()> {
     let Some((armed_path, id)) = armed.as_ref() else {
         return Ok(());
     };
-    if armed_path != path {
+    if !leads_to(path, armed_path) {
         return Ok(());
     }
     match std::fs::metadata(path) {
@@ -63,6 +63,25 @@ pub(crate) fn open_guard(path: &Path) -> crate::error::Result<()> {
             path.display()
         ))),
     }
+}
+
+/// Whether `path` is another way to write `armed`, the path SQLite reported for its connection.
+/// SQLite resolves links in it, so a path through a linked folder (`~/.conductor`, or any path in
+/// macOS's `/var`) differs in its text. The folder alone is resolved too: at the path itself there
+/// may be nothing any more, or a link to another file.
+fn leads_to(path: &Path, armed: &Path) -> bool {
+    if path == armed || std::fs::canonicalize(path).is_ok_and(|p| p == armed) {
+        return true;
+    }
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    std::fs::canonicalize(dir).is_ok_and(|dir| dir.join(name) == armed)
 }
 
 /// What a look found.
@@ -253,7 +272,8 @@ mod tests {
     fn the_same_file_looks_the_same_every_time() {
         let (db, conn) = TestDb::open();
         let mut file = DatabaseFile::of(&conn).expect("a file");
-        assert_eq!(file.path(), db.path());
+        // SQLite resolves links in the path; macOS's temp folder is behind one.
+        assert_eq!(file.path(), std::fs::canonicalize(db.path()).unwrap());
         for _ in 0..3 {
             assert_eq!(file.look(), Look::Same);
         }
@@ -400,5 +420,28 @@ mod tests {
         std::fs::remove_file(db.path()).unwrap();
         assert!(crate::db::open_database(db.path()).is_err());
         assert!(!db.path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_link_leads_to_the_file_sqlite_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let armed = real.join("test.db");
+        std::fs::write(&armed, b"db").unwrap();
+
+        assert!(leads_to(&armed, &armed));
+        assert!(leads_to(&linked.join("test.db"), &armed));
+        assert!(!leads_to(&linked.join("other.db"), &armed));
+
+        // A link to another file at the path is still the armed path.
+        std::fs::write(real.join("other.db"), b"other").unwrap();
+        std::fs::remove_file(&armed).unwrap();
+        assert!(leads_to(&linked.join("test.db"), &armed), "nothing there");
+        std::os::unix::fs::symlink(real.join("other.db"), &armed).unwrap();
+        assert!(leads_to(&linked.join("test.db"), &armed), "a link there");
     }
 }
