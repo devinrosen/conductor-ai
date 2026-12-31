@@ -1451,6 +1451,8 @@ fn with_earlier_review(repo: &Checkout, db: &Database, also: &str, message: &str
     let mut input = repo.input();
     input.reviews = answer(&json!([earlier, review(&repo.head(), &blocked)]));
     input.shown_run_id = Some("now".to_string());
+    // Nobody has replied: the replies were fetched and are empty.
+    input.replies = Some(answer(&json!({ "replies": [] })));
     collect(repo.path(), &input, db)
 }
 
