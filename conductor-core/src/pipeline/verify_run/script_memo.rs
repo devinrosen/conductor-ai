@@ -213,9 +213,17 @@ fn named_part(h: &mut Sha256, repo: &Path, rel: &str) -> Option<()> {
                 }
             }
             names.sort();
-            part(h, &format!("named {rel}/"), names.len().to_string().as_bytes());
+            part(
+                h,
+                &format!("named {rel}/"),
+                names.len().to_string().as_bytes(),
+            );
             for (name, path) in names {
-                part(h, &format!("named {rel}/{name}"), &std::fs::read(path).ok()?);
+                part(
+                    h,
+                    &format!("named {rel}/{name}"),
+                    &std::fs::read(path).ok()?,
+                );
             }
         }
         Ok(_) => part(h, &format!("named {rel}"), &std::fs::read(&p).ok()?),
@@ -236,7 +244,11 @@ pub fn build_identity(repo: &Path) -> Option<(String, String)> {
 /// and the Mach-O `LC_UUID`, each replaced by zero bytes of the same length. A scan that finds
 /// nothing masks nothing, so the hashes differ and the tests run, never the other way.
 pub fn masked_hash(mut bytes: Vec<u8>, needles: &[&str]) -> String {
-    for needle in needles.iter().map(|n| n.as_bytes()).filter(|n| !n.is_empty()) {
+    for needle in needles
+        .iter()
+        .map(|n| n.as_bytes())
+        .filter(|n| !n.is_empty())
+    {
         mask_all(&mut bytes, needle);
     }
     mask_elf_build_id(&mut bytes);
@@ -339,7 +351,10 @@ pub fn to_value(memo: &ScriptTestsMemo) -> Option<Value> {
 
 /// The start of a reused pass's summary.
 pub fn reuse_prefix(passed_on: &str) -> String {
-    format!("passed at {}, what the tests read unchanged; ", short(passed_on))
+    format!(
+        "passed at {}, what the tests read unchanged; ",
+        short(passed_on)
+    )
 }
 
 /// The executable cargo built for the bin target `bin`: the last `compiler-artifact` line of
@@ -361,7 +376,9 @@ pub fn artifact_executable(stdout: &str, bin: &str) -> Option<PathBuf> {
             if !ours {
                 return None;
             }
-            v.get("executable").and_then(Value::as_str).map(PathBuf::from)
+            v.get("executable")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
         })
 }
 
@@ -526,8 +543,14 @@ mod tests {
             b.extend_from_slice(code);
             b
         }
-        assert_eq!(masked_hash(macho(1, b"x"), &[]), masked_hash(macho(2, b"x"), &[]));
-        assert_ne!(masked_hash(macho(1, b"x"), &[]), masked_hash(macho(1, b"y"), &[]));
+        assert_eq!(
+            masked_hash(macho(1, b"x"), &[]),
+            masked_hash(macho(2, b"x"), &[])
+        );
+        assert_ne!(
+            masked_hash(macho(1, b"x"), &[]),
+            masked_hash(macho(1, b"y"), &[])
+        );
     }
 
     #[test]

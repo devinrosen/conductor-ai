@@ -2085,7 +2085,10 @@ impl Run<'_> {
                     cwd: self.opts.repo.clone(),
                     env: self.env.clone(),
                     timeout: self.timeout(None).map(std::time::Duration::from_secs),
-                    capture: Capture::Split { out: out.clone(), err },
+                    capture: Capture::Split {
+                        out: out.clone(),
+                        err,
+                    },
                 };
                 if !self.exec(&spec).success() {
                     return None;
