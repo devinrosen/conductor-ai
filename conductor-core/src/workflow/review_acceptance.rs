@@ -270,6 +270,9 @@ pub fn acceptances_for_pr(
     pr_number: u64,
     head_shas: &[&str],
 ) -> Result<Vec<AcceptanceLookup>> {
+    if head_shas.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut found: Vec<Option<AcceptanceLookup>> = head_shas.iter().map(|_| None).collect();
     scan_pr_gates(conn, repo_id, pr_number, |gate, out| {
         // The newest gate of a commit decides it; the ones after it are about the same commit.
