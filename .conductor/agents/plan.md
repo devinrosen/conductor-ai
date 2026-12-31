@@ -48,6 +48,18 @@ Leave out a criterion marked as a by-hand check: a person takes that one. `measu
 
 The implement step takes them after its last code change and returns them in its change report. A script checks before the push that each criterion you listed has an entry, gives a missing one one more try, and the PR's `## Measurements` section shows them, with a line for one that is still missing. A measurement command is not a verification command (see below): it is the one kind of command the plan names for implement to run.
 
+## Reuse, placement and removed tests
+
+Before you plan a new function, type, query, script helper or constant, search the code for one that already does the job. Search by what it does, not only by the name you would give it. Plan to use it, or to extend it.
+
+Write these three headings in `PLAN.md`, each with "None" when there is nothing to list:
+
+- **Reuse:** each existing piece the work uses or extends, as `file` and name, and what for. For each new helper that comes close to an existing one, say why the existing one doesn't fit.
+- **Placement:** for each new piece of logic, the module or package it goes in, and the repo's rule that puts it there (from the Developer context or the files it names).
+- **Tests removed or reversed:** each test the work deletes or turns around, the behaviour it pins, and the sentence of the ticket that asks for the change, quoted, or "the ticket doesn't say".
+
+The lists are for the implement step. They are never a citation for the review, so keep them out of `summary`. The next section says when a test may be removed at all.
+
 ## Removed and flipped tests
 
 Plan to delete a test, or to rewrite it to assert the opposite, only when the ticket asks for that behaviour change. review-pr lists every removed or flipped test (#3986), and each needs a cited decision that only a person gives. Your `summary` becomes the PR's `## Summary`, so never write a citation there or in `PLAN.md` (an issue or commit that "decided" the behaviour goes) unless the ticket itself gives it.
