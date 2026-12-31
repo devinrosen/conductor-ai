@@ -3256,6 +3256,33 @@ when none of the files it covers has changed since it passed:
 - The passes live with the stage records in `<git dir>/conductor-verify`; deleting that
   folder forgets every pass.
 
+**Keeping a pass of the script tests** (conductor 0.52.1+, #4696). One check is kept on its own:
+a pass of `pipeline script tests` stands for the next round when nothing the tests read has
+changed, also when its test stage failed for another reason, such as a Rust test.
+
+- It is kept when the script tests passed on a clean tree whose HEAD didn't move, whether the
+  stage passed or failed, in the test stage's record, with the commit the tests ran on.
+- It counts only when all of these are the same as when it was kept: conductor's version, the
+  test files the check selects, every file under `.conductor/` and `pipeline/` (tracked or
+  untracked, ignored ones aside), the other repo files the test files name through
+  `$REPO_ROOT/` (a directory by the files directly in it, without `*.rs`), and the `conductor`
+  binary the tests run, compared by its content. For a `cargo run --bin` conductor, verify builds
+  it with `cargo build --bin` (the build run.sh would make anyway) and passes it to run.sh as
+  `VERIFY_CONFIG_CONDUCTOR`; otherwise it is the caller's `VERIFY_CONFIG_CONDUCTOR` or the
+  `conductor` on `PATH`. What a build embeds of the commit (its short sha, its commit time and
+  the linker's build ID) is masked before the comparison, so a change that leaves the binary's
+  code as it was (a Rust test) keeps the pass, and one that changes it runs the tests.
+- A kept pass is reported as a pass with 0 seconds and a summary starting `passed at <sha>, what
+  the tests read unchanged;`, and run.sh doesn't run. The round keeps the same pass, with the
+  same commit.
+- When anything can't be read (a file, git, the build, the binary or the kept pass), the tests
+  run; a kept pass that can't be read gives a warning.
+- Only `conductor pipeline verify` keeps and uses it: the acceptance checks and the quick check
+  run the tests as before. CI's `Pipeline Scripts` job runs every file on every PR, so every
+  check still passes on the commit that merges.
+- It lives with the stage records in `<git dir>/conductor-verify`; deleting that folder forgets
+  it.
+
 **Leaving the device stage for the end of the review** (conductor 0.39.0+, #4117, decision 9
 of the [design](../docs/design/verify-stages.md)). After a round of review fixes, iterate-pr and
 quick-fix-pr call `verify` with `defer_device = "true"`, and its `verify-device` step runs

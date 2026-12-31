@@ -51,6 +51,13 @@ conductor-server conductor-server"
       fi
       exit 1
     fi
+    # The build of the conductor the script tests run (#4696), --message-format=json…: the
+    # artifact line names $CARGO_STUB_DIR/conductor-bin, which new_repo writes.
+    case " $* " in
+      *" --bin conductor "*"--message-format=json"*)
+        printf '{"reason":"compiler-artifact","target":{"name":"conductor","kind":["bin"]},"executable":"%s"}\n' "$CARGO_STUB_DIR/conductor-bin"
+        ;;
+    esac
     ;;
   test)
     # test --workspace --no-run, the compile gate (#4205): fail_no_run (or fail_build, the
@@ -162,6 +169,7 @@ conductor-core = ["test-helpers"]'
 new_repo() {
   repo=$(scratch_repo)
   rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/bump_runkon_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/flaky_status" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail" "$STUB_DIR/slow_build" "$STUB_DIR/fail_no_run" "$STUB_DIR/snap_new"
+  printf 'stub conductor binary\n' > "$STUB_DIR/conductor-bin"
   commit_file "$repo" .conductor/tests/run.sh "#!/usr/bin/env bash
 touch \"\$PWD/ran-sentinel\"
 $1" init
@@ -1755,5 +1763,108 @@ commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
 run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_LOADAVG_FILE=/nonexistent PATH="$LOAD_BIN:$PATH"
 assert_exit 0
 assert_jq '.load_at_start == "4.20"'
+
+# --- a remembered pass of the script tests (#4696) ------------------------------------------
+# A pass of `pipeline script tests` is kept in the test stage's record, also when the stage
+# failed, and the next round reports it again when nothing the tests read changed: the files
+# under .conductor/ and pipeline/ and the conductor binary (the stub cargo's conductor-bin).
+
+NEXTEST_FAIL='        FAIL [   0.1s] conductor-core queue::x::tests::t
+     Summary [   1s] 1 test run: 0 passed, 1 failed'
+# memo_round_one — new_repo with a script and a Rust change, nextest failing and the script tests
+# passing: a round whose test record keeps the pass. Sets $first, the commit it ran on.
+memo_round_one() {
+  new_repo "$PASSING"
+  commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+  commit_file "$repo" conductor-core/src/queue/x.rs "pub fn f() {}" "rust change"
+  printf '%s\n' "$NEXTEST_FAIL" > "$STUB_DIR/fail_nextest"
+  run_script verify.sh FEATURE_BASE_BRANCH=main
+  assert_marker has_failures
+  assert_eq "pass" "$(check_status)" "the script tests in the first round"
+  [ -f "$repo/ran-sentinel" ] || fail "run.sh didn't run in the first round"
+  rm -f "$repo/ran-sentinel"
+  first=$(git -C "$repo" rev-parse HEAD)
+}
+# test_record SHA — the test stage's record for SHA.
+test_record() { echo "$(git -C "$repo" rev-parse --absolute-git-dir)/conductor-verify/$1/test.json"; }
+# rust_only_commit — a commit that changes a Rust test only: the stub binary stays the same.
+rust_only_commit() {
+  commit_file "$repo" conductor-core/src/queue/x.rs "pub fn f() {}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {}
+}" "fix the test"
+}
+# assert_ran WHAT — run.sh ran this round, and the summary is its own.
+assert_ran() {
+  [ -f "$repo/ran-sentinel" ] || fail "run.sh didn't run ($1): $(script_summary)"
+  assert_eq "pass" "$(check_status)" "the script tests ($1)"
+  case "$(script_summary)" in "passed at "*) fail "the pass was reused ($1): $(script_summary)" ;; esac
+  rm -f "$repo/ran-sentinel"
+}
+
+case_begin "script tests passed, nextest failed, and only a Rust test changed: the next round reports the pass with its commit and doesn't run them"
+memo_round_one
+assert_eq "$first" "$(jq -r '.script_tests.passed_on' "$(test_record "$first")")" "the kept pass's commit"
+rust_only_commit
+rm -f "$STUB_DIR/fail_nextest"
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+[ ! -f "$repo/ran-sentinel" ] || fail "run.sh ran: $(script_summary)"
+assert_eq "pass" "$(check_status)" "check status"
+case "$(script_summary)" in
+  "passed at ${first:0:12}, what the tests read unchanged; passed: 3, failed: 0; "*) ;;
+  *) fail "the summary doesn't name the first round's pass: $(script_summary)" ;;
+esac
+assert_jq '[.checks[] | select(.name == "pipeline script tests") | .seconds][0] == 0'
+# The reuse keeps the pass it stood on, with the commit the tests ran on.
+assert_eq "$first" "$(jq -r '.script_tests.passed_on' "$(test_record "$(git rev-parse HEAD)")")" "the carried pass's commit"
+
+case_begin "the same with a change to a script, to a test file, or to the binary: they run"
+for change in script "test file" binary; do
+  memo_round_one
+  case "$change" in
+    script) commit_file "$repo" .conductor/scripts/foo.sh "echo changed" "a script" ;;
+    "test file") commit_file "$repo" .conductor/tests/test-x.sh "echo x" "a test file" ;;
+    binary)
+      printf 'another build\n' > "$STUB_DIR/conductor-bin"
+      commit_file "$repo" conductor-core/src/queue/x.rs "pub fn g() {}" "code the binary has"
+      ;;
+  esac
+  run_script verify.sh FEATURE_BASE_BRANCH=main
+  assert_ran "$change"
+done
+
+case_begin "a remembered pass that can't be read runs them"
+memo_round_one
+rec=$(test_record "$first")
+jq -c '.script_tests = "garbled"' "$rec" > "$rec.new" && mv "$rec.new" "$rec"
+rust_only_commit
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_ran "a garbled pass"
+assert_stderr_contains "a remembered pass of the pipeline script tests can't be read"
+# A record cut short can't be read at all.
+memo_round_one
+rec=$(test_record "$first")
+head -c 40 "$rec" > "$rec.new" && mv "$rec.new" "$rec"
+rust_only_commit
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_ran "a truncated record"
+
+case_begin "a pass of the script tests on a dirty tree is not kept (#4696)"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+commit_file "$repo" conductor-core/src/queue/x.rs "pub fn f() {}" "rust change"
+printf '%s\n' "$NEXTEST_FAIL" > "$STUB_DIR/fail_nextest"
+printf '%s\n' "pub fn f() { let _ = 1; }" > "$repo/conductor-core/src/queue/x.rs"
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_ran "the dirty round"
+assert_eq "null" "$(jq -c '.script_tests' "$(test_record "$(git rev-parse HEAD)")")" "the dirty round's kept pass"
+commit_file "$repo" conductor-core/src/queue/x.rs "pub fn f() { let _ = 1; }" "the dirty change"
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_ran "after the dirty round"
 
 finish
