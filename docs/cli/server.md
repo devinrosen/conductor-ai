@@ -29,6 +29,8 @@ Serve the API in the foreground, on 127.0.0.1:3000 by default
 
 The server answers only under host names it knows. At the start it adds this machine's Tailscale names, from `tailscale status --json`. When a request over Tailscale gets a 403 with the code foreign_host, look for "No Tailscale host names" in the log of the start, or list the name in `[server] hosts` in config.toml.
 
+Every 30 seconds the server looks whether its database file is still the one it opened. When the file is deleted, or another file replaced it, at two looks in a row, it logs why and exits at once with code 77: open requests and event streams are cut off. Start it again with `conductor server run`; launchd starts an installed server again by itself.
+
 Usage: conductor server run [OPTIONS]
 
 Options:
