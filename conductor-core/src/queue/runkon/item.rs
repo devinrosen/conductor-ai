@@ -11,7 +11,9 @@ use crate::queue::check::{CheckState, CHECK_WORKFLOW};
 use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
 use crate::queue::{AlreadyFixed, FixFromNote, ItemHold, SignOff, DEFAULT_WORKFLOW};
 pub(crate) use crate::queue_settings::{is_reserved_pool, pool_name_problem, MERGE_POOL};
-pub use crate::queue_settings::{AGENT_POOL, CHECK_POOL, COMPUTE_POOL, EXTERNAL_POOL};
+pub use crate::queue_settings::{
+    AGENT_POOL, CHECK_POOL, COMPUTE_POOL, DEFAULT_COMPUTE_PLACES, EXTERNAL_POOL,
+};
 use crate::repo::slug_by_id;
 
 /// The phase that checks the ticket is ready. Its answers are remembered by ticket.
@@ -30,9 +32,6 @@ pub const PREPARE_PHASE: &str = "prepare";
 /// The phase that merges the PR: `merge-prepared`, or `verify-and-merge` for an item whose plan
 /// has no [`PREPARE_PHASE`].
 pub const MERGE_PHASE: &str = "merge";
-
-/// The places of the [`COMPUTE_POOL`] when `[queue.pools]` doesn't size it.
-pub const DEFAULT_COMPUTE_PLACES: u32 = 2;
 
 /// Why a step or a command can't take its place in the pool `name`, if it can't. `agent` is one of
 /// the queue's own pools, which only a step may name (`agent_too`).

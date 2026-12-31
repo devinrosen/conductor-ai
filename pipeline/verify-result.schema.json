@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/devinrosen/conductor-ai/blob/main/pipeline/verify-result.schema.json",
   "title": "verify result",
-  "description": "The FLOW_OUTPUT object of the pipeline's verify script (#4114): what `conductor pipeline verify` prints, and what a repo's override of the script must print. Extra properties are allowed. conductor-core's pipeline::verify_run::schema validates against this; a unit test keeps the two in step.",
+  "description": "The FLOW_OUTPUT object of the pipeline's verify script (#4114): what `conductor pipeline verify` prints, and what a repo's override of the script must print. Extra properties are allowed. conductor-verify's pipeline::verify_run::schema validates against this; a unit test keeps the two in step.",
   "type": "object",
   "required": ["markers", "context", "passed", "checks", "failures", "failure_count", "stage"],
   "properties": {

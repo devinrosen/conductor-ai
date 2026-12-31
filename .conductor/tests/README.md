@@ -158,7 +158,7 @@ A `nextest` call with `-E` is a rerun of changed tests (#3485): the stub counts 
 it when `flaky_on` holds that number (naming the test in `flaky_name`, with the status in `flaky_status`, default `FAIL`).
 A `pass_nextest` file is the output of a passing (non-rerun) nextest call, for the leaky-test cases (#3535); `fail_nextest` is the failing one.
 Which checks run for which changed files is decided by `conductor pipeline verify-plan` (#3706), so those cases
-live in Rust (`conductor-core/src/pipeline/verify_plan/tests.rs`) over plain path lists; `test-verify.sh` keeps
+live in Rust (`conductor-verify/src/pipeline/verify_plan/tests.rs`) over plain path lists; `test-verify.sh` keeps
 the cases that run the plan (failures, the signature, reruns, the smokes, the config errors, the unknown-diff
 fail-safe and the fallback for a conductor without the subcommand). The plan runs on the real
 `VERIFY_CONFIG_CONDUCTOR`, which calls the stub `cargo metadata` from the same `PATH`.

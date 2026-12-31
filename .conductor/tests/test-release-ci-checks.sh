@@ -55,6 +55,7 @@ chmod +x "$BIN/gh" "$BIN/cargo"
 
 NAMES='cargo build --workspace
 cargo clippy -p conductor-base
+cargo clippy -p conductor-verify
 cargo clippy -p conductor-core
 cargo clippy -p conductor-cli
 cargo clippy -p conductor-tui
@@ -194,7 +195,7 @@ while :; do
     NAMES="$NAMES$name"$'\n'
   done <<< "$missing"
 done
-assert_eq 9 "$asked" "names asked for"
+assert_eq 10 "$asked" "names asked for"
 NAMES="$saved"
 
 # ---------------------------------------------------------------- the tests

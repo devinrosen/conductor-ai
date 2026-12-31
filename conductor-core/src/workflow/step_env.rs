@@ -11,13 +11,8 @@
 
 use std::collections::HashMap;
 
+pub use conductor_base::env_names::{RUN_ID_ENV, STEP_ENV};
 use runkon_flow::dsl::{WorkflowDef, WorkflowNode};
-
-/// The id of the workflow run that a process's step belongs to.
-pub const RUN_ID_ENV: &str = "CONDUCTOR_WORKFLOW_RUN_ID";
-
-/// The name of the step that a process belongs to.
-pub const STEP_ENV: &str = "CONDUCTOR_STEP";
 
 /// Both variables, for the step `step` of the run `run_id`.
 pub(crate) fn step_env(run_id: &str, step: &str) -> [(String, String); 2] {

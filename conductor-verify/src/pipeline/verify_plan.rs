@@ -39,7 +39,7 @@ pub const SKIP_CARGO: &str = "no Rust or pipeline changes; checks skipped.";
 pub const SKIP_COMMANDS: &str = "no code or pipeline changes; checks skipped.";
 /// The name prefix of verify's `[[test_when]]` checks (#3785). `pr_body` finds their skips
 /// by it.
-pub(crate) const TEST_WHEN_CHECK_PREFIX: &str = "test_when: ";
+pub const TEST_WHEN_CHECK_PREFIX: &str = "test_when: ";
 /// The name prefix of an early device check (#4470), `run_early` in place of `run`.
 pub(crate) const TEST_WHEN_EARLY_CHECK_PREFIX: &str = "test_when (early): ";
 
@@ -843,7 +843,7 @@ pub fn workflow_index(repo_root: &Path) -> (WorkflowIndex, Vec<String>) {
 
 /// Run git in `repo_root`; the error names the command, the repo and git's stderr (or its
 /// exit status when stderr is empty).
-pub(crate) fn git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+pub fn git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     let cmd = format!("git {}", args.join(" "));
     let out = Command::new("git")
         .args(args)

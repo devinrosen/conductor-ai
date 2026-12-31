@@ -10,7 +10,7 @@
 # SMOKE_PLAN it reads changed paths (newline-separated) on stdin and asks
 # `conductor pipeline verify-plan --paths <file> --smokes-only` for the targets
 # (lib-verify-config.sh's vc_smoke_targets). Either way the targets are decided in
-# conductor-core's pipeline::verify_plan; this script only runs them.
+# conductor-verify's pipeline::verify_plan; this script only runs them.
 #
 # Targets:
 #   - each changed top-level .conductor/workflows/*.wf that still exists, under the

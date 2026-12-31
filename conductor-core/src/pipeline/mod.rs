@@ -10,11 +10,8 @@ pub mod base;
 pub mod bump;
 pub mod cache_ttl;
 pub mod changed;
-#[cfg(test)]
-mod ci_steps;
 pub mod commit_message;
 pub mod device_on_base;
-pub mod env_value;
 pub mod hook_context;
 pub mod isolation;
 pub mod models;
@@ -28,12 +25,11 @@ pub mod review_reviewers;
 pub mod review_state;
 pub mod schema_line;
 pub mod script_extensions;
-pub mod setting_names;
 pub mod smoke;
 pub mod text_scrub;
-pub mod verify_config;
-pub mod verify_plan;
 pub mod verify_run;
+
+pub use conductor_verify::pipeline::{env_value, setting_names, verify_config, verify_plan};
 
 pub use accepted_tests::{
     AboutTest, AcceptedBy, AcceptedState, AcceptedTest, AcceptedVia, TestHistory,

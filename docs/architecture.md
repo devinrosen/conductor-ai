@@ -23,6 +23,11 @@ Conductor manages repos, git worktrees, tickets and Claude agent runs on one mac
         │             traits)                                │
         │  Notify:    event catalog · hooks                  │
         ├────────────────────────────────────────────────────┤
+        │             conductor-verify (library)             │
+        │                                                    │
+        │  verify.toml · the plan of the checks ·            │
+        │  their runner                                      │
+        ├────────────────────────────────────────────────────┤
         │              conductor-base (library)              │
         │                                                    │
         │  errors · config · database and migrations ·       │
@@ -59,7 +64,8 @@ Every surface links `conductor-core` directly. There is no daemon, no IPC and no
 | Crate | Role |
 |---|---|
 | `conductor-base` | The basic modules under core: errors, config, database connection and migrations, git, `gh`. It uses no other conductor crate ([below](#the-basic-modules-in-conductor-base)) |
-| `conductor-core` | All domain logic: managers, workflow coordination, notifications. It re-exports the modules of `conductor-base` |
+| `conductor-verify` | The code behind `conductor pipeline verify`: the parser of `verify.toml`, the plan of what a change needs checked, and the runner. It uses only `conductor-base` ([below](#verify-in-conductor-verify)) |
+| `conductor-core` | All domain logic: managers, workflow coordination, notifications. It re-exports the modules of `conductor-base` and `conductor-verify` |
 | `conductor-cli` | clap commands over core. `conductor mcp serve` serves repos, worktrees, tickets and runs as MCP tools and resources over stdio |
 | `conductor-tui` | ratatui terminal UI. Blocking work runs off the main thread ([tui-threading.md](tui-threading.md)) |
 | `conductor-server` | Library with the axum API server that `conductor server run` starts: the `/api` routes and live events the iPhone app uses. It serves no pages |
@@ -119,11 +125,17 @@ The workflow engine turned out not to depend on conductor's domain: resumable ru
 
 ### The basic modules in conductor-base
 
-Eighteen modules are the crate `conductor-base`: `error`, `config`, `db_base`, `git`, `github`, `private_names` and the like. They use each other and nothing above them, and the compiler holds that rule, because `conductor-base` doesn't depend on `conductor-core`. A change in `conductor-base` runs the tests of every crate, in verify and in CI, since all of them depend on it.
+Nineteen modules are the crate `conductor-base`: `error`, `config`, `db_base`, `git`, `github`, `private_names` and the like. They use each other and nothing above them, and the compiler holds that rule, because `conductor-base` doesn't depend on `conductor-core`. A change in `conductor-base` runs the tests of every crate, in verify and in CI, since all of them depend on it.
 
 `conductor-core` re-exports the modules, so code in it and in the binaries keeps the paths `crate::error` and `conductor_core::error`. A test of a basic module that needs something from above is in `conductor-core`, in a file with the module's old path (`src/config.rs`, `src/db_base/migrations.rs` and others). For the tests of its own, `conductor-base` has a small stand-in for `db` that makes only the queue's tables.
 
 When a basic module needs something from above, move that piece down into a basic module and re-export it from its old place, as `queue::priority` does with `queue_settings`. Or pass it in, as with the database: `db_base` holds the connections and the migrations and takes the two functions of the queue and the workflows that the migrations call (`MigrationSteps`). `db` passes them and re-exports the rest, so everything above the basic modules uses `db`. An `impl` of a foreign trait for a type of `conductor-base` has to be in `conductor-base`, and a method for such a type that needs something from above is an extension trait in `conductor-core`, as `NotifyHooksExt` is.
+
+### Verify in conductor-verify
+
+The crate `conductor-verify` has `pipeline::verify_run`, `verify_config` and `verify_plan`, with the small modules they need: the old setting names, `env_value` and the names of the tests in a file. It stands on `conductor-base` and doesn't know `conductor-core`, so an edit in it doesn't compile `conductor-base` again. `conductor-core` re-exports the modules under `conductor_core::pipeline`, their old place.
+
+Three answers verify needs come from `.conductor/pipeline.toml`, which `conductor-core` reads: the repo's script endings, whether it may have `checks_after_review = "quick"`, and whether the device stage may be left to the base branch. The caller passes them in as a `VerifyHost` (`conductor-verify/src/pipeline/verify_run/host.rs`). `conductor-core/src/pipeline/verify_run/` fills it in and has `run_verify`, `run_quick`, `run_acceptance` and `record_result` without that parameter, which is what the CLI calls. The tests in `conductor-verify` use a stand-in host; a test that needs the real one is in `conductor-core`.
 
 ## How a workflow run executes
 

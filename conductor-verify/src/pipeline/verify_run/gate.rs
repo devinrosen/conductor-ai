@@ -523,7 +523,7 @@ mod tests {
         let mut one = plan(&[a]);
         one.smoke = true;
         let mut other = one.clone();
-        other.smokes = vec![crate::pipeline::SmokeTarget {
+        other.smokes = vec![crate::pipeline::verify_plan::SmokeTarget {
             workflow: "w".to_string(),
             reason: "changed".to_string(),
         }];

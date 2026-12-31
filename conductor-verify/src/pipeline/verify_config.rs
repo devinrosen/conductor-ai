@@ -57,7 +57,7 @@
 //!
 //! `checks_after_review` (#4367), mode-neutral: `"full"` (the default) or `"quick"`, what
 //! verifies a review fix and the head a base merge made ([`AfterReview`]). Whether the repo's CI
-//! can stand in for the full tests needs other files, so [`super::after_review`] checks that.
+//! can stand in for the full tests needs other files, so `conductor_core::pipeline::after_review` checks that.
 //!
 //! Renamed settings (#4605): `after_review` is the old name of `checks_after_review`, `[review]
 //! code = "all-except"` / `"listed"` of `files_are_code = "unless-listed"` / `"if-listed"`, and
@@ -83,10 +83,10 @@ use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
 use toml::Spanned;
 
-use super::queue_config::parse_duration;
 use super::setting_names::{self, Rename, SettingsFile};
+use conductor_base::text_util::parse_duration;
 
-pub(crate) mod schema_model;
+pub mod schema_model;
 
 /// The config file, relative to the repo or worktree root.
 pub const VERIFY_CONFIG_PATH: &str = ".conductor/verify.toml";

@@ -41,6 +41,7 @@ use crate::error::{ConductorError, Result};
 use crate::needs_you::run_about;
 use crate::process_utils::awake_for;
 use crate::workflow::step_env::{RUN_ID_ENV, STEP_ENV};
+pub use conductor_base::env_names::HOLDER_ENV;
 
 /// How long the place, and the place in line, last without a renewal.
 pub const PLACE_LEASE: Duration = Duration::seconds(60);
@@ -50,10 +51,6 @@ pub const RENEW_EVERY: Duration = Duration::seconds(20);
 pub const POLL_EVERY: Duration = Duration::seconds(5);
 /// How long the command has to end after a signal before it is killed.
 pub const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// The ids of the processes whose places a command runs under, separated by commas: set for the
-/// command, so that one it wraps for the same pool doesn't wait for it.
-pub const HOLDER_ENV: &str = "CONDUCTOR_POOL_HOLDER";
 
 /// The most characters that a holder's label shows of each of its parts that has no limit of its
 /// own: the command's program name, a given label and the worktree.

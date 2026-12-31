@@ -15,6 +15,7 @@ agent = "review-setting-names"
 paths = [
   "conductor-base/src/config.rs",
   "conductor-core/src/pipeline/**",
+  "conductor-verify/src/pipeline/**",
   "conductor-base/src/queue_settings.rs",
   "conductor-base/src/watch_modes.rs",
   ".conductor/scripts/lib-verify-config.sh",

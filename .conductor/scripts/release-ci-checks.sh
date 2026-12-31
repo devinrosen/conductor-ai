@@ -43,7 +43,7 @@ source "$(lib_path lib-check-text.sh)" || exit 1
 # shellcheck source=lib-dirty-tree.sh
 source "$(lib_path lib-dirty-tree.sh)" || exit 1
 
-CRATES="conductor-base conductor-core conductor-cli conductor-tui conductor-server"
+CRATES="conductor-base conductor-verify conductor-core conductor-cli conductor-tui conductor-server"
 SECTION_START="<!-- release-ci-checks -->"
 SECTION_END="<!-- /release-ci-checks -->"
 
@@ -213,7 +213,7 @@ check() {
 
 # REST_FILTER — from `cargo nextest list`'s JSON and CI's two lists: how many tests this machine
 # selects, how many of them CI didn't pass, and the nextest filter for those. The same rules as
-# conductor-core's pipeline::verify_run::test_list: a binary with a test name that would need
+# conductor-verify's pipeline::verify_run::test_list: a binary with a test name that would need
 # quoting runs whole, and a filter over 100,000 characters means every test.
 REST_FILTER='
   def set: split("\n") | map(select(. != "") | {key: ., value: true}) | from_entries;

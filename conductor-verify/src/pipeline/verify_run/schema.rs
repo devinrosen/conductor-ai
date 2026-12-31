@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use runkon_flow::dsl::ScriptExtensions;
 use serde_json::Value;
 
+use super::host::VerifyHost;
 use crate::pipeline::verify_config::Stage;
 
 /// The schema file, relative to the conductor-ai repo root, as messages name it.
@@ -250,7 +251,7 @@ impl ScriptSource {
 ///
 /// The endings are the run's, from `$RUNKON_SCRIPT_EXTENSIONS`; outside a step, the ones `repo`'s
 /// `pipeline.toml` gives, or the default list when that file can't be read.
-pub fn find_script(name: &str, repo: &Path) -> Result<ScriptSource, String> {
+pub fn find_script(host: &VerifyHost, name: &str, repo: &Path) -> Result<ScriptSource, String> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let mut dirs: Vec<(PathBuf, &str)> = Vec::new();
     if let Some(r) = env("CONDUCTOR_PIPELINE_REPO") {
@@ -262,7 +263,7 @@ pub fn find_script(name: &str, repo: &Path) -> Result<ScriptSource, String> {
     if dirs.is_empty() {
         dirs.push((repo.join(".conductor/scripts"), "repo"));
     }
-    let (extensions, ignored) = effective_extensions(env("RUNKON_SCRIPT_EXTENSIONS"), repo);
+    let (extensions, ignored) = effective_extensions(host, env("RUNKON_SCRIPT_EXTENSIONS"), repo);
     find_script_in(name, repo, &dirs, &extensions).map_err(|e| match ignored {
         Some(why) if e.contains(" not found in: ") => {
             format!("{e} (the default script endings were used: {why})")
@@ -275,6 +276,7 @@ pub fn find_script(name: &str, repo: &Path) -> Result<ScriptSource, String> {
 /// `repo`'s `pipeline.toml`, else the default list. The second value says why a source that is set
 /// but unusable was passed over, so the caller can carry it into its error.
 pub(super) fn effective_extensions(
+    host: &VerifyHost,
     env_list: Option<String>,
     repo: &Path,
 ) -> (ScriptExtensions, Option<String>) {
@@ -285,7 +287,7 @@ pub(super) fn effective_extensions(
             Err(e) => ignored = Some(format!("RUNKON_SCRIPT_EXTENSIONS was ignored: {e}")),
         }
     }
-    match crate::pipeline::script_extensions(repo, repo) {
+    match (host.script_extensions)(repo) {
         Ok(ext) => (ext, ignored),
         Err(e) => (
             ScriptExtensions::default(),

@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 
-use super::super::tests::Scratch;
+use super::super::tests::{Scratch, HOST};
 use super::*;
 
 const LINT: &str = "lint: echo lint >> LOG";
@@ -97,7 +97,7 @@ fn outcome_of(opts: AcceptanceOptions, evidence: Option<Value>) -> AcceptanceOut
         evidence: file,
         ..opts
     };
-    run_acceptance_with(&opts, Reporter::silent())
+    run_acceptance_with(&HOST, &opts, Reporter::silent())
 }
 
 fn result(
@@ -265,7 +265,7 @@ fn proof(sc: &Scratch, part: Part, tests: &[(&str, &str)]) -> Vec<String> {
         list,
         ..options(sc, part)
     };
-    let run = |list| match run_acceptance_with(&opts(list), Reporter::silent()) {
+    let run = |list| match run_acceptance_with(&HOST, &opts(list), Reporter::silent()) {
         AcceptanceOutcome::Result(r) => serde_json::to_value(r.proof_tests).unwrap(),
         other => panic!("acceptance-checks ended {other:?}"),
     };
@@ -358,7 +358,7 @@ fn an_unreadable_list_of_proof_tests_doesnt_fail_the_checks() {
         proof_tests: Some(sc.repo.join("absent.json")),
         ..options(&sc, Part::Checks)
     };
-    match run_acceptance_with(&opts, Reporter::silent()) {
+    match run_acceptance_with(&HOST, &opts, Reporter::silent()) {
         AcceptanceOutcome::Result(r) => assert!(r.passed && r.proof_tests.is_empty()),
         other => panic!("acceptance-checks ended {other:?}"),
     }

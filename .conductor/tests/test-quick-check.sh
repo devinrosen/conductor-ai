@@ -2,7 +2,7 @@
 # quick-check.sh (#4367): what the machine checks after a review fix when CI runs the full tests.
 # The real `conductor pipeline quick-check` (VERIFY_CONFIG_CONDUCTOR, set by run.sh) over a scratch
 # repo in cargo mode with a stub cargo. Which tests are near a file is in Rust
-# (pipeline::verify_run::near). Also approval-mode.sh and after-base-mode.sh, which read the same
+# (conductor-verify's pipeline::verify_run::near). Also approval-mode.sh and after-base-mode.sh, which read the same
 # setting.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
