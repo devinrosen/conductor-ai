@@ -7,11 +7,11 @@ use serde_json::json;
 use super::*;
 use crate::pipeline::posted_review::{review_body, ReviewContent, ReviewScope};
 use crate::test_helpers::{
-    git_fixture, git_rev, insert_test_acceptance_record, insert_test_approval_gate,
-    insert_test_merge_answer, insert_test_merge_gate_stop, insert_test_pushback_gate,
-    drop_test_wf_run_steps, insert_test_repo, insert_test_review_stop, insert_test_wf_run,
-    set_test_wf_run_repo, setup_db,
-    test_review_stop_output, test_withheld_gate_output, write_fixture, TestDb,
+    drop_test_wf_run_steps, git_fixture, git_rev, insert_test_acceptance_record,
+    insert_test_approval_gate, insert_test_merge_answer, insert_test_merge_gate_stop,
+    insert_test_pushback_gate, insert_test_repo, insert_test_review_stop, insert_test_wf_run,
+    set_test_wf_run_repo, setup_db, test_review_stop_output, test_withheld_gate_output,
+    write_fixture, TestDb,
 };
 
 const RECIPE: &str = ".conductor/verify-recipe.md";
