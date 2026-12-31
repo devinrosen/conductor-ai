@@ -4,6 +4,7 @@ use std::io::Read;
 
 use conductor_core::error::ConductorError;
 use conductor_core::private_names::{self, CheckOutcome, GhVisibility, VisibilitySource};
+use conductor_core::repo::RepoManager;
 use conductor_core::Conductor;
 
 use crate::commands::GithubCommands;
@@ -56,7 +57,14 @@ fn check_text(
             }
         },
     };
-    let guard = private_names::PrivateNamesGuard::new(&conductor.conn, &conductor.config, source);
+    let repos = match RepoManager::new(&conductor.conn, &conductor.config).list() {
+        Ok(repos) => repos,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERROR;
+        }
+    };
+    let guard = private_names::PrivateNamesGuard::new(&repos, &conductor.config, source);
     match guard.check_target(&target, &[&text]) {
         Ok(CheckOutcome::PrivateTarget) | Ok(CheckOutcome::Allowed) => EXIT_ALLOWED,
         Err(ConductorError::PrivateNamesInText(refusal)) => {

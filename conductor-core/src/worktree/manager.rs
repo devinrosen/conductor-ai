@@ -47,6 +47,18 @@ pub fn source_id_for_worktree_name(source_id: &str) -> String {
     source_id.replace('/', "-")
 }
 
+/// Derive a worktree name from a ticket's source_id and title.
+/// Format: `feat-{source_id}-{slug}`, capped at 60 chars on a char boundary,
+/// trailing hyphens stripped. The source_id goes through
+/// [`source_id_for_worktree_name`].
+pub fn worktree_name_for_ticket(source_id: &str, title: &str) -> String {
+    let source_id = source_id_for_worktree_name(source_id);
+    let title_slug = crate::text_util::slugify(title);
+    let raw = format!("feat-{source_id}-{title_slug}");
+    let end = raw.char_indices().nth(60).map_or(raw.len(), |(i, _)| i);
+    raw[..end].trim_end_matches('-').to_string()
+}
+
 /// Refuse a new worktree name with a character outside letters, digits and `- _ . + @`, or one
 /// that is only `.` or `..`. The name becomes a directory and a branch, which reach tmux and
 /// shells (#3773). A `/` is refused because a worktree is one folder: `x/../../../y` would land
@@ -834,8 +846,7 @@ impl<'a> WorktreeManager<'a> {
                 }
             };
 
-            let wt_name =
-                crate::text_util::worktree_name_for_ticket(&ticket.source_id, &ticket.title);
+            let wt_name = worktree_name_for_ticket(&ticket.source_id, &ticket.title);
 
             // Determine from_branch: single in-set blocker → its branch; no blocker → root_branch.
             let in_set_blockers = blockers_map

@@ -20,7 +20,7 @@ use crate::error::Result;
 use crate::session::hook::{stop_turn_details, PLACEHOLDER_PROMPT, RUNTIME_INTERACTIVE};
 
 use super::{
-    is_recent, notification_sink_configured, try_claim_notification, NotifyHooks,
+    is_recent, notification_sink_configured, try_claim_notification, HookDispatch, NotifyHooks,
     NOTIFY_MAX_AGE_SECS,
 };
 

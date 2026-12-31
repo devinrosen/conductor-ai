@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConductorError, Result};
-use crate::pipeline::queue_config::{parse_duration, DURATION_PATTERN};
+use crate::text_util::{parse_duration, DURATION_PATTERN};
 
 /// The kinds of gate a mode may let an agent answer.
 #[derive(
@@ -1076,7 +1076,7 @@ fn read_stored(conn: &Connection) -> Result<Option<StoredMode>> {
 
 /// Set the mode `name` at `now`, for `duration` when given, else until it is changed. `off`
 /// clears it. Whether the caller may is the caller's to check first
-/// ([`super::authorize::authorize_set_mode`]).
+/// ([`crate::queue::watch::set_watch_mode`]).
 pub(crate) fn store_mode(
     conn: &Connection,
     modes: &WatchModes,
@@ -1131,7 +1131,7 @@ pub fn parse_for(value: &str) -> Result<Duration> {
             .ok()
             .and_then(|d| d.checked_mul(86_400))
             .map(Duration::from_secs),
-        _ => crate::pipeline::queue_config::parse_duration(value),
+        _ => parse_duration(value),
     };
     match parsed {
         Some(d) if !d.is_zero() => Ok(d),

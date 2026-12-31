@@ -4,7 +4,7 @@ use runkon_notify::{DedupStore, Event, Severity};
 
 use crate::config::NotificationConfig;
 
-use super::NotifyHooks;
+use super::{HookDispatch, NotifyHooks};
 
 use super::catalog::{
     AGENT_RUN_STUCK_SIGN, GATE_PENDING_TOO_LONG, WORKFLOW_RUN_COST_SPIKE,

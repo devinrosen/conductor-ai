@@ -2,17 +2,16 @@
 //! stricter by the `[queue.agent]` of the repo's registered checkout. A person is never limited.
 
 use std::collections::BTreeSet;
-use std::fmt;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
-use serde::Serialize;
 
 use super::modes::{current_mode, GateKind, Limits};
 use crate::error::{ConductorError, Result};
 use crate::pipeline::AgentPolicy;
 use crate::queue::actor::{stored_time, Caller};
 use crate::queue::QueueItem;
+pub use crate::refusals::{AgentRefusal, RefusedBy};
 use crate::waits::gate_kind::GateAsk;
 
 /// An action an agent's call is checked for.
@@ -158,54 +157,6 @@ impl AgentAction {
             },
             _ => format!("`{key}`"),
         }
-    }
-}
-
-/// Who refused an agent's action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum RefusedBy {
-    /// The watch mode in force doesn't allow it.
-    Mode,
-    /// The repo's `[queue.agent]` doesn't allow it, or the repo has none.
-    Policy,
-    /// Only a person takes it, in every mode.
-    Person,
-}
-
-impl RefusedBy {
-    pub fn name(self) -> &'static str {
-        match self {
-            RefusedBy::Mode => "mode",
-            RefusedBy::Policy => "policy",
-            RefusedBy::Person => "person",
-        }
-    }
-}
-
-/// An agent's action that was refused. Nothing was changed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct AgentRefusal {
-    /// The command refused: `queue retry`, `answering a gate`, …
-    pub action: String,
-    /// The key that refused it (`retry`, `answer_gates`, …), or `person` for an action only a
-    /// person takes.
-    pub key: String,
-    /// The watch mode in force.
-    pub mode: String,
-    /// Whether the mode, the repo's policy or the rule that only a person takes it refused it.
-    pub by: RefusedBy,
-    /// The repo's slug, when the action has one.
-    pub repo: Option<String>,
-    /// The refusal in words, naming all of the above.
-    pub message: String,
-}
-
-impl fmt::Display for AgentRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
     }
 }
 

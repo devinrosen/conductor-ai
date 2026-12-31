@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use runkon_sql_check::{Exceptions, Origins, Report};
 
 use super::*;
+use crate::db::query_plan::config;
 
 /// The query of #4339 before and after its fix, for `ids` runs.
 fn completed_steps(ids: usize, plus: &str) -> String {

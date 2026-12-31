@@ -1967,6 +1967,18 @@ fn test_label_prefix_first_match_wins() {
 }
 
 #[test]
+fn worktree_name_for_ticket_replaces_slashes_in_the_source_id() {
+    assert_eq!(
+        worktree_name_for_ticket("team/proj/7", "Fix it"),
+        "feat-team-proj-7-fix-it"
+    );
+    assert_eq!(
+        worktree_name_for_ticket("PROJ-7", "Fix it"),
+        "feat-PROJ-7-fix-it"
+    );
+}
+
+#[test]
 fn test_source_id_for_worktree_name_replaces_slashes() {
     assert_eq!(
         manager::source_id_for_worktree_name("team/proj/7"),
@@ -4077,7 +4089,7 @@ fn test_create_refuses_unsafe_names_and_changes_nothing() {
 #[test]
 fn test_safe_worktree_names_are_accepted() {
     use super::manager::ensure_safe_worktree_name;
-    let from_ticket = crate::text_util::worktree_name_for_ticket(
+    let from_ticket = worktree_name_for_ticket(
         "12",
         "Crash: `#(id)` & $HOME; \"quoted\" (über) 100%!",
     );

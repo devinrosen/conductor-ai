@@ -18,7 +18,7 @@ use super::catalog::{
     QUEUE_ITEMS_NOT_READY, QUEUE_ITEM_PARKED, QUEUE_NEEDS_CONDUCTOR, QUEUE_RELEASE_READY,
     QUEUE_RELEASE_STARTED, RUN_RESUMED, RUN_SUSPENDED,
 };
-use super::{notification_sink_configured, NotifyHooks};
+use super::{notification_sink_configured, HookDispatch, NotifyHooks};
 
 /// `""` for one, `"s"` otherwise: the plural ending of a counted noun.
 fn plural(n: usize) -> &'static str {

@@ -70,7 +70,7 @@ mod tests {
     /// variable set to `record_dir`.
     fn run_child(cwd: &Path, record_dir: Option<&Path>) {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", "db::record::tests::child_runs_statements"])
+        cmd.args(["--exact", "db_base::record::tests::child_runs_statements"])
             .env(CHILD, "1")
             .current_dir(cwd);
         match record_dir {

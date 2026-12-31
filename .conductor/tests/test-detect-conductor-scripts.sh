@@ -138,7 +138,8 @@ names_case() { # FILE...: a feature branch that commits only these files, review
 for f in \
   conductor-core/src/config.rs \
   conductor-core/src/pipeline/review_state/x.rs \
-  conductor-core/src/queue/watch/modes.rs \
+  conductor-core/src/queue_settings.rs \
+  conductor-core/src/watch_modes.rs \
   .conductor/scripts/lib-verify-config.sh; do
   case_begin "review-setting-names: a diff touching $f selects it"
   names_case "$f"

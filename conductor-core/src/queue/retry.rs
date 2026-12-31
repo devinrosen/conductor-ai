@@ -49,6 +49,7 @@ use super::runkon::mapping::runkon_option;
 use super::{clear_park, get_item, list_live_items, ParkedFrom, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
 use crate::github::parse_github_remote;
+pub use crate::refusals::{RetryRefusal, RetryRefusalReason};
 use crate::workflow::{WaitingOn, WorkflowRunStatus, WorkflowStepStatus, ROOTS_TREE_CTE};
 
 /// What a retry does with a failed item.
@@ -255,47 +256,6 @@ impl RetryRequest {
     }
 }
 
-/// Declares an enum of refusal reasons with each reason's code, so that its `ALL` can't miss one.
-macro_rules! refusal_reasons {
-    ($(#[$about:meta])* $name:ident { $($(#[$doc:meta])* $reason:ident => $code:literal,)+ }) => {
-        $(#[$about])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum $name {
-            $($(#[$doc])* $reason,)+
-        }
-
-        impl $name {
-            pub const ALL: &'static [Self] = &[$(Self::$reason),+];
-
-            /// Stable code for API clients.
-            pub fn code(self) -> &'static str {
-                match self {
-                    $(Self::$reason => $code,)+
-                }
-            }
-        }
-    };
-}
-pub(super) use refusal_reasons;
-
-refusal_reasons! {
-    /// Why a retry was refused.
-    RetryRefusalReason {
-        /// No queue item has the ID.
-        NotFound => "queue_item_not_found",
-        /// The item is in another state than failed (or already fixed).
-        NotFailed => "queue_item_not_failed",
-        /// The item waits behind another one.
-        Waiting => "queue_item_waiting",
-        NeedsSignOff => "queue_item_needs_sign_off",
-        /// The action or step doesn't apply to the item, or its run can't be resumed (also by a
-        /// retry without options, #4450).
-        Unavailable => "queue_retry_unavailable",
-        /// Someone else moved the item between the read and the write.
-        Changed => "queue_item_changed",
-    }
-}
-
 /// Closes a ticket's GitHub issue for [`RetryAction::CloseAsFixed`]. A trait so tests close
 /// nothing.
 pub trait IssueCloser {
@@ -314,14 +274,6 @@ impl IssueCloser for GhIssueCloser {
         })?;
         crate::github::close_issue_with_comment(&owner, &repo, issue, comment)
     }
-}
-
-/// A refused retry. Nothing was changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RetryRefusal {
-    pub reason: RetryRefusalReason,
-    /// The sentence to show a person.
-    pub message: String,
 }
 
 pub(super) fn refusal(reason: RetryRefusalReason, message: String) -> ConductorError {

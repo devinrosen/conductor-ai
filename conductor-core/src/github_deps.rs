@@ -22,7 +22,7 @@ use regex_lite::Regex;
 
 use crate::error::{ConductorError, Result};
 use crate::github::run_gh_graphql;
-use crate::tickets::TicketInput;
+use crate::ticket_input::TicketInput;
 
 /// Issues per GraphQL query.
 pub(crate) const GRAPHQL_CHUNK: usize = 50;

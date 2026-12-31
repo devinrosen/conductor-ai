@@ -119,7 +119,7 @@ fn refusal_message(path: &Path, default_db: &Path, older: &[OlderSchema]) -> Str
 mod tests {
     use super::*;
     use crate::db::migrations::{
-        run_own_with, LATER_MIGRATIONS, LATEST_SCHEMA_VERSION, RUNKON_FLOW,
+        self, run_own_with, LATER_MIGRATIONS, LATEST_SCHEMA_VERSION, RUNKON_FLOW,
     };
     use crate::db::{open_compat_with, open_database_with, BUSY_TIMEOUT};
     use std::time::Duration;

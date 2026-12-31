@@ -24,13 +24,15 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use super::actor::{record_on_item, Caller, QueueActionKind};
 use super::parking::{park_kind, ParkKind};
 use super::recheck::{judge, recheck_unrecorded, RecheckOutcome};
-use super::retry::{refusal_reasons, ticket_source_type};
+use super::retry::ticket_source_type;
 use super::watch::{authorize, AgentAction};
 use super::{resolve_item, QueueItem};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::github::parse_github_remote;
 use crate::private_names::{PrivateNamesGuard, VisibilitySource};
+pub use crate::refusals::{AnswerRefusal, AnswerRefusalReason, AnswerStep, AnswerUnfinished};
+use crate::repo::RepoManager;
 use crate::tickets::{TicketInput, TicketSyncer};
 
 /// What `queue answer` asks of GitHub. A trait so tests post and fetch nothing.
@@ -70,52 +72,8 @@ impl AnswerGithub for GhAnswerGithub {
     }
 }
 
-refusal_reasons! {
-    /// Why `queue answer` refused an answer of its own accord. The refusals it shares with
-    /// `queue recheck` are a [`super::RecheckRefusal`], those of an agent's permission a
-    /// [`super::watch::AgentRefusal`], and a private name a
-    /// [`crate::private_names::PrivateNamesRefusal`].
-    AnswerRefusalReason {
-        /// The item isn't held as not ready: there is no question to answer.
-        NotHeld => "queue_item_not_held",
-        /// The ticket isn't a GitHub issue, or its repo isn't on GitHub.
-        NotGithub => "queue_answer_not_github",
-        /// The text is empty.
-        EmptyText => "queue_answer_empty",
-    }
-}
-
-/// A refused answer. Nothing was posted or changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnswerRefusal {
-    pub reason: AnswerRefusalReason,
-    /// The sentence to show a person.
-    pub message: String,
-}
-
 fn refusal(reason: AnswerRefusalReason, message: String) -> ConductorError {
     ConductorError::QueueAnswerRefused(Box::new(AnswerRefusal { reason, message }))
-}
-
-/// The step that failed after the comment was posted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnswerStep {
-    /// Reading the issue, or one of its blockers, again.
-    Sync,
-    /// Making the check due.
-    Recheck,
-}
-
-/// An answer that was posted, after which the sync or the recheck failed. The comment stays.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnswerUnfinished {
-    /// The posted comment, when `gh` printed its URL.
-    pub comment_url: Option<String>,
-    pub failed: AnswerStep,
-    /// The command (or commands, in order) to run next.
-    pub next: String,
-    /// The sentence to show a person: that the comment was posted, what failed, and `next`.
-    pub message: String,
 }
 
 /// What [`answer_item`] did.
@@ -284,7 +242,8 @@ fn refuse_or_target(
             format!("the answer for {label} is empty, so there is nothing to post"),
         ));
     }
-    PrivateNamesGuard::new(conn, config, visibility).check_target(&item.repo_slug, &[text])?;
+    let repos = RepoManager::new(conn, config).list()?;
+    PrivateNamesGuard::new(&repos, config, visibility).check_target(&item.repo_slug, &[text])?;
     Ok(target)
 }
 

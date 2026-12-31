@@ -19,12 +19,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
-use crate::repo::{Repo, RepoManager};
+use crate::registered_repo::Repo;
 
 /// How long a cached visibility is used before `gh` is asked again.
 pub const VISIBILITY_TTL_HOURS: i64 = 24;
@@ -567,15 +566,17 @@ fn check_texts(
 /// The check run before a GitHub write: refuses text naming a private registered repo.
 /// [`crate::github::create_github_issue`] takes one, so no caller can post an issue without it.
 pub struct PrivateNamesGuard<'a> {
-    conn: &'a Connection,
+    repos: &'a [Repo],
     config: &'a Config,
     source: &'a dyn VisibilitySource,
 }
 
 impl<'a> PrivateNamesGuard<'a> {
-    pub fn new(conn: &'a Connection, config: &'a Config, source: &'a dyn VisibilitySource) -> Self {
+    /// `repos` are the registered repos ([`RepoManager::list`](crate::repo::RepoManager::list)),
+    /// read right before the check, so that a repo registered since counts.
+    pub fn new(repos: &'a [Repo], config: &'a Config, source: &'a dyn VisibilitySource) -> Self {
         Self {
-            conn,
+            repos,
             config,
             source,
         }
@@ -595,19 +596,18 @@ impl<'a> PrivateNamesGuard<'a> {
         self.run(|repos| resolve_target(repos, target), texts)
     }
 
-    /// The one place that lists the registered repos and runs the check.
+    /// The one place that runs the check.
     fn run(
         &self,
         resolve: impl FnOnce(&[Repo]) -> Result<(String, String)>,
         texts: &[&str],
     ) -> Result<CheckOutcome> {
-        let repos = RepoManager::new(self.conn, self.config).list()?;
-        let (owner, name) = resolve(&repos)?;
-        check_texts(&repos, self.config, self.source, &owner, &name, texts)
+        let (owner, name) = resolve(self.repos)?;
+        check_texts(self.repos, self.config, self.source, &owner, &name, texts)
     }
 }
 
-/// What [`refresh_on_register`] did.
+/// What [`refresh_on_register`](crate::repo::refresh_on_register) did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterRefresh {
     /// The remote isn't on GitHub, so there is nothing to read.
@@ -627,39 +627,6 @@ impl RegisterRefresh {
             _ => None,
         }
     }
-}
-
-/// Read the newly registered repo `slug`'s visibility through `source` and cache it (`repo
-/// register`, CLI and MCP alike). Production passes [`GhVisibility::default_cache`]; tests pass
-/// [`FixedVisibility`]. Best effort for the caller: an unread visibility is fetched at the next
-/// check.
-pub fn refresh_on_register(
-    conn: &Connection,
-    config: &Config,
-    slug: &str,
-    source: &dyn VisibilitySource,
-) -> Result<RegisterRefresh> {
-    let repo = RepoManager::new(conn, config).get_by_slug(slug)?;
-    let Some((owner, name)) = crate::github::parse_github_remote(&repo.remote_url) else {
-        return Ok(RegisterRefresh::NoGithubRemote);
-    };
-    Ok(RegisterRefresh::Refreshed(source.refresh(&owner, &name)))
-}
-
-/// The line to show a person after `repo register` (CLI and MCP alike), or `None` when the
-/// visibility was read. A failed refresh is reported too, with the `note: ` prefix included, so
-/// the two callers print the same text.
-pub fn register_visibility_note(
-    conn: &Connection,
-    config: &Config,
-    slug: &str,
-    source: &dyn VisibilitySource,
-) -> Option<String> {
-    let note = match refresh_on_register(conn, config, slug, source) {
-        Ok(r) => r.note(slug)?,
-        Err(e) => format!("could not read {slug}'s visibility: {e}"),
-    };
-    Some(format!("note: {note}"))
 }
 
 /// An in-memory [`VisibilitySource`]: `owner/name` (any case) → visibility; anything else is
@@ -687,6 +654,7 @@ impl VisibilitySource for FixedVisibility {
 mod tests {
     use super::*;
     use crate::config::RepoUserSettings;
+    use crate::repo::RepoManager;
     use crate::test_helpers::t0;
     use std::cell::Cell;
     use std::rc::Rc;
@@ -1034,58 +1002,6 @@ mod tests {
     }
 
     #[test]
-    fn refresh_on_register_reads_through_the_source() {
-        let conn = crate::test_helpers::create_test_conn();
-        let config = Config::default();
-        RepoManager::new(&conn, &config)
-            .register("sec", "/tmp/s", "https://github.com/acme/sec.git", None)
-            .unwrap();
-        let src = FixedVisibility::default().with("acme/sec", RepoVisibility::Private);
-        let got = refresh_on_register(&conn, &config, "sec", &src).unwrap();
-        assert_eq!(got, RegisterRefresh::Refreshed(RepoVisibility::Private));
-        assert_eq!(got.note("sec"), None);
-        let unknown = refresh_on_register(&conn, &config, "sec", &FixedVisibility::default());
-        let note = unknown.unwrap().note("sec").unwrap();
-        assert!(note.contains("sec"), "{note}");
-    }
-
-    #[test]
-    fn register_visibility_note_reports_unknown_and_errors() {
-        let conn = crate::test_helpers::create_test_conn();
-        let config = Config::default();
-        RepoManager::new(&conn, &config)
-            .register("sec", "/tmp/s", "https://github.com/acme/sec.git", None)
-            .unwrap();
-        let known = FixedVisibility::default().with("acme/sec", RepoVisibility::Private);
-        assert_eq!(
-            register_visibility_note(&conn, &config, "sec", &known),
-            None
-        );
-        let note =
-            register_visibility_note(&conn, &config, "sec", &FixedVisibility::default()).unwrap();
-        assert!(note.starts_with("note: ") && note.contains("sec"), "{note}");
-        let err =
-            register_visibility_note(&conn, &config, "nope", &FixedVisibility::default()).unwrap();
-        assert!(
-            err.starts_with("note: could not read nope's visibility"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn refresh_on_register_non_github_remote() {
-        let conn = crate::test_helpers::create_test_conn();
-        let config = Config::default();
-        RepoManager::new(&conn, &config)
-            .register("local", "/tmp/l", "https://example.com/x/y.git", None)
-            .unwrap();
-        assert_eq!(
-            refresh_on_register(&conn, &config, "local", &FixedVisibility::default()).unwrap(),
-            RegisterRefresh::NoGithubRemote
-        );
-    }
-
-    #[test]
     fn guard_check_target_reads_registered_repos() {
         let conn = crate::test_helpers::create_test_conn();
         let config = Config::default();
@@ -1105,7 +1021,8 @@ mod tests {
         )
         .unwrap();
         let (_, src) = setup();
-        let guard = PrivateNamesGuard::new(&conn, &config, &src);
+        let repos = mgr.list().unwrap();
+        let guard = PrivateNamesGuard::new(&repos, &config, &src);
         let err = guard
             .check_target("open-tool", &["secret-ios"])
             .unwrap_err();

@@ -14,6 +14,8 @@ use std::path::Path;
 use runkon_sql_check::CheckConfig;
 use rusqlite::Connection;
 
+use super::migrations::MigrationSteps;
+
 /// The tables that grow with every run.
 const BIG_TABLES: [&str; 4] = [
     "workflow_runs",
@@ -25,11 +27,12 @@ const BIG_TABLES: [&str; 4] = [
 /// Columns with few different values: an index that starts with one can match most of a table.
 const BROAD_COLUMNS: [&str; 4] = ["status", "gate_type", "runtime", "workflow_name"];
 
-/// The check's configuration for the workspace at `root`.
-pub fn config(root: &Path) -> CheckConfig {
-    CheckConfig::new(|| {
+/// The check's configuration for the workspace at `root`, with the migration steps that
+/// [`crate::db`] passes in.
+pub fn config(root: &Path, steps: MigrationSteps) -> CheckConfig {
+    CheckConfig::new(move || {
         let conn = Connection::open_in_memory()?;
-        super::migrations::run(&conn)?;
+        super::migrations::run(&conn, steps)?;
         Ok(conn)
     })
     .big_tables(BIG_TABLES)

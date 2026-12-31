@@ -17,8 +17,8 @@ use crate::idle::{self, IdleState, SpellChange};
 use crate::waits::parse_since;
 
 use super::{
-    catalog, is_recent, notification_sink_configured, try_claim_notification, NotifyHooks,
-    NOTIFY_MAX_AGE_SECS,
+    catalog, is_recent, notification_sink_configured, try_claim_notification, HookDispatch,
+    NotifyHooks, NOTIFY_MAX_AGE_SECS,
 };
 
 /// `notification_log.event_type` for hook delivery of `conductor.idle`.

@@ -378,6 +378,79 @@ pub struct NotifyConfig {
     pub hooks: Vec<HookConfig>,
 }
 
+/// The user's hooks and the per-repo trust settings, as `Config::notify_hooks` builds them.
+#[derive(Clone, Copy)]
+pub struct NotifyHooks<'a> {
+    /// `[[notify.hooks]]` in `~/.conductor/config.toml`.
+    pub user: &'a [HookConfig],
+    /// `[repos.<slug>]`. `None` means no repo is trusted.
+    pub repos: Option<&'a HashMap<String, RepoUserSettings>>,
+    /// `[defaults] default_branch`, the fallback when a repo names none.
+    pub global_default_branch: &'a str,
+}
+
+impl<'a> NotifyHooks<'a> {
+    /// The user's hooks only: no repo is trusted, so no repo hook is ever read and the
+    /// default branch is never consulted.
+    pub const fn user_only(user: &'a [HookConfig]) -> Self {
+        Self {
+            user,
+            repos: None,
+            global_default_branch: "",
+        }
+    }
+}
+
+impl NotifyHooks<'static> {
+    /// No hooks at all: nothing configured, no repo trusted.
+    pub const fn none() -> Self {
+        Self::user_only(&[])
+    }
+}
+
+impl NotifyHooks<'_> {
+    pub(crate) fn trusts(&self, repo_slug: &str) -> bool {
+        self.repos
+            .and_then(|r| r.get(repo_slug))
+            .is_some_and(|s| s.trust_hooks)
+    }
+
+    /// True when nothing could fire: no user hooks and no repo with `trust_hooks = true`.
+    ///
+    /// A trusted repo counts even if it declares no hooks (that would need a git read), so
+    /// events are still built and claimed for it.
+    pub fn is_empty(&self) -> bool {
+        self.user.is_empty()
+            && !self
+                .repos
+                .is_some_and(|r| r.values().any(|s| s.trust_hooks))
+    }
+}
+
+/// Returns `true` when at least one notification sink is configured: the
+/// desktop/Slack sink (`[notifications] enabled`) or any `[[notify.hooks]]` entry (the user's, or those of a repo with `trust_hooks`).
+///
+/// Single source of truth for the `fire_*` early-return guards and for callers
+/// that decide whether to load notification data at all.
+pub fn notification_sink_configured(config: &NotificationConfig, hooks: NotifyHooks<'_>) -> bool {
+    config.enabled || !hooks.is_empty()
+}
+
+/// Default stall-detection threshold for agent JSONL streams.
+///
+/// If no output is received for this duration, the drain loop returns
+/// `DrainOutcome::StalledOut` and the run is marked failed with reason
+/// `"stall_timeout"`. Conservative (5 min) to avoid false positives from
+/// legitimate long-running tool calls or prompt-cache writes.
+pub const DEFAULT_STALL_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Default host-enforced turn cap for workflow-driven Claude steps.
+///
+/// Applied to all workflow-driven Claude steps. Covers complex coding steps
+/// (30–55 turns typical upper bound) with a 2× safety margin. Per-step
+/// `max_turns:` override in the `.wf` file can raise or lower this.
+pub const DEFAULT_MAX_TURNS: u32 = 100;
+
 /// Per-agent execution settings (global, not per-run).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AgentsConfig {
@@ -439,7 +512,7 @@ impl AgentsConfig {
     pub fn stall_threshold(&self) -> std::time::Duration {
         self.stall_threshold_secs
             .map(std::time::Duration::from_secs)
-            .unwrap_or(crate::agent_runtime::DEFAULT_STALL_THRESHOLD)
+            .unwrap_or(DEFAULT_STALL_THRESHOLD)
     }
 
     /// Resolve the turn cap for a workflow step.
@@ -451,10 +524,7 @@ impl AgentsConfig {
         if !self.enforce_turn_limit {
             return None;
         }
-        Some(
-            self.max_turns
-                .unwrap_or(crate::agent_runtime::DEFAULT_MAX_TURNS),
-        )
+        Some(self.max_turns.unwrap_or(DEFAULT_MAX_TURNS))
     }
 }
 
@@ -742,14 +812,14 @@ pub struct PriorityConfig {
     /// A waiter older than this moves up one rank: `"0"` (off) or a whole number with `s`, `m`
     /// or `h`, such as `"30m"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(regex(pattern = crate::queue::priority::MAX_WAIT_PATTERN))]
+    #[schemars(regex(pattern = crate::queue_settings::MAX_WAIT_PATTERN))]
     pub max_wait: Option<String>,
 }
 
 impl PriorityConfig {
     /// The keys a priority table may have: the [`RankKey`] names and `max_wait`.
     pub fn keys() -> Vec<&'static str> {
-        use crate::queue::priority::{RankKey, MAX_WAIT_KEY};
+        use crate::queue_settings::{RankKey, MAX_WAIT_KEY};
         RankKey::ALL
             .iter()
             .map(|key| key.as_str())
@@ -766,7 +836,7 @@ impl PriorityConfig {
 /// `table`), with an unknown key, a rank that isn't a whole number 0-9, or a `max_wait` that
 /// isn't `"0"` or a whole number with `s`, `m` or `h`. Each error names the table and the key.
 fn validate_priority_table(table: &str, value: &toml::Value) -> Result<()> {
-    use crate::queue::priority::{parse_max_wait, RankKey, MAX_RANK, MAX_WAIT_KEY};
+    use crate::queue_settings::{parse_max_wait, RankKey, MAX_RANK, MAX_WAIT_KEY};
     let Some(entries) = value.as_table() else {
         return Err(ConductorError::Config(format!(
             "`{table}` must be a table, with the keys {}",
@@ -938,7 +1008,7 @@ pub struct QueueConfig {
     /// and maybe a `repo` and `runs` (`outside` when left out, `queue` or `all`). Read when a
     /// process starts; `conductor queue pool assign` changes one live and wins over this.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pool_assignments: Vec<crate::queue::assignments::AssignmentConfig>,
+    pub pool_assignments: Vec<crate::queue_settings::AssignmentConfig>,
     /// `[queue.priority]`: the rank of each stage among a pool's waiters, and `max_wait` (#4227).
     /// A repo's `[repos.<slug>.queue.priority]` overrides it key by key.
     #[serde(default, skip_serializing_if = "PriorityConfig::is_unset")]
@@ -955,10 +1025,10 @@ pub struct QueueConfig {
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
-        deserialize_with = "crate::queue::watch::modes::deserialize_watch_modes"
+        deserialize_with = "crate::watch_modes::deserialize_watch_modes"
     )]
-    #[schemars(with = "BTreeMap<String, crate::queue::watch::WatchModeTable>")]
-    pub watch_modes: BTreeMap<String, crate::queue::watch::WatchModeTable>,
+    #[schemars(with = "BTreeMap<String, crate::watch_modes::WatchModeTable>")]
+    pub watch_modes: BTreeMap<String, crate::watch_modes::WatchModeTable>,
     /// How long a request may wait in an agent's hands (#4473): the minutes from when it began to
     /// wait, unless a `queue fixing` mark lasts longer, and the minutes after an agent's `queue
     /// wait` returned while the agent counts as watching still. Then the person is told. 0 is
@@ -1015,9 +1085,7 @@ impl QueueConfig {
     /// Refuse a `[queue.pools]` name that is one of the queue's own pools or can't name a pool,
     /// and a `[[queue.pool_assignments]]` entry that can't count.
     fn validate_pools(&self) -> Result<()> {
-        use crate::queue::runkon::item::{
-            is_reserved_pool, pool_name_problem, AGENT_POOL, EXTERNAL_POOL,
-        };
+        use crate::queue_settings::{is_reserved_pool, pool_name_problem, AGENT_POOL, EXTERNAL_POOL};
         for name in self.pools.keys() {
             if let Some(problem) = pool_name_problem(name) {
                 return Err(ConductorError::Config(format!(
@@ -1036,7 +1104,7 @@ impl QueueConfig {
                 )));
             }
         }
-        crate::queue::assignments::validate_config(self).map_err(ConductorError::Config)
+        crate::queue_settings::validate_config(self).map_err(ConductorError::Config)
     }
 }
 
@@ -1755,13 +1823,13 @@ impl Config {
     /// Returns `true` when any notification sink is configured
     /// (`[notifications] enabled` or at least one `[[notify.hooks]]` entry).
     pub fn notification_sink_configured(&self) -> bool {
-        crate::notify::notification_sink_configured(&self.notifications, self.notify_hooks())
+        notification_sink_configured(&self.notifications, self.notify_hooks())
     }
 
     /// The hook set every `fire_*` function takes: the user's `[[notify.hooks]]` plus the
     /// hooks of each repo the user trusts (`[repos.<slug>] trust_hooks = true`).
-    pub fn notify_hooks(&self) -> crate::notify::NotifyHooks<'_> {
-        crate::notify::NotifyHooks {
+    pub fn notify_hooks(&self) -> NotifyHooks<'_> {
+        NotifyHooks {
             user: &self.notify.hooks,
             repos: Some(&self.repos),
             global_default_branch: &self.defaults.default_branch,
@@ -1777,8 +1845,8 @@ impl Config {
     }
 
     /// The watch modes of this machine: the built-ins with `[queue.watch_modes]` (#3999).
-    pub fn watch_modes(&self) -> crate::queue::watch::WatchModes {
-        crate::queue::watch::WatchModes::new(self.queue.watch_modes.clone())
+    pub fn watch_modes(&self) -> crate::watch_modes::WatchModes {
+        crate::watch_modes::WatchModes::new(self.queue.watch_modes.clone())
     }
 
     /// The watch mode in force at `now`, from the stored mode and this machine's modes (#3999).
@@ -1786,8 +1854,8 @@ impl Config {
         &self,
         conn: &rusqlite::Connection,
         now: chrono::DateTime<chrono::Utc>,
-    ) -> crate::error::Result<crate::queue::watch::WatchModeStatus> {
-        crate::queue::watch::current_mode(conn, &self.watch_modes(), now)
+    ) -> crate::error::Result<crate::watch_modes::WatchModeStatus> {
+        crate::watch_modes::current_mode(conn, &self.watch_modes(), now)
     }
 
     /// Returns the Gemini API key from the `GEMINI_API_KEY` environment variable.
@@ -1954,7 +2022,7 @@ pub(crate) fn parse_config_text(contents: &str, path: &std::path::Path) -> Resul
         toml::from_str(contents).map_err(|e| ConductorError::Config(e.to_string()))?;
     // Before the typed parse, so that an error names the table and the key (#4227).
     validate_priority_tables(&raw)?;
-    crate::queue::watch::validate_watch_modes(&raw)?;
+    crate::watch_modes::validate_watch_modes(&raw)?;
     refuse_old_server_section(&raw, contents, path)?;
     let config: Config =
         toml::from_str(contents).map_err(|e| ConductorError::Config(e.to_string()))?;
@@ -1987,13 +2055,13 @@ pub(crate) fn parse_config_text(contents: &str, path: &std::path::Path) -> Resul
 
     // An `on` arm that matches no event never fires; say so, with the valid names.
     for (i, hook) in config.notify.hooks.iter().enumerate() {
-        for arm in crate::notify::catalog::unmatched_on_arms(&hook.on) {
+        for arm in crate::notify_catalog::unmatched_on_arms(&hook.on) {
             tracing::warn!(
                 "[[notify.hooks]] #{} on = \"{}\": `{arm}` matches no event; valid events: {}; \
                  run `conductor notify events` for their fields",
                 i + 1,
                 hook.on,
-                crate::notify::catalog::event_names_csv()
+                crate::notify_catalog::event_names_csv()
             );
         }
     }

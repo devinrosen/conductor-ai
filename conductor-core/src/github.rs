@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ConductorError, Result, SubprocessFailure};
 use crate::process_utils::output_within;
-use crate::tickets::{ClosedAs, IssueDates, TicketInput, TicketLabelInput};
+use crate::ticket_input::{ClosedAs, IssueDates, TicketInput, TicketLabelInput};
 
 /// Build an `"owner/repo"` slug from its two components.
 fn repo_slug(owner: &str, repo: &str) -> String {

@@ -33,7 +33,9 @@ use crate::needs_you::{try_needs_you_in_mode, NeedsYouEntry};
 use crate::queue::watch::{current_mode, NotifyMode, WatchModeStatus, OFF};
 use crate::waits::{PersonRequestKind, Subject};
 
-use super::{catalog, notification_sink_configured, try_claim_notification, NotifyHooks};
+use super::{
+    catalog, notification_sink_configured, try_claim_notification, HookDispatch, NotifyHooks,
+};
 
 /// `notification_log.event_type` for hook delivery of `needs_you.waiting`.
 pub const NEEDS_YOU_WAITING_EVENT_TYPE: &str = "needs_you_waiting";

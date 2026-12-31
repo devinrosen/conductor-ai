@@ -111,6 +111,12 @@ The rest stays in `conductor-core/src/workflow/`, because the crate's whole answ
 
 The workflow engine turned out not to depend on conductor's domain: resumable runs, parallel fan-out, human gates, loops and nested workflows apply to any agent pipeline. Keeping it in conductor-specific code tied it to one host. As runkon, conductor supplies its domain through the engine's traits (`conductor-core/src/workflow/runkon_bridge/`), and model vendors are separate crates that a host opts into. APIs can still break between alpha versions.
 
+### The basic modules of conductor-core
+
+Eighteen modules of `conductor-core` are its base: `error`, `config`, `db_base`, `git`, `github`, `private_names` and the like. They use each other and nothing else of the crate, so that they can become a crate of their own. The test `basic_modules_use_only_basic_modules` in `conductor-core/src/layers.rs` has the list. It reads their sources and fails with the file and line of each `crate::` or `super::` path to another module. A module that uses only basic modules may join the list, and none may be taken off.
+
+When a basic module needs something from above, move that piece down into a basic module and re-export it from its old place, as `queue::priority` does with `queue_settings`. Or pass it in, as with the database: `db_base` holds the connections and the migrations and takes the two functions of the queue and the workflows that the migrations call (`MigrationSteps`). `db` passes them and re-exports the rest, so everything above the basic modules uses `db`.
+
 ## How a workflow run executes
 
 1. A surface starts the run:
@@ -149,7 +155,7 @@ A custom DerivedData location set in Xcode isn't looked up. The code is in `cond
 
 ## Database
 
-SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-second busy timeout. Versioned migrations in `conductor-core/src/db/migrations/` manage the schema, and [diagrams/database-schema.mmd](diagrams/database-schema.mmd) shows it, without the `runkon_*` tables, which the runkon crates create themselves. Key tables by domain:
+SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-second busy timeout. Versioned migrations in `conductor-core/src/db/migrations/` manage the schema. They belong to the module `db_base`, whose files are in `src/db/`; the module `db` (`src/db_open.rs`) runs them with the two functions they need from the queue and the workflows ([basic modules](#the-basic-modules-of-conductor-core)). [diagrams/database-schema.mmd](diagrams/database-schema.mmd) shows the schema, without the `runkon_*` tables, which the runkon crates create themselves. Key tables by domain:
 
 | Domain | Tables |
 |---|---|
