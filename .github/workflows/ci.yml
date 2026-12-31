@@ -15,7 +15,7 @@ env:
 # doesn't run it again. It comes right after the step that runs the check and has the same `if`,
 # so it is skipped whenever the check is skipped or fails. The passed-tests artifact (job Test)
 # says the same for the single tests. Two names are for the release workflow only and unknown to
-# verify: "cargo build --workspace" and "pipeline base tests" (#4368). conductor-core's
+# verify: "cargo build --workspace" and "pipeline base tests" (#4368). conductor-verify's
 # pipeline::ci_steps tests check that every "ran:" step names what its job runs.
 # pipeline/README.md, "What CI already ran".
 jobs:
@@ -30,6 +30,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       base: ${{ steps.filter.outputs.base }}
+      verify: ${{ steps.filter.outputs.verify }}
       core: ${{ steps.filter.outputs.core }}
       cli: ${{ steps.filter.outputs.cli }}
       tui: ${{ steps.filter.outputs.tui }}
@@ -54,6 +55,7 @@ jobs:
               - '**/Cargo.toml'
               - 'Cargo.lock'
               - 'conductor-base/**'
+              - 'conductor-verify/**'
               - 'conductor-core/**'
               - 'conductor-cli/**'
               - 'conductor-tui/**'
@@ -71,21 +73,29 @@ jobs:
             # .config/nextest.toml sets every test's time limit and rust-toolchain.toml the Rust
             # they are built with, so each crate filter has both. A conductor-core test compares
             # their versions with this file (#4370), so `core` has ci.yml too.
-            # conductor-core's pipeline::ci_steps tests read ci.yml too (#4364), and one of
-            # pipeline::verify_run reads merged-suites.sh (#4403). settings_schema's test fails when
-            # the committed docs/schemas/ are out of date (#4425).
+            # conductor-verify's pipeline::ci_steps tests read ci.yml too (#4364), and one of its
+            # pipeline::verify_run reads merged-suites.sh (#4403). conductor-core's settings_schema
+            # test fails when the committed docs/schemas/ are out of date (#4425).
             base:
               - '.config/**'
               - 'rust-toolchain.toml'
               - 'conductor-base/**'
               - 'Cargo.lock'
-            core:
-              - 'docs/schemas/**'
+            verify:
               - '.conductor/scripts/merged-suites.sh'
               - '.github/workflows/ci.yml'
               - '.config/**'
               - 'rust-toolchain.toml'
+              - 'conductor-verify/**'
+              - 'conductor-base/**'
+              - 'Cargo.lock'
+            core:
+              - 'docs/schemas/**'
+              - '.github/workflows/ci.yml'
+              - '.config/**'
+              - 'rust-toolchain.toml'
               - 'conductor-core/**'
+              - 'conductor-verify/**'
               - 'conductor-base/**'
               - 'Cargo.lock'
             # The CLI links conductor-server, and its tests/all/server.rs starts the server.
@@ -99,6 +109,7 @@ jobs:
               - '.conductor/scripts/check-release-ready.sh'
               - '.conductor/scripts/merged-suites.sh'
               - 'conductor-core/**'
+              - 'conductor-verify/**'
               - 'conductor-base/**'
               - 'Cargo.lock'
             tui:
@@ -106,6 +117,7 @@ jobs:
               - 'rust-toolchain.toml'
               - 'conductor-tui/**'
               - 'conductor-core/**'
+              - 'conductor-verify/**'
               - 'conductor-base/**'
               - 'Cargo.lock'
             server:
@@ -114,6 +126,7 @@ jobs:
               - 'conductor-server/**'
               - 'docs/api/**'
               - 'conductor-core/**'
+              - 'conductor-verify/**'
               - 'conductor-base/**'
               - 'Cargo.lock'
             workflows:
@@ -141,10 +154,10 @@ jobs:
               - 'scripts/passed-tests.py'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
-              - 'conductor-core/src/pipeline/verify_config.rs'
-              - 'conductor-core/src/pipeline/verify_config/**'
-              - 'conductor-core/src/pipeline/verify_plan.rs'
-              - 'conductor-core/src/pipeline/verify_plan/**'
+              - 'conductor-verify/src/pipeline/verify_config.rs'
+              - 'conductor-verify/src/pipeline/verify_config/**'
+              - 'conductor-verify/src/pipeline/verify_plan.rs'
+              - 'conductor-verify/src/pipeline/verify_plan/**'
               - 'conductor-cli/src/handlers/pipeline.rs'
             # What the packaged pipeline base contains or is built from: wider than
             # pipeline_scripts under .conductor/, because the base also ships workflows,
@@ -209,6 +222,9 @@ jobs:
       - name: "ran: cargo clippy -p conductor-base"
         if: needs.changes.outputs.rust == 'true'
         run: echo "ran on this commit"
+      - name: "ran: cargo clippy -p conductor-verify"
+        if: needs.changes.outputs.rust == 'true'
+        run: echo "ran on this commit"
       - name: "ran: cargo clippy -p conductor-core"
         if: needs.changes.outputs.rust == 'true'
         run: echo "ran on this commit"
@@ -259,6 +275,7 @@ jobs:
         env:
           RUST: ${{ needs.changes.outputs.rust }}
           BASE: ${{ needs.changes.outputs.base }}
+          VERIFY: ${{ needs.changes.outputs.verify }}
           CORE: ${{ needs.changes.outputs.core }}
           CLI: ${{ needs.changes.outputs.cli }}
           TUI: ${{ needs.changes.outputs.tui }}
@@ -266,6 +283,7 @@ jobs:
         run: |
           pkgs=()
           if [ "$BASE" = true ]; then pkgs+=(-p conductor-base); fi
+          if [ "$VERIFY" = true ]; then pkgs+=(-p conductor-verify); fi
           if [ "$CORE" = true ]; then pkgs+=(-p conductor-core); fi
           if [ "$CLI" = true ]; then pkgs+=(-p conductor-cli); fi
           if [ "$TUI" = true ]; then pkgs+=(-p conductor-tui); fi
@@ -279,7 +297,7 @@ jobs:
           cargo nextest archive "${pkgs[@]}" --archive-file nextest-archive.tar.zst
           echo "has_tests=true" >> "$GITHUB_OUTPUT"
           # Every crate's tests run, so Query Plans can tell a stale exception.
-          if [ ${#pkgs[@]} -eq 10 ]; then echo "full=true" >> "$GITHUB_OUTPUT"; fi
+          if [ ${#pkgs[@]} -eq 12 ]; then echo "full=true" >> "$GITHUB_OUTPUT"; fi
           # The archive of conductor-core's tests built check-query-plans too. Otherwise build it
           # with the same packages, so that few crates are compiled again.
           if [ "$CORE" != true ]; then

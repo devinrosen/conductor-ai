@@ -1,5 +1,5 @@
-//! Conductor's domain logic. The basic modules under it are in `conductor-base`, and this crate
-//! re-exports them.
+//! Conductor's domain logic. The basic modules under it are in `conductor-base`, and the code
+//! behind `conductor pipeline verify` is in `conductor-verify`. This crate re-exports both.
 
 pub use conductor_base::{
     disk, error, github, github_deps, new_id, notify_catalog, process_group, process_utils,

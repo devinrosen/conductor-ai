@@ -106,10 +106,11 @@ pub const AGENT_POOL: &str = "agent";
 /// (`conductor_core::queue::runkon::item::merge_pool`).
 pub const MERGE_POOL: &str = "merge";
 /// The pool of the CPU-heavy script steps: builds and test suites (#4189). Its size is
-/// `[queue.pools] compute`, else
-/// `conductor_core::queue::runkon::item::DEFAULT_COMPUTE_PLACES`. Unlike the
-/// queue's own pools it isn't reserved: `[queue.pools]` sizes it and `[step_pools]` may name it.
+/// `[queue.pools] compute`, else [`DEFAULT_COMPUTE_PLACES`]. Unlike the queue's own pools it
+/// isn't reserved: `[queue.pools]` sizes it and `[step_pools]` may name it.
 pub const COMPUTE_POOL: &str = "compute";
+/// The places of the [`COMPUTE_POOL`] when `[queue.pools]` doesn't size it.
+pub const DEFAULT_COMPUTE_PLACES: u32 = 2;
 /// The pool of the script steps that wait on something outside, such as GitHub's CI (#4274). It
 /// has no limit, so nobody waits for a place: it shows who waits on what. It is reserved, as
 /// nothing sizes it, but `[step_pools]` may name it.

@@ -3,7 +3,7 @@
 # those verify or an earlier step passed or CI ran on this commit. The real `conductor pipeline acceptance-checks`
 # (VERIFY_CONFIG_CONDUCTOR, set by run.sh) and ci-check-result.sh and verified-sha.sh, over a
 # scratch repo in cargo mode with stubs for cargo, gh and one device suite. The parts that need
-# neither are in Rust (pipeline::verify_run::acceptance).
+# neither are in Rust (conductor-verify's pipeline::verify_run::acceptance).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 

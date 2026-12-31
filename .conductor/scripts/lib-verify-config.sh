@@ -118,7 +118,7 @@
 #                                  # from the BASE branch's file, never the PR's
 #
 # The file is TOML, parsed and validated by `conductor pipeline verify-config` (#3705;
-# conductor-core's pipeline::verify_config), whose `--format sh` output vc_load evals. An
+# conductor-verify's pipeline::verify_config), whose `--format sh` output vc_load evals. An
 # unknown key or table, a value of the wrong type, a TOML syntax error or a broken rule
 # above is an error naming the file and line: vc_load returns 1 with VC_ERROR set, and each
 # script reports it as a failure instead of silently using a default. Without a file
@@ -170,7 +170,7 @@
 # vc_crate_of PATH prints the crate a changed file belongs to (longest dir prefix).
 # vc_plan (verify.sh) and vc_smoke_targets (smoke-workflows.sh) set VC_PLAN, the JSON of
 # `conductor pipeline verify-plan` (#3706): which checks verify runs and which workflows
-# it smokes, decided in conductor-core's pipeline::verify_plan.
+# it smokes, decided in conductor-verify's pipeline::verify_plan.
 
 _VC_TAB=$'\t'
 

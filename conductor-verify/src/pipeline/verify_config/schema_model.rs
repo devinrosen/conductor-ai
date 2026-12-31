@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 
-use crate::pipeline::queue_config::DURATION_PATTERN;
+use conductor_base::text_util::DURATION_PATTERN;
 
 /// A time limit: a duration from `"1s"` to `"24h"`, or a bare whole number of seconds. The one
 /// schema of every `timeout` key of the file.
@@ -57,7 +57,7 @@ fn duration_schema(_: &mut SchemaGenerator) -> Schema {
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "VerifyToml")]
-pub(crate) struct VerifyToml {
+pub struct VerifyToml {
     /// The conductor command the scripts run, word-split with no shell, such as
     /// `"cargo run -q --bin conductor --"`. Default `conductor`. Not empty.
     #[schemars(extend("default" = "conductor"))]

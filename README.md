@@ -137,11 +137,12 @@ For full details on the DSL grammar, constructs, structured output, and design t
 
 ## Architecture
 
-Five crates in a Cargo workspace:
+Six crates in a Cargo workspace:
 
 | Crate | Role |
 |---|---|
 | **conductor-base** | Library with the basic modules under core (errors, config, DB connection and migrations, git, `gh`) |
+| **conductor-verify** | Library with the code behind `conductor pipeline verify` (`verify.toml`, the plan of the checks, their runner) |
 | **conductor-core** | Library with all domain logic (repos, worktrees, tickets, agents, workflows) |
 | **conductor-cli** | Thin CLI binary using clap, also the MCP server and the API server |
 | **conductor-tui** | Terminal UI using ratatui + crossterm |

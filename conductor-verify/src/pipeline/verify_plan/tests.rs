@@ -1094,8 +1094,8 @@ fn a_commit_as_the_base_matches_only_the_device_entries_changed_since_it() {
     assert_eq!(device_matched, vec!["xcodebuild test"]);
 }
 
-/// With conductor-ai's own verify.toml, a change in conductor-base runs the whole suites of the
-/// crate and of every crate that depends on it (#4709).
+/// With conductor-ai's own verify.toml, a change in conductor-base or conductor-verify runs the
+/// whole suites of the crate and of every crate that depends on it (#4709, #4710).
 #[test]
 fn a_change_in_conductor_base_tests_every_crate_that_depends_on_it() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -1106,13 +1106,22 @@ fn a_change_in_conductor_base_tests_every_crate_that_depends_on_it() {
         .keys()
         .map(|name| CrateDir::new(name, name))
         .collect();
-    let changed = paths(&["conductor-base/src/config.rs"]);
-    let plan = decide(Some(&changed), &cfg, &crates, &WorkflowIndex::default());
-    for (krate, uses) in &dependencies {
-        if krate == "conductor-base" || uses.contains("conductor-base") {
-            assert!(plan.crates.contains(krate), "{krate}: {:?}", plan.crates);
-            assert_eq!(plan.filter_for(krate), None, "{krate}");
+    for (lower, file) in [
+        ("conductor-base", "src/config.rs"),
+        ("conductor-verify", "src/pipeline/verify_config.rs"),
+    ] {
+        let changed = vec![format!("{lower}/{file}")];
+        let plan = decide(Some(&changed), &cfg, &crates, &WorkflowIndex::default());
+        for (krate, uses) in &dependencies {
+            let tested = krate == lower || uses.contains(lower);
+            assert_eq!(
+                plan.crates.contains(krate),
+                tested,
+                "{lower}, {krate}: {:?}",
+                plan.crates
+            );
+            assert_eq!(plan.filter_for(krate), None, "{lower}, {krate}");
         }
+        assert!(plan.crates.len() > 1, "{:?}", plan.crates);
     }
-    assert!(plan.crates.len() > 1, "{:?}", plan.crates);
 }

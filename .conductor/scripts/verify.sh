@@ -2,7 +2,7 @@
 # verify.sh — the checks that gate a PR (#3065), run by `conductor pipeline verify` (#4114).
 #
 # The checks, their stages, the readers of their output and the result all live in
-# conductor-core's pipeline::verify_run; this script only finds what the command needs from the
+# conductor-verify's pipeline::verify_run; this script only finds what the command needs from the
 # pipeline layers and runs it. It parses nothing. The contract (inputs, result, its JSON Schema,
 # overrides in another language or wrapping the command) is in pipeline/README.md, "The verify
 # script's contract".

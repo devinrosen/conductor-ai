@@ -5,7 +5,7 @@
 #
 # An old name means what its new name means and keeps working. A file with both is an error that
 # names both. The scripts read verify.toml through `conductor pipeline verify-config`, whose parser
-# knows every rename (conductor-core's pipeline::setting_names, the Rust table). This table holds
+# knows every rename (conductor-verify's pipeline::setting_names, the Rust table). This table holds
 # only the keys a script reads from the text itself. Part 2 of #4499's rename, [flaky] budget_secs
 # to budget (#4606), is read only through conductor, so it has no row here.
 #

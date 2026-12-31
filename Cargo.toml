@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "conductor-base",
+    "conductor-verify",
     "conductor-core",
     "conductor-cli",
     "conductor-tui",

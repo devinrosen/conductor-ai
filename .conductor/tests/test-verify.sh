@@ -2,7 +2,7 @@
 # verify.sh: running the checks the plan names, with a stub cargo and a fake
 # .conductor/tests/run.sh in each scratch repo (never the real suite). Which checks run for
 # which changed files is `conductor pipeline verify-plan`'s decision, tested in Rust
-# (conductor-core/src/pipeline/verify_plan/tests.rs, #3706); the cases here run the plan
+# (conductor-verify/src/pipeline/verify_plan/tests.rs, #3706); the cases here run the plan
 # end to end, one or more per plan field.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"

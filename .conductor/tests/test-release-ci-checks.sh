@@ -55,6 +55,7 @@ chmod +x "$BIN/gh" "$BIN/cargo"
 
 NAMES='cargo build --workspace
 cargo clippy -p conductor-base
+cargo clippy -p conductor-verify
 cargo clippy -p conductor-core
 cargo clippy -p conductor-cli
 cargo clippy -p conductor-tui

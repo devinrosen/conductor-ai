@@ -2,7 +2,7 @@
 
 ### All reviewers
 
-conductor-ai is a Rust workspace: `conductor-base` (the basic modules under core: errors, config, database connection and migrations, git, `gh`; it uses no other conductor crate), `conductor-core` (all domain logic, a library that re-exports them), `conductor-cli`, `conductor-tui` and `conductor-server` (thin consumers of core; `conductor-server` is the API server behind the iPhone app, a library that `conductor server run` runs, and has no pages). It is library-first, with SQLite storage, and the tool manages git repos and spawns AI agents.
+conductor-ai is a Rust workspace: `conductor-base` (the basic modules under core: errors, config, database connection and migrations, git, `gh`; it uses no other conductor crate), `conductor-verify` (the code behind `conductor pipeline verify`, on top of `conductor-base`; it doesn't know core, which passes in what it needs as a `VerifyHost`), `conductor-core` (all domain logic, a library that re-exports both), `conductor-cli`, `conductor-tui` and `conductor-server` (thin consumers of core; `conductor-server` is the API server behind the iPhone app, a library that `conductor server run` runs, and has no pages). It is library-first, with SQLite storage, and the tool manages git repos and spawns AI agents.
 
 When the diff touches `.conductor/` or `pipeline/`, the pipeline base's contract (hooks, overrides, `exclude`, `min_conductor`) is in `pipeline/README.md`. Read the section that covers the changed file.
 

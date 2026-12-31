@@ -4,9 +4,10 @@
 //! An old name means what its new name means, and it keeps working, with no date for its
 //! removal. Each parser reads it through [`RENAMES`]:
 //!
-//! - `pipeline.toml` ([`super::pin::parse_pipeline_toml`]) runs [`check`] on the file first,
-//!   which refuses an old and a new name of the same setting together; its typed parse reads the
-//!   old name as a serde `alias` of the new field, and a test holds every alias to this table.
+//! - `pipeline.toml` (`conductor_core::pipeline::pin::parse_pipeline_toml`) runs [`check`] on the
+//!   file first, which refuses an old and a new name of the same setting together; its typed parse
+//!   reads the old name as a serde `alias` of the new field, and a test holds every alias to this
+//!   table.
 //! - `verify.toml` ([`super::verify_config`]) matches only the new names: it looks each key up
 //!   with [`find`] and turns an old key, and the old values of a renamed value, into the new.
 //!
@@ -18,8 +19,8 @@
 //!
 //! `[queue.agent] fix_attempts` and `fix_hours` (#4629) are two parts of one new setting,
 //! `fixes = { attempts, longest }`: both entries have the new name `fixes`, and
-//! [`crate::queue::watch::modes::read_old_fix_keys`] turns them into it together, a 0 in either
-//! being `"none"`. config.toml's `[queue.watch_modes.<name>]` reads them the same way.
+//! `conductor_core::queue::watch::modes::read_old_fix_keys` turns them into it together, a 0 in
+//! either being `"none"`. config.toml's `[queue.watch_modes.<name>]` reads them the same way.
 //!
 //! Part 2 of #4499 (#4606, one way to write a duration) renames `[flaky] budget_secs`, a number
 //! of seconds, to `[flaky] budget`, a duration string; `values` stays empty, because the type of
@@ -30,7 +31,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::queue::watch::OLD_FIX_KEYS;
+use conductor_base::watch_modes::OLD_FIX_KEYS;
+
+/// Path of the pin file relative to a repo root.
+pub const PIN_FILE: &str = ".conductor/pipeline.toml";
 
 /// The file a setting is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +49,7 @@ impl SettingsFile {
     /// The file's path relative to a repo root.
     pub fn path(self) -> &'static str {
         match self {
-            SettingsFile::Pipeline => super::pin::PIN_FILE,
+            SettingsFile::Pipeline => PIN_FILE,
             SettingsFile::Verify => ".conductor/verify.toml",
         }
     }
