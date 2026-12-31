@@ -2,7 +2,7 @@
 # Steps after the `release/X.Y.Z` -> `main` release PR merges.
 #
 # Usage:
-#   scripts/release/finish.sh [--dry-run] [--in-flight] <version>
+#   scripts/release/finish.sh [--dry-run] [--in-flight] [--no-backup] <version>
 #     e.g. scripts/release/finish.sh 0.21.1
 #
 # Run it from the main checkout, on `main`, with no uncommitted changes to tracked files.
@@ -38,14 +38,31 @@
 #      about live top-level runs the queue doesn't count (`conductor workflow active --json`:
 #      runs started outside the queue, and runs of `gated` items); when a queue runner is up,
 #      `conductor queue stop` and wait up to FINISH_RUNNER_STOP_SECS (default 120) for it to
-#      exit. Then `./install-cli.sh` (the installed `conductor --version` is read first), which
+#      exit. Then the backup (lib-finish-backup.sh, #4698): the installed `conductor` (and
+#      `conductor-tui` when installed), config.toml and the database (sqlite3's online backup,
+#      checked with `PRAGMA quick_check`) go to <root>/<installed version>, where <root> is
+#      FINISH_BACKUP_DIR, else ~/.conductor/backups; folder 700, files 700 or 600. It is made in
+#      <installed version>.partial (one left by an earlier try is replaced), marked with
+#      made-by-finish.json last and renamed into place. A marked folder of that version is kept;
+#      an unmarked one stops the run, as do a failed copy or check and too little free space (the
+#      copy, plus the trial's copy, plus 10%). When a database exists, the new build was built
+#      before the pause, into a scratch root (`./install-cli.sh --root DIR`; the install below
+#      reuses that build and compiles nothing). When a schema it supports (conductor's,
+#      runkon-queue's, runkon-pool's) differs from the database's, it opens a copy of the
+#      backup's database in a scratch CONDUCTOR_HOME under <root> (CONDUCTOR_DB_PATH unset), and
+#      `PRAGMA quick_check` runs on it; a failure stops before the install, and the scratch
+#      folder is always removed. The installed version is read before the pause: one that can't
+#      be read stops there. Then `./install-cli.sh`, which
 #      installs the CLI with the MCP and API servers and uninstalls conductor-web, the separate
 #      server of 0.42 and older. Right after it, `conductor queue status --json` opens the
 #      database with the new build, which migrates it. When that fails with a migration or
 #      schema error, it stops: the migration rolled back, so the database is unchanged, and it
 #      prints how to go back to the version installed before (`git checkout v<prev> &&
-#      ./install-cli.sh && git checkout main`), with the queue and runner lines of any exit
-#      after the pause. Another failure of it is only a warning. Then the launchd agent
+#      ./install-cli.sh && git checkout main`) and names the backup folder, with the queue and
+#      runner lines of any exit after the pause. Another failure of it is only a warning. After
+#      a clean install and database check, only the newest FINISH_BACKUP_KEEP (default 2, at
+#      least 1) backup folders with the mark are kept, by the mark's time; a folder without it
+#      is never removed or counted. Then the launchd agent
 #      com.devinrosen.conductor-server, when `conductor server status --json` says it is
 #      installed: `conductor server restart`, or `conductor server install` with the host, port
 #      and --allow-plain-http it had when it still runs conductor-web. Its server must then run
@@ -90,8 +107,12 @@
 #
 # --in-flight: see step 4.
 #
+# --no-backup: no backup, no pre-build and no migration trial (and no retention), and it says so.
+#
 # --dry-run runs the read-only checks (including the wait for the Release workflow) and
-# prints each action it would take instead of taking it, the plugin commands included.
+# prints each action it would take instead of taking it, the plugin commands included,
+# what the backup would copy (and its sizes and the free space) and whether there would be a
+# migration trial; it creates no backup folder and builds nothing.
 # It lists the running servers it would report as needing a restart (when
 # the installed conductor predates `dev processes --json`, it says so), and the systemd user
 # unit restart it would run (it calls only `systemctl --user show`), and reads the queue
@@ -109,20 +130,24 @@ self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE
 cd "$(git rev-parse --show-toplevel)"
 
 usage() {
-  echo "usage: $0 [--dry-run] [--in-flight] <version>   (e.g. 0.21.1)" >&2
+  echo "usage: $0 [--dry-run] [--in-flight] [--no-backup] <version>   (e.g. 0.21.1)" >&2
   echo "  --dry-run    print what it would do, and do nothing but the read-only checks" >&2
   echo "  --in-flight  pause the queue's runs in flight at their next step for the install," >&2
   echo "               instead of waiting for them to end; queue resume resumes them after it" >&2
+  echo "  --no-backup  install without the backup of the installed conductor and its database," >&2
+  echo "               and without trying the migration on a copy first" >&2
   exit 2
 }
 
 dry=0
 in_flight=0
+no_backup=0
 v=
 for arg in "$@"; do
   case $arg in
     --dry-run) dry=1 ;;
     --in-flight) in_flight=1 ;;
+    --no-backup) no_backup=1 ;;
     -*) usage ;;
     *) [[ -z $v ]] || usage; v=$arg ;;
   esac
@@ -133,6 +158,8 @@ if [[ ! $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 tag="v$v"
+# The version `conductor --version` prints, for the backup's folder name.
+installed_version_re='^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'
 plugin=conductor@conductor-ai
 marketplace=conductor-ai
 
@@ -445,6 +472,14 @@ queue_wait_secs=$(number_env FINISH_QUEUE_WAIT_SECS 1800)
 queue_poll_secs=$(number_env FINISH_QUEUE_POLL_SECS 10)
 runner_stop_secs=$(number_env FINISH_RUNNER_STOP_SECS 120)
 unit_wait_secs=$(number_env FINISH_UNIT_WAIT_SECS 30)
+# The backups (lib-finish-backup.sh): how many to keep, and where they go.
+backup_keep=${FINISH_BACKUP_KEEP:-2}
+[[ $backup_keep =~ ^[1-9][0-9]*$ ]] || die "FINISH_BACKUP_KEEP must be a whole number, at least 1, got '$backup_keep'"
+if [[ -n ${FINISH_BACKUP_DIR:-} ]]; then
+  [[ $FINISH_BACKUP_DIR == /* ]] || die "FINISH_BACKUP_DIR must be an absolute path, got '$FINISH_BACKUP_DIR'"
+fi
+[[ $no_backup == 1 || ${FINISH_BACKUP_DIR:-${CONDUCTOR_HOME:-$HOME/.conductor}} != *"'"* ]] \
+  || die "the backup folder's path has a ' in it, which sqlite3's .backup can't take; set FINISH_BACKUP_DIR to another path"
 # Where /proc is, for systemd_unit_for; the tests point it at a stand-in.
 proc_root=${FINISH_PROC_ROOT:-/proc}
 
@@ -515,14 +550,19 @@ migration_failed_message() {
   else
     echo "to go back, reinstall the conductor that was installed before"
   fi
+  if [[ $no_backup == 0 && -n ${bk_dir:-} && -d ${bk_dir:-} ]]; then
+    echo "the backup made before the install: $bk_dir (docs/releasing.md, \"Going back from a backup\")"
+  fi
 }
 
 # check_migration PREV — open the database with the new build (`conductor queue status
 # --json`, read-only), which migrates it. A migration or schema error stops the script with
-# migration_failed_message; another failure is a warning.
+# migration_failed_message; another failure is a warning. Sets db_checked=1 only on a success.
+db_checked=0
 check_migration() {
   local err first
   if err=$(conductor queue status --json 2>&1 >/dev/null); then
+    db_checked=1
     return 0
   fi
   first=$(grep -m1 -i -E 'migration|schema error' <<<"$err") || first=
@@ -537,10 +577,11 @@ check_migration() {
 we_paused=0
 runner_stopped=0
 hold=0
-# On an exit with an error between the pause and the resume: say the queue is left paused
+holding=0
+# On an exit with an error (RC) between the pause and the resume: say the queue is left paused
 # and how to resume it.
 hold_exit() {
-  local rc=$?
+  local rc=$1
   [[ $rc -ne 0 ]] || return 0
   if [[ $runner_stopped == 1 ]]; then
     echo "the queue runner was stopped for the install; once fixed, start it with: conductor queue run" >&2
@@ -551,6 +592,17 @@ hold_exit() {
     echo "the queue was paused before finish.sh and stays paused" >&2
   fi
 }
+
+# The scratch folders of the pre-build and of the migration trial, removed on every exit.
+prebuild_root=
+trial_dir=
+on_exit() {
+  local rc=$?
+  [[ -z $trial_dir ]] || rm -rf -- "$trial_dir"
+  [[ -z $prebuild_root ]] || rm -rf -- "$prebuild_root"
+  [[ $holding == 0 ]] || hold_exit "$rc"
+}
+trap on_exit EXIT
 
 # --- Preflight -------------------------------------------------------------
 for tool in gh jq; do
@@ -588,6 +640,10 @@ fi
 # Sourced after the pull and re-exec, so the release's own copy is the one used.
 # shellcheck source=../../.conductor/scripts/lib-version.sh
 source "$(dirname "$self")/../../.conductor/scripts/lib-version.sh"
+# shellcheck source=../../.conductor/scripts/lib-branch-home.sh
+source "$(dirname "$self")/../../.conductor/scripts/lib-branch-home.sh"
+# shellcheck source=lib-finish-backup.sh
+source "$(dirname "$self")/lib-finish-backup.sh"
 
 # The new conductor refuses an old [web] config section (#4326), so stop before anything does.
 move_server="$(dirname "$self")/move-server.sh"
@@ -763,6 +819,16 @@ if [[ $dry == 1 ]]; then
     q_running=false
     echo "[dry-run] could not read the queue status; would pause the queue ($pause_cmd) and wait for nothing in flight"
   fi
+  if [[ $no_backup == 1 ]]; then
+    echo "[dry-run] would skip the backup and the migration trial (--no-backup)"
+  else
+    prev_version=
+    if command -v conductor >/dev/null; then
+      prev_version=$(conductor --version 2>/dev/null | awk '{print $2}') || prev_version=
+    fi
+    [[ $prev_version =~ $installed_version_re ]] || prev_version=
+    dry_run_backup "$prev_version"
+  fi
   echo "[dry-run] would run: ./install-cli.sh"
   echo "[dry-run] would open the database with the new build (conductor queue status --json)"
   dry_run_agent
@@ -793,6 +859,25 @@ if [[ $dry == 1 ]]; then
     leftover "update the plugin: $plugin_cmds"
   fi
 else
+  # Before the pause: the installed version, and the new build when there is a database to
+  # try it on, so that neither the build nor a failure of it holds the queue.
+  prev_version=$(conductor --version 2>/dev/null | awk '{print $2}') || prev_version=
+  if [[ $no_backup == 1 ]]; then
+    echo "skipping the backup and the migration trial (--no-backup)"
+  else
+    [[ $prev_version =~ $installed_version_re ]] \
+      || die "could not read the installed conductor's version (conductor --version gave '${prev_version}'); nothing is paused or installed (--no-backup installs without a backup)"
+    backup_init "$prev_version"
+    if [[ -f $bk_db ]]; then
+      prebuild_root=$(mktemp -d "${TMPDIR:-/tmp}/finish-build.XXXXXX") || die "mktemp failed; nothing is paused or installed"
+      ./install-cli.sh --root "$prebuild_root" \
+        || die "could not build conductor $v (./install-cli.sh --root $prebuild_root); nothing is paused or installed"
+      compute_trial "$prebuild_root/bin/conductor"
+    else
+      echo "no database at $bk_db: nothing to migrate, no migration trial"
+    fi
+  fi
+
   # Hold the queue: pause it, unless it is paused already, and wait for it to drain.
   read_queue || die "could not read the milestone queue (conductor queue status --json); nothing is paused or installed"
   runner_was_running=$q_running
@@ -805,7 +890,7 @@ else
     we_paused=1
     echo "paused the queue (installing $v), $pause_desc"
   fi
-  trap hold_exit EXIT
+  holding=1
   wait_start=$SECONDS
   while [[ $q_in_flight != false ]]; do
     busy=$(jq -r "$in_flight_jq" <<<"$q" 2>/dev/null) || busy=
@@ -837,9 +922,15 @@ else
     echo "stopped the queue runner"
   fi
 
-  prev_version=$(conductor --version 2>/dev/null | awk '{print $2}') || prev_version=
+  if [[ $no_backup == 0 ]]; then
+    backup_existing
+    check_space
+    [[ $bk_kept == 1 ]] || make_backup
+    [[ $trial == 0 ]] || run_trial "$prebuild_root/bin/conductor"
+  fi
   ./install-cli.sh
   check_migration "$prev_version"
+  [[ $no_backup == 1 || $db_checked == 0 ]] || prune_backups
   update_agent
   report_stale_servers
   if [[ $runner_stopped == 1 ]]; then
@@ -872,7 +963,7 @@ else
     echo "warning: conductor queue resume failed"
     leftover "resume the queue: conductor queue resume"
   fi
-  trap - EXIT
+  holding=0
 
   if ! command -v claude >/dev/null; then
     echo "warning: claude not found on PATH; plugin not updated"
