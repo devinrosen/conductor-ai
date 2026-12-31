@@ -15,13 +15,14 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::accepted_tests::is_ancestor;
 use super::posted_review::{
-    ConductorReview, PostedReviews, PostedState, ReviewContent, ReviewData, ReviewScope,
+    is_sha, ConductorReview, PostedReviews, PostedState, ReviewContent, ReviewData, ReviewScope,
 };
 use super::review_state::model::{prefix_chars, to_jq_json};
 use super::verify_plan::git;
@@ -155,8 +156,9 @@ impl ScopeAnswer {
 
 /// What [`decide`] asks of the local git history. Every commit it passes is 7 to 40 hex digits.
 pub trait History {
-    /// Whether `commit` is HEAD or an ancestor of it. No when git can't tell.
-    fn has(&self, commit: &str) -> bool;
+    /// Whether `commit` is HEAD or an ancestor of it. A commit git doesn't know (rebased away)
+    /// is no; git failing to run or to read the repo is an error.
+    fn has(&self, commit: &str) -> Result<bool, String>;
     fn is_head(&self, commit: &str) -> Result<bool, String>;
     /// How many commits HEAD has that `commit` hasn't.
     fn count_since(&self, commit: &str) -> Result<u64, String>;
@@ -178,7 +180,7 @@ pub fn decide(
             "Scope full requested; reviewing the full PR.".to_string(),
         )),
         (RequestedScope::Incremental, Some(since)) => Ok(requested_since(since, request)),
-        (RequestedScope::Resolution, _) => Ok(resolution(request, history)),
+        (RequestedScope::Resolution, _) => resolution(request, history),
         (RequestedScope::Auto | RequestedScope::Incremental, _) => {
             since_last_review(request, reviews, acceptance, history)
         }
@@ -211,13 +213,16 @@ fn requested_since(since: &str, request: &ScopeRequest) -> ScopeAnswer {
     )
 }
 
-fn resolution(request: &ScopeRequest, history: &impl History) -> ScopeAnswer {
+fn resolution(request: &ScopeRequest, history: &impl History) -> Result<ScopeAnswer, String> {
     let full = |text: String| ScopeAnswer::full(ReasonCode::Resolution, text);
-    let Some(since) = request.usable_since().filter(|s| history.has(s)) else {
-        return full(format!(
-            "Scope resolution requested, but '{}' is not a commit in HEAD's history; reviewing the full PR.",
-            request.since.as_deref().unwrap_or_default()
-        ));
+    let since = match request.usable_since() {
+        Some(s) if history.has(s)? => s,
+        _ => {
+            return Ok(full(format!(
+                "Scope resolution requested, but '{}' is not a commit in HEAD's history; reviewing the full PR.",
+                request.since.as_deref().unwrap_or_default()
+            )));
+        }
     };
     let Some(base) = request.base.as_deref().filter(|b| !b.is_empty()) else {
         return full(
@@ -274,7 +279,7 @@ fn since_last_review(
             "No earlier conductor review; reviewing the full PR.".to_string(),
         ));
     };
-    if !is_sha(commit) || !history.has(commit) {
+    if !is_sha(commit) || !history.has(commit)? {
         return Ok(ScopeAnswer::full(
             ReasonCode::HistoryRewritten,
             format!(
@@ -284,7 +289,7 @@ fn since_last_review(
         ));
     }
     if history.is_head(commit)? {
-        return Ok(head_reviewed(request, review, commit, acceptance, history));
+        return head_reviewed(request, review, commit, acceptance, history);
     }
     let count = history.count_since(commit)?;
     Ok(ScopeAnswer::new(
@@ -307,46 +312,46 @@ fn head_reviewed(
     commit: &str,
     acceptance: Option<&Acceptance>,
     history: &impl History,
-) -> ScopeAnswer {
+) -> Result<ScopeAnswer, String> {
     let at = short(commit);
     if request.force {
-        return ScopeAnswer::full(
+        return Ok(ScopeAnswer::full(
             ReasonCode::Forced,
             format!("No commits since the last review ({at}) but force_review is set; reviewing the full PR."),
-        );
+        ));
     }
     if !request.allow_reuse {
-        return ScopeAnswer::full(
+        return Ok(ScopeAnswer::full(
             ReasonCode::HeadAlreadyReviewed,
             format!("No commits since the last review ({at}) and a review was requested; reviewing the full PR."),
-        );
+        ));
     }
     if review.state == PostedState::Dismissed {
-        return ScopeAnswer::full(
+        return Ok(ScopeAnswer::full(
             ReasonCode::ReviewDismissed,
             format!("The last conductor review ({at}) was dismissed; reviewing the full PR."),
-        );
+        ));
     }
     let ReviewData::Readable(content) = &review.data else {
-        return ScopeAnswer::full(
+        return Ok(ScopeAnswer::full(
             ReasonCode::NoReviewData,
             format!("The last conductor review ({at}) has no reusable review data; reviewing the full PR."),
-        );
+        ));
     };
     // Reusing it would raise the accepted tests again; a new review doesn't (#4312).
     if needs_sign_off(content) && acceptance.is_some_and(|a| a.accepted && a.recorded) {
-        return ScopeAnswer::full(
+        return Ok(ScopeAnswer::full(
             ReasonCode::TestsAccepted,
             format!("A person accepted the removed or flipped tests of the last conductor review ({at}); reviewing the full PR, which doesn't ask about them again."),
-        );
+        ));
     }
     let scope = match &content.scope {
-        ReviewScope::Incremental { since, .. } if is_sha(since) && history.has(since) => {
+        ReviewScope::Incremental { since, .. } if is_sha(since) && history.has(since)? => {
             content.scope.clone()
         }
         _ => ReviewScope::Full,
     };
-    ScopeAnswer::new(
+    Ok(ScopeAnswer::new(
         NextReview::Reuse {
             review_id: review.id,
             scope,
@@ -356,7 +361,7 @@ fn head_reviewed(
             "HEAD is the commit the last conductor review covered ({at}); reusing review {} instead of re-reviewing (#3307).",
             review.id
         ),
-    )
+    ))
 }
 
 /// Whether the review blocks on a finding only a person can clear: a removed or flipped test.
@@ -365,11 +370,6 @@ fn needs_sign_off(content: &ReviewContent) -> bool {
         .blocking_findings
         .iter()
         .any(|f| f.get("sign_off") == Some(&Value::Bool(true)))
-}
-
-/// Whether git can take `text` as a commit: never an option or another revision.
-fn is_sha(text: &str) -> bool {
-    (7..=40).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A commit as the messages name it.
@@ -397,8 +397,17 @@ impl GitHistory<'_> {
 }
 
 impl History for GitHistory<'_> {
-    fn has(&self, commit: &str) -> bool {
-        is_ancestor(self.repo, commit, "HEAD").unwrap_or(false)
+    fn has(&self, commit: &str) -> Result<bool, String> {
+        // An unknown commit is the rebased-away case; any other git failure is an error.
+        let known = Command::new("git")
+            .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+            .current_dir(self.repo)
+            .output()
+            .map_err(|e| format!("could not run git cat-file: {e}"))?;
+        if !known.status.success() {
+            return Ok(false);
+        }
+        is_ancestor(self.repo, commit, "HEAD")
     }
 
     fn is_head(&self, commit: &str) -> Result<bool, String> {

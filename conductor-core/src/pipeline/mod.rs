@@ -78,7 +78,7 @@ pub use pin::{
     ReleaseMergeMethod, ReviewConfig, ReviewDelivery,
 };
 pub use posted_review::{
-    read_posted_reviews, ConductorReview, Delivery, PostedReviews, PostedState, ReviewContent,
+    read_posted_reviews, ConductorReview, PostedReviews, PostedState, ReviewContent,
     ReviewData, ReviewScope,
 };
 pub use pr_body::{

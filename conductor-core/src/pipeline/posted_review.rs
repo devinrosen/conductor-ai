@@ -27,6 +27,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::pin::ReviewDelivery;
 use super::review_state::model::{alt, text, to_jq_json, Object};
 use crate::github::TRUSTED_ASSOCIATIONS;
 
@@ -46,13 +47,10 @@ const LENIENT_BASE64: GeneralPurpose = GeneralPurpose::new(
         .with_decode_allow_trailing_bits(true),
 );
 
-/// How a repo's reviews reach the PR (`[review] delivery`), which says what `gh` returned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Delivery {
-    /// Formal PR reviews, in the REST shape.
-    Review,
-    /// Issue comments, as GraphQL comment nodes: REST doesn't say whether one is folded.
-    Comment,
+/// Whether `text` is a commit git can take: 7 to 40 lowercase hex digits, never an option or
+/// another revision. The one rule for the marker reader and the scope decision (#4125).
+pub(super) fn is_sha(text: &str) -> bool {
+    (7..=40).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The answer of `conductor pipeline posted-reviews`.
@@ -156,7 +154,7 @@ pub enum ReviewScope {
 /// where an array (a page) counts as its elements. Empty input is a PR without reviews.
 /// `trusted_bots` are the logins of the apps whose reviews count.
 pub fn read_posted_reviews(
-    delivery: Delivery,
+    delivery: ReviewDelivery,
     trusted_bots: &[String],
     input: &str,
 ) -> Result<PostedReviews, String> {
@@ -214,10 +212,10 @@ struct Post {
 }
 
 impl Post {
-    fn read(delivery: Delivery, item: &Value) -> Result<Self, String> {
+    fn read(delivery: ReviewDelivery, item: &Value) -> Result<Self, String> {
         let (what, id_key) = match delivery {
-            Delivery::Review => ("review", "id"),
-            Delivery::Comment => ("comment", "databaseId"),
+            ReviewDelivery::Review => ("review", "id"),
+            ReviewDelivery::Comment => ("comment", "databaseId"),
         };
         let post = item
             .as_object()
@@ -227,8 +225,8 @@ impl Post {
             .and_then(Value::as_u64)
             .ok_or_else(|| format!("the input has a {what} without a numeric {id_key}"))?;
         Ok(match delivery {
-            Delivery::Review => Self::from_review(id, post),
-            Delivery::Comment => Self::from_comment(id, post),
+            ReviewDelivery::Review => Self::from_review(id, post),
+            ReviewDelivery::Comment => Self::from_comment(id, post),
         })
     }
 
@@ -272,9 +270,7 @@ impl Post {
         Self {
             id,
             url: non_empty(comment, "url"),
-            commit: last_marker(&body, COMMIT_PREFIX, |c| {
-                (7..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit())
-            })
+            commit: last_marker(&body, COMMIT_PREFIX, is_sha)
             .map(str::to_string),
             state: if comment.get("isMinimized") == Some(&Value::Bool(true)) {
                 PostedState::Dismissed
@@ -290,8 +286,8 @@ impl Post {
         }
     }
 
-    /// The one rule for whose reviews count (#3421); `lib-trusted-review.sh` has the same one for
-    /// other comments. A bot is matched by its type and exact login, never by association: GitHub
+    /// The rule for whose reviews count (#3421). Replies are trusted by `lib-trusted-review.sh`
+    /// when `fetch-pr-replies.sh` fetches them, which is a separate rule. A bot is matched by its type and exact login, never by association: GitHub
     /// reports the reviewer app as `NONE`, and any app can post a review.
     fn trusted(&self, bots: &[String]) -> bool {
         TRUSTED_ASSOCIATIONS.contains(&self.association.as_str())

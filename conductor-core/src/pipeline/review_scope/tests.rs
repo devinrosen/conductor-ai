@@ -7,7 +7,8 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
-use crate::pipeline::posted_review::{read_posted_reviews, Delivery};
+use crate::pipeline::posted_review::read_posted_reviews;
+use crate::pipeline::ReviewDelivery;
 use crate::test_helpers::{git_fixture, git_rev, write_fixture};
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -34,9 +35,9 @@ impl FakeHistory {
 }
 
 impl History for FakeHistory {
-    fn has(&self, commit: &str) -> bool {
+    fn has(&self, commit: &str) -> Result<bool, String> {
         assert!(is_sha(commit), "`{commit}` must not reach git");
-        self.commits.contains_key(commit)
+        Ok(self.commits.contains_key(commit))
     }
 
     fn is_head(&self, commit: &str) -> Result<bool, String> {
@@ -315,7 +316,7 @@ fn an_untrusted_review_never_changes_the_scope() {
     let ours = post(1, "2026-01-01", LAST, "MEMBER");
     let scope = |posts: &[&Value]| {
         let input = json!(posts).to_string();
-        let reviews = read_posted_reviews(Delivery::Review, &[], &input).unwrap();
+        let reviews = read_posted_reviews(ReviewDelivery::Review, &[], &input).unwrap();
         answer(&request(RequestedScope::Auto), Some(&reviews))
     };
     let alone = scope(&[&ours]);
@@ -493,8 +494,18 @@ fn git_says_what_is_in_heads_history() {
     repo.git(&["checkout", "-q", "main"]);
 
     let history = repo.history();
-    assert!(history.has(&first) && history.has(&head) && history.has(&first[..7]));
-    assert!(!history.has(&side) && !history.has(GONE));
+    assert!(
+        history.has(&first).unwrap()
+            && history.has(&head).unwrap()
+            && history.has(&first[..7]).unwrap()
+    );
+    assert!(!history.has(&side).unwrap() && !history.has(GONE).unwrap());
+    // A path that isn't a repo is an error, not a rewritten history.
+    let missing = TempDir::new().unwrap();
+    let broken = GitHistory {
+        repo: &missing.path().join("nope"),
+    };
+    assert!(broken.has(&first).is_err());
     assert_eq!(history.is_head(&head), Ok(true));
     assert_eq!(history.is_head(&head[..8]), Ok(true));
     assert_eq!(history.is_head(&first), Ok(false));

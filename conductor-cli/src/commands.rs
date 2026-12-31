@@ -3001,6 +3001,26 @@ pub enum ReviewDeliveryArg {
     Comment,
 }
 
+impl From<ReviewDeliveryArg> for conductor_core::pipeline::ReviewDelivery {
+    fn from(arg: ReviewDeliveryArg) -> Self {
+        match arg {
+            ReviewDeliveryArg::Review => Self::Review,
+            ReviewDeliveryArg::Comment => Self::Comment,
+        }
+    }
+}
+
+impl From<RequestedScopeArg> for conductor_core::pipeline::RequestedScope {
+    fn from(arg: RequestedScopeArg) -> Self {
+        match arg {
+            RequestedScopeArg::Auto => Self::Auto,
+            RequestedScopeArg::Full => Self::Full,
+            RequestedScopeArg::Incremental => Self::Incremental,
+            RequestedScopeArg::Resolution => Self::Resolution,
+        }
+    }
+}
+
 /// The scope `pipeline review-scope` is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum RequestedScopeArg {

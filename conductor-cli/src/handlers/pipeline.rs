@@ -158,12 +158,7 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             allow_reuse,
         } => handle_review_scope(
             &pipeline::ScopeRequest {
-                requested: match requested {
-                    RequestedScopeArg::Auto => pipeline::RequestedScope::Auto,
-                    RequestedScopeArg::Full => pipeline::RequestedScope::Full,
-                    RequestedScopeArg::Incremental => pipeline::RequestedScope::Incremental,
-                    RequestedScopeArg::Resolution => pipeline::RequestedScope::Resolution,
-                },
+                requested: requested.into(),
                 since,
                 paths,
                 base,
@@ -1476,10 +1471,6 @@ pub fn handle_review_state(
 /// Print the PR's conductor reviews, read from what `gh` returned on stdin (#4125). Exit 1, with
 /// the reason on stderr, when that can't be read.
 pub fn handle_posted_reviews(delivery: ReviewDeliveryArg, trusted_bots: &str) -> Result<i32> {
-    let delivery = match delivery {
-        ReviewDeliveryArg::Review => pipeline::Delivery::Review,
-        ReviewDeliveryArg::Comment => pipeline::Delivery::Comment,
-    };
     let bots: Vec<String> = trusted_bots
         .split(',')
         .map(str::trim)
@@ -1489,7 +1480,7 @@ pub fn handle_posted_reviews(delivery: ReviewDeliveryArg, trusted_bots: &str) ->
     let mut input = Vec::new();
     std::io::Read::read_to_end(&mut std::io::stdin(), &mut input)
         .context("could not read stdin")?;
-    match pipeline::read_posted_reviews(delivery, &bots, &String::from_utf8_lossy(&input)) {
+    match pipeline::read_posted_reviews(delivery.into(), &bots, &String::from_utf8_lossy(&input)) {
         Ok(reviews) => {
             println!("{}", reviews.to_json());
             Ok(0)

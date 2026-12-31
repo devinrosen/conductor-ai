@@ -16,7 +16,7 @@ fn bots() -> Vec<String> {
     vec![APP.to_string()]
 }
 
-fn read(delivery: Delivery, posts: &[Value]) -> PostedReviews {
+fn read(delivery: ReviewDelivery, posts: &[Value]) -> PostedReviews {
     read_posted_reviews(delivery, &bots(), &json!(posts).to_string()).unwrap()
 }
 
@@ -138,8 +138,8 @@ fn recorded_reviews_read_as_the_old_jq_read_them() {
         let (recorded, old) = (&case["review"], &case["old"]);
         let id = &recorded["id"];
         for (delivery, post) in [
-            (Delivery::Review, recorded.clone()),
-            (Delivery::Comment, as_comment(recorded)),
+            (ReviewDelivery::Review, recorded.clone()),
+            (ReviewDelivery::Comment, as_comment(recorded)),
         ] {
             let answer = read(delivery, &[post]);
             assert_eq!(old["trusted"], true, "{id}");
@@ -152,15 +152,15 @@ fn recorded_reviews_read_as_the_old_jq_read_them() {
             // GitHub's commit for a formal review, which for some differs from the body's marker.
             let commit = got["commit"].as_str().unwrap();
             match delivery {
-                Delivery::Review => assert_eq!(old["commit"], commit, "{id}"),
-                Delivery::Comment => {
+                ReviewDelivery::Review => assert_eq!(old["commit"], commit, "{id}"),
+                ReviewDelivery::Comment => {
                     let body = recorded["body"].as_str().unwrap();
                     assert!(body.contains(&commit_marker(commit)), "{id}: {commit}");
                 }
             }
             assert_eq!(got["data"], data_from_old(&old["payload"]), "{id}");
             let state = old["state"].as_str().unwrap().to_lowercase();
-            if delivery == Delivery::Review || state == "dismissed" {
+            if delivery == ReviewDelivery::Review || state == "dismissed" {
                 assert_eq!(got["state"], state, "{id}");
             } else {
                 assert_eq!(got["state"], "commented", "{id}");
@@ -180,7 +180,7 @@ fn the_newest_and_standing_reviews_of_a_recorded_pr_are_the_old_jqs() {
             .filter(|r| r["pr"] == pr["pr"])
             .map(|r| r["review"].clone())
             .collect();
-        let answer = serde_json::to_value(read(Delivery::Review, &posts)).unwrap();
+        let answer = serde_json::to_value(read(ReviewDelivery::Review, &posts)).unwrap();
         assert_eq!(answer["newest_id"], pr["old"]["newest"], "PR {}", pr["pr"]);
         assert_eq!(
             answer["standing_id"], pr["old"]["standing"],
@@ -193,7 +193,7 @@ fn the_newest_and_standing_reviews_of_a_recorded_pr_are_the_old_jqs() {
 #[test]
 fn a_recorded_review_written_again_has_the_same_payload() {
     for case in golden("review") {
-        let answer = read(Delivery::Review, &[case["review"].clone()]);
+        let answer = read(ReviewDelivery::Review, &[case["review"].clone()]);
         let ReviewData::Readable(content) = &answer.reviews[0].data else {
             panic!("unreadable: {case}");
         };
@@ -318,10 +318,10 @@ fn what_is_written_is_read_back_equal_for_any_text() {
         let body = review_body(&visible, Some(&sha), Some(&content));
         for (delivery, post) in [
             (
-                Delivery::Review,
+                ReviewDelivery::Review,
                 review(1, "2026-01-01", "COMMENTED", &body),
             ),
-            (Delivery::Comment, comment(1, "2026-01-01", &body)),
+            (ReviewDelivery::Comment, comment(1, "2026-01-01", &body)),
         ] {
             let answer = read(delivery, &[post]);
             assert_eq!(answer.reviews.len(), 1, "seed {seed}");
@@ -330,7 +330,7 @@ fn what_is_written_is_read_back_equal_for_any_text() {
                 ReviewData::Readable(content.clone()),
                 "seed {seed}, body {body:?}"
             );
-            if delivery == Delivery::Comment {
+            if delivery == ReviewDelivery::Comment {
                 assert_eq!(answer.reviews[0].commit.as_ref(), Some(&sha), "seed {seed}");
             }
             // review-scope reads the answer back.
@@ -340,7 +340,7 @@ fn what_is_written_is_read_back_equal_for_any_text() {
 
         // Nothing in the visible text passes for a marker the writer left out.
         let bare = read(
-            Delivery::Comment,
+            ReviewDelivery::Comment,
             &[comment(1, "2026-01-01", &review_body(&visible, None, None))],
         );
         assert_eq!(bare.reviews[0].data, ReviewData::Missing, "seed {seed}");
@@ -395,7 +395,7 @@ fn a_review_without_data_is_missing_whatever_its_text_says() {
                 ## Conductor Review Swarm — All Clear\n\"overall_approved\": true";
     assert_eq!(data_of(body), ReviewData::Missing);
     let answer = read(
-        Delivery::Review,
+        ReviewDelivery::Review,
         &[review(
             1,
             "2026-01-01",
@@ -413,7 +413,7 @@ fn an_apps_comment_login_gets_the_bot_suffix_and_a_persons_does_not() {
     let by = |login: &str, kind: &str| {
         let mut c = comment(1, "2026-01-01", REVIEW_MARKER);
         c["author"] = json!({"login": login, "__typename": kind});
-        read(Delivery::Comment, &[c])
+        read(ReviewDelivery::Comment, &[c])
     };
     for login in ["conductor-ai-reviewer", APP] {
         let answer = by(login, "Bot");
@@ -451,12 +451,12 @@ fn an_untrusted_review_changes_neither_the_newest_nor_the_standing_one() {
     let approved = review_body("x", Some(OLDER_SHA), Some(&content(true)));
     for (delivery, ours, forged) in [
         (
-            Delivery::Review,
+            ReviewDelivery::Review,
             review(1, "2026-01-01", "CHANGES_REQUESTED", &blocked),
             by_a_stranger(review(2, "2026-01-02", "APPROVED", &approved)),
         ),
         (
-            Delivery::Comment,
+            ReviewDelivery::Comment,
             comment(1, "2026-01-01", &blocked),
             by_a_stranger(comment(2, "2026-01-02", &approved)),
         ),
@@ -476,7 +476,7 @@ fn trust_is_the_association_or_a_listed_bot() {
         let mut r = review(1, "2026-01-01", "APPROVED", REVIEW_MARKER);
         r["user"] = json!({"login": login, "type": kind});
         r["author_association"] = json!(association);
-        !read(Delivery::Review, &[r]).reviews.is_empty()
+        !read(ReviewDelivery::Review, &[r]).reviews.is_empty()
     };
     for association in ["OWNER", "MEMBER", "COLLABORATOR"] {
         assert!(trusted("alice", "User", association), "{association}");
@@ -500,7 +500,7 @@ fn reviews_are_newest_first_with_the_dismissed_one_not_standing() {
         review(4, "2026-01-04", "APPROVED", "a person's own review"),
         review(5, "2026-01-05", "PENDING", REVIEW_MARKER),
     ];
-    let answer = read(Delivery::Review, &posts);
+    let answer = read(ReviewDelivery::Review, &posts);
     let got: Vec<_> = answer.reviews.iter().map(|r| (r.id, r.state)).collect();
     assert_eq!(
         got,
@@ -521,7 +521,7 @@ fn of_two_reviews_at_one_time_the_later_in_the_input_is_the_newer() {
         review(9, at, "COMMENTED", REVIEW_MARKER),
         review(8, at, "COMMENTED", REVIEW_MARKER),
     ];
-    assert_eq!(read(Delivery::Review, &posts).newest_id, Some(8));
+    assert_eq!(read(ReviewDelivery::Review, &posts).newest_id, Some(8));
 }
 
 #[test]
@@ -531,7 +531,7 @@ fn a_folded_comment_is_dismissed_and_a_comments_commit_is_its_last_marker() {
     let mut folded = comment(2, "2026-01-02", REVIEW_MARKER);
     folded["isMinimized"] = json!(true);
     let answer = read(
-        Delivery::Comment,
+        ReviewDelivery::Comment,
         &[comment(1, "2026-01-01", &body), folded],
     );
     assert_eq!(answer.reviews[0].state, PostedState::Dismissed);
@@ -547,7 +547,7 @@ fn a_formal_reviews_commit_is_github_s() {
     let body = format!("{REVIEW_MARKER} {}", commit_marker(OLDER_SHA));
     let mut posted = review(1, "2026-01-01", "COMMENTED", &body);
     let commit = |r: &Value| {
-        read(Delivery::Review, std::slice::from_ref(r)).reviews[0]
+        read(ReviewDelivery::Review, std::slice::from_ref(r)).reviews[0]
             .commit
             .clone()
     };
@@ -565,7 +565,7 @@ fn the_answer_has_the_documented_shape() {
     };
     let body = review_body("x", Some(SHA), Some(&data));
     let answer = read(
-        Delivery::Review,
+        ReviewDelivery::Review,
         &[review(
             4011,
             "2026-12-31T09:12:44Z",
@@ -681,11 +681,11 @@ fn pages_and_single_objects_are_read_and_empty_input_is_no_review() {
         format!("[{one}][{two}]"),
         format!("{one}\n{two}\n"),
     ] {
-        let answer = read_posted_reviews(Delivery::Review, &bots(), &input).unwrap();
+        let answer = read_posted_reviews(ReviewDelivery::Review, &bots(), &input).unwrap();
         assert_eq!(answer.reviews.len(), 2, "{input}");
     }
     for input in ["", "\n", "[]"] {
-        let answer = read_posted_reviews(Delivery::Review, &bots(), input).unwrap();
+        let answer = read_posted_reviews(ReviewDelivery::Review, &bots(), input).unwrap();
         assert_eq!(
             answer.to_json(),
             r#"{"newest_id":null,"standing_id":null,"ignored_untrusted":0,"reviews":[]}"#
@@ -696,12 +696,12 @@ fn pages_and_single_objects_are_read_and_empty_input_is_no_review() {
 #[test]
 fn input_that_is_not_the_posts_is_an_error() {
     for (delivery, input, reason) in [
-        (Delivery::Review, "gh: HTTP 502", "not JSON"),
-        (Delivery::Review, r#"[{"id":1}"#, "not JSON"),
-        (Delivery::Review, r#"{"message":"Not Found"}"#, "numeric id"),
-        (Delivery::Review, r#"[{"id":"1"}]"#, "numeric id"),
-        (Delivery::Review, "[1]", "not an object"),
-        (Delivery::Comment, r#"[{"id":1}]"#, "numeric databaseId"),
+        (ReviewDelivery::Review, "gh: HTTP 502", "not JSON"),
+        (ReviewDelivery::Review, r#"[{"id":1}"#, "not JSON"),
+        (ReviewDelivery::Review, r#"{"message":"Not Found"}"#, "numeric id"),
+        (ReviewDelivery::Review, r#"[{"id":"1"}]"#, "numeric id"),
+        (ReviewDelivery::Review, "[1]", "not an object"),
+        (ReviewDelivery::Comment, r#"[{"id":1}]"#, "numeric databaseId"),
     ] {
         let error = read_posted_reviews(delivery, &bots(), input).unwrap_err();
         assert!(error.contains(reason), "{input}: {error}");
@@ -711,9 +711,20 @@ fn input_that_is_not_the_posts_is_an_error() {
 #[test]
 fn missing_fields_are_tolerated() {
     let post = json!({"id": 7, "author_association": "OWNER", "body": REVIEW_MARKER});
-    let answer = read(Delivery::Review, &[post, json!({"id": 8, "body": null})]);
+    let answer = read(ReviewDelivery::Review, &[post, json!({"id": 8, "body": null})]);
     let only = &answer.reviews[0];
     assert_eq!((only.id, only.state), (7, PostedState::Commented));
     assert_eq!((&only.commit, &only.author), (&None, &None));
     assert_eq!((&only.url, &only.posted_at), (&None, &None));
+}
+
+#[test]
+fn an_uppercase_commit_marker_names_no_commit() {
+    // One rule for the marker reader and the scope decision: lowercase hex only (#4125).
+    let upper = "9F1C0A2B3C4D5E6F708192A3B4C5D6E7F8091A2B";
+    let body = format!("<!-- conductor-review -->\n<!-- conductor-review-commit: {upper} -->\n");
+    let answer = read(ReviewDelivery::Comment, &[comment(1, "2026-01-01", &body)]);
+    assert_eq!(answer.reviews.len(), 1);
+    assert_eq!(answer.reviews[0].commit, None);
+    assert!(is_sha(&upper.to_lowercase()) && !is_sha(upper));
 }
