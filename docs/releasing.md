@@ -192,34 +192,86 @@ After the release PR merges, run this from the main checkout, on `main`, with no
 ```bash
 scripts/release/finish.sh X.Y.Z               # waits for the queue's runs in flight to end
 scripts/release/finish.sh --in-flight X.Y.Z   # pauses them at their next step instead
+scripts/release/finish.sh --no-backup X.Y.Z   # installs without the backup and the migration trial
 ```
 
 It pulls main first and re-runs itself when the pull changed `finish.sh`, so the release's own script changes take effect. (When the previous release's script lacks this, run `git pull --ff-only origin main` first.) It then stops, before anything else, when `~/.conductor/config.toml` has settings in a `[web]` section, which is `[server]` since 0.43.0: the new conductor would refuse the file halfway through. The message names the line to rename, and 0.42 ignores `[server]`, so renaming it early is safe. Then it:
 
 1. waits for the Release workflow, verifies the `vX.Y.Z` tag (on the release commit, or on a later commit before the next `release:` commit) and the GitHub release, and checks the release has the pipeline base assets;
-2. closes the `X.Y.Z` milestone, unless it still has open issues, and right after closing it runs `conductor tickets sync <repo>`, which also asks the API server to sync the milestones, so the apps stop showing it as ready to release. A failed sync prints a warning and isn't left over: the server catches up within 5 minutes. It is the conductor installed before step 5 that runs it;
-3. fast-forwards each later unreleased `release/*` branch that has no commits of its own, and says which ones need main merged in instead;
+2. closes the `X.Y.Z` milestone, unless it still has open issues, and right after closing it runs `conductor tickets sync <repo>`, which also asks the API server to sync the milestones, so the apps stop showing it as ready to release. A failed sync prints a warning and isn't left over: the server catches up within 5 minutes. It is the conductor installed before step 6 that runs it;
+3. fast-forwards each later unreleased `release/*` branch that has no commits of its own, and says which ones need main merged in instead. Still before the pause, it reads the installed version (`conductor --version`; one it can't read stops the run) and, when there is a database, builds the new conductor into a scratch folder with `./install-cli.sh --root DIR`. The install in step 6 runs the same `cargo install` on the same `CARGO_TARGET_DIR`, so nothing is compiled twice, and the build no longer happens while the queue is held. A failed build stops the run with nothing paused. From the new build's `conductor pipeline schema-versions` it decides whether there will be a migration trial (step 5);
 4. holds the milestone queue around the install, because the install replaces the `conductor` every run's script steps call, and a release with a migration locks out the old processes still running. It pauses the queue with `conductor queue pause --let-merges-finish --reason "installing X.Y.Z"`, unless it is paused already: a pause it didn't make is kept as it is, and never ended. It waits until `in_flight` in `conductor queue status --json` is false (up to `FINISH_QUEUE_WAIT_SECS`, default 1800, polling every `FINISH_QUEUE_POLL_SECS`, default 10), then warns about live runs the queue doesn't count: runs started outside the queue, and runs of `gated` items. When a queue runner is up, it stops it with `conductor queue stop` and waits for it to exit (up to `FINISH_RUNNER_STOP_SECS`, default 120). With `--in-flight` it pauses with `conductor queue pause --in-flight --reason "installing X.Y.Z"` instead: the runs of the items under way pause at their next step rather than run to their end, and approved items wait. A paused item doesn't count as in flight, so the wait is only for the steps that run ([Pausing a run](queue.md#pausing-a-run)). On a queue paused before, `--in-flight` changes nothing;
-5. runs `./install-cli.sh`, which installs the CLI with the MCP and API servers, and uninstalls `conductor-web`, the separate server of 0.42 and older. Right after it, `conductor queue status --json` opens the database with the new build, which migrates it. When a migration fails, it stops and says that the migration rolled back, so the database is unchanged, and how to go back to the version installed before: `git checkout v<previous> && ./install-cli.sh && git checkout main`. The queue stays paused, as on any failure after the pause;
-6. brings the server's launchd agent to the new build, when [one is installed](user-guides/getting-started-web.md#run-it-as-a-service): it runs `conductor server restart`, or, for an agent that still runs `conductor-web`, `conductor server install` with the host, port and `--allow-plain-http` the agent had. It then checks with `conductor server status --json` that the server runs the new build. A failure is left over with the command to run, and doesn't keep the queue paused. `conductor server status` and `restart` need launchd, so they stay macOS only;
-7. restarts a stale server (kind `server`) that runs as a systemd **user** unit, on Linux. It finds the unit in `/proc/<pid>/cgroup`, and `systemctl --user show <unit> -p MainPID,KillMode` has to give the server's pid as the main process. Only with `KillMode=process` does it run `systemctl --user restart <unit>`; it then waits up to 30 seconds (`FINISH_UNIT_WAIT_SECS`) for a new main process that `conductor dev processes --json` lists as not stale, and prints its build and pid. A failure, or a new process still on an old build, is left over with the command, and doesn't keep the queue paused, as for the launchd agent. With another `KillMode`, a restart would also stop the workflow runs the server started, so it restarts nothing and the manual step gives that reason and the command to run once none is running. `--dry-run` prints the restart it would run and calls only `systemctl --user show`;
-8. reports each other running server that predates the install (`conductor dev processes` marks it stale) with its PID, launchd job, systemd user or system unit, tmux pane or tty, and the reason. For an old `conductor-web` it says to stop it and start `conductor server run` there, or, for a launchd job, gives the command that changes the job ([Moving a launchd job](#moving-a-launchd-job-from-conductor-web)). It signals nothing and changes no launchd job;
-9. starts the queue runner again with `conductor queue run` when it stopped one, then runs `conductor pipeline fetch X.Y.Z`;
-10. resumes the queue with `conductor queue resume`, only when it made the pause and nothing in the hold failed. After an `--in-flight` pause it resumes the runs that pause paused first, on the new build, and prints the list;
-11. updates the conductor plugin (`claude plugin marketplace update conductor-ai`, `claude plugin update conductor@conductor-ai`) and checks it is at `X.Y.Z`;
-12. prints what is left by hand.
+5. backs up the installed conductor, and tries the migration on a copy of the database ([The backup](#the-backup-before-the-install));
+6. runs `./install-cli.sh`, which installs the CLI with the MCP and API servers, and uninstalls `conductor-web`, the separate server of 0.42 and older. Right after it, `conductor queue status --json` opens the database with the new build, which migrates it. When a migration fails, it stops and says that the migration rolled back, so the database is unchanged, and how to go back to the version installed before: `git checkout v<previous> && ./install-cli.sh && git checkout main`, and it names the backup folder of step 5. The queue stays paused, as on any failure after the pause. After a clean install and database check, it removes the older backups (see [Which backups are kept](#which-backups-are-kept));
+7. brings the server's launchd agent to the new build, when [one is installed](user-guides/getting-started-web.md#run-it-as-a-service): it runs `conductor server restart`, or, for an agent that still runs `conductor-web`, `conductor server install` with the host, port and `--allow-plain-http` the agent had. It then checks with `conductor server status --json` that the server runs the new build. A failure is left over with the command to run, and doesn't keep the queue paused. `conductor server status` and `restart` need launchd, so they stay macOS only;
+8. restarts a stale server (kind `server`) that runs as a systemd **user** unit, on Linux. It finds the unit in `/proc/<pid>/cgroup`, and `systemctl --user show <unit> -p MainPID,KillMode` has to give the server's pid as the main process. Only with `KillMode=process` does it run `systemctl --user restart <unit>`; it then waits up to 30 seconds (`FINISH_UNIT_WAIT_SECS`) for a new main process that `conductor dev processes --json` lists as not stale, and prints its build and pid. A failure, or a new process still on an old build, is left over with the command, and doesn't keep the queue paused, as for the launchd agent. With another `KillMode`, a restart would also stop the workflow runs the server started, so it restarts nothing and the manual step gives that reason and the command to run once none is running. `--dry-run` prints the restart it would run and calls only `systemctl --user show`;
+9. reports each other running server that predates the install (`conductor dev processes` marks it stale) with its PID, launchd job, systemd user or system unit, tmux pane or tty, and the reason. For an old `conductor-web` it says to stop it and start `conductor server run` there, or, for a launchd job, gives the command that changes the job ([Moving a launchd job](#moving-a-launchd-job-from-conductor-web)). It signals nothing and changes no launchd job;
+10. starts the queue runner again with `conductor queue run` when it stopped one, then runs `conductor pipeline fetch X.Y.Z`;
+11. resumes the queue with `conductor queue resume`, only when it made the pause and nothing in the hold failed. After an `--in-flight` pause it resumes the runs that pause paused first, on the new build, and prints the list;
+12. updates the conductor plugin (`claude plugin marketplace update conductor-ai`, `claude plugin update conductor@conductor-ai`) and checks it is at `X.Y.Z`;
+13. prints what is left by hand.
 
 Steps 1 to 3 run before the pause, so the wait for the Release workflow holds nothing. A failure after the pause leaves the queue paused, and the script prints `conductor queue resume` (and `conductor queue run`, when it stopped the runner) to run once the cause is fixed.
 
 | Outcome | Examples | Exit status |
 |---|---|---|
-| Stopped before step 1 | an old `[web]` section with settings in the config | 1 |
-| Stopped, queue left paused | the queue doesn't drain in time (the message lists what is still in flight), the runner doesn't stop, `install-cli.sh` fails | 1 |
+| Stopped before step 1 | an old `[web]` section with settings in the config, a `FINISH_BACKUP_KEEP` under 1 | 1 |
+| Stopped before the pause | the installed version can't be read, the new build (`./install-cli.sh --root`) fails or can't list its schema versions | 1 |
+| Stopped, queue left paused | the queue doesn't drain in time (the message lists what is still in flight), the runner doesn't stop, the backup or its `quick_check` fails, too little free space for it, a folder without the mark at the backup's path, the migration trial fails, `install-cli.sh` fails | 1 |
 | Left over, queue left paused | a failed runner start or fetch | 1 |
 | Left over | open issues in the milestone, a `release/*` branch that needs main merged in, a missing base asset, a missing `claude` or failed plugin update, a server agent or a server unit that didn't restart on the new build | 1 |
 | Manual step | restart Claude Code or run `/mcp`, restart a stale server that isn't the launchd agent's, or a systemd user unit's with `KillMode=process` | unchanged |
 
-`--dry-run` shows the actions without taking them. A re-run skips what is already done.
+`--dry-run` shows the actions without taking them: for the backup, the files it would copy with their sizes, the free space, a folder already there, and whether there would be a migration trial. It creates no backup folder and builds nothing. A re-run skips what is already done.
+
+### The backup before the install
+
+Once the queue is held (step 5 above), `finish.sh` copies, unless `--no-backup` is given:
+
+- the installed `conductor`, and `conductor-tui` when it is installed;
+- `config.toml`;
+- the database, through sqlite3's online backup (`.backup`), not a file copy, so what is only in the WAL is in it.
+
+They go to `~/.conductor/backups/<installed version>/` (`$CONDUCTOR_HOME/backups` when that is set), or to `$FINISH_BACKUP_DIR/<installed version>/` when `FINISH_BACKUP_DIR` is set, for example to another disk (an absolute path). The folder has mode 700, the binaries 700, and the config, the database and the mark 600, because the config can hold tokens.
+
+The copy is made in `<installed version>.partial` beside it; a `.partial` folder of that version left by an earlier try is replaced. `PRAGMA quick_check` must say `ok` on the copied database. Then `finish.sh` writes `made-by-finish.json` (`{"version": …, "time": …}`) as the last file, and renames the folder to `<installed version>`. A failed copy or check stops before the install, with the queue left paused.
+
+A folder that exists is never overwritten. With the mark, `finish.sh` ran before: it says so, keeps it (after a migration, the old copy is the one to keep) and goes on. Without the mark it stops before the install and names the folder, for a person to look at.
+
+Before copying, it compares the free space with the size of what it copies (the database with its WAL), plus the trial's copy below when there is one, plus 10%. With too little it stops, before anything is copied or installed, and prints both numbers: point `FINISH_BACKUP_DIR` at another disk, or use `--no-backup`.
+
+```
+backup of conductor 0.52.0: /home/me/.conductor/backups/0.52.0 (443 MB)
+the new build opened a copy of the database: conductor schema 125 -> 126
+removed the backup of 0.50.1 (437 MB); kept 0.52.0 and 0.51.0
+```
+
+#### The migration trial
+
+When a schema version the new build supports (conductor's own, runkon-queue's or runkon-pool's) differs from the database's, or the database lacks one, `finish.sh` tries the migration before the install:
+
+1. it copies the backup's database (and the config) into a scratch `CONDUCTOR_HOME`, a `.trial-<version>.*` folder in the backups folder, so the backup stays at the old schema. When the backup folder was kept from an earlier run, it copies the database itself, through sqlite3's backup, and leaves the kept folder alone;
+2. it opens that copy with the new build (`conductor queue status --json`, with `CONDUCTOR_DB_PATH` unset) and runs `PRAGMA quick_check` on it;
+3. when either fails it stops, with the queue left paused: nothing is installed, the new build didn't open the real database, and it prints the error and the backup's folder;
+4. it removes the scratch folder, also after a failure.
+
+With the same versions there is no trial. `--no-backup` leaves out the trial too, and says so.
+
+#### Which backups are kept
+
+After the install and the database check succeeded, `finish.sh` keeps the newest two folders with its mark, by the time in the mark, and removes the older ones with the mark. `FINISH_BACKUP_KEEP` sets another number, at least 1. A folder without the mark, a `.partial` or a dot folder is never removed or counted, nor is anything outside the backups folder. When the install or the database check fails, nothing is removed.
+
+#### Going back from a backup
+
+To return to the version installed before, with the data as it was at the backup:
+
+1. Stop every conductor process: the MCP server (quit Claude Code, or leave it disconnected), the TUI, the API server (`conductor server status`, or its systemd unit) and the queue runner (`conductor queue stop`).
+2. Put the old binaries back: `git checkout v<previous> && ./install-cli.sh && git checkout main`, or copy them from the backup, `cp <backup>/conductor ~/.cargo/bin/conductor` (and `conductor-tui` when it is there).
+3. When the new version migrated the database, the old one can't open it: put the backup's copy back. Remove `conductor.db-wal` and `conductor.db-shm` first, then `cp <backup>/conductor.db ~/.conductor/conductor.db`. Whatever was written to the database since the backup is lost. Without a migration, keep the database as it is.
+4. When the config changed, `cp <backup>/config.toml ~/.conductor/config.toml`.
+5. Start the processes again, and resume the queue (`conductor queue resume`).
+
+The trial makes a migration that fails after the install rare, but when one does, the migration rolled back and the database is unchanged: only step 2 is needed.
 
 Then, from the same machine, upgrade each other machine that runs conductor: `scripts/release/upgrade-remote.sh <host> X.Y.Z` for each one, or `scripts/release/upgrade-remote.sh --all X.Y.Z` ([Upgrading a remote machine](#upgrading-a-remote-machine)).
 

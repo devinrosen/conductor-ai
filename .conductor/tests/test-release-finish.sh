@@ -4,6 +4,11 @@ set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
 command -v jq >/dev/null 2>&1 || die "jq is required"
+command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is required"
+
+# finish.sh runs with a scratch HOME (FHOME, new per clone), and none of the developer's conductor
+# settings, so its backup never reads or writes the real ~/.conductor (#4698).
+unset CONDUCTOR_HOME CONDUCTOR_DB_PATH FINISH_BACKUP_DIR FINISH_BACKUP_KEEP
 
 FINISH="$REPO_ROOT/scripts/release/finish.sh"
 NEW_MARKER='NEW finish.sh args=$* reexec=${FINISH_SH_REEXEC:-}'
@@ -34,8 +39,11 @@ new_clone() {
   mkdir -p "$clone/scripts/release"
   cp "$FINISH" "$clone/scripts/release/finish.sh"
   cp "$REPO_ROOT/scripts/release/move-server.sh" "$clone/scripts/release/move-server.sh"
+  cp "$REPO_ROOT/scripts/release/lib-finish-backup.sh" "$clone/scripts/release/lib-finish-backup.sh"
   mkdir -p "$clone/.conductor/scripts"
   cp "$REPO_ROOT/.conductor/scripts/lib-version.sh" "$clone/.conductor/scripts/lib-version.sh"
+  cp "$REPO_ROOT/.conductor/scripts/lib-branch-home.sh" "$clone/.conductor/scripts/lib-branch-home.sh"
+  FHOME=$(scratch_dir)
   git -C "$clone" add -A
   git -C "$clone" commit -q -m init
   git -C "$clone" push -q origin main >/dev/null 2>&1 || die "git push failed"
@@ -57,7 +65,7 @@ new_script() { printf '#!/usr/bin/env bash\necho "%s"\n' "$NEW_MARKER"; }
 run_finish() {
   local errf
   errf=$(mktemp "$TEST_TMP/err.XXXXXX")
-  STDOUT=$(PATH="$STUB:$PATH" bash "$clone/scripts/release/finish.sh" "$@" 2>"$errf")
+  STDOUT=$(HOME="$FHOME" PATH="$STUB:$PATH" bash "$clone/scripts/release/finish.sh" "$@" 2>"$errf")
   EXIT=$?
   STDERR=$(cat "$errf")
   rm -f "$errf"
@@ -220,7 +228,11 @@ case "$*" in
   "queue "*)
     echo "conductor $*" >> "$CALLS"
     case "$2" in
-      pause) exit "${PAUSE_RC:-0}" ;;
+      pause)
+        if [ -n "${BACKUP_PROBE:-}" ]; then
+          if [ -d "$BACKUP_PROBE" ]; then echo yes; else echo no; fi >> "$CALLS.backup-at-pause"
+        fi
+        exit "${PAUSE_RC:-0}" ;;
       resume) exit "${RESUME_RC:-0}" ;;
       run) exit "${QUEUE_RUN_RC:-0}" ;;
     esac
@@ -276,17 +288,94 @@ esac
 echo "systemctl $*" >> "$CALLS"
 exit 0
 STUBEOF
-chmod +x "$RSTUB/gh" "$RSTUB/claude" "$RSTUB/conductor" "$RSTUB/tmux" "$RSTUB/launchctl" "$RSTUB/ps" "$RSTUB/systemctl"
+# The backup (#4698). conductor-tui: an installed TUI, so no case copies the developer's own.
+# sqlite3 runs the real one ($REAL_SQLITE3), but with SQLITE_BACKUP_FAIL=1 a `.backup` fails and
+# with SQLITE_QUICK_CHECK_FAIL=1 a quick_check reports a corrupt page. df prints a `df -Pk` table
+# with $DF_AVAIL_KB free when it is set, else runs the real df ($REAL_DF).
+REAL_SQLITE3=$(command -v sqlite3)
+REAL_DF=$(command -v df) || die "df not found"
+export REAL_SQLITE3 REAL_DF
+printf '#!/bin/sh\necho "conductor-tui 0.9.8"\n' > "$RSTUB/conductor-tui"
+cat > "$RSTUB/sqlite3" <<'STUBEOF'
+#!/bin/sh
+case "$*" in
+  *".backup "*)
+    if [ "${SQLITE_BACKUP_FAIL:-0}" = 1 ]; then echo "Error: disk I/O error" >&2; exit 1; fi ;;
+  *quick_check*)
+    if [ "${SQLITE_QUICK_CHECK_FAIL:-0}" = 1 ]; then
+      printf '*** in database main ***\nPage 3: btreeInitPage() returns error code 11\n'
+      exit 0
+    fi ;;
+esac
+exec "$REAL_SQLITE3" "$@"
+STUBEOF
+cat > "$RSTUB/df" <<'STUBEOF'
+#!/bin/sh
+if [ -n "${DF_AVAIL_KB:-}" ]; then
+  echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+  echo "/dev/test 100000000 1 $DF_AVAIL_KB 1% /"
+  exit 0
+fi
+exec "$REAL_DF" "$@"
+STUBEOF
+# The new build that `install-cli.sh --root DIR` puts in DIR/bin: `pipeline schema-versions`
+# prints $NEW_SCHEMAS (default: conductor's schema 5, the seeded database's); `queue status
+# --json` logs its CONDUCTOR_HOME, whether CONDUCTOR_DB_PATH is set and whether the install ran
+# yet to $CALLS.trial, then fails with a migration error when TRIAL_FAIL=1, else sets the
+# database in its CONDUCTOR_HOME to conductor's version in $NEW_SCHEMAS (a stand-in migration).
+NEW_BUILD_STUB="$RSTUB/new-build-conductor"
+export NEW_BUILD_STUB
+cat > "$NEW_BUILD_STUB" <<'STUBEOF'
+#!/bin/sh
+case "$*" in
+  "pipeline schema-versions")
+    if [ -n "${NEW_SCHEMAS:-}" ]; then printf '%s\n' "$NEW_SCHEMAS"; else printf 'conductor\t_conductor_meta\t5\n'; fi
+    exit 0 ;;
+  "queue status --json")
+    if grep -qx install-cli "$CALLS" 2>/dev/null; then when=after-install; else when=before-install; fi
+    echo "home=$CONDUCTOR_HOME db_path=${CONDUCTOR_DB_PATH-unset} $when" >> "$CALLS.trial"
+    if [ "${TRIAL_FAIL:-0}" = 1 ]; then
+      echo "Error: schema error: migration 6 failed: FOREIGN KEY constraint failed" >&2
+      exit 42
+    fi
+    to=$(printf '%s\n' "${NEW_SCHEMAS:-}" | awk -F '\t' '$1 == "conductor" { print $3 }')
+    [ -z "$to" ] || sqlite3 "$CONDUCTOR_HOME/conductor.db" "UPDATE _conductor_meta SET value = '$to' WHERE key = 'schema_version'"
+    echo '{}'
+    exit 0 ;;
+esac
+exit 1
+STUBEOF
+chmod +x "$RSTUB/gh" "$RSTUB/claude" "$RSTUB/conductor" "$RSTUB/tmux" "$RSTUB/launchctl" "$RSTUB/ps" "$RSTUB/systemctl" \
+  "$RSTUB/conductor-tui" "$RSTUB/sqlite3" "$RSTUB/df" "$NEW_BUILD_STUB"
 EMPTY_PROC=$(scratch_dir)
 export FINISH_PROC_ROOT="$EMPTY_PROC"
 ASSETS="conductor-pipeline-base-0.9.9.tar.gz conductor-pipeline-base-0.9.9.tar.gz.sha256"
 
-# new_release_clone — new_clone plus an install-cli.sh stub (it exits INSTALL_CLI_RC) and a
-# pushed `release: 0.9.9` commit tagged v0.9.9, so step 1 sees an already released version.
+# install-cli.sh stub: logs `install-cli` and exits INSTALL_CLI_RC, recording whether
+# $BACKUP_PROBE exists then in $CALLS.backup-at-install. With --root DIR it logs
+# `install-cli --root`, puts the new build's stub in DIR/bin and exits PREBUILD_RC.
+write_install_stub() {
+  cat > install-cli.sh <<'STUBEOF'
+#!/bin/sh
+if [ "${1:-}" = --root ]; then
+  echo "install-cli --root" >> "$CALLS"
+  mkdir -p "$2/bin" && cp "$NEW_BUILD_STUB" "$2/bin/conductor"
+  exit "${PREBUILD_RC:-0}"
+fi
+echo install-cli >> "$CALLS"
+if [ -n "${BACKUP_PROBE:-}" ]; then
+  if [ -d "$BACKUP_PROBE" ]; then echo yes; else echo no; fi >> "$CALLS.backup-at-install"
+fi
+exit "${INSTALL_CLI_RC:-0}"
+STUBEOF
+  chmod +x install-cli.sh
+}
+
+# new_release_clone — new_clone plus the install-cli.sh stub and a pushed `release: 0.9.9`
+# commit tagged v0.9.9, so step 1 sees an already released version.
 new_release_clone() {
   new_clone
-  printf '#!/bin/sh\necho install-cli >> "$CALLS"\nexit "${INSTALL_CLI_RC:-0}"\n' > install-cli.sh
-  chmod +x install-cli.sh
+  write_install_stub
   git add -A
   git commit -q -m "install stub"
   commit_file "$clone" release.txt x "release: 0.9.9"
@@ -297,7 +386,7 @@ new_release_clone() {
 run_release_finish() {
   local errf
   errf=$(mktemp "$TEST_TMP/err.XXXXXX")
-  STDOUT=$(PATH="$RSTUB:$PATH" bash "$clone/scripts/release/finish.sh" "$@" 2>"$errf")
+  STDOUT=$(HOME="$FHOME" PATH="$RSTUB:$PATH" bash "$clone/scripts/release/finish.sh" "$@" 2>"$errf")
   EXIT=$?
   STDERR=$(cat "$errf")
   rm -f "$errf"
@@ -364,8 +453,7 @@ if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
 # commit) or "side" (a commit that isn't on main). Sets RELEASE_SHA.
 new_tagged_clone() {
   new_clone
-  printf '#!/bin/sh\necho install-cli >> "$CALLS"\nexit "${INSTALL_CLI_RC:-0}"\n' > install-cli.sh
-  chmod +x install-cli.sh
+  write_install_stub
   git add -A
   git commit -q -m "install stub"
   commit_file "$clone" release.txt x "release: 0.9.9"
@@ -1076,6 +1164,362 @@ printf '[web]\n\n[web.push]\nvapid_subject = "x"\n' > "$old_home/config.toml"
 GH_ASSETS="$ASSETS" CONDUCTOR_HOME="$old_home" run_release_finish 0.9.9
 assert_exit 0
 
+# --- The backup before the install, and the migration trial (#4698) -----------------------------
+# seed_home — a database at schema 5 with a `marker` row ('real-data') and a config.toml with a
+# token, in the scratch home's ~/.conductor.
+seed_home() {
+  mkdir -p "$FHOME/.conductor"
+  sqlite3 "$FHOME/.conductor/conductor.db" "CREATE TABLE _conductor_meta (key TEXT PRIMARY KEY, value TEXT);
+    INSERT INTO _conductor_meta VALUES ('schema_version', '5');
+    CREATE TABLE marker (v TEXT); INSERT INTO marker VALUES ('real-data');" || die "sqlite3 failed"
+  echo 'token = "secret"' > "$FHOME/.conductor/config.toml"
+}
+
+# backup_case — new_release_clone, new CALLS, a seeded home; BK is the default backups folder and
+# BACKUP_PROBE the new backup's folder in it.
+backup_case() {
+  new_release_clone
+  CALLS=$(scratch_dir)/calls
+  export CALLS
+  seed_home
+  BK=$FHOME/.conductor/backups
+  BACKUP_PROBE=$BK/0.9.8
+  export BACKUP_PROBE
+}
+end_backup_case() { unset BACKUP_PROBE; }
+
+# seed_backup ROOT VERSION TIME [nomark] — a backup folder ROOT/VERSION, with finish.sh's mark
+# at TIME unless `nomark`.
+seed_backup() {
+  mkdir -p "$1/$2"
+  echo "old conductor" > "$1/$2/conductor"
+  [ "${4:-}" = nomark ] || printf '{"version":"%s","time":"%s"}\n' "$2" "$3" > "$1/$2/made-by-finish.json"
+}
+
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+dir_sum() { (cd "$1" && find . | LC_ALL=C sort && find . -type f | LC_ALL=C sort | xargs cat) | cksum; }
+db_value() { sqlite3 "$1" "$2" 2>&1; }
+installed() { grep -qx install-cli "$CALLS" 2>/dev/null; }
+no_trial_dirs() {
+  if ls -d "$1"/.trial-* >/dev/null 2>&1; then fail "a trial folder is left: $(ls -a "$1")"; fi
+}
+
+case_begin "backup: made after the pause and before the install, with the binaries, the config, the database and the mark"
+backup_case
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_eq "no" "$(cat "$CALLS.backup-at-pause")" "backup folder at the pause"
+assert_eq "yes" "$(cat "$CALLS.backup-at-install")" "backup folder at the install"
+assert_eq "install-cli --root
+conductor queue pause --let-merges-finish --reason installing 0.9.9
+install-cli
+conductor pipeline fetch 0.9.9
+conductor queue resume" "$(cat "$CALLS")" "calls"
+assert_stdout_contains "backup of conductor 0.9.8: $BK/0.9.8 ("
+for f in conductor conductor-tui config.toml conductor.db made-by-finish.json; do
+  [ -f "$BK/0.9.8/$f" ] || fail "the backup has no $f: $(ls -a "$BK/0.9.8")"
+done
+assert_eq "conductor-tui 0.9.8" "$("$BK/0.9.8/conductor-tui")" "the backed-up conductor-tui"
+assert_eq 'token = "secret"' "$(cat "$BK/0.9.8/config.toml")" "the backed-up config"
+assert_eq "real-data" "$(db_value "$BK/0.9.8/conductor.db" "SELECT v FROM marker")" "the backed-up database"
+assert_eq "0.9.8" "$(jq -r .version "$BK/0.9.8/made-by-finish.json")" "the mark's version"
+jq -e '.time | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$")' "$BK/0.9.8/made-by-finish.json" >/dev/null \
+  || fail "the mark has no time: $(cat "$BK/0.9.8/made-by-finish.json")"
+[ ! -e "$BK/0.9.8.partial" ] || fail "the .partial folder is left"
+if ls -d "$TEST_TMP"/finish-build.* >/dev/null 2>&1; then fail "the pre-build's folder is left"; fi
+end_backup_case
+
+case_begin "backup: a failed copy, or a failed check of the copy, stops before the install"
+for var in SQLITE_BACKUP_FAIL SQLITE_QUICK_CHECK_FAIL; do
+  backup_case
+  export "$var=1"
+  GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+  unset "$var"
+  assert_exit 1
+  assert_stderr_contains "the backup failed: "
+  assert_stderr_contains "nothing is installed"
+  assert_stderr_contains "resume it with: conductor queue resume"
+  if installed; then fail "installed after a failed backup ($var): $(cat "$CALLS")"; fi
+  [ ! -e "$BK/0.9.8" ] || fail "a backup folder was made after a failure ($var)"
+  end_backup_case
+done
+assert_stderr_contains "PRAGMA quick_check on the copy: *** in database main ***"
+
+case_begin "backup: an existing folder with the mark is kept as it is, also with a trial, and the run goes on"
+backup_case
+seed_backup "$BK" 0.9.8 2020-01-01T00:00:00Z
+before=$(dir_sum "$BK/0.9.8")
+NEW_SCHEMAS=$'conductor\t_conductor_meta\t6' GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "a backup of conductor 0.9.8 made by finish.sh exists: $BK/0.9.8; keeping it"
+assert_stdout_contains "the new build opened a copy of the database: conductor schema 5 -> 6"
+assert_eq "$before" "$(dir_sum "$BK/0.9.8")" "the kept backup"
+installed || fail "didn't install: $(cat "$CALLS")"
+no_trial_dirs "$BK"
+end_backup_case
+
+case_begin "backup: --dry-run writes nothing, and prints what it would copy and whether there would be a trial"
+backup_case
+GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_exit 0
+assert_stdout_contains "[dry-run] would back up conductor 0.9.8 to $BK/0.9.8:"
+assert_stdout_contains "[dry-run]   $RSTUB/conductor ("
+assert_stdout_contains "[dry-run]   $RSTUB/conductor-tui ("
+assert_stdout_contains "[dry-run]   $FHOME/.conductor/config.toml ("
+assert_stdout_contains "[dry-run]   $FHOME/.conductor/conductor.db, through sqlite3's backup"
+assert_stdout_contains "try its migration on a copy of the database"
+assert_stdout_contains "[dry-run] free space in $BK: "
+[ ! -e "$BK" ] || fail "the dry run made $BK: $(ls -a "$BK")"
+if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
+if ls -d "$TEST_TMP"/finish-build.* >/dev/null 2>&1; then fail "the dry run built something"; fi
+GH_ASSETS="$ASSETS" run_release_finish --dry-run --no-backup 0.9.9
+assert_exit 0
+assert_stdout_contains "[dry-run] would skip the backup and the migration trial (--no-backup)"
+end_backup_case
+
+case_begin "backup: --no-backup makes no backup, no pre-build and no trial, and says so"
+backup_case
+NEW_SCHEMAS=$'conductor\t_conductor_meta\t6' GH_ASSETS="$ASSETS" run_release_finish --no-backup 0.9.9
+assert_exit 0
+assert_stdout_contains "skipping the backup and the migration trial (--no-backup)"
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
+install-cli
+conductor pipeline fetch 0.9.9
+conductor queue resume" "$(cat "$CALLS")" "calls"
+[ ! -e "$BK" ] || fail "--no-backup made $BK"
+[ ! -e "$CALLS.trial" ] || fail "--no-backup ran a trial: $(cat "$CALLS.trial")"
+end_backup_case
+
+case_begin "backup: a row that is only in the WAL is in the copy"
+backup_case
+command -v python3 >/dev/null 2>&1 || fail "python3 is required for this case"
+db="$FHOME/.conductor/conductor.db"
+sqlite3 "$db" "PRAGMA journal_mode=WAL" >/dev/null
+ready=$(scratch_dir)/ready
+python3 -I -c '
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute("PRAGMA wal_autocheckpoint=0")
+c.execute("INSERT INTO marker VALUES (?)", ("wal-only",))
+open(sys.argv[2], "w").close()
+time.sleep(120)' "$db" "$ready" &
+holder=$!
+for _ in $(seq 1 100); do [ -f "$ready" ] && break; sleep 0.1; done
+[ -f "$ready" ] || fail "the WAL holder didn't start"
+# The premise: the main file alone hasn't got the row.
+main_only=$(scratch_dir)/main-only.db
+cp "$db" "$main_only"
+assert_eq "0" "$(db_value "$main_only" "SELECT count(*) FROM marker WHERE v = 'wal-only'")" "the row in the main file alone"
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+assert_exit 0
+assert_eq "1" "$(db_value "$BK/0.9.8/conductor.db" "SELECT count(*) FROM marker WHERE v = 'wal-only'")" "the WAL-only row in the backup"
+end_backup_case
+
+case_begin "backup: the folder is 700, the binaries 700, and the config, the database and the mark 600"
+backup_case
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_eq 700 "$(mode_of "$BK/0.9.8")" "the folder's mode"
+for f in conductor conductor-tui; do assert_eq 700 "$(mode_of "$BK/0.9.8/$f")" "$f's mode"; done
+for f in config.toml conductor.db made-by-finish.json; do assert_eq 600 "$(mode_of "$BK/0.9.8/$f")" "$f's mode"; done
+assert_eq "conductor conductor-tui conductor.db config.toml made-by-finish.json" \
+  "$(cd "$BK/0.9.8" && LC_ALL=C ls -A | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')" "the backup's files"
+end_backup_case
+
+case_begin "retention: after a successful install the third-newest backup with the mark is removed, by the mark's time"
+backup_case
+# By name 0.9.6 is older, by the mark's time 0.9.7 is.
+seed_backup "$BK" 0.9.7 2020-01-01T00:00:00Z
+seed_backup "$BK" 0.9.6 2020-02-01T00:00:00Z
+mkdir -p "$FHOME/other"
+seed_backup "$FHOME/other" 0.9.0 2019-01-01T00:00:00Z
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+[ ! -e "$BK/0.9.7" ] || fail "the oldest backup 0.9.7 is still there"
+[ -d "$BK/0.9.6" ] || fail "the backup 0.9.6 was removed"
+[ -d "$BK/0.9.8" ] || fail "the new backup was removed"
+[ -d "$FHOME/other/0.9.0" ] || fail "a folder outside the backups folder was removed"
+assert_stdout_contains "removed the backup of 0.9.7 ("
+assert_stdout_contains "; kept 0.9.8 and 0.9.6"
+end_backup_case
+
+case_begin "retention: a folder without the mark is never removed or counted"
+backup_case
+seed_backup "$BK" 0.9.6 2020-02-01T00:00:00Z
+seed_backup "$BK" 0.9.7 2020-03-01T00:00:00Z nomark
+seed_backup "$BK" 0.9.5 2020-01-01T00:00:00Z
+mkdir -p "$BK/0.9.4.partial"
+printf '{"version":"0.9.4","time":"2019-01-01T00:00:00Z"}\n' > "$BK/0.9.4.partial/made-by-finish.json"
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+[ -d "$BK/0.9.7" ] || fail "the folder without the mark was removed"
+[ -d "$BK/0.9.6" ] || fail "0.9.6 was removed: the folder without the mark was counted"
+[ -d "$BK/0.9.4.partial" ] || fail "a .partial folder of another version was removed"
+[ ! -e "$BK/0.9.5" ] || fail "the oldest marked backup 0.9.5 is still there"
+assert_stdout_contains "removed the backup of 0.9.5 ("
+assert_stdout_contains "; kept 0.9.8 and 0.9.6"
+end_backup_case
+
+case_begin "retention: nothing is removed when the install or the database check fails, and the go-back text names the backup"
+for fail_var in INSTALL_CLI_RC STUB_MIGRATION_FAIL; do
+  backup_case
+  seed_backup "$BK" 0.9.7 2020-01-01T00:00:00Z
+  seed_backup "$BK" 0.9.6 2020-02-01T00:00:00Z
+  export "$fail_var=1"
+  GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+  unset "$fail_var"
+  assert_exit_nonzero
+  for d in 0.9.6 0.9.7 0.9.8; do [ -d "$BK/$d" ] || fail "$d was removed after a failure ($fail_var)"; done
+  assert_stdout_not_contains "removed the backup"
+  end_backup_case
+done
+assert_stderr_contains "to go back to 0.9.8: git checkout v0.9.8 && ./install-cli.sh && git checkout main"
+assert_stderr_contains "the backup made before the install: $BK/0.9.8"
+
+case_begin "retention: FINISH_BACKUP_KEEP=3 keeps three, and 0 is refused before anything runs"
+backup_case
+seed_backup "$BK" 0.9.5 2020-01-01T00:00:00Z
+seed_backup "$BK" 0.9.6 2020-02-01T00:00:00Z
+seed_backup "$BK" 0.9.7 2020-03-01T00:00:00Z
+FINISH_BACKUP_KEEP=3 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+for d in 0.9.6 0.9.7 0.9.8; do [ -d "$BK/$d" ] || fail "$d was removed with FINISH_BACKUP_KEEP=3"; done
+[ ! -e "$BK/0.9.5" ] || fail "the fourth backup 0.9.5 is still there"
+assert_stdout_contains "kept 0.9.8, 0.9.7 and 0.9.6"
+rm -f "$CALLS"
+FINISH_BACKUP_KEEP=0 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "FINISH_BACKUP_KEEP must be a whole number, at least 1, got '0'"
+if [ -e "$CALLS" ]; then fail "ran something: $(cat "$CALLS")"; fi
+end_backup_case
+
+case_begin "place: ~/.conductor/backups by default, and FINISH_BACKUP_DIR when set"
+backup_case
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+[ -f "$FHOME/.conductor/backups/0.9.8/made-by-finish.json" ] || fail "no backup in the default place"
+backup_case
+disk=$(scratch_dir)/disk
+BACKUP_PROBE=$disk/0.9.8
+FINISH_BACKUP_DIR="$disk" GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "backup of conductor 0.9.8: $disk/0.9.8 ("
+[ -f "$disk/0.9.8/made-by-finish.json" ] || fail "no backup in FINISH_BACKUP_DIR"
+[ ! -e "$BK" ] || fail "a backup was made in the default place too"
+assert_eq "yes" "$(cat "$CALLS.backup-at-install")" "backup folder at the install"
+end_backup_case
+
+case_begin "place: a folder without the mark at the new backup's own path stops before the install, naming it"
+backup_case
+seed_backup "$BK" 0.9.8 x nomark
+before=$(dir_sum "$BK/0.9.8")
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "$BK/0.9.8 exists, but finish.sh didn't make it"
+assert_stderr_contains "nothing is installed"
+if installed; then fail "installed: $(cat "$CALLS")"; fi
+assert_eq "$before" "$(dir_sum "$BK/0.9.8")" "the folder without the mark"
+end_backup_case
+
+case_begin "partial: the .partial folder of an interrupted copy, or of one that failed its check, is replaced and the run goes on"
+backup_case
+mkdir -p "$BK/0.9.8.partial"
+echo junk > "$BK/0.9.8.partial/junk"
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+[ -f "$BK/0.9.8/made-by-finish.json" ] || fail "no backup after a leftover .partial"
+[ ! -e "$BK/0.9.8/junk" ] || fail "the leftover's file is in the backup"
+[ ! -e "$BK/0.9.8.partial" ] || fail "the .partial folder is left"
+backup_case
+SQLITE_QUICK_CHECK_FAIL=1 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+[ -d "$BK/0.9.8.partial" ] || fail "the failed check left no .partial folder"
+rm -f "$CALLS"*
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+[ -f "$BK/0.9.8/made-by-finish.json" ] || fail "no backup on the run after a failed check"
+[ ! -e "$BK/0.9.8.partial" ] || fail "the .partial folder is left"
+installed || fail "didn't install: $(cat "$CALLS")"
+end_backup_case
+
+case_begin "space: too little free space stops before anything is copied or installed, with both numbers"
+backup_case
+DF_AVAIL_KB=1 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "not enough free space for the backup in $BK: need "
+assert_stderr_contains ", have 1 KB; nothing is copied or installed"
+[ ! -e "$BK/0.9.8" ] || fail "a backup folder was made"
+[ ! -e "$BK/0.9.8.partial" ] || fail "a .partial folder was made"
+if installed; then fail "installed: $(cat "$CALLS")"; fi
+need=$(sed -n 's/.*need \([0-9]*\) KB.*/\1/p' <<<"$STDERR")
+# With a trial pending, the need has the trial's copy of the database too.
+backup_case
+NEW_SCHEMAS=$'conductor\t_conductor_meta\t6' DF_AVAIL_KB=1 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+need_trial=$(sed -n 's/.*need \([0-9]*\) KB.*/\1/p' <<<"$STDERR")
+[ -n "$need" ] && [ -n "$need_trial" ] && [ "$need_trial" -gt "$need" ] \
+  || fail "the need with a trial ($need_trial KB) isn't more than without ($need KB)"
+[ ! -e "$CALLS.trial" ] || fail "a trial ran: $(cat "$CALLS.trial")"
+end_backup_case
+
+case_begin "trial: a newer schema opens a scratch copy before the install, with CONDUCTOR_DB_PATH unset"
+backup_case
+NEW_SCHEMAS=$'conductor\t_conductor_meta\t6' CONDUCTOR_DB_PATH="$FHOME/.conductor/conductor.db" \
+  GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "the new build changes the database (conductor schema 5 -> 6)"
+assert_stdout_contains "the new build opened a copy of the database: conductor schema 5 -> 6"
+line=$(cat "$CALLS.trial")
+case "$line" in
+  "home=$BK/.trial-0.9.8."*" db_path=unset before-install") ;;
+  *) fail "the trial didn't run on a scratch home under the backups with CONDUCTOR_DB_PATH unset, before the install: $line" ;;
+esac
+installed || fail "didn't install: $(cat "$CALLS")"
+assert_eq "5" "$(db_value "$BK/0.9.8/conductor.db" "SELECT value FROM _conductor_meta")" "the backup's schema"
+no_trial_dirs "$BK"
+end_backup_case
+
+case_begin "trial: a failure stops before the install, with the real database and the backup unchanged and the scratch folder gone"
+backup_case
+real_before=$(cksum < "$FHOME/.conductor/conductor.db")
+NEW_SCHEMAS=$'conductor\t_conductor_meta\t6' TRIAL_FAIL=1 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "could not open a copy of the database: Error: schema error: migration 6 failed"
+assert_stderr_contains "nothing is installed, and the new build didn't open the real database; the backup: $BK/0.9.8"
+assert_stderr_contains "resume it with: conductor queue resume"
+if installed; then fail "installed after a failed trial: $(cat "$CALLS")"; fi
+assert_eq "$real_before" "$(cksum < "$FHOME/.conductor/conductor.db")" "the real database"
+assert_eq "5" "$(db_value "$BK/0.9.8/conductor.db" "SELECT value FROM _conductor_meta")" "the backup's schema"
+assert_eq "real-data" "$(db_value "$BK/0.9.8/conductor.db" "SELECT v FROM marker")" "the backup's data"
+no_trial_dirs "$BK"
+end_backup_case
+
+case_begin "trial: the same schema makes no trial, and a runkon table the database lacks makes one"
+backup_case
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "the new build has the database's schema versions: no migration trial"
+[ ! -e "$CALLS.trial" ] || fail "a trial ran: $(cat "$CALLS.trial")"
+backup_case
+NEW_SCHEMAS=$'conductor\t_conductor_meta\t5\nrunkon-queue\trunkon_queue_schema_versions\t3' \
+  GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "the new build changes the database (runkon-queue schema none -> 3)"
+[ -s "$CALLS.trial" ] || fail "no trial for a runkon table the database lacks"
+end_backup_case
+
+case_begin "pre-build: a failed build stops before the pause, nothing installed"
+backup_case
+PREBUILD_RC=1 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "could not build conductor 0.9.9"
+assert_stderr_contains "nothing is paused or installed"
+assert_eq "install-cli --root" "$(cat "$CALLS")" "calls"
+[ ! -e "$BK" ] || fail "a backup was made"
+end_backup_case
+
 # --- install-cli.sh and the old server binary (#4326) -------------------------------------------
 # cargo stub: `install --list` prints $CARGO_LIST; every other call logs to $CALLS.
 IHOME=$(scratch_dir)
@@ -1124,5 +1568,18 @@ CARGO_LIST="$NEW_CLI" run_install --web
 assert_exit 2
 assert_stderr_contains "the CLI install covers the server"
 if [ -e "$CALLS" ]; then fail "cargo ran: $(cat "$CALLS")"; fi
+
+case_begin "install-cli.sh --root DIR only builds into DIR: no uninstall, no reconnect"
+r=$(scratch_dir)/root
+mkdir -p "$r/bin"
+printf '#!/bin/sh\necho "conductor 0.9.9 (abc1234 x)"\n' > "$r/bin/conductor"
+chmod +x "$r/bin/conductor"
+CARGO_LIST="$NEW_CLI
+conductor-web v0.42.0 (/repo/conductor-web):
+    conductor-web" run_install --root "$r"
+assert_exit 0
+assert_eq "cargo install --path conductor-cli --locked --force --root $r" "$(cat "$CALLS")" "cargo calls"
+assert_stdout_contains "==> Built: conductor 0.9.9 (abc1234 x)"
+assert_stdout_not_contains "Reconnect"
 
 finish
