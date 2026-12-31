@@ -34,7 +34,7 @@ or run each command as `env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME=<scratch dir> ta
 
 ## Pipeline changes
 
-- **A criterion about a pipeline script:** run the fixture file that shows it, `bash .conductor/tests/run.sh <file>`, for example `test-release-finish.sh` for `scripts/release/finish.sh` (`grep -l <script basename> .conductor/tests/test-*.sh` finds it). Its `passed: N, failed: M` line is the evidence. `test-verify-and-merge.sh` can take longer than 10 minutes, so run it in the background.
+- **A criterion about a pipeline script:** run the fixture file that shows it, `bash .conductor/tests/run.sh <file>`, for example `test-release-finish.sh` for `scripts/release/finish.sh` (`grep -l <script basename> .conductor/tests/test-*.sh` finds it). Its `passed: N, failed: M` line is the evidence.
 - **A changed `.conductor/workflows/*.wf` or `conductor-core/templates/*.wft`:** the pipeline's `workflow smokes` check runs the dry runs, and the PR's `## Smokes` section has their run IDs. Only for a workflow listed there as skipped that a criterion needs, run `target/debug/conductor workflow validate --dry-run <name>` from this worktree (`--input k=v` for required inputs), and put the run ID in `run_ids`.
 
 ## Tests

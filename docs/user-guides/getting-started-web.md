@@ -62,6 +62,14 @@ An agent installed by 0.43 or 0.44 may have folders of the session that installe
 
 **The log** is `~/.conductor/logs/conductor-server.log`. When the server starts and the log is over 10 MB, it moves to `conductor-server.log.1`, replacing the one before.
 
+**When the database is gone.** Every 30 seconds the server looks whether its database file is still the one it opened, by its device and inode. When the file was deleted, or another file (a restored backup, say) replaced it, at two looks in a row, the server writes one line in its log and on stderr and exits at once with code 77. Open requests and event streams are cut off: no request can be answered from a database that is gone. launchd starts the installed server again, on the database that is there now; one you run yourself you start again with `conductor server run`. The line:
+
+```
+the database /Users/me/.conductor/conductor.db was replaced by another file: server (pid 4712) ends. Start it again with `conductor server run`
+```
+
+The queue runner does the same at each poll ([When the database is gone](../queue.md#when-the-database-is-gone)).
+
 **Another server in the way.** `install` and `restart` refuse while another conductor server runs, and name its PID and where it runs. Stop that one first.
 
 **An agent you set up by hand** under the same name is replaced, whatever it runs. Its file is kept beside the new one, as `com.devinrosen.conductor-server.plist.bak`. If it held a server token and there is no token file yet, the token moves to the token file, so paired phones stay signed in.

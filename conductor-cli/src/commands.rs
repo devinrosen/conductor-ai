@@ -237,6 +237,11 @@ pub enum ServerCommands {
     /// Tailscale names, from `tailscale status --json`. When a request over Tailscale gets a 403
     /// with the code foreign_host, look for "No Tailscale host names" in the log of the start, or
     /// list the name in `[server] hosts` in config.toml.
+    ///
+    /// Every 30 seconds the server looks whether its database file is still the one it opened.
+    /// When the file is deleted, or another file replaced it, at two looks in a row, it logs why
+    /// and exits at once with code 77: open requests and event streams are cut off. Start it again
+    /// with `conductor server run`; launchd starts an installed server again by itself.
     Run {
         /// IP address to bind. Wins over CONDUCTOR_HOST [default: 127.0.0.1]
         #[arg(long, value_name = "IP")]
@@ -981,6 +986,10 @@ pub enum QueueCommands {
     /// resumes workflow runs whose process died, queued or not. Reports the runner already
     /// running, cancels its pending stop and clears a usage hold, so the next launch is checked
     /// again
+    ///
+    /// Before each poll the runner looks whether its database file is still the one it opened.
+    /// When the file is deleted, or another file replaced it, at two looks in a row, it polls no
+    /// more, logs why and exits with code 77. Start it again with `conductor queue run`.
     Run {
         /// Run the loop in this process instead of starting a detached one
         #[arg(long)]
@@ -1029,6 +1038,10 @@ pub enum QueueCommands {
     },
     /// Give the runs started outside the queue their pool places while no queue runner is
     /// running, until none waits (internal: conductor starts it itself)
+    ///
+    /// Before each poll it looks whether its database file is still the one it opened. When the
+    /// file is deleted, or another file replaced it, at two looks in a row, it logs why and exits
+    /// with code 77. Conductor starts it again when it is needed.
     #[command(hide = true)]
     ServeOutside,
 }

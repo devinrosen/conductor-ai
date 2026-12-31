@@ -82,7 +82,7 @@ pub(super) const SENT_BACK_INPUT: &str = "sent_back";
 
 /// The phrase `check-pr-ready.sh` puts in its refusal of a COMMENT review ("review pipeline
 /// changed; a person must approve ..."). A merge run that fails with it parks the item for
-/// sign-off instead of as a plain refusal; `test-verify-and-merge.sh` asserts the script
+/// sign-off instead of as a plain refusal; `test-verify-and-merge-ready.sh` asserts the script
 /// still says it. The queue only meets it in a repo whose `verify-and-merge`, or its scripts,
 /// are too old for the `ask_sign_off` input (a pipeline base before 0.31.0).
 pub const SIGN_OFF_REFUSAL: &str = "a person must approve";

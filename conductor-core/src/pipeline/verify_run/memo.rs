@@ -91,7 +91,7 @@ impl DeciderInputs {
     }
 }
 
-fn part(h: &mut Sha256, label: &str, bytes: &[u8]) {
+pub(super) fn part(h: &mut Sha256, label: &str, bytes: &[u8]) {
     h.update(label.as_bytes());
     h.update([0u8]);
     h.update(bytes.len().to_string().as_bytes());
