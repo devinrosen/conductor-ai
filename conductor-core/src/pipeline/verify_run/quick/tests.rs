@@ -1,6 +1,7 @@
 //! The refusal that needs `pipeline.toml`, which this crate reads for conductor-verify. The rest of
 //! the quick check is tested there.
 
+use super::super::ComputePlaces;
 use super::*;
 use crate::test_helpers::write_fixture;
 
@@ -54,7 +55,7 @@ fn a_repo_whose_ci_cant_stand_in_is_refused() {
         defer: false,
         early: false,
         device_on_base: false,
-        compute_places: Some(2),
+        compute_places: ComputePlaces::of(2),
         passed_suites: None,
         run_id: None,
     };

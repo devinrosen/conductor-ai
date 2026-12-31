@@ -26,8 +26,8 @@
 //! `pipeline/` maps to no existing test file (a change that maps to nothing can't skip tests),
 //! or when every test file is affected anyway.
 //!
-//! [`run_jobs`] gives run.sh a fair share of the cores: the CPU count divided by the `compute`
-//! pool's size, which the caller passes in (at least 2), unless `RUN_JOBS` is already set.
+//! [`run_jobs`] gives run.sh a fair share of the cores: the CPU count divided by the size the
+//! `compute` pool has now, which the caller passes in (at least 2), unless `RUN_JOBS` is already set.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

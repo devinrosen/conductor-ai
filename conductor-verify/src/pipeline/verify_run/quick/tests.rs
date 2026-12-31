@@ -4,6 +4,7 @@
 
 use super::super::store::Store;
 use super::super::tests::{Scratch, HOST};
+use super::super::ComputePlaces;
 use super::*;
 
 const CI: &str = "jobs:\n  a:\n    steps:\n      - name: \"ran: cargo fmt\"\n        run: echo\n";
@@ -32,7 +33,7 @@ fn run(sc: &Scratch, since: &str) -> QuickOutcome {
         defer: false,
         early: false,
         device_on_base: false,
-        compute_places: Some(2),
+        compute_places: ComputePlaces::of(2),
         passed_suites: None,
         run_id: None,
     };
