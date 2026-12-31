@@ -215,6 +215,15 @@ if tar -tzf "$out/conductor-pipeline-base-$real_version.tar.gz" | grep 'schema-d
 fi
 case_end
 
+# The rule is conductor-ai's own (#4736): its prompts name it, the base's neutral ones don't.
+case_begin "the base doesn't carry conductor-ai's rule of one function for each action"
+if [ ! -f "$ex/.conductor/prompts/repo-context.md" ]; then
+  fail "the base lacks prompts/repo-context.md"
+fi
+carriers=$(grep -rlF "One function for each action" "$ex/.conductor")
+assert_eq "" "$carriers" "base files with the rule's name"
+case_end
+
 # The whole fixture suite again, nested: about 10 minutes in CI. It runs only with
 # PIPELINE_BASE_FULL=1 (the Pipeline Base CI job, the release suite step); the static check of
 # kept tests' references below covers the common failure on every run.
