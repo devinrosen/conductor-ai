@@ -210,17 +210,12 @@ jobs:
   # #4419) from the nextest archive; the job named Test, the required check, passes only when the
   # build succeeded and every partition passed or was skipped (#4234). The partitions also record
   # the SQL they run, and Test waits for Query Plans, which checks its query plans (#4340). Test
-  # Build builds with line tables only, which makes the archive smaller (#4419).
+  # Build builds with line tables only, like every dev build (Cargo.toml, #4705).
   test-build:
     name: Test Build
     needs: [changes]
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Only this job, for the archive and check-query-plans: CI attaches no debugger, and a
-    # backtrace needs only the line tables to name file and line (#4419). Local builds and the
-    # other jobs keep full debug information.
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     outputs:
       has_tests: ${{ steps.select.outputs.has_tests }}
       full: ${{ steps.select.outputs.full }}
