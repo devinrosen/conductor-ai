@@ -329,6 +329,7 @@ cat > "$NEW_BUILD_STUB" <<'STUBEOF'
 #!/bin/sh
 case "$*" in
   "pipeline schema-versions")
+    if [ "${SCHEMAS_FAIL:-0}" = 1 ]; then echo "error: unrecognized subcommand 'schema-versions'" >&2; exit 2; fi
     if [ -n "${NEW_SCHEMAS:-}" ]; then printf '%s\n' "$NEW_SCHEMAS"; else printf 'conductor\t_conductor_meta\t5\n'; fi
     exit 0 ;;
   "queue status --json")
@@ -1494,6 +1495,14 @@ assert_eq "$real_before" "$(cksum < "$FHOME/.conductor/conductor.db")" "the real
 assert_eq "5" "$(db_value "$BK/0.9.8/conductor.db" "SELECT value FROM _conductor_meta")" "the backup's schema"
 assert_eq "real-data" "$(db_value "$BK/0.9.8/conductor.db" "SELECT v FROM marker")" "the backup's data"
 no_trial_dirs "$BK"
+end_backup_case
+
+case_begin "trial: a new build that can't list its schema versions stops before the install and shows its error"
+backup_case
+SCHEMAS_FAIL=1 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "pipeline schema-versions failed: error: unrecognized subcommand 'schema-versions'"
+if installed; then fail "installed after schema-versions failed: $(cat "$CALLS")"; fi
 end_backup_case
 
 case_begin "trial: the same schema makes no trial, and a runkon table the database lacks makes one"

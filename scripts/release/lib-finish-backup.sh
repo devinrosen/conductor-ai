@@ -88,10 +88,13 @@ backup_init() {
 # compute_trial NEW — trial=1 when a schema the new build NEW supports differs from the
 # database's (one the database lacks included). A version that can't be read stops the run.
 compute_trial() {
-  local out real name table want have
+  local out real name table want have err
   trial=0 trial_why=
-  out=$("$1" pipeline schema-versions 2>/dev/null </dev/null) \
-    || die "the new build can't list its schema versions ($1 pipeline schema-versions failed); nothing is paused or installed"
+  local errf
+  errf=$(mktemp) || die "could not make a temporary file; nothing is paused or installed"
+  out=$("$1" pipeline schema-versions 2>"$errf" </dev/null) \
+    || { err=$(head -n1 "$errf"); rm -f "$errf"; die "the new build can't list its schema versions ($1 pipeline schema-versions failed${err:+: $err}); nothing is paused or installed"; }
+  rm -f "$errf"
   printf '%s\n' "$out" | awk -F '\t' 'NF != 3 || $3 !~ /^[0-9]+$/ { bad = 1 } $1 == "conductor" { own = 1 } END { exit (bad || !own) }' \
     || die "the new build printed no readable list of schema versions (${out%%$'\n'*}); nothing is paused or installed"
   real=$(real_schema_versions) \
@@ -121,11 +124,18 @@ backup_existing() {
   die "$bk_dir exists, but finish.sh didn't make it (it has no $bk_mark); look at it and move it away, or run with --no-backup; nothing is installed"
 }
 
-check_space() {
-  local need=0 have
+# space_need_kb — KB the backup needs: the copy (unless kept), the trial's second database
+# copy when trial=1, plus 10%. The one place both the real run and --dry-run get it.
+space_need_kb() {
+  local need=0
   [[ $bk_kept == 1 ]] || need=$bk_kb
   [[ $trial == 0 ]] || need=$(( need + bk_db_kb ))
-  need=$(( need + (need + 9) / 10 ))
+  echo $(( need + (need + 9) / 10 ))
+}
+
+check_space() {
+  local need have
+  need=$(space_need_kb)
   have=$(free_kb "$bk_root")
   [[ $have =~ ^[0-9]+$ ]] || die "could not read the free space in $bk_root (df -Pk); nothing is copied or installed"
   (( have >= need )) \
@@ -188,14 +198,18 @@ run_trial() {
   if [[ -f $bk_cfg ]]; then
     err=$(cp -- "$bk_cfg" "$trial_dir/config.toml" 2>&1) || trial_fail "could not copy config.toml: $err"
   fi
-  before=$(CONDUCTOR_DB_PATH="$trial_dir/conductor.db" real_schema_versions) || before=
+  before=$(CONDUCTOR_DB_PATH="$trial_dir/conductor.db" real_schema_versions) || before=unreadable
   if ! err=$(env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME="$trial_dir" "$new" queue status --json 2>&1 >/dev/null </dev/null); then
     trial_fail "$(grep -m1 -i -E 'error|migration|schema' <<<"$err" || printf '%s' "${err%%$'\n'*}")"
   fi
   check=$(sqlite3 "$trial_dir/conductor.db" "PRAGMA quick_check" 2>&1) || check="sqlite3 failed: $check"
   [[ $check == ok ]] || trial_fail "PRAGMA quick_check on the migrated copy: ${check%%$'\n'*}"
-  after=$(CONDUCTOR_DB_PATH="$trial_dir/conductor.db" real_schema_versions) || after=
-  changes=$(schema_changes "$before" "$after")
+  after=$(CONDUCTOR_DB_PATH="$trial_dir/conductor.db" real_schema_versions) || after=unreadable
+  if [[ $before == unreadable || $after == unreadable ]]; then
+    changes="could not read the schema versions of the copy, so what changed is unknown"
+  else
+    changes=$(schema_changes "$before" "$after")
+  fi
   rm -rf -- "$trial_dir"
   trial_dir=
   echo "the new build opened a copy of the database: ${changes:-no schema changed}" | sed 's/ to / -> /g'
@@ -232,7 +246,8 @@ prune_backups() {
       kept+=("$name")
       continue
     fi
-    kb=$(du -sk "$bk_root/$name" | awk '{print $1}')
+    kb=$(du -sk "$bk_root/$name" 2>/dev/null | awk '{print $1}') || kb=0
+    [[ $kb =~ ^[0-9]+$ ]] || kb=0
     if rm -rf -- "${bk_root:?}/$name"; then
       removed+=("$name ($(human "$kb"))")
     else
@@ -266,16 +281,16 @@ dry_trial_note() {
     | sed -n -E 's/^pub const LATEST_SCHEMA_VERSION: u32 = ([0-9]+);.*/\1/p') || latest=
   if [[ -z $have || -z $latest ]]; then
     trial=1
-    echo "[dry-run] would build conductor $v first, and try its migration on a copy of the database when its schemas differ (the versions can't be read here)"
+    echo "[dry-run] prediction: would build conductor $v first, and try its migration on a copy of the database when its schemas differ (the versions can't be read here)"
   elif [[ $have != "$latest" ]]; then
     trial=1
-    echo "[dry-run] would build conductor $v first, and try its migration on a copy of the database: conductor schema $have -> $latest"
+    echo "[dry-run] prediction: would build conductor $v first, and try its migration on a copy of the database: conductor schema $have -> $latest"
   elif ! git rev-parse -q --verify "v${bk_dir##*/}^{commit}" >/dev/null \
     || [[ $(runkon_lock "v${bk_dir##*/}") != "$(runkon_lock origin/main)" ]]; then
     trial=1
-    echo "[dry-run] would build conductor $v first; the runkon crates may have changed since ${bk_dir##*/}, so the new build decides whether there is a migration trial (conductor schema stays $have)"
+    echo "[dry-run] prediction: would build conductor $v first; the runkon crates may have changed since ${bk_dir##*/}, so the new build decides whether there is a migration trial (conductor schema stays $have)"
   else
-    echo "[dry-run] would build conductor $v first; no migration trial: the schemas stay as they are (conductor schema $have)"
+    echo "[dry-run] prediction: would build conductor $v first; no migration trial: the schemas stay as they are (conductor schema $have)"
   fi
 }
 
@@ -306,10 +321,7 @@ dry_run_backup() {
   fi
   [[ ! -e $bk_partial ]] || echo "[dry-run] would replace the unfinished $bk_partial"
   dry_trial_note
-  need=0
-  [[ $bk_kept == 1 ]] || need=$bk_kb
-  [[ $trial == 0 ]] || need=$(( need + bk_db_kb ))
-  need=$(( need + (need + 9) / 10 ))
+  need=$(space_need_kb)
   have=$(free_kb "$bk_root")
   if [[ ! $have =~ ^[0-9]+$ ]]; then
     echo "[dry-run] could not read the free space in $bk_root"
