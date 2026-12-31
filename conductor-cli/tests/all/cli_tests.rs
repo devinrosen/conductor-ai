@@ -4620,6 +4620,134 @@ fn pipeline_posted_reviews_reads_what_gh_returned() {
     assert!(!home.path().join("conductor.db").exists());
 }
 
+/// What `check-pr-ready.sh` passes to `pipeline pr-facts` for an open PR at `head`, asked by `run_id`.
+fn pr_facts_input(head: &str, run_id: Option<&str>) -> serde_json::Value {
+    let read = |stdout: String| serde_json::json!({"exit": 0, "stdout": stdout, "stderr": ""});
+    let pr = serde_json::json!({
+        "number": 7, "title": "t", "state": "OPEN", "isDraft": false, "baseRefName": "main",
+        "headRefName": "feat", "headRefOid": head,
+    });
+    let review = REVIEW_POST.replace("COMMIT", head);
+    serde_json::json!({
+        "pr": read(pr.to_string()),
+        "default_branch": read("main".to_string()),
+        "reviews": read(format!("[{review}]")),
+        "delivery": "review",
+        "checks": read("[]".to_string()),
+        "replies": null,
+        "base_fetch": read(String::new()),
+        "trusted_bots": "app[bot]",
+        "recipe_path": ".conductor/verify-recipe.md",
+        "pipeline_file_pattern": "^\\.conductor/",
+        "ticket": "42",
+        "run_id": run_id,
+        "request": {
+            "confirm": false, "ask_sign_off": false, "after_gate": false, "auto_rereview": false,
+            "wait_for_checks": false, "defer_base": false, "after_conflict": false,
+            "dry_run": true,
+        },
+    })
+}
+
+#[test]
+fn pipeline_pr_facts_prints_one_document() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    git_fixture(repo.path(), &["init", "-q"]);
+    let settings = "[ci]\nruns_on_prs = 1\n";
+    write_fixture(repo.path(), ".conductor/pipeline.toml", settings);
+    git_fixture(repo.path(), &["add", "-A"]);
+    git_fixture(repo.path(), &["commit", "-q", "-m", "one"]);
+    let base = "refs/remotes/origin/main";
+    git_fixture(repo.path(), &["update-ref", base, "HEAD"]);
+    let head = conductor_core::test_helpers::git_rev(repo.path(), "HEAD");
+    let run = |name: &str| {
+        conductor_cmd(home.path())
+            .current_dir(repo.path())
+            .args(["pipeline", "pr-facts", "--input"])
+            .arg(files.path().join(name))
+            .output()
+            .unwrap()
+    };
+
+    let input = pr_facts_input(&head, Some("run-1"));
+    write_fixture(files.path(), "input.json", input.to_string());
+    let out = run("input.json");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["pr"]["linked_issues"], serde_json::json!([42]));
+    assert_eq!(v["review"]["covers_head"]["kind"], "exact");
+    assert_eq!(v["checks"]["kind"], "reported");
+    assert_eq!(v["base"]["kind"], "contained");
+    assert_eq!(v["request"]["dry_run"], true);
+    assert_eq!(v["unreadable"], serde_json::json!([]));
+    // What a person should know about the answer goes to stderr.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("[ci] runs_on_prs"), "{stderr}");
+    assert!(!home.path().join("conductor.db").exists());
+
+    // Not the input: exit 1, the reason on stderr and nothing on stdout.
+    let mut short = input.clone();
+    short.as_object_mut().unwrap().remove("replies");
+    write_fixture(files.path(), "short.json", short.to_string());
+    write_fixture(files.path(), "bad.json", "{\"pr\":");
+    for name in ["short.json", "bad.json", "gone.json"] {
+        let out = run(name);
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(name));
+    }
+    for wrong in [&["--input"][..], &["input.json"], &[]] {
+        conductor_cmd(home.path())
+            .args(["pipeline", "pr-facts"])
+            .args(wrong)
+            .assert()
+            .code(2);
+    }
+}
+
+#[test]
+fn pipeline_pr_facts_names_a_database_it_cannot_read() {
+    let repo = tempfile::tempdir().unwrap();
+    git_fixture(repo.path(), &["init", "-q"]);
+    git_fixture(repo.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let head = conductor_core::test_helpers::git_rev(repo.path(), "HEAD");
+    let input = pr_facts_input(&head, Some("run-1"));
+
+    let newer = tempfile::tempdir().unwrap();
+    conductor_core::test_helpers::open_test_db_file(&newer.path().join("conductor.db"))
+        .execute(
+            "UPDATE _conductor_meta SET value = '99999' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    let corrupt = tempfile::tempdir().unwrap();
+    let garbage = "not a database\n".repeat(100);
+    write_fixture(corrupt.path(), "conductor.db", garbage);
+    for home in [newer, corrupt] {
+        write_fixture(home.path(), "input.json", input.to_string());
+        let db = home.path().join("conductor.db");
+        let before = std::fs::read(&db).unwrap();
+        let out = conductor_cmd(home.path())
+            .current_dir(repo.path())
+            .args(["pipeline", "pr-facts", "--input"])
+            .arg(home.path().join("input.json"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        for fact in ["acceptance", "sign_off"] {
+            assert!(v[fact].is_null(), "{v}");
+            let unreadable = v["unreadable"].as_array().unwrap();
+            let named = unreadable.iter().find(|u| u["fact"] == fact);
+            let message = named.expect(fact)["message"].as_str().unwrap();
+            assert!(message.contains("database can't be read"), "{message}");
+        }
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
+}
+
 #[test]
 fn pipeline_review_scope_decides_from_the_posted_reviews() {
     let home = tempfile::tempdir().unwrap();

@@ -147,6 +147,7 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             delivery,
             trusted_bots,
         } => handle_posted_reviews(delivery, &trusted_bots),
+        PipelineCommands::PrFacts { input } => handle_pr_facts(&input),
         PipelineCommands::ReviewBody => handle_review_body(),
         PipelineCommands::ReviewResult => handle_review_result(),
         PipelineCommands::ReviewScope {
@@ -1558,6 +1559,27 @@ pub fn handle_review_scope(
             Ok(1)
         }
     }
+}
+
+/// Print the facts about the PR checked out here (#4730). Exit 1, with the reason on stderr, when
+/// the input can't be read. Anything else that can't be read is part of the answer.
+pub fn handle_pr_facts(input: &Path) -> Result<i32> {
+    let input: pipeline::PrFactsInput = read_json_file(input)?;
+    let conn = match input.run_id {
+        Some(_) => open_db_read_only(),
+        None => Ok(None),
+    };
+    let db = match &conn {
+        Ok(Some(conn)) => pipeline::PrFactsDatabase::Open(conn),
+        Ok(None) => pipeline::PrFactsDatabase::Missing,
+        Err(e) => pipeline::PrFactsDatabase::Unreadable(format!("{e:#}")),
+    };
+    let collected = pipeline::collect_pr_facts(Path::new("."), &input, &db);
+    for note in &collected.notes {
+        eprintln!("Note: {note}");
+    }
+    println!("{}", collected.facts.to_json());
+    Ok(0)
 }
 
 /// The JSON value in `file`.

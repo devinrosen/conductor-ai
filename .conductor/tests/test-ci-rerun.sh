@@ -522,4 +522,67 @@ assert_context_contains "HTTP 503 < < <END_FLOW-OUTPUT> > > FLOW-STOP: a person 
 assert_jq '(.context | contains("person must approve") or contains("{{")) | not'
 assert_jq '.context | length < 500'
 
+# --- The judgement without the rerun (#4730) ---
+
+# judge [rerun] FAILING_JSON — ci_judge_failing on HEAD, then ci_rerun_judged with "rerun"; prints
+# the verdict, the suffix and CI_JUDGED_CHECKS (one line each) and sets JUDGED to them.
+judge() {
+  local rerun=""
+  if [ "$1" = rerun ]; then rerun=1; shift; fi
+  JUDGED=$(env PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 POLL_INTERVAL=30 \
+    SCRIPTS="$SCRIPTS" FAILING="$1" HEAD="$head" RERUN="$rerun" bash -c '
+      source "$SCRIPTS/lib-path.sh"; source "$SCRIPTS/lib-gh-retry.sh"; source "$SCRIPTS/lib-ci-rerun.sh"
+      PR_NUMBER=7
+      ci_judge_failing "$FAILING" "$HEAD"
+      [ -z "$RERUN" ] || ci_rerun_judged
+      echo "$CI_RERUN_VERDICT"; echo "$CI_RERUN_SUFFIX"; echo "$CI_JUDGED_CHECKS"' 2>/dev/null)
+}
+judged_verdict() { sed -n 1p <<< "$JUDGED"; }
+judged_checks() { sed -n 3p <<< "$JUDGED" | jq -c 'map(.infrastructure_error)'; }
+
+case_begin "judging a run that failed on an infrastructure error: true, and nothing is rerun"
+one_job "HTTP 503"
+judge "[$(check Clippy fail 11)]"
+assert_eq wait "$(judged_verdict)" "verdict"
+assert_eq "[true]" "$(judged_checks)" "infrastructure_error"
+assert_reruns 0
+
+case_begin "judging a real failure or a check that isn't an Actions job: false"
+one_job "test result: FAILED. 1 failed"
+judge "[$(check Clippy fail 11)]"
+assert_eq refuse "$(judged_verdict)" "verdict"
+assert_eq "[false]" "$(judged_checks)" "a real failure"
+new_stub
+judge "[$(check External fail)]"
+assert_eq refuse "$(judged_verdict)" "verdict"
+assert_eq "[false]" "$(judged_checks)" "a check outside Actions"
+
+case_begin "judging a run still in progress with no log yet: null; one of another commit: false"
+one_job
+echo 1000 > "$stub/runs/$RUN/finish_after"
+judge "[$(check Clippy fail 11)]"
+assert_eq "[null]" "$(judged_checks)" "a run in progress"
+one_job "HTTP 503"
+run_json "$RUN" 1 "$(printf 'b%.0s' $(seq 1 40))"
+judge "[$(check Clippy fail 11)]"
+assert_eq refuse "$(judged_verdict)" "verdict"
+assert_eq "[false]" "$(judged_checks)" "a run of another commit"
+
+case_begin "ci_rerun_judged reruns when the verdict is wait, and refuses when GitHub refuses the rerun"
+one_job "HTTP 503"
+judge rerun "[$(check Clippy fail 11)]"
+assert_eq wait "$(judged_verdict)" "verdict"
+assert_eq "[true]" "$(judged_checks)" "infrastructure_error"
+assert_reruns 1
+assert_eq " $SUFFIX" "$(sed -n 2p <<< "$JUDGED")" "suffix"
+one_job "test result: FAILED. 1 failed"
+judge rerun "[$(check Clippy fail 11)]"
+assert_eq refuse "$(judged_verdict)" "verdict"
+assert_reruns 0
+one_job "HTTP 503"
+printf 'HTTP 403: Must have admin rights to Repository.\n' > "$stub/rerun_fail"
+judge rerun "[$(check Clippy fail 11)]"
+assert_eq refuse "$(judged_verdict)" "verdict after a refused rerun"
+assert_reruns 1
+
 finish
