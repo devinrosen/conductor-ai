@@ -154,3 +154,21 @@ fn a_carried_finding_is_the_same_one_and_another_text_or_place_is_not() {
     };
     assert!(!same_finding(&raised, &elsewhere));
 }
+
+#[test]
+fn the_key_is_trimmed_and_severity_tells_findings_apart() {
+    let key = AcceptedFinding::new(" Performance ", " a.rs ", 3.9, " warning ", " text \n");
+    assert_eq!(
+        key,
+        AcceptedFinding {
+            reviewer: "Performance".to_string(),
+            file: "a.rs".to_string(),
+            line: 3,
+            severity: "warning".to_string(),
+            message: "text".to_string(),
+        }
+    );
+    let critical = AcceptedFinding::new("Performance", "a.rs", 3.0, "critical", "text");
+    assert!(same_finding(&key, &key.clone()));
+    assert!(!same_finding(&key, &critical));
+}

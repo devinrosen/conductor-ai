@@ -126,6 +126,20 @@ pub struct AcceptedFinding {
     pub message: String,
 }
 
+impl AcceptedFinding {
+    /// The finding as the gate records it: every text trimmed, the line whole. The one place that
+    /// builds the key, for a typed finding and a JSON one alike.
+    pub fn new(reviewer: &str, file: &str, line: f64, severity: &str, message: &str) -> Self {
+        Self {
+            reviewer: reviewer.trim().to_string(),
+            file: file.trim().to_string(),
+            line: line.floor() as i64,
+            severity: severity.trim().to_string(),
+            message: message.trim().to_string(),
+        }
+    }
+}
+
 /// A person's acceptance of one review's blocking findings at one commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReviewAcceptance {

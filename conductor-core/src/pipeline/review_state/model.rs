@@ -409,23 +409,10 @@ pub struct SettledFinding {
     pub message: String,
 }
 
-/// A sign-off finding whose tests a person already accepted (#4312): listed, not blocking.
+/// A finding a person accepted, listed and not blocking: a sign-off finding whose tests they
+/// accepted (#4312), or any other finding that still holds (#4520).
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct AcceptedSignOff {
-    pub reviewer: String,
-    pub file: String,
-    pub line: Number,
-    pub severity: Severity,
-    pub message: String,
-    /// Who accepted the tests, comma separated.
-    pub accepted_by: String,
-    /// The short SHAs of the commits they were accepted at, comma separated.
-    pub accepted_commit: String,
-}
-
-/// Any other finding a person accepted, which still holds (#4520): listed, not blocking.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct AcceptedReviewFinding {
+pub struct AcceptedEntry {
     pub reviewer: String,
     pub file: String,
     pub line: Number,
@@ -436,8 +423,9 @@ pub struct AcceptedReviewFinding {
     pub carried_from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub also_raised_by: Option<Vec<String>>,
+    /// Who accepted it, comma separated for a sign-off.
     pub accepted_by: String,
-    /// The short SHA of the commit it was accepted at.
+    /// The short SHAs of the commits it was accepted at, comma separated for a sign-off.
     pub accepted_commit: String,
 }
 
@@ -481,10 +469,10 @@ pub struct Aggregate {
     pub resolved_findings: Vec<SettledFinding>,
     /// Absent when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub accepted_sign_offs: Vec<AcceptedSignOff>,
+    pub accepted_sign_offs: Vec<AcceptedEntry>,
     /// Absent when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub accepted_findings: Vec<AcceptedReviewFinding>,
+    pub accepted_findings: Vec<AcceptedEntry>,
     pub overall_approved: bool,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]

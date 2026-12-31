@@ -370,16 +370,15 @@ fn shown(blocking: &[Value], accepted: &[AcceptedFinding]) -> Result<bool, Strin
 
 /// A finding as the gate records it (`finding_key` in `lib-findings.sh`).
 fn finding_key(finding: &Object) -> AcceptedFinding {
-    let trimmed = |key: &str| text(finding, key).trim().to_string();
     let severity = alt(finding.get("severity")).map_or("warning".to_string(), tostring);
     let message = alt(finding.get("message")).or_else(|| alt(finding.get("title")));
-    AcceptedFinding {
-        reviewer: trimmed("reviewer"),
-        file: trimmed("file"),
-        line: num(&number(finding, "line")).floor() as i64,
-        severity: severity.trim().to_string(),
-        message: message.map(tostring).unwrap_or_default().trim().to_string(),
-    }
+    AcceptedFinding::new(
+        &text(finding, "reviewer"),
+        &text(finding, "file"),
+        num(&number(finding, "line")),
+        &severity,
+        &message.map(tostring).unwrap_or_default(),
+    )
 }
 
 /// GitHub's approval of the PR.

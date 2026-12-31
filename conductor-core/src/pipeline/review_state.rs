@@ -83,10 +83,10 @@ use regex_lite::Regex;
 use serde_json::{Number, Value};
 
 pub use model::{
-    has_marker, needs_person, parse_prior_contexts, to_jq_json, AcceptedReviewFinding,
-    AcceptedSignOff, Aggregate, AggregateError, CarriedFrom, Finding, Object, OffDiffFinding,
-    PriorContextEntry, ReviewerOutput, SettledFinding, Severity, UnverifiedFinding,
-    SECURITY_REVIEWER, TEST_COVERAGE_REVIEWER,
+    has_marker, needs_person, parse_prior_contexts, to_jq_json, AcceptedEntry, Aggregate,
+    AggregateError, CarriedFrom, Finding, Object, OffDiffFinding, PriorContextEntry,
+    ReviewerOutput, SettledFinding, Severity, UnverifiedFinding, SECURITY_REVIEWER,
+    TEST_COVERAGE_REVIEWER,
 };
 pub use reviewers::{
     derived_name, is_reviewer_step, reviewer_info, reviewer_step, ReviewerInfo, REVIEWERS,
@@ -531,13 +531,15 @@ impl AcceptedList {
 }
 
 /// A sign-off finding set aside because its tests are accepted.
-fn accepted_sign_off(f: &Finding, by: String, commit: String) -> AcceptedSignOff {
-    AcceptedSignOff {
+fn accepted_sign_off(f: &Finding, by: String, commit: String) -> AcceptedEntry {
+    AcceptedEntry {
         reviewer: f.reviewer.clone(),
         file: f.file.clone(),
         line: f.line.clone(),
         severity: f.severity,
         message: strip_carry(&f.message),
+        carried_from: None,
+        also_raised_by: None,
         accepted_by: by,
         accepted_commit: commit,
     }
@@ -562,14 +564,27 @@ impl HeldFindings {
         if f.is_sign_off() {
             return None;
         }
-        let f = AcceptedFinding {
-            reviewer: f.reviewer.trim().to_string(),
-            file: f.file.trim().to_string(),
-            line: num(&f.line).floor() as i64,
-            severity: f.severity.name().to_string(),
-            message: f.message.clone(),
-        };
+        let f = AcceptedFinding::new(
+            &f.reviewer,
+            &f.file,
+            num(&f.line),
+            f.severity.name(),
+            &f.message,
+        );
         self.0.iter().find(|held| same_finding(&held.finding, &f))
+    }
+}
+
+impl AcceptedEntry {
+    /// The finding it is, to compare with [`same_finding`].
+    fn key(&self) -> AcceptedFinding {
+        AcceptedFinding::new(
+            &self.reviewer,
+            &self.file,
+            num(&self.line),
+            self.severity.name(),
+            &self.message,
+        )
     }
 }
 
@@ -579,8 +594,8 @@ fn accepted_finding(
     held: &FindingAcceptance,
     carried_from: Option<String>,
     also: Vec<String>,
-) -> AcceptedReviewFinding {
-    AcceptedReviewFinding {
+) -> AcceptedEntry {
+    AcceptedEntry {
         reviewer: f.reviewer.clone(),
         file: f.file.clone(),
         line: f.line.clone(),
@@ -702,8 +717,8 @@ pub fn aggregate(
         parsed_of("fetch-pr-replies").as_ref(),
     );
     let held_findings = HeldFindings::read(accepted_step.as_ref());
-    let mut accepted_sign_offs: Vec<AcceptedSignOff> = Vec::new();
-    let mut raised_again: Vec<AcceptedReviewFinding> = Vec::new();
+    let mut accepted_sign_offs: Vec<AcceptedEntry> = Vec::new();
+    let mut raised_again: Vec<AcceptedEntry> = Vec::new();
     reviewer_findings.retain(|w| {
         if !w.f.is_sign_off() {
             let held = held_findings.of(&w.f).filter(|_| !w.always_block);
@@ -781,7 +796,7 @@ pub fn aggregate(
     });
     let prev_sha = prefix_chars(&text(&pf, "previous_head"), 8);
     let accepted_fresh = accepted_sign_offs.len();
-    let mut accepted_findings: Vec<AcceptedReviewFinding> = Vec::new();
+    let mut accepted_findings: Vec<AcceptedEntry> = Vec::new();
     let mut prev_classified = Vec::new();
     for raised in prev {
         let ruling = ruling_on(&rulings, &raised);
@@ -861,7 +876,7 @@ pub fn aggregate(
         }) {
             PrevState::Covered
         } else if let Acceptance::Accepted { by, commit } = &acceptance {
-            let nearby = |a: &AcceptedSignOff| same_place(&a.file, &a.line, &f);
+            let nearby = |a: &AcceptedEntry| same_place(&a.file, &a.line, &f);
             if !accepted_sign_offs[..accepted_fresh].iter().any(nearby) {
                 accepted_sign_offs.push(accepted_sign_off(&f, by.clone(), commit.clone()));
             }
@@ -935,12 +950,8 @@ pub fn aggregate(
 
     // One raised again that the previous round has too is listed once, with where it came from.
     for f in raised_again {
-        let same = |a: &AcceptedReviewFinding| {
-            a.reviewer == f.reviewer
-                && a.file == f.file
-                && a.line == f.line
-                && a.message.trim() == f.message.trim()
-        };
+        let key = f.key();
+        let same = |a: &AcceptedEntry| same_finding(&a.key(), &key);
         if !accepted_findings.iter().any(same) {
             accepted_findings.push(f);
         }
