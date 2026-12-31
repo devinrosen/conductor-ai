@@ -427,6 +427,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             "{}",
             crate::queue_host::pause(
                 conn,
+                &queue::Caller::from_cli(None, config),
                 &queue::PauseRequest {
                     reason,
                     for_,
@@ -436,7 +437,10 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 },
             )?
         ),
-        QueueCommands::Resume => println!("{}", crate::queue_host::resume(conn)?),
+        QueueCommands::Resume => println!(
+            "{}",
+            crate::queue_host::resume(conn, &queue::Caller::from_cli(None, config))?
+        ),
         QueueCommands::Pool { command } => handle_pool(command, conn, config)?,
         QueueCommands::ServeOutside => serve_outside(conn, config)?,
     }
@@ -1539,11 +1543,75 @@ mod tests {
         );
     }
 
+    /// The kind, actor, note and detail of each row of `queue_actions` (#4700).
+    fn pause_rows(conn: &Connection) -> Vec<(String, String, Option<String>, Option<String>)> {
+        let to = t0() + chrono::Duration::days(1);
+        queue::actions_between(conn, t0() - chrono::Duration::days(1), to, None)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.kind.name(), r.actor.name(), r.note, r.detail))
+            .collect()
+    }
+
+    /// A pause and a resume from the CLI each add one row with the actor and the reason (#4700);
+    /// a refused pause and a resume of a queue that isn't paused add none.
+    #[test]
+    fn a_pause_and_a_resume_from_the_cli_each_add_one_row() {
+        let conn = create_test_conn();
+        let config = Config::default();
+        // As `conductor queue pause` in a person's shell, and in an agent's.
+        for (env, actor) in [(None, "person"), (Some("1"), "agent")] {
+            let caller = queue::Caller::from_cli_env(None, env, &config);
+            let before = pause_rows(&conn).len();
+            crate::queue_host::pause_at(
+                &conn,
+                &caller,
+                &queue::PauseRequest {
+                    reason: Some("0.52.0 starts after 0.51.0 is installed".into()),
+                    for_: Some("2h".into()),
+                    ..Default::default()
+                },
+                t0(),
+            )
+            .unwrap();
+            let until = (t0() + chrono::Duration::hours(2)).to_rfc3339();
+            assert_eq!(
+                pause_rows(&conn)[before..],
+                [(
+                    "pause".to_string(),
+                    actor.to_string(),
+                    Some("0.52.0 starts after 0.51.0 is installed".to_string()),
+                    Some(serde_json::json!({ "until": until }).to_string()),
+                )]
+            );
+
+            crate::queue_host::resume_at(&conn, &caller, t0()).unwrap();
+            let resumed = ("resume".to_string(), actor.to_string(), None, None);
+            assert_eq!(pause_rows(&conn)[before + 1..], [resumed]);
+            // Nothing to resume: no action, no row.
+            crate::queue_host::resume_at(&conn, &caller, t0()).unwrap();
+            assert_eq!(pause_rows(&conn).len(), before + 2);
+        }
+
+        let refused = crate::queue_host::pause_at(
+            &conn,
+            &queue::Caller::person(),
+            &queue::PauseRequest {
+                for_: Some("soon".into()),
+                ..Default::default()
+            },
+            t0(),
+        );
+        assert!(refused.is_err());
+        assert_eq!(pause_rows(&conn).len(), 4, "a refused pause adds no row");
+    }
+
     #[test]
     fn pause_and_resume_store_and_clear_the_pause() {
         let conn = create_test_conn();
         let message = crate::queue_host::pause_at(
             &conn,
+            &queue::Caller::person(),
             &queue::PauseRequest {
                 reason: Some("release".into()),
                 for_: None,
@@ -1561,11 +1629,11 @@ mod tests {
             .unwrap()
             .is_some());
 
-        let message = crate::queue_host::resume_at(&conn, t0()).unwrap();
+        let message = crate::queue_host::resume_at(&conn, &queue::Caller::person(), t0()).unwrap();
         assert!(message.starts_with("Queue resumed"), "{message}");
         assert!(queue::read_pause_at(&conn, t0()).unwrap().is_none());
         assert_eq!(
-            crate::queue_host::resume_at(&conn, t0()).unwrap(),
+            crate::queue_host::resume_at(&conn, &queue::Caller::person(), t0()).unwrap(),
             "The queue wasn't paused."
         );
         assert!(crate::queue_host::paused_note_at(&conn, t0())
@@ -1574,6 +1642,7 @@ mod tests {
 
         let refused = crate::queue_host::pause_at(
             &conn,
+            &queue::Caller::person(),
             &queue::PauseRequest {
                 for_: Some("soon".into()),
                 ..Default::default()
@@ -1591,6 +1660,7 @@ mod tests {
         let pause_for = |length: &str| {
             crate::queue_host::pause_at(
                 &conn,
+                &queue::Caller::person(),
                 &queue::PauseRequest {
                     for_: Some(length.into()),
                     ..Default::default()

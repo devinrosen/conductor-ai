@@ -353,6 +353,12 @@ moved: its items park with the reason, `release/0.47.0 exists but lacks the ship
 v0.46.0 (its head is ...); merge origin/main into it, or delete it so the runner cuts it again,
 then \`conductor queue retry\``.
 
+When it starts an item's base, the runner marks the item's wait in its payload as shipped, with the
+time it saw the release ship (#4700): `"after_release": {"version": "0.51.0", "shipped": true,
+"shipped_at": "2026-12-30T22:24:31Z"}`. The milestone report ends the item's wait there
+(`waits for release`, see "How long a milestone took"). An item marked shipped before #4700 has no
+`shipped_at`.
+
 **The release's tag** is `v<version>` unless `[release] tag` in the registered checkout's
 `.conductor/pipeline.toml` names it otherwise (#4476). A repo that tags each crate, such as
 runkon's `<crate>-v<version>`, names one crate's tag:
@@ -1098,12 +1104,28 @@ runs are the ticket, prepare and merge runs, with all the runs below them:
 1. `usage limit`: the runner held the `agent` pool for a usage limit during the stretch. The hold may
    start up to a minute after the stretch did and end up to a minute before it, because the runner
    acts at its polls.
-2. `after #<ticket> <status> at <step>`: a run ended `failed`, `cancelled` or `stopped` in the minute
+2. `paused: <reason>`, or `paused` for a pause without a reason (#4700): the queue was paused, from
+   the `pause` rows of `queue_actions` (see "Who did it" below). A pause ends at a `resume`, at the
+   next `pause` (which begins a stretch with its own reason) or at the end its `--for` gave. A pause
+   with `--except` that left out a ticket of the milestone doesn't count for it.
+3. `waits for release <version>`: every ticket of the milestone that hadn't merged waited for that
+   release to ship (`queue add --after-release`). An item's wait begins when it was queued and ends
+   at its `after_release.shipped_at`, when the runner saw the release ship. An item removed from the
+   queue doesn't count.
+4. `after #<ticket> <status> at <step>`: a run ended `failed`, `cancelled` or `stopped` in the minute
    before the stretch. Without a known step, ` at <step>` is left out.
-3. `#<ticket> attempt failed: <why>` or `#<ticket> attempt expired`: the start of an item failed, or its
+5. `#<ticket> attempt failed: <why>` or `#<ticket> attempt expired`: the start of an item failed, or its
    claim ran out, during the stretch. An item keeps these only until a person moves it on.
-4. `unknown`: nothing with a time explains it. The queue keeps an item's state only as it is now, so
-   the report can't say that an item was being fixed, waited for another or was paused.
+6. `unknown`: nothing with a time explains it. The queue keeps an item's state only as it is now, so
+   the report can't say that an item was being fixed or waited for another. A pause from before
+   #4700 has no row, and a release that shipped before it has no `shipped_at`, so those stay
+   `unknown` too.
+
+The first three cover a stretch together: where they overlap the earlier one wins, so `paused` wins
+over a release wait (a person can end it). When together they cover the whole stretch, up to a
+minute at each end and between two of them, the stretch is split where the cause changes, and each
+part has its own label: a pause during a release wait gives `paused`, then `waits for release`. A
+stretch they cover only in part is labelled whole by the rules after them.
 
 **`usage limit` doesn't show up yet.** The label reads runkon's log of pool holds, and conductor doesn't
 write its usage holds there: it keeps only the current one. Such a stretch gets one of the other
@@ -1312,7 +1334,7 @@ agent did them, their time, their note and, for a change over the API, the serve
 | `recheck` | `queue recheck`; `detail` is `due`, `already_due` or `checking`. `queue answer` records one too, with `answered: <status>` (`answered: due`) |
 | `branch_suites_run`, `branch_suites_accept` | `queue branch-suites --run` and `--accept`; `detail` is the base |
 | `add`, `move`, `remove` | Over the API (#4536): `POST /api/queue`, `/move` and `/remove`; `detail` is the tickets added, or the items moved (and where to) or removed |
-| `pause`, `resume` | `PUT` and `DELETE /api/queue/pause` |
+| `pause`, `resume` | `queue pause` and `queue resume`, `conductor_queue_pause` and `conductor_queue_resume`, and `PUT` and `DELETE /api/queue/pause` (#4700). The note is the pause's reason; `detail` is `until <time>` (its `--for`) and `except <ticket> <ticket>`, joined by `; `. A `queue resume` from the CLI or MCP of a queue that wasn't paused adds no row. The milestone report reads them for `paused` |
 | `runner_stop`, `runner_cancel_stop`, `runner_drop_holds` | `POST /api/queue/runner/stop`, `/cancel-stop` and `/drop-holds` |
 | `hold`, `hold_clear` | `POST` and `DELETE /api/queue/{item_id}/after`; `detail` is `after:<item>`. The hold of a parked item is its retry, recorded as `retry` |
 | `watch_mode` | `PUT /api/queue/watch-mode`; `detail` is the mode and its `for` |

@@ -1824,6 +1824,7 @@ fn queue_item(conn: &Connection, add: &ResolvedAdd) -> Result<NewItem<StoredPayl
         version: version.clone(),
         shipped: false,
         open_at_ship: Vec::new(),
+        shipped_at: None,
     });
     // `due` follows from the item's first phase.
     payload.check = check_state

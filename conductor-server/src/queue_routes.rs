@@ -238,21 +238,38 @@ fn change_detail(kind: conductor_core::queue::QueueActionKind, body: &[u8]) -> O
 
 /// Record `change`, made by `caller`, on a connection of its own. A failure is logged.
 async fn record_change(db_path: std::path::PathBuf, caller: Caller, change: RecordedChange) {
-    use conductor_core::queue::{record_api_action_on_item, ActionRecord};
+    use conductor_core::queue::{
+        record_api_action_on_item, record_pause, record_resume, ActionRecord,
+        QueueActionKind as Kind,
+    };
 
     let RecordedChange {
         kind,
         item_id,
         detail,
     } = change;
-    match item_id {
-        Some(item) => {
+    match (kind, item_id) {
+        // A pause is recorded with the reason, the end and the except list of the pause runkon
+        // and conductor stored, as the CLI's and MCP's are (#4700).
+        (Kind::Pause, _) => {
+            crate::recorded::record_with(db_path, kind, move |conn| {
+                record_pause(conn, &caller, chrono::Utc::now());
+            })
+            .await
+        }
+        (Kind::Resume, _) => {
+            crate::recorded::record_with(db_path, kind, move |conn| {
+                record_resume(conn, &caller, chrono::Utc::now());
+            })
+            .await
+        }
+        (_, Some(item)) => {
             crate::recorded::record_with(db_path, kind, move |conn| {
                 record_api_action_on_item(conn, &caller, kind, &item, detail, chrono::Utc::now());
             })
             .await
         }
-        None => {
+        (_, None) => {
             let record = ActionRecord {
                 detail,
                 ..Default::default()
