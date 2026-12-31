@@ -24,6 +24,14 @@ cargo fmt --all                 # Auto-format
 cargo fmt --all --check         # Check formatting (CI gate)
 ```
 
+Builds and tests write only line tables (`debug = "line-tables-only"` under `[profile.dev]` in the workspace `Cargo.toml`, which the `test` profile inherits). That is enough for a backtrace to name file and line, and makes the build faster and the `target/` folder much smaller. Release builds keep their default. For full debug information, for a debugger:
+
+```bash
+CARGO_PROFILE_DEV_DEBUG=full cargo build   # or cargo test
+```
+
+The other setting rebuilds everything, and the next build without it rebuilds again.
+
 ## Rust and nextest versions
 
 CI and every machine use the same pinned Rust, and at least the same cargo-nextest, so a commit that passes clippy, the format check and the tests in one place passes in the other.
@@ -150,7 +158,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 | **Detect Changes** | the path filters; uploads the base commit of the PR's merge commit as the `ci-base` artifact |
 | **Format** | `cargo fmt --all --check` |
 | **Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` |
-| **Test Build** | `cargo nextest archive` for the changed crates and the crates that depend on them, uploaded as the `nextest-archive` artifact, and the `check-query-plans` binary; with no crate selected it uploads nothing and the partitions skip. Both are built with `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, set on this job only, which makes the archive smaller: a failed test's backtrace still names file and line, and local builds and the other jobs keep full debug information |
+| **Test Build** | `cargo nextest archive` for the changed crates and the crates that depend on them, uploaded as the `nextest-archive` artifact, and the `check-query-plans` binary; with no crate selected it uploads nothing and the partitions skip. Both are built, like every dev build, with [line tables only](#build--test), which keeps the archive small: a failed test's backtrace still names file and line |
 | **Test (1/3)**, **Test (2/3)**, **Test (3/3)** | the tests in three partitions: `cargo nextest run --profile ci --archive-file … --workspace-remap . --partition hash:N/3` from that archive on a checkout of the same commit, with the [test time limit](#test-time-limit); with `TMPDIR` set to an empty folder, and fails when a test left a database's `-wal` or `-shm` file in it ([A database file for a test](#a-database-file-for-a-test)); records the SQL the tests run and uploads it as `sql-records-N`, and the JUnit results as `test-results-N` |
 | **Query Plans** | `check-query-plans` over the SQL every partition recorded ([Query plan check](#query-plan-check)); skipped when a partition fails. Not a required check of its own: Test waits for it |
 | **Test** | the required check: passes only when Detect Changes and Test Build succeeded, and all three partitions and Query Plans succeeded or were skipped. Before that it joins the partitions' results into the `passed-tests` artifact (`scripts/passed-tests.py`), also after a failure |
