@@ -21,7 +21,7 @@ use crate::session::hook::{stop_turn_details, PLACEHOLDER_PROMPT, RUNTIME_INTERA
 
 use super::{
     is_recent, notification_sink_configured, try_claim_notification, NotifyHooks,
-    NOTIFY_MAX_AGE_SECS,
+    NotifyHooksExt as _, NOTIFY_MAX_AGE_SECS,
 };
 
 /// `notification_log.event_type` for hook delivery of `session.idle`.

@@ -32,7 +32,7 @@ use super::gates::{
 use super::runs::{feedback_event, feedback_run_contexts, FeedbackNotificationParams};
 use super::{
     is_recent, notification_sink_configured, parse_target_label, try_claim_notification,
-    NotifyHooks, NOTIFY_MAX_AGE_SECS,
+    NotifyHooks, NotifyHooksExt as _, NOTIFY_MAX_AGE_SECS,
 };
 
 /// `notification_log.event_type` for hook delivery of `gate.waiting`, keyed by step id.

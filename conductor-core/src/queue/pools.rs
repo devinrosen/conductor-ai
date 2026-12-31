@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Duration, Utc};
-use runkon_pool::{Holder, PoolError, PoolKey, PoolStore as _};
+use runkon_pool::{Holder, PoolKey, PoolStore as _};
 use runkon_queue::{QueueStore as _, HOST_PRIORITY_MIN};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -654,20 +654,6 @@ pub fn add_item_ids_with(conn: &Connection, items: &[QueueItem], list: &mut Valu
         }
     }
     Ok(())
-}
-
-/// A refusal is the caller's to fix, and a failure keeps the store's own error.
-impl From<OpError> for ConductorError {
-    fn from(error: OpError) -> Self {
-        match error {
-            OpError::Refused(refusal) => Self::InvalidInput(refusal.message),
-            OpError::Failed(source) => match source.downcast::<PoolError>() {
-                Ok(source) => (*source).into(),
-                Err(source) => Self::Workflow(source.to_string()),
-            },
-            other => Self::Workflow(other.to_string()),
-        }
-    }
 }
 
 #[cfg(test)]

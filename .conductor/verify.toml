@@ -5,7 +5,7 @@
 # Build conductor from this worktree (other repos use the installed `conductor`).
 conductor = "cargo run -q --bin conductor --"
 
-crates = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
+crates = ["conductor-base", "conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
 
 # Workflow templates: validated with --templates; a change under it triggers validate and smokes.
 templates = "conductor-core/templates"
@@ -29,17 +29,19 @@ generate-diagrams = ["repo=conductor-ai"]
 # rust-toolchain.toml pins the Rust every crate is built with (#4370). .conductor/
 # and pipeline/ run only the tests that read them, in [path_tests] below (a key can't be in both tables).
 [path_crates]
-".config/"            = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
-"rust-toolchain.toml" = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
+".config/"            = ["conductor-base", "conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
+"rust-toolchain.toml" = ["conductor-base", "conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
+# Every crate depends on conductor-base, and verify picks a crate by its own files only (#4709).
+"conductor-base/"     = ["conductor-base", "conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
 
 # The tests that read .conductor/ and pipeline/ (#4204): a pipeline-only change runs these instead
 # of both crates' whole suites and clippy.
 #
-# How the list was found: a search of conductor-core, conductor-cli, conductor-tui and
-# conductor-server for include_str!/include_bytes! paths that hold .conductor/ or pipeline/, and for
+# How the list was found: a search of conductor-base, conductor-core, conductor-cli, conductor-tui
+# and conductor-server for include_str!/include_bytes! paths that hold .conductor/ or pipeline/, and for
 # CARGO_MANIFEST_DIR paths that go up to the repo root (`..`, `.parent()`) and then into
-# .conductor or pipeline. Scratch .conductor/ dirs in a tempdir don't count; conductor-tui and
-# conductor-server had none; build.rs reads neither folder. settings_schema's tests read
+# .conductor or pipeline. Scratch .conductor/ dirs in a tempdir don't count; conductor-base,
+# conductor-tui and conductor-server had none; build.rs reads neither folder. settings_schema's tests read
 # .conductor/pipeline.toml, .conductor/verify.toml and pipeline/README.md (#4425). Re-run that search when a test starts
 # reading the pipeline: a missing test here is a test a pipeline-only change no longer runs.
 
@@ -102,7 +104,8 @@ run = "scripts/check-script-size.sh"
 # runs it only when the check itself or its exceptions change. CI runs it for every PR.
 [[test_when]]
 paths = [
-  "conductor-core/src/db_base/record.rs",
+  "conductor-base/src/db_base/record.rs",
+  "conductor-base/src/db_base/query_plan/**",
   "conductor-core/src/db_base/query_plan/**",
   "conductor-core/src/bin/check_query_plans.rs",
   "conductor-core/query-plan-exceptions.toml",

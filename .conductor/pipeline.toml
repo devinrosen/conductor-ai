@@ -6,17 +6,17 @@
 # detect-declared-reviewers marker.
 [[review.reviewers]]
 agent = "review-db-migrations"
-paths = ["conductor-core/src/db_base/migrations/**"]
+paths = ["conductor-base/src/db_base/migrations/**"]
 
 # Setting Names (#4500): the names of new or renamed settings, against docs/setting-names.md, on
 # the files that define pipeline.toml, verify.toml and config.toml settings.
 [[review.reviewers]]
 agent = "review-setting-names"
 paths = [
-  "conductor-core/src/config.rs",
+  "conductor-base/src/config.rs",
   "conductor-core/src/pipeline/**",
-  "conductor-core/src/queue_settings.rs",
-  "conductor-core/src/watch_modes.rs",
+  "conductor-base/src/queue_settings.rs",
+  "conductor-base/src/watch_modes.rs",
   ".conductor/scripts/lib-verify-config.sh",
   ".conductor/scripts/lib-setting-names.sh",
 ]

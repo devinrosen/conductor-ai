@@ -22,6 +22,11 @@ Conductor manages repos, git worktrees, tickets and Claude agent runs on one mac
         │             runkon_bridge (conductor → runkon      │
         │             traits)                                │
         │  Notify:    event catalog · hooks                  │
+        ├────────────────────────────────────────────────────┤
+        │              conductor-base (library)              │
+        │                                                    │
+        │  errors · config · database and migrations ·       │
+        │  git · gh                                          │
         └────────┬─────────────────────────────────┬─────────┘
                  ▼                                 ▼
    ┌──────────────────────────┐    ┌───────────────────────────┐
@@ -53,7 +58,8 @@ Every surface links `conductor-core` directly. There is no daemon, no IPC and no
 
 | Crate | Role |
 |---|---|
-| `conductor-core` | All domain logic: managers, database and migrations, workflow coordination, notifications |
+| `conductor-base` | The basic modules under core: errors, config, database connection and migrations, git, `gh`. It uses no other conductor crate ([below](#the-basic-modules-in-conductor-base)) |
+| `conductor-core` | All domain logic: managers, workflow coordination, notifications. It re-exports the modules of `conductor-base` |
 | `conductor-cli` | clap commands over core. `conductor mcp serve` serves repos, worktrees, tickets and runs as MCP tools and resources over stdio |
 | `conductor-tui` | ratatui terminal UI. Blocking work runs off the main thread ([tui-threading.md](tui-threading.md)) |
 | `conductor-server` | Library with the axum API server that `conductor server run` starts: the `/api` routes and live events the iPhone app uses. It serves no pages |
@@ -73,7 +79,7 @@ The runkon crates, all versioned together:
 | `runkon-http` | Those operations as axum routes. `conductor-server/src/pools.rs` mounts them under `/api/pools`, and `conductor-server/src/queue_routes.rs` the queue's under `/api/queue` |
 | `runkon-stats` | Figures from the run history: the running, waiting and working time of a set of runs that overlap, and interval arithmetic. `conductor-core/src/queue/report.rs` builds the [milestone report](queue.md#how-long-a-milestone-took) on it, through `workflow/stats_history.rs`. Conductor also uses its arithmetic for usual times and ranks ([below](#usual-times-ranks-and-slow-steps)) |
 | `runkon-queue` | A work queue on top of the engine and the pools, its runner, and its SQLite store. The [milestone queue](queue.md#how-it-is-built) runs on it: `conductor-core/src/queue/runkon/` has conductor's `QueueHost`, the driver around runkon's runner, and the mapping of an item. `conductor-cli/src/queue_launcher.rs` starts the runs |
-| `runkon-sql-check` | The [query plan check](development.md#query-plan-check) of the SQL the tests run. Only builds with conductor-core's `test-helpers` feature have it, so the installed binaries don't. `conductor-core/src/db_base/query_plan/mod.rs` has conductor's configuration |
+| `runkon-sql-check` | The [query plan check](development.md#query-plan-check) of the SQL the tests run. Only builds with conductor-core's `test-helpers` feature have it, so the installed binaries don't. `conductor-base/src/db_base/query_plan/mod.rs` has conductor's configuration |
 
 ### What goes through runkon-ops
 
@@ -111,11 +117,13 @@ The rest stays in `conductor-core/src/workflow/`, because the crate's whole answ
 
 The workflow engine turned out not to depend on conductor's domain: resumable runs, parallel fan-out, human gates, loops and nested workflows apply to any agent pipeline. Keeping it in conductor-specific code tied it to one host. As runkon, conductor supplies its domain through the engine's traits (`conductor-core/src/workflow/runkon_bridge/`), and model vendors are separate crates that a host opts into. APIs can still break between alpha versions.
 
-### The basic modules of conductor-core
+### The basic modules in conductor-base
 
-Eighteen modules of `conductor-core` are its base: `error`, `config`, `db_base`, `git`, `github`, `private_names` and the like. They use each other and nothing else of the crate, so that they can become a crate of their own. The test `basic_modules_use_only_basic_modules` in `conductor-core/src/layers.rs` has the list. It reads their sources and fails with the file and line of each `crate::` or `super::` path to another module. A module that uses only basic modules may join the list, and none may be taken off.
+Eighteen modules are the crate `conductor-base`: `error`, `config`, `db_base`, `git`, `github`, `private_names` and the like. They use each other and nothing above them, and the compiler holds that rule, because `conductor-base` doesn't depend on `conductor-core`. A change in `conductor-base` runs the tests of every crate, in verify and in CI, since all of them depend on it.
 
-When a basic module needs something from above, move that piece down into a basic module and re-export it from its old place, as `queue::priority` does with `queue_settings`. Or pass it in, as with the database: `db_base` holds the connections and the migrations and takes the two functions of the queue and the workflows that the migrations call (`MigrationSteps`). `db` passes them and re-exports the rest, so everything above the basic modules uses `db`.
+`conductor-core` re-exports the modules, so code in it and in the binaries keeps the paths `crate::error` and `conductor_core::error`. A test of a basic module that needs something from above is in `conductor-core`, in a file with the module's old path (`src/config.rs`, `src/db_base/migrations.rs` and others). For the tests of its own, `conductor-base` has a small stand-in for `db` that makes only the queue's tables.
+
+When a basic module needs something from above, move that piece down into a basic module and re-export it from its old place, as `queue::priority` does with `queue_settings`. Or pass it in, as with the database: `db_base` holds the connections and the migrations and takes the two functions of the queue and the workflows that the migrations call (`MigrationSteps`). `db` passes them and re-exports the rest, so everything above the basic modules uses `db`. An `impl` of a foreign trait for a type of `conductor-base` has to be in `conductor-base`, and a method for such a type that needs something from above is an extension trait in `conductor-core`, as `NotifyHooksExt` is.
 
 ## How a workflow run executes
 
@@ -155,7 +163,7 @@ A custom DerivedData location set in Xcode isn't looked up. The code is in `cond
 
 ## Database
 
-SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-second busy timeout. Versioned migrations in `conductor-core/src/db_base/migrations/` manage the schema. They belong to the module `db_base`, whose files are in `src/db_base/`; the module `db` (`src/db.rs`) runs them with the two functions they need from the queue and the workflows ([basic modules](#the-basic-modules-of-conductor-core)). [diagrams/database-schema.mmd](diagrams/database-schema.mmd) shows the schema, without the `runkon_*` tables, which the runkon crates create themselves. Key tables by domain:
+SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-second busy timeout. Versioned migrations in `conductor-base/src/db_base/migrations/` manage the schema. They belong to the module `db_base` of `conductor-base`; the module `db` of `conductor-core` (`src/db.rs`) runs them with the two functions they need from the queue and the workflows ([basic modules](#the-basic-modules-in-conductor-base)). [diagrams/database-schema.mmd](diagrams/database-schema.mmd) shows the schema, without the `runkon_*` tables, which the runkon crates create themselves. Key tables by domain:
 
 | Domain | Tables |
 |---|---|
@@ -173,7 +181,7 @@ SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-se
 
 ### How a commit waits for the disk
 
-Every read-write connection sets `synchronous = NORMAL` with WAL (`conductor-core/src/db_base/mod.rs`). A commit then doesn't wait until the WAL is on the disk: SQLite syncs at checkpoints. That keeps a busy disk from holding the write lock for seconds, and other connections from giving up after the busy timeout. It covers `open_database`, the compat openers, and the connections conductor opens and configures for runkon's stores, which it passes to their `open_checked`: the queue runner's queue, pool and wake-signal stores, the pool stores of runs and of the API server's pool routes, and the notification dedup store. The read-only openers never write and leave the setting alone.
+Every read-write connection sets `synchronous = NORMAL` with WAL (`conductor-base/src/db_base/mod.rs`). A commit then doesn't wait until the WAL is on the disk: SQLite syncs at checkpoints. That keeps a busy disk from holding the write lock for seconds, and other connections from giving up after the busy timeout. It covers `open_database`, the compat openers, and the connections conductor opens and configures for runkon's stores, which it passes to their `open_checked`: the queue runner's queue, pool and wake-signal stores, the pool stores of runs and of the API server's pool routes, and the notification dedup store. The read-only openers never write and leave the setting alone.
 
 Migrations, runkon's store migrations included, run at `synchronous = FULL`, and the connection switches to `NORMAL` once they finish, so a schema change is on the disk before anything relies on it.
 
@@ -204,7 +212,7 @@ Up to migration 115, conductor migrated the workflow tables itself (runkon#131) 
 
 1. conductor's migrations up to and including 117;
 2. runkon-flow's own migration (`create_canonical_schema`), outside a transaction, skipped when `runkon_flow_schema_versions` is already at the version the binary knows;
-3. conductor's later migrations (`LATER_MIGRATIONS` in `db_base/migrations.rs`), which may use what runkon-flow's adds.
+3. conductor's later migrations (`LATER_MIGRATIONS` in `conductor-base/src/db_base/migrations.rs`), which may use what runkon-flow's adds.
 
 A database that is already past 117 gets runkon-flow's migration before the first later one it lacks. Conductor keeps its own columns in these tables, and runkon-flow keeps them when it migrates. **A new conductor column in these tables starts with `conductor_`**, so that a later runkon-flow column can't have its name; the columns that were there before keep their names. Two tests in `db_base/workflow_table_rules.rs` keep to this: one fails when a new conductor column lacks the prefix or a conductor column has the name of a runkon-flow column, and one fails when a file with SQL on `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items`, `workflow_step_usage` or `workflow_run_waits` isn't on `db/workflow_table_sql_files.txt`, or a listed file has none any more. So no file gets new SQL on these tables, and the list only shrinks.
 

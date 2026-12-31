@@ -1,7 +1,7 @@
 //! The queue's settings types in `config.toml`, with their checks (#4708): the ranks of
 //! `[queue.priority]`, the names of the pools, and `[[queue.pool_assignments]]`. What the queue
-//! does with them is in [`crate::queue::priority`], [`crate::queue::runkon::item`] and
-//! [`crate::queue::assignments`], which re-export them.
+//! does with them is in `conductor_core::queue::priority`, `conductor_core::queue::runkon::item` and
+//! `conductor_core::queue::assignments`, which re-export them.
 
 use std::fmt;
 use std::str::FromStr;
@@ -67,7 +67,7 @@ impl RankKey {
     }
 
     /// The rank `config` sets for this key, if it sets one.
-    pub(crate) fn of(self, config: &PriorityConfig) -> Option<u8> {
+    pub fn of(self, config: &PriorityConfig) -> Option<u8> {
         match self {
             RankKey::Merge => config.merge,
             RankKey::Prepare => config.prepare,
@@ -103,11 +103,11 @@ pub const CHECK_POOL: &str = "check";
 /// The pool of the ticket runs' agent steps. Its size is `[queue] max_concurrent`.
 pub const AGENT_POOL: &str = "agent";
 /// The pools of the merges, one per repo and base branch
-/// ([`merge_pool`](crate::queue::runkon::item::merge_pool)).
-pub(crate) const MERGE_POOL: &str = "merge";
+/// (`conductor_core::queue::runkon::item::merge_pool`).
+pub const MERGE_POOL: &str = "merge";
 /// The pool of the CPU-heavy script steps: builds and test suites (#4189). Its size is
 /// `[queue.pools] compute`, else
-/// [`DEFAULT_COMPUTE_PLACES`](crate::queue::runkon::item::DEFAULT_COMPUTE_PLACES). Unlike the
+/// `conductor_core::queue::runkon::item::DEFAULT_COMPUTE_PLACES`. Unlike the
 /// queue's own pools it isn't reserved: `[queue.pools]` sizes it and `[step_pools]` may name it.
 pub const COMPUTE_POOL: &str = "compute";
 /// The pool of the script steps that wait on something outside, such as GitHub's CI (#4274). It
@@ -118,7 +118,7 @@ pub const EXTERNAL_POOL: &str = "external";
 pub const NO_POOL: &str = "none";
 
 /// Whether `pool` is one of the queue's own pools, which `[queue.pools]` can't size.
-pub(crate) fn is_reserved_pool(pool: &PoolKey) -> bool {
+pub fn is_reserved_pool(pool: &PoolKey) -> bool {
     matches!(
         pool.name(),
         AGENT_POOL | CHECK_POOL | MERGE_POOL | EXTERNAL_POOL
@@ -126,7 +126,7 @@ pub(crate) fn is_reserved_pool(pool: &PoolKey) -> bool {
 }
 
 /// Why a setting can't name a pool `name`, if it can't.
-pub(crate) fn pool_name_problem(name: &str) -> Option<&'static str> {
+pub fn pool_name_problem(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         Some("is empty")
     } else if name.chars().any(char::is_whitespace) {
@@ -143,9 +143,9 @@ pub(crate) fn pool_name_problem(name: &str) -> Option<&'static str> {
 /// The workflow of an assignment for every workflow that has none of its own.
 pub const EVERY_WORKFLOW: &str = "*";
 /// The part of a pool's name that stands for the repo of a queued item.
-pub(crate) const REPO_PART: &str = "{repo}";
+pub const REPO_PART: &str = "{repo}";
 /// The part of a pool's name that stands for the base branch of a queued item.
-pub(crate) const BASE_PART: &str = "{base}";
+pub const BASE_PART: &str = "{base}";
 
 /// Who starts the runs an assignment is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -256,7 +256,7 @@ pub struct Assignment {
 }
 
 impl Assignment {
-    pub(crate) fn built_in(workflow: &str, runs: Runs, pool: Option<&str>) -> Self {
+    pub fn built_in(workflow: &str, runs: Runs, pool: Option<&str>) -> Self {
         Assignment {
             workflow: workflow.to_string(),
             repo: None,
@@ -267,27 +267,27 @@ impl Assignment {
         }
     }
 
-    pub(crate) fn is_general(&self) -> bool {
+    pub fn is_general(&self) -> bool {
         self.workflow == EVERY_WORKFLOW
     }
 
     /// How exactly it names a run: first by the workflow, then by the repo.
-    pub(crate) fn specificity(&self) -> (bool, bool) {
+    pub fn specificity(&self) -> (bool, bool) {
         (!self.is_general(), self.repo.is_some())
     }
 
-    pub(crate) fn same_target(&self, other: &Assignment) -> bool {
+    pub fn same_target(&self, other: &Assignment) -> bool {
         self.workflow == other.workflow && self.repo == other.repo && self.runs == other.runs
     }
 
-    pub(crate) fn covers(&self, workflow: &str, repo: Option<&str>, runs: Runs) -> bool {
+    pub fn covers(&self, workflow: &str, repo: Option<&str>, runs: Runs) -> bool {
         self.runs == runs
             && (self.is_general() || self.workflow == workflow)
             && (self.repo.is_none() || self.repo.as_deref() == repo)
     }
 
     /// Whether some run could be covered by both.
-    pub(crate) fn overlaps(&self, other: &Assignment) -> bool {
+    pub fn overlaps(&self, other: &Assignment) -> bool {
         self.runs == other.runs
             && (self.is_general() || other.is_general() || self.workflow == other.workflow)
             && (self.repo.is_none() || other.repo.is_none() || self.repo == other.repo)
@@ -325,7 +325,7 @@ impl Assignment {
     }
 
     /// The command that gives these runs another pool.
-    pub(crate) fn change_command(&self) -> String {
+    pub fn change_command(&self) -> String {
         let repo = match &self.repo {
             Some(repo) => format!(" --repo {repo}"),
             None => String::new(),
@@ -352,7 +352,7 @@ impl fmt::Display for Assignment {
 }
 
 /// A workflow as it is typed in a shell.
-pub(crate) fn shown_workflow(workflow: &str) -> &str {
+pub fn shown_workflow(workflow: &str) -> &str {
     match workflow {
         EVERY_WORKFLOW => "'*'",
         name => name,
@@ -379,7 +379,7 @@ fn default_runs() -> RunsChoice {
 }
 
 impl AssignmentConfig {
-    pub(crate) fn assignments(&self) -> impl Iterator<Item = Assignment> + '_ {
+    pub fn assignments(&self) -> impl Iterator<Item = Assignment> + '_ {
         self.runs.each().iter().map(|runs| Assignment {
             workflow: self.workflow.clone(),
             repo: self.repo.clone(),
@@ -392,7 +392,7 @@ impl AssignmentConfig {
 }
 
 /// Refuse `[[queue.pool_assignments]]` entries that can't count. The message names the entry.
-pub(crate) fn validate_config(config: &QueueConfig) -> std::result::Result<(), String> {
+pub fn validate_config(config: &QueueConfig) -> std::result::Result<(), String> {
     let mut seen: Vec<Assignment> = Vec::new();
     for entry in &config.pool_assignments {
         let refuse = |problem: String| {
@@ -427,11 +427,11 @@ pub(crate) fn validate_config(config: &QueueConfig) -> std::result::Result<(), S
     Ok(())
 }
 
-pub(crate) fn pool_or_none(pool: &str) -> Option<&str> {
+pub fn pool_or_none(pool: &str) -> Option<&str> {
     Some(pool).filter(|pool| *pool != NO_POOL)
 }
 
-pub(crate) fn workflow_problem(workflow: &str) -> Option<String> {
+pub fn workflow_problem(workflow: &str) -> Option<String> {
     if workflow == EVERY_WORKFLOW {
         None
     } else if workflow.is_empty() {
@@ -446,7 +446,7 @@ pub(crate) fn workflow_problem(workflow: &str) -> Option<String> {
 }
 
 /// Whether runs of the kind `runs` can be given `pool`, apart from its size.
-pub(crate) fn check_pool(pool: &str, runs: RunsChoice) -> std::result::Result<(), String> {
+pub fn check_pool(pool: &str, runs: RunsChoice) -> std::result::Result<(), String> {
     let for_queue = runs != RunsChoice::Outside;
     let Some(pool) = pool_or_none(pool) else {
         if for_queue {

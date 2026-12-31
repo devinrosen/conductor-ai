@@ -173,7 +173,7 @@ fn split_mmd(content: &str) -> (&str, &str) {
 fn main() {
     // Parse CLI args
     let args: Vec<String> = std::env::args().collect();
-    let mut migrations_dir = String::from("conductor-core/src/db_base/migrations");
+    let mut migrations_dir = String::from("conductor-base/src/db_base/migrations");
     let mut output = String::from("docs/diagrams/database-schema.mmd");
 
     let mut i = 1;
