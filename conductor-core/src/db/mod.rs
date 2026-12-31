@@ -1,4 +1,5 @@
 mod dev_guard;
+pub mod file_look;
 pub mod migrations;
 #[cfg(feature = "test-helpers")]
 pub mod query_plan;
@@ -9,6 +10,7 @@ pub(crate) mod trace;
 #[cfg(test)]
 mod workflow_table_rules;
 
+pub use file_look::{DatabaseFile, Gone, GoneWhy, Look, Watcher, DATABASE_GONE_EXIT_CODE};
 pub use statements::{current_statement_sink, with_statement_sink};
 #[cfg(any(test, feature = "test-helpers"))]
 pub use statements::{statement_report, with_statement_log};
@@ -147,6 +149,7 @@ pub fn open_database(path: &Path) -> Result<Connection> {
 
 /// [`open_database`] with the given settings of the debug build's guard.
 fn open_database_with(path: &Path, guard: &GuardSettings) -> Result<Connection> {
+    file_look::open_guard(path)?;
     let guard = DevGuard::for_path(path, guard);
     let mut conn = Connection::open(path)?;
     trace::install(&mut conn);
@@ -272,6 +275,7 @@ fn open_compat_with(
     skip_close_checkpoint: bool,
     guard: &GuardSettings,
 ) -> Result<Connection> {
+    file_look::open_guard(path)?;
     let guard = DevGuard::for_path(path, guard);
     let mut conn = Connection::open(path)?;
     trace::install(&mut conn);

@@ -243,7 +243,9 @@ impl ConductorError {
     ///   50-59  = agent subsystem
     ///   60-69  = workflow subsystem
     ///   70-79  = notifications, refusals and partial outcomes of their own (75 = `queue answer`
-    ///            refused, 76 = `queue answer` posted its comment but didn't finish)
+    ///            refused, 76 = `queue answer` posted its comment but didn't finish, 77 = a
+    ///            long-running process's database is gone, [`crate::db::DATABASE_GONE_EXIT_CODE`],
+    ///            which no error returns)
     ///
     /// Codes 53 and 55-58 (#3795) and 63-64 (#3805) belonged to errors that were removed.
     /// Don't reuse them.
@@ -401,6 +403,20 @@ mod tests {
             assert!(
                 !matches!(code, 53 | 55..=58 | 63..=64),
                 "{variant:?} reuses retired exit code {code}"
+            );
+        }
+    }
+
+    /// 77 is the code a long-running process ends with when its database is gone (#4701). It
+    /// isn't an error, so no variant may return it.
+    #[test]
+    fn no_error_takes_the_exit_code_of_a_database_that_is_gone() {
+        assert_eq!(crate::db::DATABASE_GONE_EXIT_CODE, 77);
+        for variant in all_variants() {
+            assert_ne!(
+                variant.exit_code(),
+                crate::db::DATABASE_GONE_EXIT_CODE,
+                "{variant:?} takes the exit code of a database that is gone"
             );
         }
     }
