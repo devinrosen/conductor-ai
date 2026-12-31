@@ -38,10 +38,7 @@ fn built_exe() -> std::path::PathBuf {
 
 /// The commit of the built binary, or `None` when it was built outside git.
 fn own_sha() -> Option<String> {
-    let out = Command::new(built_exe())
-        .arg("--version")
-        .output()
-        .unwrap();
+    let out = Command::new(built_exe()).arg("--version").output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     let inner = text.rsplit_once('(')?.1;
     let sha = inner.split_whitespace().next()?.to_string();
