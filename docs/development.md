@@ -57,31 +57,34 @@ conductor-core's `tool_versions` tests fail when `ci.yml` installs another nexte
 
 ## Cargo target directories
 
-Each worktree has its own `target/` (Cargo's default), so parallel worktrees don't fight over a build lock. The cost is that each one recompiles the same crates, which sccache avoids. A worktree's `target/` is deleted with the worktree.
+Each worktree has its own `target/` (Cargo's default), so parallel worktrees don't fight over a build lock. The cost is that each one compiles the same crates from nothing once; after that, cargo's incremental builds keep its rebuilds fast. Sharing compiled crates with sccache saves little of that first build and slows every rebuild (below). A worktree's `target/` is deleted with the worktree.
 
 The queue runner, the runs it starts and every detached run (`workflow run --background`, the MCP server's launches) never inherit `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR`, so a shell that exports one can't make parallel runs build in one folder; `conductor queue run` says so on stderr when one was set. A script step or `.conductor/verify.toml` that sets one for its own command still can, and so can `target-dir` in a cargo config file. A workflow run in the calling process keeps them.
 
-### Sharing compiled crates with sccache (recommended)
+### Sharing compiled crates with sccache
 
-Set up `sccache` once per machine to share compiled artifacts across worktrees, while each keeps its own `target/` for linking:
+Don't set it up. Use cargo's defaults: no `rustc-wrapper`, incremental on. sccache can't cache incremental builds, so it needs `incremental = false`, and then every rebuild after a change compiles the whole changed crate and every crate that depends on it again.
 
-```bash
-brew install sccache
+Measured at v0.52.0, `cargo test --workspace --no-run --features conductor-core/test-helpers`, in seconds:
 
-# Make it apply to every cargo invocation, in every shell, without polluting env.
-mkdir -p ~/.cargo
-cat >> ~/.cargo/config.toml <<'EOF'
-[build]
-rustc-wrapper = "sccache"
-incremental = false
-EOF
+| Setup | | Ryzen 5 5600G, 6 cores, WSL2 | M4 Pro, 12 cores |
+|---|---|---|---|
+| No sccache, incremental | from nothing | 268 | 84 |
+| | after a one-line change in `conductor-core/src/queue/mod.rs` | 64, 82 | 17, 15 |
+| sccache, `incremental = false` | from nothing, empty cache | 242 | 81, 79 |
+| | from nothing in a second checkout, filled cache | 222 | 75 |
+| | after the same change | 177, 179 | 59, 59, 58 |
 
-sccache --show-stats   # after a cargo clean + build, "Cache misses" > 0
-```
+A filled cache saves a new worktree 46 s on the first computer and 9 s on the second. Every rebuild after a change then takes 2 to 4 times as long, and a worktree is rebuilt many times.
 
-`incremental = false` is required. sccache treats incremental builds as non-cacheable, because the incremental state isn't deterministic, so without it every invocation shows up under `Non-cacheable calls` and nothing is stored. The shared cache more than pays for the lost incremental speedup inside one worktree.
+sccache could still pay on a machine that does many builds from nothing and few rebuilds, such as throwaway checkouts that each build once.
 
-The first worktree pays the full compile cost, and later ones pull unchanged crates from the cache. Each `target/` still grows with its own linker output.
+**Undoing the old setup:**
+
+1. Remove `rustc-wrapper = "sccache"` and `incremental = false` from `[build]` in `~/.cargo/config.toml`. Remove the `[build]` table too if that leaves it empty.
+2. Check that your shell profile doesn't export `RUSTC_WRAPPER`, which sets the wrapper as well.
+
+Existing `target/` directories can stay. The first build in each recompiles once, because the settings changed, and later builds are incremental.
 
 ### The scripts' shared target directory
 
