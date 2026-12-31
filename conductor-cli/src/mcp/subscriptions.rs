@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use rmcp::model::ResourceUpdatedNotificationParam;
 use rmcp::{Peer, RoleServer};
+use serde::{Deserialize, Serialize};
 
 /// How often subscribed runs are checked for a terminal status.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -75,10 +76,33 @@ impl SubscriptionRegistry {
         self.lock().keys().cloned().collect()
     }
 
+    /// Every subscription, sorted, without its peer.
+    fn snapshot(&self) -> Vec<Subscription> {
+        let mut out: Vec<Subscription> = self
+            .lock()
+            .iter()
+            .flat_map(|(run_id, sinks)| {
+                sinks.iter().map(|s| Subscription {
+                    run_id: run_id.clone(),
+                    uri: s.uri.clone(),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.run_id, &a.uri).cmp(&(&b.run_id, &b.uri)));
+        out
+    }
+
     #[cfg(test)]
     fn len_for(&self, run_id: &str) -> usize {
         self.lock().get(run_id).map(|v| v.len()).unwrap_or(0)
     }
+}
+
+/// One subscription to a run, as the server hands it to the build it switches to (#4699).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscription {
+    pub run_id: String,
+    pub uri: String,
 }
 
 /// Process-wide subscription hub: owns the subscriber registry and the task
@@ -90,6 +114,9 @@ impl SubscriptionRegistry {
 #[derive(Clone)]
 pub struct SubscriptionHub {
     registry: SubscriptionRegistry,
+    /// Held by the poller over each poll, and by a switch to a new build for as long as it
+    /// lasts, so no notification is half written when the process is replaced.
+    cycle: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SubscriptionHub {
@@ -97,8 +124,32 @@ impl SubscriptionHub {
     /// belongs to the holder, which aborts it when it no longer needs the hub.
     pub fn new() -> (Self, tokio::task::JoinHandle<()>) {
         let registry = SubscriptionRegistry::new();
-        let handle = spawn_poller(registry.clone(), POLL_INTERVAL, terminal_lookup());
-        (Self { registry }, handle)
+        let cycle = Arc::new(tokio::sync::Mutex::new(()));
+        let handle = spawn_poller(
+            registry.clone(),
+            Arc::clone(&cycle),
+            POLL_INTERVAL,
+            terminal_lookup(),
+        );
+        (Self { registry, cycle }, handle)
+    }
+
+    /// Stop the poller once the poll it is in has finished. It goes on when the guard is
+    /// dropped.
+    pub async fn pause(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.cycle).lock_owned().await
+    }
+
+    /// Every subscription there is now, for the build this server switches to.
+    pub fn snapshot(&self) -> Vec<Subscription> {
+        self.registry.snapshot()
+    }
+
+    /// Subscribe `peer` again to what a former build of this server handed over.
+    pub fn restore(&self, peer: &Peer<RoleServer>, subscriptions: Vec<Subscription>) {
+        for s in subscriptions {
+            self.registry.insert(s.run_id, peer.clone(), s.uri);
+        }
     }
 
     /// Register a subscriber for `run_id`.
@@ -185,12 +236,14 @@ async fn poll_once(registry: &SubscriptionRegistry, lookup: &TerminalLookup) {
 /// errors are ignored).
 fn spawn_poller(
     registry: SubscriptionRegistry,
+    cycle: Arc<tokio::sync::Mutex<()>>,
     interval: Duration,
     lookup: TerminalLookup,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
+            let _cycle = cycle.lock().await;
             poll_once(&registry, &lookup).await;
         }
     })
@@ -309,7 +362,8 @@ mod tests {
                 Vec::new()
             }
         });
-        let handle = spawn_poller(reg.clone(), Duration::from_millis(10), lookup);
+        let cycle = Arc::new(tokio::sync::Mutex::new(()));
+        let handle = spawn_poller(reg.clone(), cycle, Duration::from_millis(10), lookup);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(reg.lock().contains_key("run-later"));
         finished.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -321,6 +375,66 @@ mod tests {
         })
         .await
         .expect("the poller never drained the finished run");
+        handle.abort();
+    }
+
+    struct Nop;
+    impl rmcp::ServerHandler for Nop {}
+
+    /// What `restore` puts back, `snapshot` gives again, sorted, and an unsubscribe takes out.
+    #[tokio::test]
+    async fn test_restore_then_snapshot_gives_the_same_subscriptions() {
+        let (ours, _theirs) = tokio::io::duplex(4096);
+        let running = rmcp::service::serve_directly(Nop, ours, None);
+        let (hub, handle) = SubscriptionHub::new();
+        assert!(hub.snapshot().is_empty());
+        let sub = |id: &str| Subscription {
+            run_id: id.to_string(),
+            uri: format!("conductor://run/{id}"),
+        };
+        hub.restore(running.peer(), vec![sub("r2"), sub("r1")]);
+        assert_eq!(hub.snapshot(), vec![sub("r1"), sub("r2")]);
+        hub.unsubscribe("r1", "conductor://run/r1");
+        assert_eq!(hub.snapshot(), vec![sub("r2")]);
+        handle.abort();
+        let _ = running.cancel().await;
+    }
+
+    /// The handoff format of a subscription.
+    #[test]
+    fn test_subscription_serde_round_trip() {
+        let s = Subscription {
+            run_id: "r1".into(),
+            uri: "conductor://run/r1".into(),
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(json, r#"{"run_id":"r1","uri":"conductor://run/r1"}"#);
+        assert_eq!(serde_json::from_str::<Subscription>(&json).unwrap(), s);
+    }
+
+    /// While the hub is paused the poller doesn't poll, and once the guard is dropped it does.
+    #[tokio::test]
+    async fn test_pause_stops_the_poller_until_released() {
+        let reg = make_registry();
+        occupy(&reg, "run-p");
+        let cycle = Arc::new(tokio::sync::Mutex::new(()));
+        let hub = SubscriptionHub {
+            registry: reg.clone(),
+            cycle: Arc::clone(&cycle),
+        };
+        let guard = hub.pause().await;
+        let lookup: TerminalLookup = Arc::new(|ids| ids);
+        let handle = spawn_poller(reg.clone(), cycle, Duration::from_millis(10), lookup);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(reg.lock().contains_key("run-p"), "polled while paused");
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while reg.lock().contains_key("run-p") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the poller didn't go on after the pause");
         handle.abort();
     }
 }

@@ -405,6 +405,8 @@ claude mcp add --scope user conductor -- ~/.cargo/bin/conductor mcp serve
 
 After installing, restart Claude Code. The conductor MCP server will be available for tool use.
 
+When a newer `conductor` is installed later, the running MCP server (0.52.1 and later) switches to it by itself, on the same connection, and Claude Code fetches the tools again; no `/mcp reconnect conductor` is needed. It waits until no call is being answered. A server from before 0.52.1 needs one last reconnect. See [How the MCP server picks up a new build](../architecture.md#how-the-mcp-server-picks-up-a-new-build).
+
 ### Session tracking plugin
 
 To have interactive Claude Code sessions in conductor worktrees show up in conductor, install the plugin (`conductor setup install` prints these commands too):
