@@ -1751,16 +1751,14 @@ GitHub is built in conductor-core, and the scripts keep every `gh` call:
 The Rust tests replay the old scripts' recorded outputs byte for byte, including one quirk kept
 for the same output: a multi-paragraph Summary loses its blank lines in the squash commit.
 
-**The merge check's facts (#4730).** `check-pr-ready.sh` reads the PR from GitHub through
-`lib-pr-facts.sh`, then gets the facts it decides on from `conductor pipeline pr-facts --input <file>`
-(`pipeline::pr_facts`) as one JSON document: what the last review covers, the checks, the base, the
-recipe and the review-pipeline files. A fact that can't be read is null and named in `unreadable`,
-so it never passes for "none". The script decides and acts. The command calls no GitHub and changes
-nothing.
+**The merge check (#4730, #4126).** `check-pr-ready.sh` gets its facts from `conductor pipeline
+pr-facts --input <file>` (`pipeline::pr_facts`), lets `pr-ready-rules` decide on them, and holds the
+decision against the floor with `conductor pipeline pr-ready-check` (`pipeline::pr_ready`). See [The
+merge check's rules](#the-merge-checks-rules).
 
 **How scripts call `conductor pipeline`.** Script calls to the `verify-config`, `verify-plan`,
-`changed`, `review-state`, `posted-reviews`, `review-scope`, `pr-facts`, `review-body`, `review-result`, `hook-context`,
-`commit-message`, `pr-body`, `review-acceptance`, `removed-tests` and `accepted-tests` subcommands go through
+`changed`, `review-state`, `posted-reviews`, `review-scope`, `pr-facts`, `pr-ready-check`, `review-body`, `review-result`,
+`hook-context`, `commit-message`, `pr-body`, `review-acceptance`, `removed-tests` and `accepted-tests` subcommands go through
 `pipeline_conductor` in `lib-pipeline-conductor.sh`. It runs `VERIFY_CONFIG_CONDUCTOR`
 (word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
 `verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the
@@ -2185,6 +2183,115 @@ PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || exit 1
 - `.conductor/tests/test-prior-contexts-reads.sh` checks that every base script reads it this
   way; `big_compare` in `.conductor/tests/lib.sh` runs a script with a 300,000-byte history in
   `PRIOR_CONTEXTS_FILE` (see [the tests' README](../.conductor/tests/README.md)).
+
+### The merge check's rules
+
+`check-pr-ready.sh` decides whether a PR may merge in three parts (#4126, conductor 0.53.0 or later):
+
+1. `conductor pipeline pr-facts` collects **the facts** from what GitHub answered, the git history and
+   conductor's database, as one JSON document ([`pr-facts.schema.json`](pr-facts.schema.json)).
+2. **The rules**, `pr-ready-rules.py`, read the facts on stdin and print one decision
+   ([`pr-ready-decision.schema.json`](pr-ready-decision.schema.json)). They call no command and change
+   nothing.
+3. `conductor pipeline pr-ready-check` holds the decision against **the floor**, which no repo can
+   change. Then the script acts on it.
+
+A repo replaces the rules with a `pr-ready-rules` of its own in `.conductor/scripts/`, in any language
+([above](#scripts-and-libraries-in-overrides)). A Python file runs as `python3 -I -B`, any other by its
+shebang, so it needs `+x`.
+
+**The facts.** A fact that can't be read is null, and `unreadable` names it with the reason. A null
+fact that isn't named there means that there is none: no review, no acceptance.
+
+| Field | Value |
+|---|---|
+| `pr` | `number`, `title`, `url`, `state`, `draft`, `base`, `head`, `head_branch`, `release_pr`, `linked_issues`, and `mergeable`, GitHub's own report of a conflict, which can lag behind a push |
+| `local_head` | the commit checked out |
+| `verify_recipe`, `verify_recipe_path` | `present`, `missing` or `arrives_with_base`, and where the recipe belongs |
+| `review` | the newest trusted review: `id`, `commit`, `covers_head`, `overall_approved`, `incomplete`, `data`, `blocking_findings`, and `approval_withheld`: `pipeline_changed`, `unchecked` or null |
+| `acceptance`, `acceptance_gap` | a person's acceptance of that review's findings, or why there is none |
+| `sign_off`, `gate_sign_off` | a person's sign-off of a review pipeline change: at an earlier run's merge gate, and at this run's |
+| `github_approval` | a person's approval on GitHub |
+| `answered_by` | who replied to every removed-test finding since the review |
+| `earlier_acceptances` | for each blocking finding, an acceptance of the same test at an earlier commit, only to show |
+| `checks` | `none_expected`, or the required checks as `passed`, `running` and `failed` |
+| `pipeline_files` | the review-pipeline files the PR changes |
+| `base` | `contained`, `behind` or `conflicts` |
+| `request` | the step's inputs, such as `confirm`, `auto_rereview` and `dry_run` |
+
+`covers_head` says what came after a commit: `exact`, `plain_base_merges`,
+`hand_changed_base_merges` (with `files` and `pipeline_files`), `new_commits` (with `count` and
+`pipeline_files`) or `not_an_ancestor`.
+
+**The decision.**
+
+| Field | Value |
+|---|---|
+| `decision` | one of the five below. When rules disagree, the first in this order wins |
+| `reasons` | at least one, each with `rule` and `text`. The first is what a person reads, and the others are notes |
+| `ask` | what the merge gate asks a person: `pipeline_change` with its `files`, or `removed_test` with its `finding` and `earlier` |
+| `review` | the review that follows, `kind` (`full`, `incremental` or `resolution`) and `since`. `review_again` needs one |
+
+| Decision | What the script does |
+|---|---|
+| `refuse` | ends the run as stopped, and the PR stays as it is |
+| `bring_in_base` | merges the base in and has the new head reviewed. A null `review` means that accepted findings still cover it, so only its checks are awaited. When the branch has its base already, nothing is merged, and the head is reviewed as after a merge |
+| `review_again` | runs `review-pr` |
+| `wait_for_checks` | waits for the required checks, then checks again |
+| `ready` | goes on to verify and merge |
+
+- A refusal whose first reason has the rule `fact_unreadable` or `verify_recipe` ends the run as
+  **failed** instead of stopped: something is broken.
+- A first reason with the rule `required_checks` has the script look at why the checks failed. It reruns
+  one that an infrastructure error failed.
+- The queue parks an item for a sign-off when the first reason says "a person must approve". Use those
+  words only when `conductor queue approve` would help.
+
+**The base's rules**, in their order: `pr_open`, `release_pr`, `verify_recipe`, `head_pushed`,
+`review_present`, `review_covers_head`, `review_complete`, `review_all_clear`, `pipeline_sign_off`,
+`required_checks` and `base_contained`. Each is one function in `pr-ready-rules.py`.
+
+**The floor.** A `ready` becomes a refusal, whatever the rules say, when
+
+- the PR isn't open, or is a draft
+- its head isn't the commit checked out
+- neither a trusted review nor a person's recorded answer covers the head
+- a required check failed
+- it changes the review pipeline, nobody approved that, and the merge gate isn't going to ask
+- a fact that one of these needs can't be read
+
+Rules that crash, print nothing or print no valid decision refuse too. The message names the file, its
+layer and the field:
+
+```
+pr-ready-rules.py (repo) printed no valid decision: `decision` must be one of refuse, bring_in_base, review_again, wait_for_checks, ready, got "merge"
+```
+
+**Adding a rule to the base's.** These rules take the base's answer, and refuse a PR without the label
+`ready to merge`. The label isn't a fact, so they ask GitHub themselves:
+
+```python
+#!/usr/bin/env python3
+# .conductor/scripts/pr-ready-rules.py
+import json, os, subprocess, sys
+
+facts = sys.stdin.read()
+base = os.path.join(os.environ["CONDUCTOR_PIPELINE_BASE"], "scripts", "pr-ready-rules.py")
+decision = json.loads(
+    subprocess.run([sys.executable, "-I", "-B", base], input=facts, text=True, check=True,
+                   stdout=subprocess.PIPE).stdout)
+pr = json.loads(facts)["pr"]
+if pr is not None and decision["decision"] != "refuse":
+    labels = subprocess.run(["gh", "pr", "view", str(pr["number"]), "--json", "labels",
+                             "--jq", ".labels[].name"], text=True, check=True,
+                            stdout=subprocess.PIPE).stdout.splitlines()
+    if "ready to merge" not in labels:
+        reason = {"rule": "label", "text": "the PR has no label `ready to merge`"}
+        decision = {"decision": "refuse", "reasons": [reason]}
+print(json.dumps(decision))
+```
+
+When `gh` fails here, the rules crash, so the PR isn't merged.
 
 ### Path globs
 

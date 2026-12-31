@@ -12,6 +12,9 @@
 #   #3782), means an empty list. CHECKS_EMPTY_REASON says which of the two it was, for the
 #   caller's warning; it is only meaningful when CHECKS is empty. Any other failure with no
 #   JSON returns 1 with the reason in CHECKS_ERROR.
+#   CHECKS_RAW, CHECKS_RAW_ERROR and CHECKS_RAW_EXIT are gh's stdout, stderr and exit status as
+#   they were. An answer that is empty or cut off gives an empty CHECKS too, and only they tell it
+#   from "no checks" (#4126).
 #
 # read_all_checks PR_NUMBER [REPO]
 #   Reads every check, required or not (#4105). Sets ALL_CHECKS to a JSON array of
@@ -76,6 +79,9 @@ _read_pr_checks() {
   _PR_CHECKS_NONE=false
   err_file=$(mktemp "${TMPDIR:-/tmp}/pr_checks_err.XXXXXX")
   _PR_CHECKS=$(gh_retry gh pr checks "${pr}" ${repo_args[@]+"${repo_args[@]}"} "$@" 2>"${err_file}") || rc=$?
+  _PR_CHECKS_RAW="${_PR_CHECKS}"
+  _PR_CHECKS_RAW_ERROR=$(cat "${err_file}")
+  _PR_CHECKS_RAW_EXIT="${rc}"
   if ! printf '%s' "${_PR_CHECKS}" | jq -e 'type == "array"' >/dev/null 2>&1; then
     _PR_CHECKS="[]"
     if [ "${rc}" -ne 0 ] && ! grep -qiE '^no (required )?checks reported' "${err_file}"; then
@@ -98,6 +104,8 @@ read_required_checks() {
   _read_pr_checks "$1" "${2:-}" "required checks" --required --json name,bucket,link || rc=$?
   CHECKS="${_PR_CHECKS}"
   CHECKS_ERROR="${_PR_CHECKS_ERROR}"
+  # shellcheck disable=SC2034 # read by lib-pr-facts.sh
+  CHECKS_RAW="${_PR_CHECKS_RAW}" CHECKS_RAW_ERROR="${_PR_CHECKS_RAW_ERROR}" CHECKS_RAW_EXIT="${_PR_CHECKS_RAW_EXIT}"
   CHECKS_EMPTY_REASON="no required checks reported"
   [ "${_PR_CHECKS_NONE}" = false ] || CHECKS_EMPTY_REASON="no checks reported"
   return "${rc}"

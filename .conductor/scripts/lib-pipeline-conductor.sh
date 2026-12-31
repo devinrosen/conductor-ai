@@ -3,8 +3,8 @@
 # verify-config and verify-plan (lib-verify-config.sh, #3705, #3706), review-state
 # (aggregate-reviews.sh) and hook-context (hook-context.sh, #3707), commit-message
 # (squash-merge.sh), pr-body (pr-body.sh, update-pr-smokes.sh, #3708; detect-removed-tests.sh,
-# #3986), review-acceptance (check-pr-ready.sh, record-review-acceptance.sh, #3853, and
-# review-scope.sh, #4312), removed-tests (detect-removed-tests.sh, #3986), accepted-tests
+# #3986), review-acceptance (record-review-acceptance.sh, #3853, and review-scope.sh, #4312),
+# pr-facts (lib-pr-facts.sh, #4730), pr-ready-check (lib-pr-ready.sh, #4126), removed-tests (detect-removed-tests.sh, #3986), accepted-tests
 # (lib-removed-tests.sh, #4312), changed (detect-declared-reviewers.sh, #3899) and device-on-base
 # (device-on-base.sh, #4492), posted-reviews (lib-review-delivery.sh, #4125), review-scope
 # (review-scope.sh, #4125), review-body (submit-review.sh, #4729) and review-result

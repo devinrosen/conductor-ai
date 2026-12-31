@@ -2689,16 +2689,19 @@ pub enum PipelineCommands {
     /// It decides nothing. `--input` holds what the caller read from GitHub: a JSON object with
     /// `pr`, `default_branch`, `reviews`, `checks`, `base_fetch` and `replies` (or null), each as
     /// `exit`, `stdout` and `stderr` of the command that read it; `delivery`, `trusted_bots`,
-    /// `recipe_path`, `pipeline_file_pattern`, `ticket` (or null) and `run_id` (or null); and
-    /// `request`, the step's eight true-or-false inputs.
+    /// `recipe_path` and `pipeline_file_pattern`; `ticket`, `run_id`, `shown_run_id` and
+    /// `signed_off_sha`, each of which can be null; and `request`, the step's nine true-or-false
+    /// inputs.
     ///
-    /// Prints `pr`, `local_head`, `verify_recipe`, `review`, `acceptance`, `sign_off`,
-    /// `github_approval`, `answered_by`, `checks`, `pipeline_files`, `base`, `request` and
-    /// `unreadable`. A fact that can't be read is null and `unreadable` names it, with the reason.
-    /// A null fact it doesn't name means that there is none. Fetch the base branch first.
+    /// Prints `pr`, `local_head`, `verify_recipe`, `verify_recipe_path`, `review`, `acceptance`,
+    /// `acceptance_gap`, `sign_off`, `gate_sign_off`, `github_approval`, `answered_by`,
+    /// `earlier_acceptances`, `checks`, `pipeline_files`, `base`, `request` and `unreadable`, as
+    /// pipeline/pr-facts.schema.json describes them. A fact that can't be read is null and
+    /// `unreadable` names it, with the reason. A null fact it doesn't name means that there is
+    /// none. Fetch the base branch first.
     ///
-    /// Reads the git history of the current directory and, with a `run_id`, conductor's database,
-    /// opened read-only. Calls no GitHub and changes nothing.
+    /// Reads the git history of the current directory and, with a `run_id` or a `shown_run_id`,
+    /// conductor's database, opened read-only. Calls no GitHub and changes nothing.
     ///
     /// Exit status: 0 for any answer, 1 when the input can't be read (the reason on stderr), 2
     /// for a wrong call.
@@ -2706,6 +2709,37 @@ pub enum PipelineCommands {
         /// What the caller read from GitHub, as JSON
         #[arg(long, value_name = "FILE")]
         input: std::path::PathBuf,
+    },
+    /// Hold the decision of the merge check's rules against the floor that no repo can change, and
+    /// print the decision that counts as one line of JSON (#4126).
+    ///
+    /// `ready` becomes `refuse` when the PR is closed or a draft, the local head isn't the PR's, no
+    /// trusted review and no person's recorded answer covers the head, a required check failed, the
+    /// PR changes the review pipeline and no person approved that or will be asked at the merge
+    /// gate, or a fact these need couldn't be read. Any other decision passes unchanged. Rules that
+    /// failed, printed nothing or printed anything but a decision, as
+    /// pipeline/pr-ready-decision.schema.json describes it, refuse too.
+    ///
+    /// Prints `decision` and `floor`, the points that changed it, each with a `code` and a
+    /// `message`; `floor` is empty when nothing was changed. Reads the two files and no database,
+    /// calls no GitHub and changes nothing.
+    ///
+    /// Exit status: 0 for any answer, a refusal too, 1 when a file can't be read (the reason on
+    /// stderr), 2 for a wrong call.
+    PrReadyCheck {
+        /// The facts: the output of `pipeline pr-facts`
+        #[arg(long, value_name = "FILE")]
+        facts: std::path::PathBuf,
+        /// What the rules printed
+        #[arg(long, value_name = "FILE")]
+        decision: std::path::PathBuf,
+        /// The rules file that ran, which messages name with its layer: base when it is in
+        /// $CONDUCTOR_PIPELINE_BASE/scripts, else repo
+        #[arg(long, value_name = "PATH")]
+        rules: std::path::PathBuf,
+        /// The exit status of the rules
+        #[arg(long, value_name = "N")]
+        rules_exit: i32,
     },
     /// Print the caller values a non-review hook receives as one line of JSON (#3707), as
     /// hook-context.sh's FLOW_OUTPUT.

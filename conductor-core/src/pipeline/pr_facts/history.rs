@@ -11,8 +11,12 @@ use toml::{Table, Value};
 use super::super::accepted_tests::{is_ancestor, short};
 use super::super::device_on_base::git_run;
 use super::super::posted_review::is_sha;
+use super::super::removed_tests::removed_tests;
 use super::super::VERIFY_CONFIG_PATH;
-use super::{one_line, Base, CoversHead, Pr, Read, VerifyRecipe};
+use super::{
+    one_line, Base, CoversHead, Pr, Read, VerifyRecipe, FETCH_FAILED, HAND_CHANGES_UNKNOWN,
+    MERGE_NOT_REDONE,
+};
 use crate::git::file_at_ref;
 
 const PIPELINE_TOML: &str = ".conductor/pipeline.toml";
@@ -117,6 +121,39 @@ struct Merge<'a> {
     parents: Vec<&'a str>,
 }
 
+/// What came after a commit.
+pub(super) struct Since {
+    covers: CoversHead,
+    /// The newest merge of the base with review-pipeline files changed by hand.
+    pipeline_merge: Option<PipelineMerge>,
+}
+
+struct PipelineMerge {
+    commit: String,
+    files: Vec<String>,
+}
+
+impl From<CoversHead> for Since {
+    fn from(covers: CoversHead) -> Self {
+        Self {
+            covers,
+            pipeline_merge: None,
+        }
+    }
+}
+
+impl From<Since> for CoversHead {
+    fn from(since: Since) -> Self {
+        since.covers
+    }
+}
+
+/// A test the PR removes or flips.
+pub(super) struct GoneTest {
+    pub(super) file: String,
+    pub(super) name: String,
+}
+
 /// What git makes of two commits.
 struct Merged {
     tree: String,
@@ -145,7 +182,7 @@ impl<'a> History<'a> {
         match self.base_fetch.exit {
             0 => Ok(()),
             _ => Err(format!(
-                "could not fetch {}: {}",
+                "{FETCH_FAILED}{}: {}",
                 self.base_ref,
                 self.base_fetch.failure()
             )),
@@ -162,11 +199,7 @@ impl<'a> History<'a> {
     }
 
     /// What came after `commit`, the one that `what`, a review or a person's answer, is about.
-    pub(super) fn covers_head(
-        &self,
-        what: &str,
-        commit: Option<&str>,
-    ) -> Result<CoversHead, String> {
+    pub(super) fn since(&self, what: &str, commit: Option<&str>) -> Result<Since, String> {
         let head = short(self.head);
         let Some(commit) = commit else {
             return Err(format!(
@@ -174,7 +207,7 @@ impl<'a> History<'a> {
             ));
         };
         if commit == self.head {
-            return Ok(CoversHead::Exact);
+            return Ok(CoversHead::Exact.into());
         }
         self.fetched()?;
         let not_here = || {
@@ -199,7 +232,7 @@ impl<'a> History<'a> {
         let (Some(0), from, _) = resolved else {
             return Err(not_here());
         };
-        self.since(from.trim()).map_err(|failure| match failure {
+        self.after(from.trim()).map_err(|failure| match failure {
             Failure::List(why) => {
                 format!("could not list commits {}..{head}: {why}", short(commit))
             }
@@ -207,12 +240,12 @@ impl<'a> History<'a> {
         })
     }
 
-    fn since(&self, from: &str) -> Result<CoversHead, Failure> {
+    fn after(&self, from: &str) -> Result<Since, Failure> {
         let ancestor = |commit: &str, of: &str| {
             is_ancestor(self.repo, commit, of).map_err(|e| Failure::List(one_line(&e)))
         };
         if !ancestor(from, self.head)? {
-            return Ok(CoversHead::NotAnAncestor);
+            return Ok(CoversHead::NotAnAncestor.into());
         }
         let range = format!("{from}..{}", self.head);
         let list = git(
@@ -242,7 +275,7 @@ impl<'a> History<'a> {
         self.hand_changes(&merges).map_err(Failure::Named)
     }
 
-    fn new_commits(&self, from: &str, range: &str) -> Result<CoversHead, Failure> {
+    fn new_commits(&self, from: &str, range: &str) -> Result<Since, Failure> {
         let count = git(self.repo, &["rev-list", "--count", range]).map_err(Failure::List)?;
         let count = count
             .trim()
@@ -262,7 +295,8 @@ impl<'a> History<'a> {
         Ok(CoversHead::NewCommits {
             count,
             pipeline_files,
-        })
+        }
+        .into())
     }
 
     /// The files the PR's own commits in `range` change, newest commit first. A diff of the two
@@ -291,14 +325,14 @@ impl<'a> History<'a> {
 
     /// Whether each merge, newest first, is what git makes of its two parents, and the files that
     /// are different in one that isn't.
-    fn hand_changes(&self, merges: &[Merge]) -> Result<CoversHead, String> {
+    fn hand_changes(&self, merges: &[Merge]) -> Result<Since, String> {
         let mut by_hand = false;
         let mut files: Vec<String> = Vec::new();
+        let mut pipeline_files: Vec<String> = Vec::new();
+        let mut pipeline_merge = None;
         for merge in merges {
             let id = short(merge.commit);
-            let untold = |why: String| {
-                format!("could not tell which files were changed by hand in the merge {id} ({why})")
-            };
+            let untold = |why: String| format!("{HAND_CHANGES_UNKNOWN}in the merge {id} ({why})");
             let [ours, theirs] = merge.parents[..] else {
                 return Err(untold(format!("{id} is not a merge of two commits")));
             };
@@ -313,7 +347,7 @@ impl<'a> History<'a> {
                     untold(why)
                 } else {
                     format!(
-                        "could not redo the merge {id} to check it (this needs git 2.38 or \
+                        "{MERGE_NOT_REDONE}{id} to check it (this needs git 2.38 or \
                          later): {why}"
                     )
                 }
@@ -335,16 +369,30 @@ impl<'a> History<'a> {
             let mut of_merge = names(&changed);
             of_merge.extend(merged.conflicts.unwrap_or_default());
             of_merge.sort_unstable();
-            for file in of_merge {
-                if !files.contains(&file) {
-                    files.push(file);
-                }
+            of_merge.dedup();
+            let of_pipeline = self
+                .pipeline
+                .among(self.repo, &of_merge, ours, merge.commit)?;
+            if pipeline_merge.is_none() && !of_pipeline.is_empty() {
+                pipeline_merge = Some(PipelineMerge {
+                    commit: merge.commit.to_string(),
+                    files: of_pipeline.clone(),
+                });
             }
+            add_new(&mut files, of_merge);
+            add_new(&mut pipeline_files, of_pipeline);
         }
-        Ok(if by_hand {
-            CoversHead::HandChangedBaseMerges { files }
+        let covers = if by_hand {
+            CoversHead::HandChangedBaseMerges {
+                files,
+                pipeline_files,
+            }
         } else {
             CoversHead::PlainBaseMerges
+        };
+        Ok(Since {
+            covers,
+            pipeline_merge,
         })
     }
 
@@ -373,6 +421,81 @@ impl<'a> History<'a> {
             code => return Err(git_failure(&["merge-tree"], code, &err)),
         };
         Ok(Merged { tree, conflicts })
+    }
+
+    /// Why a sign-off of the review pipeline's changes at `commit` doesn't cover the head: it covers
+    /// `commit` itself and merges of the base after it, unless one of them has a review-pipeline
+    /// file that was changed by hand (#3846). `None` when it does.
+    pub(super) fn sign_off_gap(
+        &self,
+        commit: &str,
+        since: &Result<Since, String>,
+    ) -> Option<String> {
+        let (signed, head) = (short(commit), short(self.head));
+        let base = self.base_ref.trim_start_matches("origin/");
+        match since {
+            Ok(since) if since.covers.covers_head() => None,
+            Ok(since) => match &since.covers {
+                CoversHead::HandChangedBaseMerges { .. } => {
+                    let merge = since.pipeline_merge.as_ref()?;
+                    let files: Vec<&str> = merge.files.iter().take(5).map(String::as_str).collect();
+                    Some(format!(
+                        "the merge of {base} ({}) changed review-pipeline files by hand ({}), \
+                         which the sign-off for {signed} doesn't cover",
+                        short(&merge.commit),
+                        files.join(", ")
+                    ))
+                }
+                _ => Some(format!(
+                    "the sign-off was given for {signed}, and head {head} has more than merges of \
+                     {base} since then"
+                )),
+            },
+            Err(_) if self.base_fetch.exit != 0 => Some(format!(
+                "{FETCH_FAILED}{} to check the head against the sign-off: {}",
+                self.base_ref,
+                self.base_fetch.failure()
+            )),
+            Err(why)
+                if why.starts_with(MERGE_NOT_REDONE) || why.starts_with(HAND_CHANGES_UNKNOWN) =>
+            {
+                Some(format!(
+                    "{why}, so the sign-off for {signed} may not cover it"
+                ))
+            }
+            Err(why) => Some(why.clone()),
+        }
+    }
+
+    /// The tests the PR removes or flips, by the base's patterns.
+    pub(super) fn gone_tests(&self) -> Result<Vec<GoneTest>, String> {
+        self.fetched()?;
+        let report = removed_tests(self.repo, &self.base_ref, "HEAD", Some(&self.base_ref))?;
+        let removed = report.removed.into_iter().map(|t| GoneTest {
+            file: t.file,
+            name: t.name,
+        });
+        let flipped = report.flipped.into_iter().map(|t| GoneTest {
+            file: t.file,
+            name: t.old_name,
+        });
+        Ok(removed.chain(flipped).collect())
+    }
+
+    /// Whether `file` differs between `commit` and the head; `None` when git can't tell.
+    pub(super) fn file_changed_since(&self, commit: &str, file: &str) -> Option<bool> {
+        let path = format!(":(top,literal){file}");
+        let args = ["diff", "--quiet", commit, "HEAD", "--", &path];
+        match git_run(self.repo, &args).0 {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The PR's head.
+    pub(super) fn head(&self) -> &str {
+        self.head
     }
 
     /// The review-pipeline files the whole PR changes.
@@ -437,6 +560,15 @@ impl<'a> History<'a> {
                 "[ci] {key} in {PIPELINE_TOML} on {} must be true or false, got {value}",
                 self.base_ref
             )),
+        }
+    }
+}
+
+/// Adds those of `more` that `list` doesn't have yet.
+fn add_new(list: &mut Vec<String>, more: Vec<String>) {
+    for file in more {
+        if !list.contains(&file) {
+            list.push(file);
         }
     }
 }

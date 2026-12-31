@@ -116,7 +116,7 @@ case_begin "ready: the no-CI setting only on the PR branch is ignored (#3812)"
 new_case
 pr_pipeline_toml "$NO_CI_TOML"
 no_checks "$NO_CI"
-run_ready EMPTY_CHECKS_POLLS=2
+run_ready EMPTY_CHECKS_POLLS=2 SIGNED_OFF=true
 assert_exit 0
 assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
 assert_slept
@@ -127,12 +127,12 @@ base_pipeline_toml "$NO_CI_TOML"
 pr_pipeline_toml '[ci]
 pr_checks = true'
 no_checks "$NO_CI"
-run_ready EMPTY_CHECKS_POLLS=2
+run_ready EMPTY_CHECKS_POLLS=2 SIGNED_OFF=true
 assert_exit 0
 assert_no_sleep
 git rm -q .conductor/pipeline.toml && git commit -q -m "pr: no pipeline.toml"
 review_head
-run_ready EMPTY_CHECKS_POLLS=2
+run_ready EMPTY_CHECKS_POLLS=2 SIGNED_OFF=true
 assert_exit 0
 assert_no_sleep
 
@@ -194,7 +194,7 @@ new_case
 pr_pipeline_toml '[ci]
 runs_on_prs = false'
 no_checks "$NO_CI"
-run_ready EMPTY_CHECKS_POLLS=2
+run_ready EMPTY_CHECKS_POLLS=2 SIGNED_OFF=true
 assert_exit 0
 assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
 assert_slept

@@ -44,9 +44,8 @@ assert_eq o/r "$(GH_STUB_DIR="$stub" "$stub/bin/gh" repo view)" "the shared stub
 if [ "$(id -u)" -ne 0 ]; then
   case_begin "write_stub: writing through a stub's link fails and leaves the shared stub alone"
   new_case
-  so_conductor
   answer_conductor
-  for name in gh sleep date so-conductor answer-conductor; do
+  for name in gh sleep date answer-conductor; do
     before=$(cat "$stub/bin/$name")
     if (echo x > "$stub/bin/$name") 2>/dev/null; then fail "the write through bin/$name worked"; fi
     assert_eq "$before" "$(cat "$SHARED_STUBS/$name")" "the shared $name"
