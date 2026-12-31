@@ -1714,6 +1714,7 @@ fn downstream_conductor_ai() {
         c.crates,
         Some(v(&[
             "conductor-base",
+            "conductor-verify",
             "conductor-core",
             "conductor-cli",
             "conductor-tui",
@@ -1738,6 +1739,7 @@ fn downstream_conductor_ai() {
                 ".config",
                 &[
                     "conductor-base",
+                    "conductor-verify",
                     "conductor-core",
                     "conductor-cli",
                     "conductor-tui",
@@ -1748,6 +1750,7 @@ fn downstream_conductor_ai() {
                 "rust-toolchain.toml",
                 &[
                     "conductor-base",
+                    "conductor-verify",
                     "conductor-core",
                     "conductor-cli",
                     "conductor-tui",
@@ -1758,6 +1761,17 @@ fn downstream_conductor_ai() {
                 "conductor-base",
                 &[
                     "conductor-base",
+                    "conductor-verify",
+                    "conductor-core",
+                    "conductor-cli",
+                    "conductor-tui",
+                    "conductor-server"
+                ]
+            ),
+            kl(
+                "conductor-verify",
+                &[
+                    "conductor-verify",
                     "conductor-core",
                     "conductor-cli",
                     "conductor-tui",

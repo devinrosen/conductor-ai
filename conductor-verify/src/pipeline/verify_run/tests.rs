@@ -12,12 +12,27 @@ use serde_json::{json, Value};
 
 use super::echo::{ECHO_FLUSH_GRACE, ECHO_PREFIX, ECHO_WRITE_MAX, HEADER_PREFIX};
 use super::exec::{self, Ended, Spec};
+use super::host::OnBase;
 use super::progress::{SharedSink, WARNINGS_AGAIN};
 use super::result::{compact_json, flow_output_json, Common, Recorder, StageStatus};
 use super::schema::{self, Misfit, ScriptSource};
 use super::store::{self, Got, Store};
 use super::*;
 use crate::pipeline::verify_config::OutputSettings;
+
+/// A host without a `pipeline.toml`: the default script endings, no problem with
+/// `checks_after_review`, and the device stage never left to the base branch. The real one is
+/// tested in conductor-core.
+pub(super) const HOST: VerifyHost = VerifyHost {
+    script_extensions: |_| Ok(ScriptExtensions::default()),
+    after_review_problem: |_, _| None,
+    device_on_base: |_, _, _| OnBase {
+        on_base: false,
+        reason: "the test host never leaves it there".to_string(),
+        passed_on: None,
+        note: String::new(),
+    },
+};
 
 fn s(items: &[&str]) -> Vec<String> {
     items.iter().map(|x| x.to_string()).collect()
@@ -1045,14 +1060,14 @@ fn find_script_takes_the_exact_name_or_one_script_ending() {
     if std::env::var_os("CONDUCTOR_PIPELINE_REPO").is_none()
         && std::env::var_os("CONDUCTOR_PIPELINE_BASE").is_none()
     {
-        let src = schema::find_script("verify", d.path()).unwrap();
+        let src = schema::find_script(&HOST, "verify", d.path()).unwrap();
         assert_eq!(src.shown, ".conductor/scripts/verify.py");
         assert_eq!(src.layer, "repo");
         assert_eq!(src.describe(), ".conductor/scripts/verify.py (repo layer)");
         std::fs::write(scripts.join("verify.sh"), "").unwrap();
-        let e = schema::find_script("verify", d.path()).unwrap_err();
+        let e = schema::find_script(&HOST, "verify", d.path()).unwrap_err();
         assert!(e.contains("matches more than one file"), "{e}");
-        assert!(schema::find_script("absent", d.path()).is_err());
+        assert!(schema::find_script(&HOST, "absent", d.path()).is_err());
     }
 }
 
@@ -1080,9 +1095,9 @@ fn find_script_in_matches_an_added_extension_only_when_listed() {
 #[test]
 fn effective_extensions_says_why_a_source_was_passed_over() {
     let d = tempfile::tempdir().unwrap();
-    let (ext, why) = schema::effective_extensions(Some("kts".into()), d.path());
+    let (ext, why) = schema::effective_extensions(&HOST, Some("kts".into()), d.path());
     assert!(ext.contains("kts") && why.is_none());
-    let (ext, why) = schema::effective_extensions(Some("bad/ext".into()), d.path());
+    let (ext, why) = schema::effective_extensions(&HOST, Some("bad/ext".into()), d.path());
     assert!(!ext.contains("kts"));
     let why = why.unwrap();
     assert!(
@@ -1131,14 +1146,15 @@ fn schema_changes_name_each_store_that_moved() {
 #[test]
 fn record_result_refuses_input_that_is_not_json() {
     let dir = tempfile::tempdir().unwrap();
-    let err = super::record_result(dir.path(), "not json", None, None, false).unwrap_err();
+    let err = super::record_result(&HOST, dir.path(), "not json", None, None, false).unwrap_err();
     assert!(err.contains("is not JSON"), "{err}");
 }
 
 #[test]
 fn record_result_refuses_json_that_misses_the_schema() {
     let dir = tempfile::tempdir().unwrap();
-    let err = super::record_result(dir.path(), "{}", None, Some("verify"), false).unwrap_err();
+    let err =
+        super::record_result(&HOST, dir.path(), "{}", None, Some("verify"), false).unwrap_err();
     assert!(err.contains("verify"), "{err}");
 }
 
@@ -1632,7 +1648,7 @@ impl Scratch {
             passed_suites: None,
             run_id: None,
         };
-        match run_verify_with(&opts, Reporter::silent()) {
+        match run_verify_with(&HOST, &opts, Reporter::silent()) {
             VerifyOutcome::Result(r) => *r,
             other => panic!("verify ended {other:?}"),
         }
@@ -2311,7 +2327,7 @@ fn run_with_progress(cmds: &[&str]) -> (VerifyResult, Vec<String>) {
         passed_suites: None,
         run_id: None,
     };
-    let result = match run_verify_with(&opts, progress) {
+    let result = match run_verify_with(&HOST, &opts, progress) {
         VerifyOutcome::Result(r) => *r,
         other => panic!("verify ended {other:?}"),
     };
@@ -2438,7 +2454,7 @@ fn run_passed(sc: &Scratch, stage: Stage, record: &str, run_id: Option<&str>) ->
         passed_suites: Some(record.to_string()),
         run_id: run_id.map(str::to_string),
     };
-    match run_verify_with(&opts, Reporter::silent()) {
+    match run_verify_with(&HOST, &opts, Reporter::silent()) {
         VerifyOutcome::Result(r) => *r,
         other => panic!("verify ended {other:?}"),
     }
@@ -2595,7 +2611,7 @@ fn verify_all(sc: &Scratch) -> VerifyOutcome {
         passed_suites: None,
         run_id: None,
     };
-    run_verify_with(&opts, Reporter::silent())
+    run_verify_with(&HOST, &opts, Reporter::silent())
 }
 
 #[test]
@@ -2673,7 +2689,7 @@ fn verify_test(sc: &Scratch, progress: Reporter, passed_suites: Option<&str>) ->
         passed_suites: passed_suites.map(str::to_string),
         run_id: None,
     };
-    match run_verify_with(&opts, progress) {
+    match run_verify_with(&HOST, &opts, progress) {
         VerifyOutcome::Result(r) => *r,
         other => panic!("verify ended {other:?}"),
     }
@@ -3065,7 +3081,7 @@ fn a_full_disk_stops_verify_with_the_same_command_with_the_copy() {
         passed_suites: None,
         run_id: None,
     };
-    let command = match run_verify_with(&opts, progress) {
+    let command = match run_verify_with(&HOST, &opts, progress) {
         VerifyOutcome::DiskFull { command } => command,
         other => panic!("verify ended {other:?}"),
     };
@@ -3079,7 +3095,7 @@ fn a_full_disk_stops_verify_with_the_same_command_with_the_copy() {
 }
 
 /// The numbers for the PR (#4472): 100 MB through the runner with and without the copy, the
-/// copy going to a sink that takes everything. `cargo test -p conductor-core --lib --
+/// copy going to a sink that takes everything. `cargo test -p conductor-verify --lib --
 /// --ignored --nocapture the_copy_of_100_mb`.
 #[test]
 #[ignore]

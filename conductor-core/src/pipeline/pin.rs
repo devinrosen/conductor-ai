@@ -16,8 +16,7 @@ use super::script_extensions::parse_script_extensions;
 use super::setting_names::{self, SettingsFile};
 use crate::error::{ConductorError, Result};
 
-/// Path of the pin file relative to a repo root.
-pub const PIN_FILE: &str = ".conductor/pipeline.toml";
+pub use super::setting_names::PIN_FILE;
 
 /// `.conductor/pipeline.toml`: the pipeline base version a repo pins, and the repo's pipeline
 /// settings. Every table is optional; `base` is required unless the file has a settings table.

@@ -2,7 +2,7 @@
 # lib-verify-config.sh: vc_load, which reads .conductor/verify.toml through `conductor
 # pipeline verify-config` (#3705), and the bash helpers around it: crate resolution,
 # [path_crates], the [commands] checks and the pre-build (#3569). The parser and its rules
-# are conductor-core's pipeline::verify_config, tested there case by case. Scratch repos
+# are conductor-verify's pipeline::verify_config, tested there case by case. Scratch repos
 # and a stub cargo only; never the real verify.toml. vc_load needs a conductor that has the
 # subcommand: run.sh exports one as VERIFY_CONFIG_CONDUCTOR.
 set -uo pipefail

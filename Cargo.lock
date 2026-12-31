@@ -520,6 +520,7 @@ dependencies = [
  "chrono",
  "conductor-base",
  "conductor-core",
+ "conductor-verify",
  "dirs",
  "flate2",
  "getrandom 0.2.17",
@@ -613,6 +614,25 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-textarea",
+]
+
+[[package]]
+name = "conductor-verify"
+version = "0.52.1"
+dependencies = [
+ "chrono",
+ "conductor-base",
+ "libc",
+ "regex-lite",
+ "runkon-flow",
+ "rusqlite",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_yml",
+ "sha2",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]

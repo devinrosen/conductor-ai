@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// This module's own source: a change to it changes the selection, so it runs every file.
-pub const SCAN_SOURCE: &str = "conductor-core/src/pipeline/verify_run/script_select.rs";
+pub const SCAN_SOURCE: &str = "conductor-verify/src/pipeline/verify_run/script_select.rs";
 
 const TESTS_DIR: &str = ".conductor/tests";
 const SCRIPTS_DIR: &str = ".conductor/scripts";

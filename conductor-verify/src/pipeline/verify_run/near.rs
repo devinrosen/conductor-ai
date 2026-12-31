@@ -188,7 +188,7 @@ fn tests_of_rust_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::parse_verify_config;
+    use crate::pipeline::verify_config::parse_verify_config;
 
     const CONFIG: &str = r#"crates = ["core", "cli"]
 [path_crates]

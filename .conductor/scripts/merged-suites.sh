@@ -121,7 +121,7 @@ HEAD=$(git rev-parse HEAD) || fail "could not read the local HEAD"
 #   - CONDUCTOR_HOME and CONDUCTOR_DB_PATH: whoever runs the workflow sets those;
 #   - the other three: `conductor queue pool run` finds the places its run already has with them.
 #     Without them a suite waits for the place of its own step (#4153, #4403).
-# The same list as KEPT_ENV in conductor-core/src/pipeline/verify_run/exec.rs. A test there reads
+# The same list as KEPT_ENV in conductor-verify/src/pipeline/verify_run/exec.rs. A test there reads
 # this line and compares the two, so keep it on one line.
 KEPT_ENV="CONDUCTOR_HOME CONDUCTOR_DB_PATH CONDUCTOR_WORKFLOW_RUN_ID CONDUCTOR_STEP CONDUCTOR_POOL_HOLDER"
 while IFS= read -r var; do

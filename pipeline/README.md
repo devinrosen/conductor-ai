@@ -2863,7 +2863,7 @@ The crate directories always come from `cargo metadata`, so a crate whose direct
 name still maps its changed files; `crates` only picks which members are checked (a name that
 isn't a member is an error). If `cargo metadata` fails, a configured `crates` list falls back
 to directory = name with a warning, and with no list verify fails closed. conductor-ai's
-`verify.toml` reproduces its own behaviour: its five crates,
+`verify.toml` reproduces its own behaviour: its six crates,
 `conductor-core` with `test-helpers`, `cargo run` as the conductor, `conductor-core/templates`
 and the `.conductor/`, `pipeline/` and `.config/` path mappings.
 
@@ -2880,7 +2880,7 @@ workspace. Every crate listed must be a checked crate: a non-member, or a member
 leaves out, is an error naming the file and the crate. The cost is those crates' tests on every
 matching change. conductor-ai maps `.conductor/` and `pipeline/` to `conductor-core` and
 `conductor-cli`, which adds about 1–3 minutes to a `.conductor/`-only PR, and `.config/`, whose
-`nextest.toml` limits every test's time, to all five crates. Without the table,
+`nextest.toml` limits every test's time, to all six crates. Without the table,
 crate selection is unchanged.
 
 `[path_tests]` (#4204, conductor 0.39.0 or later) is the narrower form: a path maps to a
@@ -3027,7 +3027,7 @@ installed `conductor`) and exports it as `VERIFY_CONFIG_CONDUCTOR`; a repo whose
 tests load a `verify.toml` needs conductor 0.29.0 or later on its CI's `PATH`
 ([below](#running-the-repos-fixture-tests-in-ci)).
 
-Which checks verify runs is decided by conductor-core's `pipeline::verify_plan` (#3706), which
+Which checks verify runs is decided by conductor-verify's `pipeline::verify_plan` (#3706), which
 `conductor pipeline verify` calls in-process (#4114) and `conductor pipeline verify-plan` prints
 for other callers. It reads the diff against the merge base
 with `--base` (default `$FEATURE_BASE_BRANCH`, else `main`) plus the untracked files, or

@@ -40,7 +40,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::progress::{Reporter, Scanner};
-use crate::process_group::end_group;
+use conductor_base::process_group::end_group;
 
 /// The most bytes of one stream kept in its spool file.
 pub const SPOOL_CAP: u64 = 64 * 1024 * 1024;
@@ -66,7 +66,7 @@ extern "C" fn on_cancel_signal(_: libc::c_int) {
 /// Make SIGTERM, SIGINT and SIGHUP set the cancel flag instead of ending the process, so the
 /// runner can end its commands' process groups first. Call once, from the CLI.
 pub fn install_cancel_handlers() {
-    crate::process_group::install_handlers(on_cancel_signal, false);
+    conductor_base::process_group::install_handlers(on_cancel_signal, false);
 }
 
 /// Whether a cancel signal arrived.
@@ -79,9 +79,9 @@ pub fn cancelled() -> bool {
 pub(super) const KEPT_ENV: &[&str] = &[
     "CONDUCTOR_HOME",
     "CONDUCTOR_DB_PATH",
-    crate::workflow::step_env::RUN_ID_ENV,
-    crate::workflow::step_env::STEP_ENV,
-    crate::queue::pool_run::HOLDER_ENV,
+    conductor_base::env_names::RUN_ID_ENV,
+    conductor_base::env_names::STEP_ENV,
+    conductor_base::env_names::HOLDER_ENV,
 ];
 
 /// Whether a command of verify gets the variable `name`.
@@ -266,7 +266,7 @@ pub(super) fn run_watched(spec: &Spec, progress: &mut Reporter) -> std::io::Resu
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .process_group(0);
-    crate::process_group::die_with_parent(&mut cmd);
+    conductor_base::process_group::die_with_parent(&mut cmd);
 
     let feed = progress.command();
     let echo = progress.echo_command(&super::command_line(spec));

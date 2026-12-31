@@ -138,6 +138,7 @@ names_case() { # FILE...: a feature branch that commits only these files, review
 for f in \
   conductor-base/src/config.rs \
   conductor-core/src/pipeline/review_state/x.rs \
+  conductor-verify/src/pipeline/verify_config.rs \
   conductor-base/src/queue_settings.rs \
   conductor-base/src/watch_modes.rs \
   .conductor/scripts/lib-verify-config.sh; do

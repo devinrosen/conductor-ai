@@ -86,6 +86,63 @@ sccache could still pay on a machine that does many builds from nothing and few 
 
 Existing `target/` directories can stay. The first build in each recompiles once, because the settings changed, and later builds are incremental.
 
+### What a change compiles
+
+`scripts/measure-rebuild.py COMMIT` clones a commit, builds the tests once, then appends one line to a file and builds again (`cargo test --workspace --no-run --features conductor-core/test-helpers`), twice per edit. Measured on an M4 Pro, 12 cores, before the split of conductor-verify (`337dc3b8`) and after it (`baa42423`). Seconds, with the 1-minute load average just before each build:
+
+| edit in | before: s (load) | after: s (load) |
+|---|---|---|
+| `conductor-base/src/text_util.rs` | 16.5 (17.2), 14.3 (15.5) | 13.5 (8.0), 12.7 (8.1) |
+| conductor-verify (`verify_run/mod.rs`; in conductor-core before) | 12.5 (13.9), 12.1 (14.2) | 11.9 (8.5), 11.7 (7.8) |
+| `conductor-core/src/queue/mod.rs` | 18.7 (12.6), 18.2 (9.7) | 17.9 (9.6), 17.9 (8.8) |
+
+The first build from nothing took 88 s before and 70 s after. The "before" run had other builds going (load 10 to 17), so its times are higher than the "after" run's (load 8 to 10); read differences of 1 s or less as noise.
+
+What cargo compiles, from the `Compiling` lines of the second build of each edit:
+
+- Edit in conductor-base: before conductor-base, conductor-core, conductor-server, conductor-tui, conductor-cli; after the same with conductor-verify added.
+- Edit in conductor-verify: conductor-verify, conductor-core, conductor-server, conductor-tui, conductor-cli. **conductor-base isn't compiled again.** Before the split the same edit compiled conductor-core, conductor-server, conductor-tui and conductor-cli.
+- Edit in `queue`: conductor-core, conductor-server, conductor-tui, conductor-cli, before and after.
+
+The ten slowest pieces of `--timings` (seconds each; pieces run side by side, so they don't add up to the total). Edit in conductor-verify, after the split:
+
+| s | piece |
+|---|---|
+| 8.0 | conductor-core unit tests |
+| 3.6 | conductor-server unit tests |
+| 3.2 | conductor-core library |
+| 2.9 | conductor-cli tests of bin `conductor` |
+| 2.6 | conductor-cli bin `conductor` |
+| 2.4 | conductor-server test program `all` |
+| 2.2 | conductor-tui tests of bin `conductor-tui` |
+| 2.1 | conductor-server library |
+| 1.8 | conductor-cli test program `all` |
+| 1.6 | conductor-tui bin `conductor-tui` |
+
+Edit in `queue` (after; before is within 0.5 s of it for every piece except conductor-core's library at 5.7 and its unit tests at 12.0):
+
+| s | piece |
+|---|---|
+| 11.9 | conductor-core unit tests |
+| 5.8 | conductor-server unit tests |
+| 5.4 | conductor-core library |
+| 4.5 | conductor-cli tests of bin `conductor` |
+| 3.9 | conductor-cli bin `conductor` |
+| 3.5 | conductor-server library |
+| 3.3 | conductor-server test program `all` |
+| 2.3 | conductor-tui tests of bin `conductor-tui` |
+| 2.1 | conductor-tui bin `conductor-tui` |
+| 2.0 | conductor-cli test program `all` |
+
+Edit in conductor-base, after: conductor-core unit tests 8.3, conductor-server unit tests 3.6, conductor-core library 3.4, conductor-cli tests of bin `conductor` 3.1, conductor-server test program `all` 2.6, conductor-tui tests 2.5, conductor-cli bin 2.5, conductor-tui bin 2.2, conductor-server library 1.9, conductor-tui unit tests 1.7.
+
+**What the table says:**
+
+- Moving verify out of conductor-core saved little: about 0.5 s on an edit in verify's own code. Only about 21,000 of conductor-core's 306,000 lines left, and what is slow is not conductor-core's library (3 s) but its unit tests (8 s) and what links on top of it: conductor-server, conductor-cli and conductor-tui, which are compiled again after every change in conductor-core. Together those pieces take more than the crate itself.
+- An edit in `queue` is the slowest of the three (about 18 s) and didn't change, because queue stays in conductor-core.
+- Splitting off the queue and the workflow code, about half of what is left, would make an edit in either compile a smaller crate, but the crates above still link again, and conductor-core's unit tests would still be the largest piece for whatever stays. Expect a saving of a few seconds per edit, not a halving. It pays only if the new crates also stop conductor-cli, conductor-server and conductor-tui from being compiled again, which they won't while those depend on conductor-core, which re-exports everything.
+- The first build from nothing got 18 s shorter, because the crates compile side by side.
+
 ### The scripts' shared target directory
 
 `build.sh`, `restart.sh`, `install-cli.sh` and `trace.sh` share `CARGO_TARGET_DIR=~/.conductor/cargo-target`, unless the variable is already set. Deleting a worktree doesn't clean it. Builds that run these scripts at the same time, from different checkouts, wait for each other's lock and overwrite the same binaries in `debug/`.
@@ -174,7 +231,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 
 **Pipeline Base** runs that nested case, about 10 minutes, on its own runner. A release takes its result from there and runs it on the machine only when CI didn't ([What runs where](releasing.md#what-runs-where)). It runs when the `pipeline_base` filter matches: `.conductor/**`, `pipeline/**`, `scripts/release/package-base.sh`, `.github/actions/**` or `ci.yml`. `.conductor/**` is wider than Pipeline Scripts' filter because the base also ships workflows, agents, prompts and schemas. Local `run.sh` and verify skip the nested case; run it with `PIPELINE_BASE_FULL=1 .conductor/tests/run.sh test-pipeline-base.sh`.
 
-**`ran:` steps** (#4364) tell the merge workflow what CI ran, so it doesn't run it again on the same commit ([What CI already ran](../pipeline/README.md#what-ci-already-ran)). A step `ran: <verify's name of the check>` follows the step that runs the check, with the same `if:`. When you change such a job, keep the two in step: `pipeline::ci_steps` in conductor-core fails when a `ran:` step names a check its job doesn't run, has another `if:`, or names one verify doesn't know. The checks with a `ran:` step are `cargo fmt`, `cargo clippy -p <crate>`, `conductor workflow validate` and `pipeline script tests`. Two more, `cargo build --workspace` (Pipeline Scripts) and `pipeline base tests` (Pipeline Base), are for the `release` workflow only (#4368): verify must not know these names, and the same test checks that. The single tests come from the `passed-tests` artifact. `checks_after_review = "quick"` in `.conductor/verify.toml` ([#4367](https://github.com/devinrosen/conductor-ai/issues/4367)) relies on both: after a review fix or a base merge the machine runs a [quick check](../pipeline/README.md#a-quick-check-after-a-review-fix-checks_after_review) and CI the full tests. The 0.44.0 release commit turned it on here, under its old name, and the 0.49.0 one renames it (a `# Rename it with the X.Y.Z release:` line, which `scripts/release/bump.sh` replaces with the setting lines under it, [#4605](https://github.com/devinrosen/conductor-ai/issues/4605)). The 0.52.0 one does the same in `.conductor/pipeline.toml`, where `fix_attempts` and `fix_hours` become `fixes` ([#4629](https://github.com/devinrosen/conductor-ai/issues/4629)).
+**`ran:` steps** (#4364) tell the merge workflow what CI ran, so it doesn't run it again on the same commit ([What CI already ran](../pipeline/README.md#what-ci-already-ran)). A step `ran: <verify's name of the check>` follows the step that runs the check, with the same `if:`. When you change such a job, keep the two in step: `pipeline::ci_steps` in conductor-verify fails when a `ran:` step names a check its job doesn't run, has another `if:`, or names one verify doesn't know. The checks with a `ran:` step are `cargo fmt`, `cargo clippy -p <crate>`, `conductor workflow validate` and `pipeline script tests`. Two more, `cargo build --workspace` (Pipeline Scripts) and `pipeline base tests` (Pipeline Base), are for the `release` workflow only (#4368): verify must not know these names, and the same test checks that. The single tests come from the `passed-tests` artifact. `checks_after_review = "quick"` in `.conductor/verify.toml` ([#4367](https://github.com/devinrosen/conductor-ai/issues/4367)) relies on both: after a review fix or a base merge the machine runs a [quick check](../pipeline/README.md#a-quick-check-after-a-review-fix-checks_after_review) and CI the full tests. The 0.44.0 release commit turned it on here, under its old name, and the 0.49.0 one renames it (a `# Rename it with the X.Y.Z release:` line, which `scripts/release/bump.sh` replaces with the setting lines under it, [#4605](https://github.com/devinrosen/conductor-ai/issues/4605)). The 0.52.0 one does the same in `.conductor/pipeline.toml`, where `fix_attempts` and `fix_hours` become `fixes` ([#4629](https://github.com/devinrosen/conductor-ai/issues/4629)).
 
 Rulesets:
 
@@ -223,7 +280,7 @@ cargo run --bin gen-cli-docs
 
 ## Generated settings schemas
 
-`docs/schemas/pipeline.json`, `verify.json` and `config.json` are the JSON Schemas of `.conductor/pipeline.toml`, `.conductor/verify.toml` and `~/.conductor/config.toml` (#4425), which editors read through a `#:schema` first line. They are generated in `conductor-core/src/settings_schema/` from the types that read each file: `pipeline::pin`'s `PipelineConfig` and the types it holds, `config::Config` and the types it holds, and, because verify.toml has a hand-written parser, the schema-only types of `pipeline/verify_config/schema_model.rs`. A field's doc comment is its description. Never edit the files by hand.
+`docs/schemas/pipeline.json`, `verify.json` and `config.json` are the JSON Schemas of `.conductor/pipeline.toml`, `.conductor/verify.toml` and `~/.conductor/config.toml` (#4425), which editors read through a `#:schema` first line. They are generated in `conductor-core/src/settings_schema/` from the types that read each file: `pipeline::pin`'s `PipelineConfig` and the types it holds, `config::Config` and the types it holds, and, because verify.toml has a hand-written parser, the schema-only types of `conductor-verify/src/pipeline/verify_config/schema_model.rs`. A field's doc comment is its description. Never edit the files by hand.
 
 Regenerate and commit them after changing one of those types or its doc comments, a serde default, an enum's values or `pipeline::setting_names::RENAMES`:
 
@@ -273,7 +330,7 @@ Tests never touch the real conductor home (`~/.conductor`).
 
 A debug build, which is what `cargo test` and `cargo build` make, also refuses to migrate `~/.conductor/conductor.db` when a schema in it is older than the build's, however the path was named ([Schema compatibility](architecture.md#schema-compatibility)). The error names the database and the versions, says that nothing was changed, and gives the scratch home command. Set `CONDUCTOR_ALLOW_DEV_MIGRATION=1` only to migrate the real database with a debug build on purpose. So after pulling a release with a migration, `./restart.sh` (a debug TUI) refuses until `./install-cli.sh` has migrated the database with the release build. A test of the refusal passes its own settings with a temporary user home (`conductor-base/src/db_base/dev_guard.rs`), or sets `HOME` on a spawned binary; none changes the process's environment.
 
-- **Every test binary** sets `CONDUCTOR_HOME` to its own temp dir before `main` runs, through `conductor_core::isolate_test_home!()`. The same hook removes an inherited `CONDUCTOR_DB_PATH`, which would win over that home. A new test binary (a new `tests/*.rs` file or a new crate) must invoke `conductor_core::isolate_test_home!();` at the top level, which needs conductor-core's `test-helpers` feature. `conductor-base` can't use core and has the same macro as `conductor_base::isolate_test_home!()`. Under nextest, `conductor_dir()` panics when `CONDUCTOR_HOME` is unset, so a binary without it fails CI.
+- **Every test binary** sets `CONDUCTOR_HOME` to its own temp dir before `main` runs, through `conductor_core::isolate_test_home!()`. The same hook removes an inherited `CONDUCTOR_DB_PATH`, which would win over that home. A new test binary (a new `tests/*.rs` file or a new crate) must invoke `conductor_core::isolate_test_home!();` at the top level, which needs conductor-core's `test-helpers` feature. `conductor-base` and `conductor-verify` can't use core and have the same macro as `conductor_base::isolate_test_home!()`. Under nextest, `conductor_dir()` panics when `CONDUCTOR_HOME` is unset, so a binary without it fails CI.
 - **A new integration test file of `conductor-cli` or `conductor-server`** goes in the crate's `tests/all/` and gets a `mod` line in `tests/all/main.rs`, which has the macro for all of them. Each program links all of conductor again after an edit in core, so these crates have one ([#4707](https://github.com/devinrosen/conductor-ai/issues/4707)). Only a file whose tests need a process of their own under plain `cargo test`, for example because they set `PATH`, stays a program in `tests/`, with its own macro and the reason in its header comment (`conductor-server/tests/milestones.rs`). To run one file's tests: `cargo test -p conductor-cli --test all pool_run::`.
 - **Code that spawns a thread** which opens its own connection must pass the caller's database path down (`db::connection_db_path(conn)`, `Conductor::conn_db_path()`), never fall back to `config::db_path()`. Before this was enforced, such threads made `cargo test` migrate the developer's real database.
 - **Test databases** come from `test_helpers::create_test_conn()` (in-memory) and `test_helpers::TestDb` (a file, [below](#a-database-file-for-a-test)). `create_test_conn()`, `TestDb::open()` and `test_helpers::open_test_db_file(path)` copy a per-build migrated template instead of running every migration. The template lives in the system temp dir, never under `CONDUCTOR_HOME`, so nextest's per-test processes share it. A test of the migrations themselves calls `migrations::run` on a fresh connection.
@@ -338,7 +395,7 @@ filter = 'test(=lease::tests::expires_after_six_minutes)'
 slow-timeout = { period = "60s", terminate-after = 8 }  # 8 minutes
 ```
 
-A change under `.config/` runs all five crates' tests in verify and CI. `.conductor/tests/test-nextest-limit.sh` runs the real nextest with this file and a 1-second period, and checks that a sleeping test is stopped and the others run. `[profile.ci.junit]` in the same file makes CI's test partitions write their results as JUnit; the limit applies there too.
+A change under `.config/` runs all six crates' tests in verify and CI. `.conductor/tests/test-nextest-limit.sh` runs the real nextest with this file and a 1-second period, and checks that a sleeping test is stopped and the others run. `[profile.ci.junit]` in the same file makes CI's test partitions write their results as JUnit; the limit applies there too.
 
 ## Query plan check
 
@@ -371,7 +428,7 @@ Two kinds of statement need a word in them before SQLite uses their index:
 
 Statements that differ only in whitespace, values, placeholders or the length of an `IN` list count as one. An `IN` list of placeholders is also explained with 1 and 25 entries, because the number can change the plan.
 
-**Full and partial runs.** When all five crates' tests were recorded (`--full`), an exception that matches no recorded statement is an error: remove it. A run of only some crates skips that. The report ends with how many statements each crate writes, and its last line gives the totals. `target/query-plans/report.txt` also lists the exceptions used and the statements left out.
+**Full and partial runs.** When all six crates' tests were recorded (`--full`), an exception that matches no recorded statement is an error: remove it. A run of only some crates skips that. The report ends with how many statements each crate writes, and its last line gives the totals. `target/query-plans/report.txt` also lists the exceptions used and the statements left out.
 
 **Recording.** With `CONDUCTOR_SQL_RECORD_DIR=<absolute folder>` set, each process writes the distinct statements of conductor's connections to a file of its own there, without the bound values. Without the variable nothing is written. Only builds with conductor-core's `test-helpers` feature record, which includes the `conductor` that the CLI's tests start. An installed `conductor` ignores the variable and doesn't contain `runkon-sql-check`.
 

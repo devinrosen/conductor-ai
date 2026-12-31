@@ -26,7 +26,7 @@ use super::gate::job_name;
 use super::script_select::{self, Selection};
 use super::test_list::TestId;
 use super::Run;
-use crate::pipeline::removed_tests::{compile_patterns, extract_tests, git_show, CompiledPattern};
+use crate::pipeline::test_names::{compile_patterns, extract_tests, git_show, CompiledPattern};
 use crate::pipeline::verify_plan::TEST_WHEN_CHECK_PREFIX;
 
 /// The check that runs the shell fixture tests.
