@@ -40,7 +40,7 @@ pub(crate) fn ensure_local_without_key(
 /// ([`crate::pools::router`]) or have their rules ([`crate::pool_assignments::router`]), and
 /// those of the queue but its report, which are runkon's too or have the queue's rules
 /// ([`crate::queue_routes::router`]), as `POST /api/tickets/sync` ([`tickets::router`]) has. A new
-/// route also needs an entry in `openapi.rs` and in `KEPT_ROUTES` in `tests/api_tests.rs`. After any change to a route, its
+/// route also needs an entry in `openapi.rs` and in `KEPT_ROUTES` in `tests/all/api_tests.rs`. After any change to a route, its
 /// parameters or its responses, run `cargo run --bin gen-api-docs` and commit `docs/api/`.
 pub fn api_router() -> Router<AppState> {
     Router::new()

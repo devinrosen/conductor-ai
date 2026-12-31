@@ -82,6 +82,62 @@ fn precheck_files_and_pending_snapshots() {
 }
 
 #[test]
+fn a_snapshots_prefix_names_a_program_or_a_module_of_one() {
+    let d = tempfile::tempdir().unwrap();
+    for f in [
+        "tests/single.rs",
+        "tests/folder/main.rs",
+        "tests/all/main.rs",
+        "tests/all/moved.rs",
+        // A program of its own wins over a module with its name.
+        "tests/all/single.rs",
+        "tests/all/folder.rs",
+        // No program: a folder without a main.rs.
+        "tests/common/helper.rs",
+    ] {
+        let p = d.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "").unwrap();
+    }
+    let program = |name: &str| SnapshotTests::Program(name.to_string());
+    for (prefix, want) in [
+        ("single", program("single")),
+        ("folder", program("folder")),
+        (
+            "moved",
+            SnapshotTests::Module {
+                program: "all".to_string(),
+                module: "moved".to_string(),
+            },
+        ),
+        ("helper", program("helper")),
+        ("nowhere", program("nowhere")),
+    ] {
+        assert_eq!(snapshot_tests(d.path(), prefix), want, "{prefix}");
+    }
+}
+
+#[test]
+fn the_snapshot_run_calls_programs_and_modules_apart() {
+    let program = |name: &str| SnapshotTests::Program(name.to_string());
+    let module = SnapshotTests::Module {
+        program: "all".to_string(),
+        module: "moved".to_string(),
+    };
+    let programs = s(&["--test", "a", "--test", "b"]);
+    let modules = s(&["--test", "all", "--", "moved::"]);
+    assert_eq!(
+        snapshot_test_args(&[program("a"), program("b"), module.clone()]),
+        [programs.clone(), modules.clone()]
+    );
+    assert_eq!(
+        snapshot_test_args(&[program("a"), program("b")]),
+        [programs]
+    );
+    assert_eq!(snapshot_test_args(&[module]), [modules]);
+}
+
+#[test]
 fn smokes_keep_their_key_order() {
     let out =
         "{\"smokes\": [{\"workflow\": \"b\", \"status\": \"pass\"}, {\"workflow\": \"a\"}]}\n";

@@ -17,11 +17,9 @@ use conductor_core::test_helpers::{self as th, open_test_db_file, write_merge_de
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-mod common;
+use crate::common;
 
 use common::mcp::Mcp;
-
-conductor_core::isolate_test_home!();
 
 /// Null in every `queue wait` golden, besides [`fx::UNSET_WITHOUT_PAUSE`], which the status
 /// goldens have in the same struct.

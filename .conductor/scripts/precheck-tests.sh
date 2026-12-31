@@ -80,8 +80,13 @@ while IFS= read -r target; do
   test_bin="${target#* }"
   # A failing snapshot assertion fails the test; only the .snap.new files matter here.
   INSTA_UPDATE=new cargo test -p "${crate}" --test "${test_bin}" > "${logs}/snap-${crate}-${test_bin}.log" 2>&1 || true
+# A snapshot prefix with no tests/<prefix>.rs is a module of the crate's tests/all program.
 done < <(git ls-files '*/tests/snapshots/*.snap' \
-  | sed -E 's#^([^/]+)/tests/snapshots/([^/]+)__.*\.snap$#\1 \2#' | sort -u)
+  | sed -E 's#^([^/]+)/tests/snapshots/([^/]+)__.*\.snap$#\1 \2#' | sort -u \
+  | while read -r c p; do
+      if [ ! -f "${c}/tests/${p}.rs" ] && [ -f "${c}/tests/all/main.rs" ]; then p=all; fi
+      echo "${c} ${p}"
+    done | sort -u)
 
 pending=$(find . -name '*.snap.new' -not -path './target/*' | sort)
 if [ -n "${pending}" ]; then

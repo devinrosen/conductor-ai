@@ -169,7 +169,7 @@ mod tests {
     }
 
     /// Files that read the version in a helper, which compares the build's version with itself.
-    const SELF_COMPARING: &[&str] = &["conductor-cli/tests/cli_tests.rs"];
+    const SELF_COMPARING: &[&str] = &["conductor-cli/tests/all/cli_tests.rs"];
 
     fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
         // Not every crate has a `tests` directory.

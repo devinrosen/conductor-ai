@@ -31,8 +31,6 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use utoipa::OpenApi;
 
-conductor_core::isolate_test_home!();
-
 const LOCALHOST: &str = "127.0.0.1:4000";
 const PUSH_TOKEN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
 /// The run and the waiting gate [`Server::gate`] makes.

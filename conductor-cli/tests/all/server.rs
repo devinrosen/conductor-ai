@@ -10,15 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-mod common;
+use crate::common;
 #[cfg(unix)]
 use common::server::start_server_with;
 use common::server::{
     fetch, get, start_server, start_server_with_env, status_of, Running, TIMEOUT,
 };
 use common::{apply_fixed_env, conductor_cmd};
-
-conductor_core::isolate_test_home!();
 
 /// Start `conductor server run` in `home` with `env`, which has to fail. Returns what it says.
 fn refused_start(home: &Path, env: &[(&str, &str)]) -> String {

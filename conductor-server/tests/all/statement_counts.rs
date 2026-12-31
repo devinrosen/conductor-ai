@@ -36,8 +36,6 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-conductor_core::isolate_test_home!();
-
 const PORT: u16 = 3000;
 const HOST: &str = "localhost:3000";
 const RUN_DETAIL: &str = "/api/workflows/runs/{id}";
