@@ -29,7 +29,7 @@ use super::runkon::QueueLauncher;
 use super::runner::{runner_lease_secs, runner_status_with};
 use super::store::Stores;
 use crate::config::Config;
-use crate::db::{self, immediate, query_collect};
+use crate::db::{self, immediate, query_collect, Gone, Look, Watcher};
 use crate::error::{ConductorError, Result};
 use crate::process_utils::{awake_for, pid_is_alive};
 use crate::usage::parse_time;
@@ -482,7 +482,7 @@ pub fn log_path(db: &Path) -> PathBuf {
 // ---------------------------------------------------------------------------------------
 
 /// Why the server ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServeEnd {
     /// No run started outside the queue waits any more.
     NobodyWaits,
@@ -490,6 +490,9 @@ pub enum ServeEnd {
     QueueRunner,
     /// Another process is the server.
     AlreadyServed,
+    /// The database file it opened is gone, or another file replaced it, at two looks in a row
+    /// (#4701). It touched nothing after the first: the process ends.
+    DatabaseGone(Gone),
 }
 
 /// Serve the waiting runs of the database `db`, as process `pid` of conductor `build`, until
@@ -497,16 +500,30 @@ pub enum ServeEnd {
 ///
 /// The database is opened again for each poll. One that a newer conductor upgraded is refused
 /// then, which ends this process: the next one started is the new build.
+///
+/// Before it opens the database it calls `look` ([`db::DatabaseFile::look`]). After a first
+/// failed look it opens nothing until the next, because an open would make a new database at the
+/// path; after a second in a row it returns [`ServeEnd::DatabaseGone`] and writes nothing.
 pub fn serve(
     db: &Path,
     config: &Config,
     launcher: &dyn QueueLauncher,
     pid: u32,
     build: &str,
+    look: &mut dyn FnMut() -> Look,
 ) -> Result<ServeEnd> {
     let mut server = OutsideServer::new(config, launcher, pid, build);
     let poll = Duration::from_secs(config.queue.poll_secs.max(1));
     loop {
+        match look() {
+            Look::Same => {}
+            Look::Missed(miss) => {
+                tracing::warn!("{}", miss.warning(Watcher::ServeOutside));
+                std::thread::sleep(poll);
+                continue;
+            }
+            Look::Gone(gone) => return Ok(ServeEnd::DatabaseGone(gone)),
+        }
         let conn = match db::open_database(db) {
             Ok(conn) => Some(conn),
             Err(e @ ConductorError::Schema(_)) => return Err(e),

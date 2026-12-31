@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use conductor_core::config::Config;
+use conductor_core::db::{file_look, DatabaseFile, Gone, Look, Watcher, DATABASE_GONE_EXIT_CODE};
 use conductor_core::queue::assignments::AssignRequest;
 use conductor_core::queue::outside::{self, ServeEnd};
 use conductor_core::queue::runkon::{run_loop, LoopEnd};
@@ -556,17 +557,33 @@ fn serve_outside(conn: &Connection, config: &Config) -> Result<()> {
     // As in `run_foreground`.
     crate::background::launch::pin_run_exe();
     let (pid, build) = (std::process::id(), this_build());
+    // The file it opened first, which it looks at before each poll (#4701).
+    let mut file = DatabaseFile::of(conn);
     println!("Serving waiting runs started outside the queue (pid {pid}, conductor {build})");
-    let end = outside::serve(&db, config, &CliQueueLauncher, pid, &build)?;
+    let mut look = || file_look::look_at(&mut file);
+    let end = outside::serve(&db, config, &CliQueueLauncher, pid, &build, &mut look)?;
     println!(
         "{}",
         match end {
             ServeEnd::NobodyWaits => "No run started outside the queue waits any more.",
             ServeEnd::QueueRunner => "A queue runner is running, and serves them.",
             ServeEnd::AlreadyServed => "Another process already serves them.",
+            ServeEnd::DatabaseGone(gone) => end_database_gone(&gone, Watcher::ServeOutside, pid),
         }
     );
     Ok(())
+}
+
+/// End this process, whose database is gone (#4701): the line in the log and on stderr, then
+/// [`DATABASE_GONE_EXIT_CODE`]. The caller's first connection is still open, so SQLite closes none
+/// of the old file's last connections and touches nothing at its path.
+fn end_database_gone(gone: &Gone, who: Watcher, pid: u32) -> ! {
+    let line = gone.line(who, pid);
+    tracing::error!("{line}");
+    eprintln!("{line}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    std::process::exit(DATABASE_GONE_EXIT_CODE)
 }
 
 /// `queue run --foreground`: the runner loop, in this process.
@@ -578,10 +595,20 @@ fn run_foreground(conn: &Connection, config: &Config) -> Result<()> {
     crate::background::launch::pin_run_exe();
     let pid = std::process::id();
     let build = this_build();
+    // The file it opened first, which it looks at before each poll (#4701).
+    let mut file = DatabaseFile::of(conn);
     println!("Queue runner starting (pid {pid}, conductor {build})");
+    let mut look = || file_look::look_at(&mut file);
     let mut said = false;
     loop {
-        match run_loop(conn, config, Arc::new(CliQueueLauncher), pid, &build)? {
+        match run_loop(
+            conn,
+            config,
+            Arc::new(CliQueueLauncher),
+            pid,
+            &build,
+            &mut look,
+        )? {
             LoopEnd::Stopped => println!("Queue runner stopped."),
             LoopEnd::LostClaim => println!("Another queue runner took over; exiting."),
             // A runner that died (a crash, a reboot) keeps the claim until its lease ends.
@@ -595,8 +622,20 @@ fn run_foreground(conn: &Connection, config: &Config) -> Result<()> {
                     said = true;
                 }
                 std::thread::sleep(DEAD_RUNNER_POLL);
+                // `run_loop` opens the path again: not while the database may be gone.
+                loop {
+                    match look() {
+                        Look::Same => break,
+                        Look::Missed(miss) => {
+                            tracing::warn!("{}", miss.warning(Watcher::QueueRunner));
+                            std::thread::sleep(DEAD_RUNNER_POLL);
+                        }
+                        Look::Gone(gone) => end_database_gone(&gone, Watcher::QueueRunner, pid),
+                    }
+                }
                 continue;
             }
+            LoopEnd::DatabaseGone(gone) => end_database_gone(&gone, Watcher::QueueRunner, pid),
             LoopEnd::AlreadyRunning { pid: Some(live) } => {
                 println!("Queue runner already running (pid {live}); exiting.")
             }

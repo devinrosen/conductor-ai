@@ -19,6 +19,7 @@ use runkon_flow::traits::persistence::{GateDecisionStore as _, RunStore as _};
 use runkon_queue::RunnerStore as _;
 
 use super::*;
+use crate::db::{Gone, GoneWhy, Look};
 use crate::queue::runkon::run_loop::{drive, runner_config, MIN_POLL_GAP};
 use crate::queue::store::Stores;
 use crate::workflow::manager::lease::lease_confirm_window;
@@ -134,11 +135,17 @@ impl Fixture {
         awake: &dyn Fn() -> Option<StdDuration>,
         event: impl FnOnce(&Writer) -> Option<StdDuration> + Send + 'static,
     ) -> Driven {
-        let writer = Writer {
-            db: self.db(),
-            launcher: self.launcher.clone(),
-            pools: self.pools.clone(),
-        };
+        self.drive_looking(awake, &mut || Look::Same, event)
+    }
+
+    /// [`Self::drive_awake`] with the looks at the database file that `look` makes up.
+    fn drive_looking(
+        &self,
+        awake: &dyn Fn() -> Option<StdDuration>,
+        look: &mut dyn FnMut() -> Look,
+        event: impl FnOnce(&Writer) -> Option<StdDuration> + Send + 'static,
+    ) -> Driven {
+        let writer = self.writer();
         let worker = std::thread::spawn(move || {
             let took = std::panic::catch_unwind(AssertUnwindSafe(|| event(&writer)));
             // Always, so that the loop ends whatever the event did.
@@ -146,7 +153,7 @@ impl Fixture {
             let found = writer.stop();
             (took, stop_asked, found)
         });
-        let end = drive(&mut self.driver.borrow_mut(), awake);
+        let end = drive(&mut self.driver.borrow_mut(), awake, look);
         let ended = Instant::now();
         let (took, stop_asked, stop_found_runner) = worker.join().unwrap();
         assert_eq!(end, LoopEnd::Stopped);
@@ -155,6 +162,22 @@ impl Fixture {
             took,
             stop_took: ended.saturating_duration_since(stop_asked),
             stop_found_runner,
+        }
+    }
+
+    fn writer(&self) -> Writer {
+        Writer {
+            db: self.db(),
+            launcher: self.launcher.clone(),
+            pools: self.pools.clone(),
+        }
+    }
+
+    /// A failed look at the database file.
+    fn miss(&self) -> Gone {
+        Gone {
+            path: self.db(),
+            why: GoneWhy::Missing,
         }
     }
 
@@ -365,6 +388,60 @@ fn no_poll_runs_after_a_wake_from_sleep_whatever_the_wake_signal_says() {
         .took
         .expect("a poll runs once the machine is settled");
     assert!(took >= rest, "polled {took:?} after, within {rest:?}");
+}
+
+// ---------------------------------------------------------------------------------------
+// The database file (#4701)
+// ---------------------------------------------------------------------------------------
+
+/// `looks` in turn, then [`Look::Same`].
+fn scripted(looks: Vec<Look>) -> impl FnMut() -> Look {
+    let mut looks = looks.into_iter();
+    move || looks.next().unwrap_or(Look::Same)
+}
+
+#[test]
+fn one_failed_look_with_the_file_back_at_the_next_poll_changes_nothing() {
+    // The item's first poll would start its run.
+    let f = Fixture::live(1, 1);
+    let mut look = scripted(vec![Look::Missed(f.miss())]);
+    let driven = f.drive_looking(&|| None, &mut look, move |w| {
+        // The first look failed: no poll ran, and the loop waits for the next.
+        std::thread::sleep(StdDuration::from_millis(700));
+        assert_eq!(
+            launches_of(&w.launcher.fake(), DEFAULT_WORKFLOW),
+            0,
+            "a poll ran after the failed look"
+        );
+        let since = Instant::now();
+        crate::db::raise_wake(&w.conn()).unwrap();
+        w.until(since, |fake| launches_of(fake, DEFAULT_WORKFLOW) == 1)
+    });
+    // The loop ended on `queue stop`, as before.
+    assert!(driven.stop_found_runner, "the runner is still the runner");
+    assert_fast(
+        "the poll after a failed look starts the run",
+        driven.took,
+    );
+}
+
+#[test]
+fn two_failed_looks_in_a_row_end_the_loop_without_a_poll() {
+    // The item's first poll would start its run.
+    let f = Fixture::live(1, 1);
+    let writer = f.writer();
+    // Wake the loop after its first look, as a write would.
+    let waker = std::thread::spawn(move || {
+        for _ in 0..20 {
+            std::thread::sleep(StdDuration::from_millis(100));
+            crate::db::raise_wake(&writer.conn()).unwrap();
+        }
+    });
+    let mut look = scripted(vec![Look::Missed(f.miss()), Look::Gone(f.miss())]);
+    let end = drive(&mut f.driver.borrow_mut(), &|| None, &mut look);
+    waker.join().unwrap();
+    assert_eq!(end, LoopEnd::DatabaseGone(f.miss()));
+    assert_eq!(launches_of(&f.fake(), DEFAULT_WORKFLOW), 0, "no poll ran");
 }
 
 // ---------------------------------------------------------------------------------------

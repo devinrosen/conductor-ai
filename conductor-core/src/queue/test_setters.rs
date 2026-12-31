@@ -513,6 +513,35 @@ pub fn join_pool_at(conn: &Connection, pool: &PoolKey, holder: &Holder, now: Dat
     assert!(joined, "{holder:?} didn't join the line of {pool}");
 }
 
+/// A `review-pr` run started outside the queue in the worktree `worktree_id`, whose live engine
+/// waits for a place in `pool` in its own process, its lease until `until`. `queue serve-outside`
+/// goes on serving while it waits, and never resumes it: the engine takes its place itself.
+pub fn seed_outside_run_waiting_in_process(
+    conn: &Connection,
+    worktree_id: &str,
+    pool: &str,
+    until: DateTime<Utc>,
+) -> String {
+    let run = crate::test_helpers::seed_workflow_run_on_worktree(
+        conn,
+        worktree_id,
+        "review-pr",
+        crate::workflow::WorkflowRunStatus::Running,
+        None,
+        None,
+    );
+    let pool = PoolKey::new(pool);
+    crate::workflow::set_run_place(conn, &run, super::assignments::Runs::Outside, Some(&pool))
+        .unwrap();
+    conn.execute(
+        "UPDATE workflow_runs SET owner_token = 'engine', lease_until = ?2 WHERE id = ?1",
+        params![run, until.to_rfc3339()],
+    )
+    .unwrap();
+    join_pool_at(conn, &pool, &Holder::run(run.as_str(), "review"), Utc::now());
+    run
+}
+
 /// The step `step` of the run `run_id` has a place in the pool `pool`, which has room for one.
 pub fn give_step_a_place(conn: &Connection, pool: &str, run_id: &str, step: &str) {
     give_step_a_place_at(conn, pool, run_id, step, t0());

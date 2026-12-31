@@ -165,3 +165,137 @@ fn the_log_is_beside_the_database() {
     let path = log_path(Path::new("/home/x/.conductor/conductor.db"));
     assert_eq!(path, Path::new("/home/x/.conductor/logs/serve-outside.log"));
 }
+
+// ---------------------------------------------------------------------------------------
+// The database file (#4701)
+// ---------------------------------------------------------------------------------------
+
+/// A launcher the server never gets to use: these tests end it before it serves anything.
+struct NoLauncher;
+
+impl QueueLauncher for NoLauncher {
+    fn admit(
+        &self,
+        _: &Connection,
+        _: &Config,
+        _: &str,
+        _: &crate::repo::Repo,
+    ) -> Result<crate::usage::admission::AdmissionDecision> {
+        unreachable!("the server admits nothing")
+    }
+
+    fn admit_resume(
+        &self,
+        _: &Connection,
+        _: &Config,
+        _: &crate::workflow::ConductorWorkflowRun,
+    ) -> Result<Option<crate::usage::admission::AdmissionDecision>> {
+        unreachable!("the server admits nothing")
+    }
+
+    fn create_run(
+        &self,
+        _: &Connection,
+        _: &Config,
+        _: &super::super::runkon::launcher::RunRequest<'_>,
+    ) -> Result<String> {
+        unreachable!("the server creates no run")
+    }
+
+    fn start_run(
+        &self,
+        _: &Connection,
+        _: &str,
+        _: &super::super::runkon::launcher::RunStart,
+    ) -> Result<()> {
+        unreachable!("the server starts no run")
+    }
+
+    fn resume_run(&self, _: &Connection, _: &str, _: &RunResume) -> Result<()> {
+        unreachable!("no run waits")
+    }
+
+    fn pr_number(&self, _: &crate::repo::Repo, _: &str) -> Option<i64> {
+        unreachable!("the server reads no PR")
+    }
+
+    fn ticket_fingerprint(
+        &self,
+        _: &crate::repo::Repo,
+        _: &crate::queue::QueueItem,
+    ) -> Result<String> {
+        unreachable!("the server reads no ticket")
+    }
+}
+
+impl Db {
+    fn path(&self) -> PathBuf {
+        self._dir.path().join("conductor.db")
+    }
+}
+
+/// The server's settings, with a poll every second.
+fn every_second() -> Config {
+    let mut config = Config::default();
+    config.queue.poll_secs = 1;
+    config
+}
+
+fn serve_looking(db: &Path, look: &mut dyn FnMut() -> Look) -> ServeEnd {
+    let config = every_second();
+    serve(db, &config, &NoLauncher, std::process::id(), "test", look).unwrap()
+}
+
+#[test]
+fn serve_outside_ends_when_its_database_is_deleted_and_makes_no_new_one() {
+    let db = db();
+    let path = db.path();
+    let mut file = crate::db::DatabaseFile::at(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let end = serve_looking(&path, &mut || file.look());
+    let gone = Gone {
+        path: path.clone(),
+        why: crate::db::GoneWhy::Missing,
+    };
+    assert_eq!(end, ServeEnd::DatabaseGone(gone));
+    assert!(!path.exists(), "no new database at the path");
+}
+
+#[test]
+fn serve_outside_ends_when_its_database_is_replaced_and_leaves_the_new_file_as_it_is() {
+    let db = db();
+    let path = db.path();
+    let mut file = crate::db::DatabaseFile::at(&path).unwrap();
+    let other = path.with_extension("other");
+    std::fs::write(&other, b"another file").unwrap();
+    std::fs::rename(&other, &path).unwrap();
+    let end = serve_looking(&path, &mut || file.look());
+    let gone = Gone {
+        path: path.clone(),
+        why: crate::db::GoneWhy::Replaced,
+    };
+    assert_eq!(end, ServeEnd::DatabaseGone(gone));
+    assert_eq!(std::fs::read(&path).unwrap(), b"another file");
+}
+
+#[test]
+fn serve_outside_goes_on_after_one_failed_look_with_the_file_back_at_the_next() {
+    let db = db();
+    let path = db.path();
+    let miss = Gone {
+        path: path.clone(),
+        why: crate::db::GoneWhy::Missing,
+    };
+    let mut looks = 0;
+    let end = serve_looking(&path, &mut || {
+        looks += 1;
+        if looks == 1 {
+            Look::Missed(miss.clone())
+        } else {
+            Look::Same
+        }
+    });
+    // It polled as before: nobody waits, so it ends after its first poll.
+    assert_eq!(end, ServeEnd::NobodyWaits);
+    assert_eq!(looks, 2);
+}
