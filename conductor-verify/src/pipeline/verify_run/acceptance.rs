@@ -36,7 +36,7 @@ use super::progress::Reporter;
 use super::proof_tests::{self, ProofTestState};
 use super::result::Recorder;
 use super::store::Store;
-use super::{clean_at, exec, head_sha, Run, VerifyOptions};
+use super::{clean_at, exec, head_sha, ComputePlaces, Run, VerifyOptions};
 use crate::pipeline::verify_config::{load_verify_config, Stage, VerifyConfig};
 use crate::pipeline::verify_plan::{
     changed_paths, decide, git, normalize_paths, resolve_crates, run_cargo_metadata,
@@ -76,7 +76,7 @@ pub struct AcceptanceOptions {
     /// Run nothing, only say which checks are left.
     pub list: bool,
     /// The `compute` pool's size, as in [`VerifyOptions::compute_places`].
-    pub compute_places: Option<u32>,
+    pub compute_places: ComputePlaces,
     /// The step this runs in (`CONDUCTOR_STEP`) and its workflow run
     /// (`CONDUCTOR_WORKFLOW_RUN_ID`), which a kept pass names (#4706). Without both, passes of
     /// earlier steps count and none is kept.
@@ -342,7 +342,7 @@ pub(super) fn run_acceptance_with(
         defer: false,
         early: false,
         device_on_base: false,
-        compute_places: opts.compute_places,
+        compute_places: opts.compute_places.clone(),
         passed_suites: None,
         run_id: None,
     };

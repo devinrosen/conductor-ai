@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::pipeline::verify_run::result::{StageStatus, VerifyResult};
 use crate::pipeline::verify_run::schema::{check_result, ScriptSource};
-use crate::pipeline::verify_run::{run_verify, VerifyOptions, VerifyOutcome, ON_BASE_LINE};
+use crate::pipeline::verify_run::{
+    run_verify, ComputePlaces, VerifyOptions, VerifyOutcome, ON_BASE_LINE,
+};
 
 /// The device stage covers `ios/`; `src/` is code with no device commands, so it isn't covered.
 const CONFIG: &str = r#"[commands]
@@ -216,7 +218,7 @@ impl Repos {
             defer: false,
             early,
             device_on_base,
-            compute_places: Some(2),
+            compute_places: ComputePlaces::of(2),
             passed_suites: None,
             run_id: None,
         }

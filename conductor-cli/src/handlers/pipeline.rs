@@ -1143,13 +1143,18 @@ fn verify_base(base: Option<String>) -> String {
         .unwrap_or_else(|| "main".to_string())
 }
 
-/// The `compute` pool's size, `None` (with a warning) when the config can't be read.
-fn compute_places() -> Option<u32> {
+/// The size the `compute` pool has now, without one (and with a warning) when the config can't be
+/// read.
+fn compute_places() -> pipeline::verify_run::ComputePlaces {
     match conductor_core::config::load_config() {
-        Ok(cfg) => Some(conductor_core::queue::runkon::item::compute_places(&cfg)),
+        Ok(cfg) => conductor_core::queue::pools::compute_places_now(
+            &conductor_core::config::db_path(),
+            &cfg,
+            chrono::Utc::now(),
+        ),
         Err(e) => {
             eprintln!("verify: config unreadable: {e}");
-            None
+            Default::default()
         }
     }
 }

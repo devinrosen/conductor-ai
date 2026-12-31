@@ -28,7 +28,7 @@ use super::branch_suites::BRANCH_SUITES_PRIORITY;
 use super::outside::OUTSIDE_PRIORITY;
 use super::pause::parse_length;
 use super::priority::{decode, stage_of, WaiterKey};
-use super::runkon::item::{ConductorItem, AGENT_POOL, EXTERNAL_POOL};
+use super::runkon::item::{compute_places, ConductorItem, AGENT_POOL, COMPUTE_POOL, EXTERNAL_POOL};
 use super::runkon::mapping::RunkonItem;
 use super::runkon::pool_store::pool_store_on;
 use super::step_pools::{ancestors_of_many, root_of_ancestry, unpooled_steps, UnpooledStep};
@@ -38,6 +38,7 @@ use crate::config::{Config, QueueConfig};
 use crate::db::{connection_db_path, open_database_read_only};
 use crate::error::{ConductorError, Result};
 use crate::needs_you::{queue_item_about, run_about, RequestAbout};
+use crate::pipeline::verify_run::ComputePlaces;
 use crate::waits::root_run_id;
 
 /// Every pool, in the shape `GET /api/pools` answers with.
@@ -309,6 +310,49 @@ pub fn limit_of(size: &PoolCapacity) -> Option<u32> {
         // A kind this conductor doesn't know: runkon's own limit for it.
         size => size.limit(),
     }
+}
+
+/// The size the `compute` pool has at `now` in the database file `db`, for verify's share of the
+/// cores: the one `queue pool list` shows, a live size included, and the config's when no size is
+/// recorded or there is no database. The config's too, with a note that says why, when the database
+/// can't be read. The file is only read: never created and never migrated.
+pub fn compute_places_now(db: &Path, config: &Config, now: DateTime<Utc>) -> ComputePlaces {
+    let of_config = compute_places(config);
+    match recorded_compute_places(db, &config.queue, now) {
+        Ok(size) => ComputePlaces::of(size.unwrap_or(of_config)),
+        Err(e) => ComputePlaces {
+            size: Some(of_config),
+            note: Some(unread_size_note(&e, db)),
+        },
+    }
+}
+
+/// The `compute` pool's size as the database has it; `None` without a database, and for a pool that
+/// has no number of places.
+fn recorded_compute_places(
+    db: &Path,
+    config: &QueueConfig,
+    now: DateTime<Utc>,
+) -> Result<Option<u32>> {
+    let Some(conn) = open_database_read_only(db)? else {
+        return Ok(None);
+    };
+    let (size, _) = places_of(&conn, config, &PoolKey::new(COMPUTE_POOL), now)?;
+    Ok(match size {
+        // Not the 0 places of `limit_of`: a pool that nobody sized isn't held.
+        PoolCapacity::NotConfigured => None,
+        size => limit_of(&size),
+    })
+}
+
+/// Why the config's size is used. On one line and without the database's path, because verify's
+/// summary can end up in a PR.
+fn unread_size_note(error: &ConductorError, db: &Path) -> String {
+    let reason = error
+        .to_string()
+        .replace(&*db.to_string_lossy(), "the database");
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("compute pool's live size not read, using the config's: {reason}")
 }
 
 /// What to tell a person who starts a run of `workflow` outside the queue at `now` when its pool
@@ -1207,6 +1251,131 @@ mod tests {
                 default_capacity: Some(1),
                 until: None,
             }]
+        );
+    }
+
+    // --- the compute pool's size for verify (#4738) ---
+
+    use crate::pipeline::verify_run::script_select::run_jobs;
+    use crate::test_helpers::TestDb;
+
+    impl Db {
+        fn path(&self) -> std::path::PathBuf {
+            self._dir.path().join("conductor.db")
+        }
+    }
+
+    /// A config that gives the `compute` pool `places`.
+    fn compute_config(places: u32) -> Config {
+        let mut config = Config::default();
+        config.queue.pools = [("compute".to_string(), places)].into();
+        config
+    }
+
+    /// `RUN_JOBS` on 12 cores.
+    fn jobs(places: &ComputePlaces) -> String {
+        run_jobs(None, 12, places.size.unwrap())
+    }
+
+    #[test]
+    fn verify_shares_the_cores_by_the_compute_pools_live_size() {
+        let config = compute_config(2);
+        // The live size, for how long, how many minutes later verify starts, and its jobs.
+        let cases = [
+            (None, None, 0, "6"),
+            (Some(1), None, 0, "12"),
+            (Some(4), None, 0, "3"),
+            (Some(0), None, 0, "12"),
+            (Some(1), Some("1h"), 59, "12"),
+            (Some(1), Some("1h"), 61, "6"),
+        ];
+        for (live, for_, later, expected) in cases {
+            let case = format!("live {live:?} for {for_:?}, {later} minutes later");
+            let db = db(&[("compute", 2)]);
+            if let Some(live) = live {
+                set_pool_size(&db.pools, "compute", live, for_, db.now).unwrap();
+            }
+            let now = db.now + Duration::minutes(later);
+            let places = compute_places_now(&db.path(), &config, now);
+            assert_eq!(places.note, None, "{case}");
+            assert_eq!(jobs(&places), expected, "{case}");
+
+            // It is the size the pool list shows.
+            let shown = pool_overview(&db.conn, &config.queue, now).unwrap().pools;
+            let mut shown = shown.pools.iter().filter(|p| p.key.as_str() == "compute");
+            let shown = shown.next().expect("the list has the pool");
+            assert_eq!(places.size, limit_of(&shown.size), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_run_jobs_that_is_set_wins_over_a_live_compute_size() {
+        let db = db(&[("compute", 2)]);
+        set_pool_size(&db.pools, "compute", 1, None, db.now).unwrap();
+        let places = compute_places_now(&db.path(), &compute_config(2), db.now);
+        assert_eq!(places, ComputePlaces::of(1));
+        assert_eq!(run_jobs(Some("5"), 12, places.size.unwrap()), "5");
+    }
+
+    #[test]
+    fn without_a_recorded_compute_size_the_config_decides() {
+        let config = compute_config(3);
+        let db = sized();
+        let places = compute_places_now(&db.path(), &config, db.now);
+        assert_eq!(places, ComputePlaces::of(3));
+
+        let missing = db._dir.path().join("none.db");
+        let places = compute_places_now(&missing, &config, db.now);
+        assert_eq!(places, ComputePlaces::of(3));
+        assert!(!missing.exists(), "reading the size made a database");
+    }
+
+    #[test]
+    fn a_database_that_cant_be_read_gives_the_configs_size_and_a_note() {
+        let config = compute_config(3);
+        let noted = |path: &Path, why: &str| {
+            let places = compute_places_now(path, &config, Utc::now());
+            assert_eq!(jobs(&places), "4", "{why}");
+            let note = places.note.expect(why);
+            assert!(
+                note.starts_with("compute pool's live size not read, using the config's: "),
+                "{note}"
+            );
+            assert!(note.contains(why), "{note}");
+        };
+
+        let garbage = TestDb::new();
+        std::fs::write(garbage.path(), "not a database ".repeat(100)).unwrap();
+        noted(garbage.path(), "not a database");
+
+        let newer = [
+            (
+                "UPDATE _conductor_meta SET value = '99999' WHERE key = 'schema_version'",
+                "SELECT CAST(value AS INTEGER) FROM _conductor_meta WHERE key = 'schema_version'",
+            ),
+            (
+                "UPDATE runkon_pool_schema_versions SET version = 99999 \
+                 WHERE version = (SELECT MAX(version) FROM runkon_pool_schema_versions)",
+                "SELECT MAX(version) FROM runkon_pool_schema_versions",
+            ),
+        ];
+        for (make_newer, version) in newer {
+            let db = db(&[("compute", 2)]);
+            set_pool_size(&db.pools, "compute", 1, None, db.now).unwrap();
+            db.conn.execute(make_newer, []).unwrap();
+            noted(&db.path(), "schema version (99999) is newer");
+            let after: i64 = db.conn.query_row(version, [], |r| r.get(0)).unwrap();
+            assert_eq!(after, 99999, "{version}");
+        }
+    }
+
+    #[test]
+    fn the_note_of_an_unread_size_is_one_line_without_the_path() {
+        let error = ConductorError::Schema("can't open /home/me/c.db:\n  locked".into());
+        assert_eq!(
+            unread_size_note(&error, Path::new("/home/me/c.db")),
+            "compute pool's live size not read, using the config's: \
+             schema error: can't open the database: locked"
         );
     }
 }
