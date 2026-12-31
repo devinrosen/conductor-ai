@@ -225,11 +225,11 @@ fn resolution(request: &ScopeRequest, history: &impl History) -> Result<ScopeAns
         }
     };
     let Some(base) = request.base.as_deref().filter(|b| !b.is_empty()) else {
-        return full(
+        return Ok(full(
             "Scope resolution requested without a base branch; reviewing the full PR.".to_string(),
-        );
+        ));
     };
-    match history.resolution_paths(since, base) {
+    Ok(match history.resolution_paths(since, base) {
         Err(e) => ScopeAnswer {
             note: Some(e),
             ..full(format!(
@@ -254,7 +254,7 @@ fn resolution(request: &ScopeRequest, history: &impl History) -> Result<ScopeAns
                 paths.join(", ")
             ),
         ),
-    }
+    })
 }
 
 fn since_last_review(

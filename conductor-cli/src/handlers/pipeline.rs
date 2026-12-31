@@ -7,7 +7,7 @@ use rusqlite::Connection;
 
 use crate::commands::{
     ChangedFormat, CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg,
-    RemovedTestsFormat, RequestedScopeArg, ReviewDeliveryArg, ReviewStateFormat, SchemaFileArg,
+    RemovedTestsFormat, ReviewDeliveryArg, ReviewStateFormat, SchemaFileArg,
     VerifyConfigFormat, VerifyPlanFormat, VerifyResultAction, VerifyStageArg,
 };
 
