@@ -308,6 +308,15 @@ pub fn head_sha(repo: &Path) -> String {
     git_out(repo, &["rev-parse", "HEAD"]).unwrap_or_default()
 }
 
+/// The `verify` script's source, or the placeholder error messages show when it isn't found.
+fn verify_script_source(host: &VerifyHost, root: &Path) -> schema::ScriptSource {
+    schema::find_script(host, "verify", root).unwrap_or_else(|_| schema::ScriptSource {
+        shown: ".conductor/scripts/verify".to_string(),
+        layer: "unknown".to_string(),
+        path: None,
+    })
+}
+
 /// Check a verify result (`input`: JSON or text holding a FLOW_OUTPUT block) against the
 /// schema of `verify` as `root` resolves it and, when `want` is set, its `stage`; with
 /// `record` also keep it as `want`'s result for HEAD. `Err` is the message to print (the
@@ -323,12 +332,7 @@ pub fn record_result(
     let step = step
         .map(str::to_string)
         .unwrap_or_else(|| want.map_or_else(|| "verify".to_string(), |s| format!("verify-{s}")));
-    let source =
-        schema::find_script(host, "verify", root).unwrap_or_else(|_| schema::ScriptSource {
-            shown: ".conductor/scripts/verify".to_string(),
-            layer: "unknown".to_string(),
-            path: None,
-        });
+    let source = verify_script_source(host, root);
     let value: serde_json::Value =
         serde_json::from_str(result::flow_output_json(input)).map_err(|e| {
             format!(
@@ -797,12 +801,7 @@ fn summarize(
         Err(m) => return VerifyOutcome::Misfit(m),
     };
     let store = Store::open(&opts.repo);
-    let source =
-        schema::find_script(host, "verify", &opts.repo).unwrap_or_else(|_| schema::ScriptSource {
-            shown: ".conductor/scripts/verify".to_string(),
-            layer: "unknown".to_string(),
-            path: None,
-        });
+    let source = verify_script_source(host, &opts.repo);
     let merged = store::merge_round(
         &prior,
         &cfg.stages.order,

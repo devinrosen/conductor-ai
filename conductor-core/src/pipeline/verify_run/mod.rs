@@ -27,12 +27,21 @@ const HOST: VerifyHost = VerifyHost {
 /// merge-prepared's question (#4594): check-proof has read the step's answer by the time verify
 /// asks.
 fn left_to_base(repo: &Path, config: &Path, base: &str) -> OnBase {
-    let d = device_on_base::decide(repo, config, base, device_on_base::Question::MergePrepared);
+    let device_on_base::Decision {
+        on_base,
+        reason,
+        passed_on,
+        note,
+        // Not needed by verify; named so a new field of `Decision` fails to compile here.
+        merges_between_runs: _,
+        runs_only_at_release: _,
+        base_pattern: _,
+    } = device_on_base::decide(repo, config, base, device_on_base::Question::MergePrepared);
     OnBase {
-        on_base: d.on_base,
-        reason: d.reason,
-        passed_on: d.passed_on,
-        note: d.note,
+        on_base,
+        reason,
+        passed_on,
+        note,
     }
 }
 
