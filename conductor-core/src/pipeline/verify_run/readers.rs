@@ -626,19 +626,78 @@ pub fn failing_for_detail(all: &[String]) -> Vec<String> {
 
 /// The panic and assertion lines, at most `max`.
 pub fn panics(path: &Path, max: usize) -> Vec<String> {
-    grep_with(path, re_panic(), may_be_panic, max)
+    let mut g = panic_grep(max);
+    for l in lines(path) {
+        if g.full() {
+            break;
+        }
+        g.feed(&l);
+    }
+    g.finish()
+}
+
+/// The collector of the panic and assertion lines, at most `max`.
+fn panic_grep(max: usize) -> Grep<'static> {
+    Grep::new(re_panic(), may_be_panic, max)
+}
+
+/// The readers of exit-code, which every reader kind can fall back to: the failing tests of
+/// the test runners, nextest's, the error lines and the last lines. One wiring, fed a line at
+/// a time by [`cmd_errors`], [`tw_failing_tests`] and [`read_failure_from`].
+struct ExitCodeReaders {
+    runner: RunnerTests,
+    nextest: NextestFailing,
+    errs: Grep<'static>,
+    last: Tail,
+}
+
+/// What [`ExitCodeReaders`] read.
+struct ExitCodeRead {
+    /// Every test nextest counts as failed.
+    nextest: Vec<String>,
+    /// The failing tests of the test runners, at most 20.
+    tests: Vec<String>,
+    /// The error lines, else the last lines.
+    errors: String,
+}
+
+impl ExitCodeReaders {
+    fn new() -> Self {
+        Self {
+            runner: RunnerTests::default(),
+            nextest: NextestFailing::default(),
+            errs: Grep::new(re_cmd_error(), may_be_cmd_error, 40),
+            last: Tail::new(30),
+        }
+    }
+
+    fn feed(&mut self, l: String) {
+        if l.len() >= MIN_MATCH_BYTES {
+            self.runner.feed(&l);
+            self.nextest.feed(&l);
+            self.errs.feed(&l);
+        }
+        self.last.feed(l);
+    }
+
+    fn finish(self) -> ExitCodeRead {
+        let nextest = self.nextest.finish();
+        ExitCodeRead {
+            tests: self.runner.finish(&nextest),
+            errors: cmd_errors_text(self.errs.finish(), self.last.finish()),
+            nextest,
+        }
+    }
 }
 
 /// cmd_errors LOG — the first error-like lines of a configured command's log (40), else its
 /// last 30 lines.
 pub fn cmd_errors(path: &Path) -> String {
-    let mut g = Grep::new(re_cmd_error(), may_be_cmd_error, 40);
-    let mut t = Tail::new(30);
+    let mut r = ExitCodeReaders::new();
     for l in lines(path) {
-        g.feed(&l);
-        t.feed(l);
+        r.feed(l);
     }
-    cmd_errors_text(g.finish(), t.finish())
+    r.finish().errors
 }
 
 fn cmd_errors_text(hits: Vec<String>, tail: Vec<String>) -> String {
@@ -652,13 +711,11 @@ fn cmd_errors_text(hits: Vec<String>, tail: Vec<String>) -> String {
 /// tw_failing_tests LOG — the failing test names a test runner printed, sorted, unique, at
 /// most 20: XCTest, Swift Testing, libtest, nextest, pytest, jest/vitest.
 pub fn tw_failing_tests(path: &Path) -> Vec<String> {
-    let mut runner = RunnerTests::default();
-    let mut nextest = NextestFailing::default();
+    let mut r = ExitCodeReaders::new();
     for l in lines(path) {
-        runner.feed(&l);
-        nextest.feed(&l);
+        r.feed(l);
     }
-    runner.finish(&nextest.finish())
+    r.finish().tests
 }
 
 /// The validate log's `FAIL` and `✗` lines, at most `max`.
@@ -711,14 +768,9 @@ pub fn read_failure(kind: ReaderKind, path: &Path) -> Reading {
 /// [`read_failure`] on the log `open` gives, which it calls once (#4695): one pass feeds every
 /// reader `kind` can reach, its fallbacks included, and then the reading is picked from them.
 fn read_failure_from<R: BufRead>(kind: ReaderKind, mut open: impl FnMut() -> Option<R>) -> Reading {
-    // exit-code's readers, which every kind can fall back to.
-    let mut runner = RunnerTests::default();
-    let mut nextest = NextestFailing::default();
-    let mut errs = Grep::new(re_cmd_error(), may_be_cmd_error, 40);
-    let mut last = Tail::new(30);
+    let mut base = ExitCodeReaders::new();
     // nextest's panics, and cargo's errors and signature.
-    let mut panic_lines =
-        (kind == ReaderKind::Nextest).then(|| Grep::new(re_panic(), may_be_panic, 20));
+    let mut panic_lines = (kind == ReaderKind::Nextest).then(|| panic_grep(20));
     let mut cargo = (kind != ReaderKind::ExitCode).then(|| {
         (
             GrepAfter::new(re_error(), may_be_error, 10, 60),
@@ -727,9 +779,6 @@ fn read_failure_from<R: BufRead>(kind: ReaderKind, mut open: impl FnMut() -> Opt
     });
     for (i, l) in lines_from(open()).enumerate() {
         if l.len() >= MIN_MATCH_BYTES {
-            runner.feed(&l);
-            nextest.feed(&l);
-            errs.feed(&l);
             if let Some(p) = panic_lines.as_mut() {
                 p.feed(&l);
             }
@@ -741,9 +790,13 @@ fn read_failure_from<R: BufRead>(kind: ReaderKind, mut open: impl FnMut() -> Opt
         if let Some((hits, _)) = cargo.as_mut() {
             hits.feed(i, &l);
         }
-        last.feed(l);
+        base.feed(l);
     }
-    let all = nextest.finish();
+    let ExitCodeRead {
+        nextest: all,
+        tests,
+        errors,
+    } = base.finish();
     if let Some(p) = panic_lines {
         if !all.is_empty() {
             return Reading {
@@ -766,8 +819,8 @@ fn read_failure_from<R: BufRead>(kind: ReaderKind, mut open: impl FnMut() -> Opt
         }
     }
     Reading {
-        tests: runner.finish(&all),
-        errors: cmd_errors_text(errs.finish(), last.finish()),
+        tests,
+        errors,
         items: Vec::new(),
         note: (kind != ReaderKind::ExitCode).then(|| {
             format!(
