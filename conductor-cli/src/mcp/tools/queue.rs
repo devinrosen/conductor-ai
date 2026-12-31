@@ -216,7 +216,8 @@ pub(super) fn tool_queue_pause(
             Err(e) => return tool_err(e),
         },
     };
-    match crate::queue_host::pause(&conductor.conn, &request) {
+    let caller = Caller::agent(&conductor.config);
+    match crate::queue_host::pause(&conductor.conn, &caller, &request) {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
     }
@@ -224,7 +225,8 @@ pub(super) fn tool_queue_pause(
 
 /// End the queue pause. Same as `conductor queue resume`.
 pub(super) fn tool_queue_resume(conductor: &Conductor) -> CallToolResult {
-    match crate::queue_host::resume(&conductor.conn) {
+    let caller = Caller::agent(&conductor.config);
+    match crate::queue_host::resume(&conductor.conn, &caller) {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
     }
@@ -851,6 +853,46 @@ mod tests {
         assert!(text(&tool_queue_resume(&c)).starts_with("Queue resumed"));
         assert_eq!(status_json(&c, false)["runner"]["pause"], Value::Null);
         assert_eq!(text(&tool_queue_resume(&c)), "The queue wasn't paused.");
+    }
+
+    /// The kind, actor, note and whether there is a detail, of each pause and resume recorded.
+    fn pause_rows(c: &Conductor) -> Vec<(String, String, Option<String>, bool)> {
+        let now = chrono::Utc::now();
+        let day = chrono::Duration::days(1);
+        queue::actions_between(&c.conn, now - day, now + day, None)
+            .unwrap()
+            .into_iter()
+            .filter(|r| matches!(r.kind.name().as_str(), "pause" | "resume"))
+            .map(|r| (r.kind.name(), r.actor.name(), r.note, r.detail.is_some()))
+            .collect()
+    }
+
+    /// A pause and a resume from MCP each add one row, an agent's, with the reason (#4700); a
+    /// refused pause and a resume of a queue that isn't paused add none.
+    #[test]
+    fn a_pause_and_a_resume_from_mcp_each_add_one_row() {
+        let (_f, c) = seeded();
+        let refused = tool_queue_pause(&c, &args(json!({"for": "soon"})));
+        assert!(err_text(&refused).contains("pause length"));
+        assert!(pause_rows(&c).is_empty(), "a refused pause adds no row");
+
+        text(&tool_queue_pause(
+            &c,
+            &args(json!({"reason": "cutting 0.34.2", "for": "2h"})),
+        ));
+        let paused = (
+            "pause".to_string(),
+            "agent".to_string(),
+            Some("cutting 0.34.2".to_string()),
+            true,
+        );
+        assert_eq!(pause_rows(&c), std::slice::from_ref(&paused));
+
+        text(&tool_queue_resume(&c));
+        let resumed = ("resume".to_string(), "agent".to_string(), None, false);
+        assert_eq!(pause_rows(&c), [paused.clone(), resumed.clone()]);
+        assert_eq!(text(&tool_queue_resume(&c)), "The queue wasn't paused.");
+        assert_eq!(pause_rows(&c), [paused, resumed], "nothing to resume");
     }
 
     /// [`seeded`], with the pools of the contract fixture. The pool tools read the real clock,

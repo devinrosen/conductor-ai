@@ -2462,7 +2462,7 @@
             ]
           },
           "label": {
-            "description": "Why nothing ran: `usage limit`, `after #<ticket> <status> at <step>`,\n`#<ticket> attempt failed: <why>`, `#<ticket> attempt expired` or `unknown`.",
+            "description": "Why nothing ran, the first of these that applies: `usage limit`; `paused: <reason>`, or\n`paused` for a pause without a reason; `waits for release <version>`, when every ticket of\nthe milestone that hadn't merged waited for that release to ship;\n`after #<ticket> <status> at <step>`; `#<ticket> attempt failed: <why>`;\n`#<ticket> attempt expired`; or `unknown`. A stretch that the first three cover together\nis split where the cause changes, so each part has its own label.",
             "type": "string"
           },
           "to": {

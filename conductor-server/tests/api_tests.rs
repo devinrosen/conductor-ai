@@ -5509,7 +5509,8 @@ async fn the_milestone_report_runs_the_same_few_statements_for_any_number_of_tic
         let count = statements_of(path, route, |conn| seed_milestone_report(conn, tickets)).await;
         counts.push(count);
     }
-    assert!(counts[0] <= 30, "{counts:?}");
+    // 30, and the one that reads the pause rows (#4700).
+    assert!(counts[0] <= 31, "{counts:?}");
     assert_eq!(counts[0], counts[1], "5 and 50 tickets: {counts:?}");
 }
 

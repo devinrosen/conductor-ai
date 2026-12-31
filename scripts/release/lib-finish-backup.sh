@@ -18,7 +18,9 @@
 #   backup_init PREV       — sets bk_root, bk_dir, bk_partial, bk_db, bk_cfg, the sources and
 #                            their sizes (bk_srcs, bk_kb, bk_db_kb).
 #   compute_trial NEW      — before the pause: compares the schema versions the new build NEW
-#                            supports with the database's; sets trial (0/1) and trial_why.
+#                            supports with the database's; sets trial (0/1) and trial_why, and
+#                            newer (0/1) and newer_why: a version higher than the database's,
+#                            or a table the database lacks (#4702).
 #   backup_existing        — keeps a marked folder (bk_kept=1) or stops on an unmarked one.
 #   check_space            — stops when the free space is under what is copied (plus the
 #                            trial's copy) plus 10%.
@@ -34,6 +36,8 @@ bk_mark=made-by-finish.json
 bk_kept=0
 trial=0
 trial_why=
+newer=0
+newer_why=
 trial_dir=
 
 # human KB — a size for a person: KB under 1 MB, else MB (rounded up).
@@ -86,10 +90,11 @@ backup_init() {
 }
 
 # compute_trial NEW — trial=1 when a schema the new build NEW supports differs from the
-# database's (one the database lacks included). A version that can't be read stops the run.
+# database's (one the database lacks included); newer=1 when it is higher, or the database lacks
+# it, so the old conductor would be locked out. A version that can't be read stops the run.
 compute_trial() {
   local out real name table want have err
-  trial=0 trial_why=
+  trial=0 trial_why= newer=0 newer_why=
   local errf
   errf=$(mktemp) || die "could not make a temporary file; nothing is paused or installed"
   out=$("$1" pipeline schema-versions 2>"$errf" </dev/null) \
@@ -105,6 +110,10 @@ compute_trial() {
     [[ $have != "$want" ]] || continue
     trial=1
     trial_why="${trial_why:+$trial_why, }$name schema $have -> $want"
+    if [[ $have == none ]] || { [[ $have =~ ^[0-9]+$ ]] && (( want > have )); }; then
+      newer=1
+      newer_why="${newer_why:+$newer_why, }$name schema $have -> $want"
+    fi
   done <<<"$out"
   if [[ $trial == 1 ]]; then
     echo "the new build changes the database ($trial_why): it is tried on a copy before the install"
@@ -268,10 +277,11 @@ runkon_lock() {
     | awk '/^name = "runkon-/ { n = $3 } /^version = / && n != "" { print n, $3; n = "" }'
 }
 
-# dry_trial_note — whether there would be a trial; sets trial for the space estimate.
+# dry_trial_note — whether there would be a trial; sets trial for the space estimate, and newer,
+# a prediction of whether the new build would migrate the database (#4702).
 dry_trial_note() {
   local have latest
-  trial=0
+  trial=0 newer=0
   if [[ ! -f $bk_db ]]; then
     echo "[dry-run] no database at $bk_db: no migration trial"
     return 0
@@ -280,14 +290,14 @@ dry_trial_note() {
   latest=$(git show origin/main:conductor-core/src/db/migrations.rs 2>/dev/null \
     | sed -n -E 's/^pub const LATEST_SCHEMA_VERSION: u32 = ([0-9]+);.*/\1/p') || latest=
   if [[ -z $have || -z $latest ]]; then
-    trial=1
+    trial=1 newer=1
     echo "[dry-run] prediction: would build conductor $v first, and try its migration on a copy of the database when its schemas differ (the versions can't be read here)"
   elif [[ $have != "$latest" ]]; then
-    trial=1
+    trial=1 newer=1
     echo "[dry-run] prediction: would build conductor $v first, and try its migration on a copy of the database: conductor schema $have -> $latest"
   elif ! git rev-parse -q --verify "v${bk_dir##*/}^{commit}" >/dev/null \
     || [[ $(runkon_lock "v${bk_dir##*/}") != "$(runkon_lock origin/main)" ]]; then
-    trial=1
+    trial=1 newer=1
     echo "[dry-run] prediction: would build conductor $v first; the runkon crates may have changed since ${bk_dir##*/}, so the new build decides whether there is a migration trial (conductor schema stays $have)"
   else
     echo "[dry-run] prediction: would build conductor $v first; no migration trial: the schemas stay as they are (conductor schema $have)"
