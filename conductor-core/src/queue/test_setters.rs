@@ -538,7 +538,12 @@ pub fn seed_outside_run_waiting_in_process(
         params![run, until.to_rfc3339()],
     )
     .unwrap();
-    join_pool_at(conn, &pool, &Holder::run(run.as_str(), "review"), Utc::now());
+    join_pool_at(
+        conn,
+        &pool,
+        &Holder::run(run.as_str(), "review"),
+        Utc::now(),
+    );
     run
 }
 

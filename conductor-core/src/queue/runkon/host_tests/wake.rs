@@ -419,10 +419,7 @@ fn one_failed_look_with_the_file_back_at_the_next_poll_changes_nothing() {
     });
     // The loop ended on `queue stop`, as before.
     assert!(driven.stop_found_runner, "the runner is still the runner");
-    assert_fast(
-        "the poll after a failed look starts the run",
-        driven.took,
-    );
+    assert_fast("the poll after a failed look starts the run", driven.took);
 }
 
 #[test]

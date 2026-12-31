@@ -267,7 +267,11 @@ fn a_runner_whose_database_is_replaced_ends_and_leaves_the_new_file_as_it_is() {
         runner.pid()
     );
     assert_ended(&mut runner, &line);
-    assert_eq!(std::fs::read(home.db()).unwrap(), bytes, "the new file changed");
+    assert_eq!(
+        std::fs::read(home.db()).unwrap(),
+        bytes,
+        "the new file changed"
+    );
 }
 
 #[test]
@@ -295,5 +299,9 @@ fn serve_outside_whose_database_is_replaced_ends_and_leaves_the_new_file_as_it_i
         server.pid()
     );
     assert_ended(&mut server, &line);
-    assert_eq!(std::fs::read(home.db()).unwrap(), bytes, "the new file changed");
+    assert_eq!(
+        std::fs::read(home.db()).unwrap(),
+        bytes,
+        "the new file changed"
+    );
 }
