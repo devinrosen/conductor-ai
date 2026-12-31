@@ -4,6 +4,7 @@
 //! conductor-ai checkout when it has the ref, otherwise from a cached bare clone under the
 //! conductor home. See `conductor pipeline drift`.
 
+pub mod accepted_findings;
 pub mod accepted_tests;
 pub mod after_review;
 pub mod base;
@@ -38,6 +39,9 @@ pub mod verify_run;
 
 pub use conductor_verify::pipeline::{env_value, setting_names, verify_config, verify_plan};
 
+pub use accepted_findings::{
+    same_finding, state_at as accepted_findings_at, EndedFinding, FindingsState,
+};
 pub use accepted_tests::{
     AboutTest, AcceptedBy, AcceptedState, AcceptedTest, AcceptedVia, TestHistory,
 };

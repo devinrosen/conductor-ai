@@ -6,6 +6,9 @@
 # gate's (#4381, after what merge-gate.sh showed), detect-removed-tests.sh lists the tests,
 # accepted-tests.sh says which are accepted and aggregate-reviews.sh decides. The rules themselves
 # are conductor-core's pipeline::accepted_tests and workflow::review_acceptance unit tests.
+#
+# Any other accepted finding holds while its file, and every file its text names, stay the same
+# (#4520, pipeline::accepted_findings): the same scripts, at the end.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -175,7 +178,7 @@ assert_marker acceptance_recorded
 assert_eq '["asks_first","caches_token"]' "$(names accepted_tests)" "recorded tests"
 assert_jq ".accepted_tests | all(.via == \"review_stop\" and .accepted_by == \"devin\" and .commit == \"$reviewed\")"
 case "$(cat "$GH_DIR/comment")" in
-  *"**Accepted for the rest of this PR**"*'- `src/gates.rs`: `asks_first` (removed)'*"The other findings are accepted at this commit only."*) ;;
+  *"**Accepted for the rest of this PR**"*'- `src/gates.rs`: `asks_first` (removed)'*"The other findings are accepted while the files they are about stay the same."*) ;;
   *) fail "the comment doesn't list the tests: $(cat "$GH_DIR/comment")" ;;
 esac
 grep -qF -- "- Removed: \`src/gates.rs\`: \`caches_token\` (accepted by \`devin\` at \`${reviewed:0:7}\`, review stop)" "$GH_DIR/body.md" \
@@ -262,10 +265,10 @@ aggregate "$(coverage "$(sign_off asks_first 2)" "$(sign_off groups_owners 8)")"
 assert_no_marker approved
 assert_jq '(.blocking_findings | length) == 1 and (.blocking_findings[0].message | contains("groups_owners"))'
 
-case_begin "merge gate: a performance finding shown at the same gate isn't carried over (#4381)"
+case_begin "merge gate: a performance finding shown at the same gate accepts no test, and holds itself while its file stays the same (#4381, #4520)"
 new_pr
-# It names a removed test and is at its line, and still accepts nothing. check-pr-ready.sh never
-# lets such a finding through to the gate, so it is added to the gate's row.
+# It names a removed test and is at its line, and still accepts no test. It is added to the gate's
+# row, since check-pr-ready.sh lets it through only when it was accepted before.
 slow='{"file":"src/gates.rs","line":5,"severity":"critical","message":"`caches_token` was the only check of a slow path"}'
 answer_merge_gate approved ".review_stop_findings += [$slow + {reviewer: \"Performance\"}]" "$(sign_off asks_first 2)"
 assert_marker acceptance_recorded
@@ -276,8 +279,9 @@ assert_eq '["asks_first"]' "$(names accepted_tests)" "accepted"
 assert_eq '["caches_token"]' "$(names open_tests)" "open"
 slow_output=$(jq -nc --argjson f "$slow" '{approved: false, findings: [$f], off_diff_findings: [], summary: "s"}')
 aggregate "$(coverage "$(sign_off asks_first 2)")" "$(entry review-performance "$slow_output")"
-assert_no_marker approved
-assert_jq '(.blocking_findings | length) == 1 and (.blocking_findings[0].message | contains("slow path"))'
+assert_marker approved
+assert_jq '.blocking_findings == [] and (.accepted_sign_offs | length) == 1'
+assert_jq '(.accepted_findings | length) == 1 and (.accepted_findings[0].message | contains("slow path"))'
 
 case_begin "merge gate: a rejection, or an approval that asked about no sign-off finding, records no test (#4381)"
 new_pr
@@ -450,5 +454,110 @@ if grep -q -- --withheld-review <<< "$("$VERIFY_CONFIG_CONDUCTOR" pipeline revie
 else
   echo "    skipped: $VERIFY_CONFIG_CONDUCTOR has no review-acceptance --withheld-review (conductor 0.50.1)"
 fi
+
+# --- other accepted findings (#4520) ---
+
+SLOW='{"reviewer":"Performance","file":"src/a.rs","line":3,"severity":"warning","message":"allocates"}'
+# finding_pr — new_pr with src/a.rs, which accept_at_gate's ordinary finding is about.
+finding_pr() {
+  new_pr
+  commit_file "$REPO" src/a.rs "slow" "a.rs"
+  reviewed=$(git rev-parse HEAD)
+}
+# previous FINDING... — the previous review's findings, as fetch-previous-round.sh gives them.
+previous() {
+  entry fetch-previous-round "$(printf '%s\n' "$@" | jq -cs --arg h "$reviewed" \
+    '{previous_available: "true", previous_head: $h, previous_blocking: map({file_changed: false} + .)}')"
+}
+# performance FINDINGS_JSON — Performance raised these, and rules that SLOW is still there.
+performance() {
+  entry review-performance "$(jq -nc --argjson f "$1" '{approved: false, findings: $f, off_diff_findings: [], summary: "s",
+    previous: [{file: "src/a.rs", line: 3, status: "open", reason: "it still allocates"}]}')"
+}
+
+# stop_gate FINDING [AT] — a later review stop of $reviewed showed only this finding. devin approved
+# it at AT, or rejected it without one.
+stop_gate() {
+  db_run i2 iterate-pr
+  db_step t1 i2 review-stop 5 '["stop_for_review"]' "$(jq -nc --argjson f "$1" --arg sha "$reviewed" \
+    '{markers: ["stop_for_review"], context: "c", review_stop_pr: "7", review_stop_head: $sha, review_stop_review_id: "56",
+      review_stop_incomplete: "false", review_stop_findings: [$f], review_stop_sign_offs: []}')"
+  db_step t2 i2 human_approval 6 '[]' '{}' gate
+  db_answer t2 "${2:-}"
+  db_step t3 i2 record-review-acceptance 7 '["acceptance_recorded"]' '{}'
+}
+
+case_begin "a finding accepted at one commit, then a commit in another file: the new review doesn't block on it (#4520)"
+finding_pr
+accept_at_gate
+assert_marker acceptance_recorded
+commit_file "$REPO" notes.txt "more" "another file"
+step accepted-tests.sh
+assert_exit 0
+assert_jq "(.accepted_findings | length) == 1 and .accepted_findings[0].commit == \"$reviewed\" and .accepted_findings[0].file == \"src/a.rs\""
+aggregate "$(previous "$SLOW")" "$(performance '[]')"
+assert_exit 0
+assert_marker approved
+assert_jq '.blocking_findings == [] and (.accepted_findings | length) == 1'
+assert_jq ".accepted_findings[0] | .message == \"allocates\" and .accepted_by == \"devin\" and .accepted_commit == \"${reviewed:0:7}\""
+
+case_begin "an accepted finding is raised again when its file changes, also after a clean review (#4520)"
+# What the clean review above carries to the next round.
+carried=$(flow_output | jq -c '.accepted_findings[0]')
+commit_file "$REPO" src/a.rs "slower" "the finding's file"
+step accepted-tests.sh
+assert_exit 0
+assert_jq '.accepted_findings == []'
+aggregate "$(previous "$(jq -c '. + {file_changed: true}' <<< "$carried")")" "$(performance '[]')"
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 1 and (.blocking_findings[0].message | endswith("allocates")) and (has("accepted_findings") | not)'
+# The content decides, not the history: a change that is taken back ends nothing.
+commit_file "$REPO" src/a.rs "slow" "take it back"
+step accepted-tests.sh
+assert_jq '(.accepted_findings | length) == 1'
+
+case_begin "a new finding in an unchanged file still blocks, also at the accepted finding's line (#4520)"
+finding_pr
+accept_at_gate
+commit_file "$REPO" notes.txt "more" "another file"
+step accepted-tests.sh
+listed=$STDOUT
+for line in 3 40; do
+  STDOUT=$listed
+  fresh=$(jq -nc --argjson l "$line" '[{file: "src/a.rs", line: $l, severity: "warning", message: "leaks the handle"}]')
+  aggregate "$(previous "$SLOW")" "$(performance "$fresh")"
+  assert_no_marker approved
+  assert_jq '(.blocking_findings | length) == 1 and .blocking_findings[0].message == "leaks the handle"'
+  assert_jq '(.accepted_findings | length) == 1'
+done
+
+case_begin "a finding nobody accepted still blocks, and so does one accepted and later rejected (#4520)"
+finding_pr
+commit_file "$REPO" notes.txt "more" "another file"
+step accepted-tests.sh
+assert_jq '.accepted_findings == []'
+aggregate "$(previous "$SLOW")" "$(performance '[]')"
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 1'
+finding_pr
+accept_at_gate
+stop_gate "$SLOW"
+commit_file "$REPO" notes.txt "more" "another file"
+step accepted-tests.sh
+assert_jq '.accepted_findings == []'
+aggregate "$(previous "$SLOW")" "$(performance '[]')"
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 1'
+
+case_begin "a finding without a file holds for its own commit only: the next commit's review blocks on it (#4520)"
+finding_pr
+stop_gate "$(jq -c '.file = "" | .line = 0' <<< "$SLOW")" 2026-01-01T00:06:30Z
+commit_file "$REPO" notes.txt "more" "another file"
+step accepted-tests.sh
+assert_exit 0
+assert_jq '.accepted_findings == []'
+aggregate "$(performance '[{"file":"","line":0,"severity":"warning","message":"allocates"}]')"
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) >= 1 and (has("accepted_findings") | not)'
 
 finish

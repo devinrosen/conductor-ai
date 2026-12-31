@@ -279,7 +279,9 @@ workflow review-pr {
 
   // Which removed or flipped tests a person accepted on this PR (#4312): the ones recorded at
   // iterate-pr's gates and by earlier replies, plus what this round's replies accept, each
-  // checked in git history. The aggregator drops the sign-off findings about them. The step's
+  // checked in git history. The aggregator drops the sign-off findings about them.
+  // It also lists the other findings a person accepted whose files didn't change since (#4520),
+  // which the aggregator doesn't block on. The step's
   // own row is the record of a reply's acceptance, which conductor finds by this name, so keep
   // it. Never fails the review. Never name it review-*: aggregate-reviews.sh counts every
   // review-* step as a reviewer.

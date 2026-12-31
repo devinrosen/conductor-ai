@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.16.0
+// Generated from template: prepare-merge v1.17.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -24,8 +24,8 @@ workflow prepare-merge {
     // gate: the milestone queue passes it after `conductor queue approve` (#3496).
     sign_off default = "false"
     // "true" asks about a withheld approval at the human_review gate instead of refusing, and
-    // about a review blocked only by removed or flipped tests (#4301). The milestone queue passes
-    // it to every merge when this input exists (#3846).
+    // about a review blocked only by removed or flipped tests (#4301) or by findings a person accepted
+    // before their code changed (#4520). The milestone queue passes it to every merge when this input exists (#3846).
     ask_sign_off default = "false"
     // "false" restores the stop after a failed verification, with no fix attempt (#3876).
     auto_fix default = "true"
@@ -98,7 +98,8 @@ workflow prepare-merge {
   // keeps the recheck from passing even when the new commits have no findings of their own.
   // It also runs for sign-off findings a person answered (#4141): rereview_scope is then \"full\".
   // And it runs for changes after findings a person accepted (#4301). With ask_sign_off, a new
-  // review blocked only by sign-off findings passes the recheck, and the gate asks about them.
+  // review blocked only by sign-off findings, or by findings accepted before their code changed
+  // (#4520), passes the recheck, and the gate asks about them.
   // The recheck has DEFER_BASE on, so a base that moved meanwhile is left to merge-prepared (#4331).
   if check-pr-ready.needs_rereview {
     call workflow review-pr {
@@ -519,9 +520,10 @@ workflow prepare-merge {
 
     // One gate before the merge (#3778), when a criterion needs a person, when the review was
     // withheld because the PR changes the review pipeline (#3846), when the review is blocked only
-    // by removed or flipped tests (#4301), or with confirm. The script combines them, because
-    // conditions have no `or`, and writes the prompt: the changed pipeline files, the tests, and
-    // each criterion with what to check. It reads the tests from the last check-pr-ready result in
+    // by removed or flipped tests (#4301) or findings accepted before their code changed (#4520), or
+    // with confirm. The script combines them, because conditions have no `or`, and writes the prompt:
+    // the changed pipeline files, the findings, and each criterion with what to check. It reads the
+    // findings from the last check-pr-ready result in
     // PRIOR_CONTEXTS. DEVICE_ON_BASE_NOTE adds a line when the device suites were left to the base
     // branch (#4492). EARLIER_SIGNED_OFF_SHA and EARLIER_SIGNED_OFF_RUN name an earlier run's
     // sign-off of the withheld review that still covers the head, which isn't asked for again (#4649).

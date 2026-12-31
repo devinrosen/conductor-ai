@@ -72,7 +72,7 @@ pub(super) fn visible(review: &Review, notes: &mut Vec<String>) -> String {
             .flatten(),
         blocking(&findings.blocking),
         answered(&findings.answered),
-        accepted(&findings.accepted),
+        accepted(&findings.accepted_sign_offs, &findings.accepted),
         unverified(&findings.unverified),
         decided(&findings.decided),
     ];
@@ -386,10 +386,11 @@ fn answered(findings: &[Value]) -> Option<String> {
     })
 }
 
-/// Sign-off findings about tests a person accepted earlier on this PR (#4312).
-fn accepted(findings: &[Value]) -> Option<String> {
+/// What a person accepted earlier on this PR: sign-off findings about their tests (#4312), and the
+/// other findings that still hold (#4520).
+fn accepted(sign_offs: &[Value], others: &[Value]) -> Option<String> {
     let title = "Accepted by a person";
-    titled(title, findings, |f| {
+    titled(title, &[sign_offs, others].concat(), |f| {
         format!(
             "- {}: {}\n  - Accepted by {} at {}",
             place(&shown(f, "file"), f),

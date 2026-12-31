@@ -5,8 +5,8 @@
 # The run asks when the PR's review was withheld because the PR changes the review pipeline
 # (#3846), when a criterion of the verification report needs a person, when the fixing agent
 # couldn't show whether a failed criterion holds (#4171), when the review of the head is blocked
-# only by sign-off findings (removed or flipped tests, #4301), or when the run was started with
-# confirm=true: one gate covers them all (the workflow language has no `or`, so a script
+# only by findings a person can decide on (removed or flipped tests, #4301, and findings accepted
+# before a file they are about changed, #4520), or when the run was started with confirm=true: one gate covers them all (the workflow language has no `or`, so a script
 # combines them). It runs after post-verification, which refuses an incomplete report and a
 # failed one that gets no fix. Pure: no gh or git.
 #
@@ -19,7 +19,7 @@
 # shows the criterion, the verifier's evidence and the agent's reason, with any criteria that
 # need a person. Any other failed report fails as an unreadable one does.
 #
-# The sign-off findings are the last check-pr-ready.sh result's in PRIOR_CONTEXTS: the last entry
+# Those findings are the last check-pr-ready.sh result's in PRIOR_CONTEXTS: the last entry
 # with sign_off_findings, for HEAD_SHA. They aren't an env var, because a run with an older
 # workflow definition would then pass none and merge without asking. No such entry means none.
 #
@@ -53,13 +53,14 @@
 # the second check after a conflicting base merge), asked_sign_off ("true" when the prompt asks
 # about a withheld review, for record-gate-answer.sh), accepted_unverified (the criterion the
 # fix agent couldn't show, as a JSON array in a string, "[]" without one: for
-# record-gate-answer.sh's approval comment and the second check), asked_findings (the sign-off
-# findings the prompt lists, as a JSON array in a string, "[]" without any), and the ask_person
-# marker when asking. With sign-off findings it also records what `conductor pipeline
+# record-gate-answer.sh's approval comment and the second check), asked_findings (the
+# findings the prompt lists, as a JSON array in a string, "[]" without any; one accepted before
+# has `kind: "accepted_finding"`), and the ask_person
+# marker when asking. With findings it also records what `conductor pipeline
 # review-acceptance` reads when the gate was approved, as iterate-pr's review stop does:
 # review_stop_pr, review_stop_head, review_stop_review_id, review_stop_incomplete,
 # review_stop_findings and review_stop_sign_offs (lib-findings.sh); their empty values otherwise.
-# Here the last two are the same list: every finding asked about is a sign-off one. When the prompt
+# The first of these two lists has every finding asked about, the second only the tests. When the prompt
 # asks about a withheld review it also records sign_off_pr and sign_off_head, the PR and the head it
 # asks a sign-off for, which a later prepare-merge run reads (#4649); empty strings otherwise. From
 # review_stop_sign_offs an approval accepts the tests for the rest of the PR (#4381,
@@ -75,6 +76,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-criteria.sh)"
 # shellcheck source=lib-findings.sh
 source "$(lib_path lib-findings.sh)"
+# shellcheck source=lib-gate-findings.sh
+source "$(lib_path lib-gate-findings.sh)"
 # shellcheck source=lib-env-value.sh
 source "$(lib_path lib-env-value.sh)"
 
@@ -116,7 +119,7 @@ DEVICE_NOTE="${DEVICE_ON_BASE_NOTE:-}"
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read; nothing was merged"
 # SIGN_OFF: {findings, review_id, head} of the last check of the PR (header).
-SIGN_OFF=$(jq -ce '
+SIGN_OFF=$(jq -ce "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}${GATE_FINDINGS_JQ_DEFS}"'
   [ .[] | objects | [ .structured_output, .context ]
     | map(strings | try fromjson catch empty | objects) | first // empty
     | select(has("sign_off_findings")) ] | last
@@ -124,9 +127,7 @@ SIGN_OFF=$(jq -ce '
     else {findings: (.sign_off_findings | if type == "string" then fromjson else . end),
           review_id: (.sign_off_review_id // "" | tostring), head: (.head_sha // "" | tostring)} end
   | select((.findings | type) == "array")
-  | select(all(.findings[]; type == "object" and (.line | type) == "number"
-      and all((.reviewer, .file, .severity, .message); type == "string") and .file != ""
-      and ((.earlier | type) == "null" or (.earlier | type) == "object")))
+  | select(all(.findings[]; askable))
 ' <<< "${PRIOR_CONTEXTS:-}" 2>/dev/null) \
   || fail "could not read the sign-off findings of the last check of the PR; nothing was merged"
 SIGN_OFF_HEAD=$(jq -r '.head' <<< "${SIGN_OFF}")
@@ -172,7 +173,7 @@ fi
 # File names come from the PR as well: each is one line of inline code, without backticks.
 OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson withheld "${REVIEW_WITHHELD}" \
   --argjson files "${FILES}" --arg url "${URL}" --arg sha "${HEAD_SHA:-}" --argjson unv "${UNVERIFIED}" \
-  --argjson so "${SIGN_OFF}" --argjson norecord "${NO_REVIEW_RECORD}" --arg devnote "${DEVICE_NOTE}" --arg earlier "${EARLIER}" "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}"'
+  --argjson so "${SIGN_OFF}" --argjson norecord "${NO_REVIEW_RECORD}" --arg devnote "${DEVICE_NOTE}" --arg earlier "${EARLIER}" "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}${GATE_FINDINGS_JQ_DEFS}"'
   ($devnote | crit_line(1000)) as $dev
   | (if $dev == "" then [] else [ "**Device suites:** \($dev).", "" ] end) as $device
   | [ .criteria[] | select(crit_status == "needs_person") ] as $ask
@@ -206,35 +207,19 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
             + [ "", "Check these changes by hand.", "" ]
           end)
      else [] end) as $sign_off
-  | ($so.findings | length) as $tests
-  | (if $tests == 0 then [] else
-       [ "**PR #\($n) removes or flips \(if $tests == 1 then "a test" else "tests" end), and nothing cites the decision for it.** The review leaves that to a person:", "" ]
-       + (if $withheld then [] else
-            (if $url == "" then [] else [ $url, "" ] end)
-            + [ "This answer is for head `\($sha[0:7])`.", "" ]
-          end)
-       + [ $so.findings[]
-           | (.message | oneline | length > 1000) as $cut
-           | "- `" + (.file | crit_line(300) | gsub("`"; "")) + (if .line > 0 then ":\(.line)" else "" end) + "`: "
-             + (.message | crit_line(1000) | if . == "" then "no text was given; see the review on the PR" else . end)
-             + (if $cut then " (the full text is in the review on the PR)" else "" end),
-             (.earlier | objects
-              | "  A finding for the same test was accepted by \(.accepted_by | crit_line(100)) at `\(.commit | tostring | .[0:7])`; "
-                + (if .file_changed == "false" then "the test file hasn\u0027t changed since."
-                   elif .file_changed == "true" then "the test file has changed since."
-                   else "conductor couldn\u0027t tell whether the test file changed since." end)) ]
-       + [ "",
-           "**Approve** accepts \(if $tests == 1 then "this change" else "these changes" end) to the tests at this head, which is recorded on the PR. "
-             + "A test you accept here is not asked about again on this PR while it stays removed or flipped. "
-             + "**Reject** with a note, such as \"restore the test\", to have it changed.",
-           "" ]
-     end) as $test_changes
-  | [ $so.findings[] | finding_key ] as $asked
-  | (if $tests == 0 then $norecord else
+  | ($so.findings | length) as $asking
+  | ([ $so.findings[] | select(is_accepted_before) ] | length) as $again
+  | ($asking - $again) as $tests
+  | (if $withheld then [] else answer_head($url; $sha) end) as $head
+  | ($so.findings | test_changes_text($n; $head)
+      + accepted_before_text($n; if $tests == 0 then $head else [] end)) as $about_findings
+  | [ $so.findings[] | asked_key ] as $asked
+  | (if $asking == 0 then $norecord else
        {review_stop_pr: $n, review_stop_head: $sha, review_stop_review_id: $so.review_id,
-        review_stop_incomplete: "false", review_stop_findings: $asked, review_stop_sign_offs: $asked}
+        review_stop_incomplete: "false", review_stop_findings: [ $asked[] | del(.kind) ],
+        review_stop_sign_offs: [ $asked[] | select(is_accepted_before | not) ]}
      end) as $record
-  | if $withheld or $count > 0 or $unv != null or $tests > 0 then
+  | if $withheld or $count > 0 or $unv != null or $asking > 0 then
       { markers: ["ask_person"],
         asked_person: "true",
         asked_sign_off: ($withheld | tostring),
@@ -243,12 +228,13 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
         context: ("Asking a person before the merge: "
           + ([ (if $withheld then "the review was withheld (review pipeline)" else empty end),
                (if $tests > 0 then "\($tests) removed or flipped test \(if $tests == 1 then "finding needs" else "findings need" end) a decision" else empty end),
+               (if $again > 0 then "\($again) finding(s) accepted before, in code that changed since, need a decision" else empty end),
                (if $unv != null then "1 criterion could not be shown either way" else empty end),
                (if $count > 0 then "\($count) \(if $count == 1 then "criterion needs" else "criteria need" end) a check" else empty end) ]
              | join(", and ")) + "."),
         merge_gate_prompt: (
           $sign_off
-          + $test_changes
+          + $about_findings
           + $unverified
           + (if $count == 0 then [] else [ "PR #\($n) passed its checks, but \(if $count == 1 then "1 acceptance criterion needs" else "\($count) acceptance criteria need" end) a person to check before the merge:",
             "" ] end)
@@ -265,7 +251,7 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
           + [ "**Approve** to squash-merge. **Reject** to leave the PR open, with your note as the reason. "
               + "Your answer and note are posted on the PR, next to the full verification report."
               + (if $withheld then " A merge of the base branch alone needs no new answer; any other new commit does."
-                 elif $tests > 0 then " A merge of the base branch alone needs no new answer; other new commits are reviewed again."
+                 elif $asking > 0 then " A merge of the base branch alone needs no new answer; other new commits are reviewed again."
                  else "" end) ]
           | join("\n")) }
     elif $confirm then

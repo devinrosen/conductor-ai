@@ -19,8 +19,9 @@
 # Removed and flipped tests (#4312): when the gate showed sign-off findings, the step also emits
 # accepted_tests, one record per test they are about (file, name, kind, new_name, count,
 # accepted_by, accepted_at, via, commit), from `conductor pipeline accepted-tests --gate-run`.
-# That decision holds for the rest of the PR while the test stays removed or flipped; the other
-# findings are accepted at this commit only. conductor reads the records from this step's row,
+# That decision holds for the rest of the PR while the test stays removed or flipped. Any other
+# finding holds for later commits while its file, and every file its text names, stay the same, and
+# one without a file for this commit only (#4520). conductor reads the records from this step's row,
 # never from the comment, which lists them too. The PR body's `## Removed or changed tests`
 # section is refreshed, since the PR may merge with no further review. When the tests can't be
 # listed, the acceptance is recorded without them, with a warning, and the next review asks again.
@@ -125,13 +126,15 @@ jq -r --arg marker "${MARKER}" --arg repo "${OWNER_REPO}" --arg anchor "${ANCHOR
     "",
     (if (.review_id | test("^[0-9]+$"))
      then "From [this review](https://github.com/\($repo)/pull/\(.pr_number)#\($anchor)\(.review_id)). " else "" end)
-      + "This covers the findings above at this commit, and a plain merge of the base into it. New commits need a review, "
-      + "and CI, the acceptance criteria and a sign-off for a review pipeline change are still checked before the merge.",
+      + "This covers the findings above at this commit, and a plain merge of the base into it. New commits need a review. "
+      + "It does not block again on an accepted finding while the finding\u0027s file, and every file it names, stay the same; "
+      + "a finding without a file is accepted at this commit only. "
+      + "CI, the acceptance criteria and a sign-off for a review pipeline change are still checked before the merge.",
     "",
     (if ($tests | length) == 0 then empty
      else
        ($tests | accepted_tests_text),
-       "The other findings are accepted at this commit only.",
+       "The other findings are accepted while the files they are about stay the same.",
        ""
      end),
     (if ((.note // "") | oneline) == "" then "No note was given."

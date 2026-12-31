@@ -8,17 +8,22 @@ use std::process::{Command, Stdio};
 use regex_lite::Regex;
 use toml::{Table, Value};
 
+use super::super::accepted_findings::{state_at, FindingsState};
 use super::super::accepted_tests::{is_ancestor, short};
 use super::super::device_on_base::git_run;
 use super::super::posted_review::is_sha;
 use super::super::removed_tests::removed_tests;
+use super::super::review_state::model::prefix_chars;
 use super::super::VERIFY_CONFIG_PATH;
 use super::{
     one_line, Base, CoversHead, Pr, Read, VerifyRecipe, FETCH_FAILED, HAND_CHANGES_UNKNOWN,
     MERGE_NOT_REDONE,
 };
 use crate::git::file_at_ref;
+use crate::workflow::review_acceptance::FindingAcceptance;
 
+/// The most characters of a diff shown at the merge gate.
+const MAX_DIFF: usize = 3000;
 const PIPELINE_TOML: &str = ".conductor/pipeline.toml";
 /// `[ci] runs_on_prs` and its old name (#4605).
 const RUNS_ON_PRS: &str = "runs_on_prs";
@@ -491,6 +496,36 @@ impl<'a> History<'a> {
             Some(1) => Some(true),
             _ => None,
         }
+    }
+
+    /// Which of the accepted findings hold at the head.
+    pub(super) fn accepted_findings(&self, records: &[FindingAcceptance]) -> FindingsState {
+        state_at(self.repo, self.head, records)
+    }
+
+    /// The diff of `files` from `commit` to the head, cut after [`MAX_DIFF`] characters.
+    pub(super) fn diff_since(&self, commit: &str, files: &[String]) -> Result<String, String> {
+        let paths = files.iter().map(|file| format!(":(top,literal){file}"));
+        let paths: Vec<String> = paths.collect();
+        let mut args = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            commit,
+            self.head,
+            "--",
+        ];
+        args.extend(paths.iter().map(String::as_str));
+        let diff = git(self.repo, &args)?;
+        let diff = diff.trim_end();
+        let shown = prefix_chars(diff, MAX_DIFF);
+        if shown.len() == diff.len() {
+            return Ok(shown);
+        }
+        Ok(format!(
+            "{shown}\n[cut: only the first {MAX_DIFF} characters of the diff are shown]"
+        ))
     }
 
     /// The PR's head.

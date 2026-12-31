@@ -63,9 +63,11 @@
 #                   one, so that a recheck replaces an earlier step's values
 #   rereview_since, rereview_scope: review-pr's inputs. The scope is full, incremental, or for merges of
 #                   the base what `[review] rereview_after_conflict` says (#4211)
-#   sign_off_findings, sign_off_review_id: the removed or flipped tests the gate must ask about, as a
-#                   JSON array in a string, and their review (#4301). Each has `earlier`: null, or an
-#                   acceptance of the same test at an earlier commit, only to show
+#   sign_off_findings, sign_off_review_id: the findings the gate must ask about, as a JSON array in a
+#                   string, and their review. A removed or flipped test (#4301) has `earlier`: null, or
+#                   an acceptance of the same test at an earlier commit, only to show. A finding
+#                   accepted before a file it is about changed (#4520) has `kind: "accepted_finding"`,
+#                   and `earlier` is that acceptance, with changed_files and their diff
 #   linked_issues (separated by spaces), required_checks (names, separated by commas), conflict_files
 #   merged_from     the head before the branch's first merge of the base (#3980), for merged-suites.sh.
 #                   Left out without one

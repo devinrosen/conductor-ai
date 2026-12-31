@@ -763,6 +763,93 @@ assert_exit 1
 assert_stop_marker
 assert_stderr_contains "the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
 
+# --- check-pr-ready.sh: an accepted finding at a later commit (#4520) ---
+
+# af_case FILE — F1, in src/a.rs, was accepted at $accepted. Then a commit changed FILE and is the
+# head, which review_head gives an All Clear review.
+af_case() {
+  new_case
+  case_database
+  commit_file "$repo" src/a.rs "slow" "feature: a.rs"
+  review_head
+  accepted=$head
+  so_accept "$accepted" "[$F1]"
+  commit_file "$repo" "$1" "changed" "fix: something"
+  review_head
+}
+# af_blocked FINDINGS_JSON — the review of the head blocks on these instead.
+af_blocked() {
+  echo "[$(blocked_review "$accepted" "[$F1]"), $(blocked_review "$head" "$1" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+}
+af_refused() { # WHAT
+  [ "$EXIT" = 1 ] || fail "$1: expected a refusal, exit $EXIT; stdout: $STDOUT"
+  assert_stop_marker
+  assert_stderr_contains "not All Clear"
+}
+F1_CARRIED=$(jq -c '.message = "Still open from the previous review (abcdef01): neither fixed nor answered. " + .message' <<< "$F1")
+
+case_begin "a finding accepted at one commit, then a commit in another file: the merge goes on without asking (#4520)"
+af_case fix.txt
+run_so
+assert_exit 0
+assert_marker pr_ready
+assert_jq '.sign_off_findings == "[]" and .review_withheld == "false"'
+
+case_begin "a finding accepted at one commit, then a commit in its file: the gate is to ask, with the acceptance and the change (#4520)"
+af_case src/a.rs
+af_blocked "[$F1_CARRIED]"
+run_so
+assert_marker pr_ready
+assert_asks 1
+assert_context_contains "a person is asked about 1 finding(s) accepted before the code changed"
+assert_jq '.sign_off_findings | fromjson | .[0] | .kind == "accepted_finding" and .file == "src/a.rs" and .line == 10'
+assert_jq ".sign_off_findings | fromjson | .[0].earlier | .commit == \"$accepted\" and .accepted_by == \"devin\" and .changed_files == [\"src/a.rs\"]"
+assert_jq '.sign_off_findings | fromjson | .[0].earlier.diff | contains("-slow\n+changed")'
+# Beside a removed test, both are asked about.
+af_blocked "[$F1_CARRIED,$BF_SO]"
+run_so
+assert_asks 2
+assert_context_contains "1 removed or flipped test finding(s) and 1 finding(s) accepted before the code changed"
+# Nobody to ask, or a finding nobody accepted beside it.
+af_blocked "[$F1_CARRIED]"
+run_so ASK_SIGN_OFF=false
+af_refused "ask_sign_off off"
+run_so AFTER_GATE=true
+af_refused "after the gate"
+af_blocked "[$F1_CARRIED,$F2]"
+run_so
+af_refused "beside a finding nobody accepted"
+
+case_begin "a new finding in the accepted finding's unchanged file is refused, and so is one nobody accepted (#4520)"
+af_case fix.txt
+af_blocked "[$(jq -c '.message = "leaks the handle"' <<< "$F1")]"
+run_so
+af_refused "a new finding"
+af_case src/a.rs
+so_not_approved "$accepted"
+af_blocked "[$F1_CARRIED]"
+run_so
+af_refused "a finding nobody accepted"
+
+case_begin "a finding without a file holds for its own commit only (#4520)"
+NO_FILE=$(jq -c '.file = "" | .line = 0' <<< "$F1")
+new_case
+case_database
+commit_file "$repo" src/a.rs "slow" "feature: a.rs"
+review_head
+accepted=$head
+so_accept "$accepted" "[$NO_FILE]"
+echo "[$(blocked_review "$head" "[$NO_FILE]")]" > "$stub/reviews.json"
+run_so
+assert_exit 0
+assert_marker pr_ready
+assert_jq '.sign_off_findings == "[]"'
+commit_file "$repo" fix.txt fix "another file"
+review_head
+af_blocked "[$NO_FILE]"
+run_so
+af_refused "a later commit"
+
 # --- check-pr-ready.sh: a withheld review asked about at the gate (#3846) ---
 
 UNCHECKED=$'## Conductor Review Swarm — All Clear\n\n> [!WARNING]\n> **Couldn\'t check whether this PR changes the review pipeline** (x).\n\n<!-- conductor-review -->'

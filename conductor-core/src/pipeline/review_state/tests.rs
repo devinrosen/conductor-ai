@@ -2439,3 +2439,129 @@ fn a_reply_to_a_previous_sign_off_finding_accepts_the_files_tests() {
     }
     assert!(sign_off_replies("not json").is_err());
 }
+
+// --- accepted findings (#4520) --------------------------------------------------------------
+
+/// The `accepted-tests` step's output with the findings that hold, as (reviewer, file, line,
+/// message).
+fn held_step(held: &[(&str, &str, i64, &str)]) -> Value {
+    let list: Vec<Value> = held
+        .iter()
+        .map(|(reviewer, file, line, message)| {
+            json!({"reviewer": reviewer, "file": file, "line": line, "severity": "warning",
+                   "message": message, "accepted_by": "devin",
+                   "accepted_at": "2026-01-02T01:00:00Z", "commit": REVIEWED,
+                   "via": "review_stop"})
+        })
+        .collect();
+    entry(
+        "accepted-tests",
+        json!({"accepted_tests_listed": "false", "accepted_findings": list}),
+    )
+}
+
+const HELD: (&str, &str, i64, &str) = ("Architecture", "src/a.rs", 5, "old");
+
+fn a_warning(line: i64, message: &str) -> Value {
+    json!({"file": "src/a.rs", "line": line, "severity": "warning", "message": message})
+}
+
+#[test]
+fn an_accepted_previous_finding_does_not_block_whatever_is_said_of_it() {
+    let carried = "Still open from the previous review (12345678): neither fixed nor answered. old";
+    for (step, message) in [
+        (rev("review-security", true, json!([])), "old"),
+        (rev("review-architecture", true, json!([])), carried),
+        (
+            ruling(
+                "review-architecture",
+                false,
+                json!([]),
+                &[("src/a.rs", 5, "open", "still there")],
+            ),
+            "old",
+        ),
+    ] {
+        let a = agg(vec![
+            step,
+            prev_round(json!(false), json!({"message": message})),
+            check("open", "nothing changed"),
+            held_step(&[HELD]),
+        ]);
+        assert!(a.overall_approved, "{a:?}");
+        assert!(a.blocking_findings.is_empty(), "{a:?}");
+        assert_eq!(a.accepted_findings.len(), 1, "{a:?}");
+        let f = &a.accepted_findings[0];
+        assert_eq!(f.message, "old");
+        assert_eq!(f.carried_from.as_deref(), Some("abcdef01"));
+        assert_eq!(
+            (f.accepted_by.as_str(), f.accepted_commit.as_str()),
+            ("devin", "ccccccc")
+        );
+        assert!(a.summary.contains("1 finding(s) a person accepted"));
+    }
+    // Absent when empty.
+    let a = agg(vec![rev("review-architecture", true, json!([]))]);
+    assert!(!to_jq_json(&a).contains("accepted_findings"));
+}
+
+#[test]
+fn an_accepted_finding_raised_again_word_for_word_is_listed_once() {
+    let raised = || rev("review-architecture", false, json!([a_warning(5, "old")]));
+    let a = agg(vec![raised(), held_step(&[HELD])]);
+    assert!(a.overall_approved, "{a:?}");
+    assert_eq!(a.accepted_findings.len(), 1);
+    assert_eq!(a.accepted_findings[0].carried_from, None);
+    let a = agg(vec![
+        raised(),
+        prev_round(json!(false), json!({})),
+        held_step(&[HELD]),
+    ]);
+    assert!(a.overall_approved, "{a:?}");
+    assert_eq!(a.accepted_findings.len(), 1);
+    assert!(a.accepted_findings[0].carried_from.is_some());
+}
+
+#[test]
+fn a_new_finding_beside_an_accepted_one_blocks_and_does_not_take_its_place() {
+    for line in [5, 9] {
+        let a = agg(vec![
+            rev(
+                "review-architecture",
+                false,
+                json!([a_warning(line, "new problem")]),
+            ),
+            prev_round(json!(false), json!({})),
+            held_step(&[HELD]),
+        ]);
+        assert!(!a.overall_approved, "{a:?}");
+        assert_eq!(a.blocking_findings.len(), 1, "{a:?}");
+        assert_eq!(a.blocking_findings[0].message, "new problem");
+        assert_eq!(a.accepted_findings.len(), 1, "{a:?}");
+    }
+}
+
+#[test]
+fn only_the_accepted_finding_itself_is_set_aside() {
+    for held in [
+        ("Security", "src/a.rs", 5, "old"),
+        ("Architecture", "src/b.rs", 5, "old"),
+        ("Architecture", "src/a.rs", 6, "old"),
+        ("Architecture", "src/a.rs", 5, "older"),
+    ] {
+        let a = agg(vec![
+            rev("review-architecture", true, json!([])),
+            prev_round(json!(false), json!({})),
+            held_step(&[held]),
+        ]);
+        assert_eq!(a.blocking_findings.len(), 1, "{held:?}: {a:?}");
+        assert!(a.accepted_findings.is_empty(), "{held:?}");
+    }
+    // A list that can't be read accepts nothing.
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        prev_round(json!(false), json!({})),
+        entry("accepted-tests", json!({"accepted_findings": "old"})),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 1, "{a:?}");
+}

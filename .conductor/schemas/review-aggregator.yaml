@@ -129,6 +129,21 @@ fields:
       message: string
       accepted_by: string
       accepted_commit: string
+  accepted_findings?:
+    type: array
+    desc: "Other findings a person accepted at a gate, whose file and every file they name are the same as at the accepted commit (#4520). Absent when empty; shown but not blocking"
+    items:
+      reviewer: string
+      file: string
+      line: number
+      severity: enum(critical, warning)
+      message: string
+      carried_from?: string
+      also_raised_by?:
+        type: array
+        items: string
+      accepted_by: string
+      accepted_commit: string
 
 markers:
   has_review_issues: "overall_approved == false"

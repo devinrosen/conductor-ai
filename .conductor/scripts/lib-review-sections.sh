@@ -73,7 +73,9 @@
 #                 its own file didn't change and the fix would be in another one (#3783)
 #     Fixed       in fixed_elsewhere_findings: fixed in another file, with the reply check's
 #                 reason (#3783), or a commit since the review changed the finding's own line
-#     Accepted    in accepted_sign_offs: a removed or flipped test a person accepted (#4312)
+#     Accepted    in accepted_sign_offs: a removed or flipped test a person accepted (#4312); or in
+#                 accepted_findings: any other finding a person accepted (#4520), at its exact
+#                 place with the same message, checked before Still open
 #     Resolved    in resolved_findings: the reviewer that raised it ruled it resolved, with its
 #                 reason (#4689). Checked first, by its exact place: an open finding of the same
 #                 reviewer nearby is another one
@@ -265,7 +267,10 @@ since_review_entry() {
     def exact($x): ($x.file // "") == $f.file and (($x.line | num) == ($f.line | num))
       and (($x.reviewer | reviewer_key) == ($f.reviewer | reviewer_key));
     ([(.resolved_findings // [])[] | select(exact(.))] | first) as $r
+    | ([(.accepted_findings // [])[] | select(exact(.) and ((.message // "") as $m | ($f.message // "") | endswith($m)))]
+        | first) as $h
     | if $r != null then "ruled\t\(($r.reason // "") | tostring | gsub("\\s+"; " "))"
+    elif $h != null then "accepted\t\(($h.accepted_by // "") | tostring) at \(($h.accepted_commit // "") | tostring)"
     elif any((.blocking_findings // [])[]; (.file // "") == $f.file and same_reviewer(.) and near(.))
       then "open"
     elif any((.nonblocking_warnings // [])[]; (.file // "") == $f.file and same_reviewer(.) and near(.))

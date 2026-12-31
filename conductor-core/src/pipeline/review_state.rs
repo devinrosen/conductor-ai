@@ -60,6 +60,12 @@
 //!   the listed tests are accepted; when a finding is about no listed test, or about one that
 //!   isn't accepted, it blocks as before. With that step's list, a reply counts for a listed
 //!   test only through the acceptance it recorded, so it never covers a test removed later.
+//! - Any other finding a person accepted moves to `accepted_findings` and doesn't block while its
+//!   file, and every file its text names, is the same as at the accepted commit (#4520). The
+//!   `accepted-tests` step lists those that hold, from conductor's own records
+//!   ([`super::accepted_findings`]). A previous-round finding is compared with them before anything
+//!   else, so neither a ruling nor a reply matters, and a new finding nearby doesn't take its
+//!   place. A finding of this round counts only when it is the same to the letter.
 //! - Blocking findings that different reviewers raise about one problem merge (#3482).
 //! - With `warnings_block` false (#3722), warnings move to `nonblocking_warnings` after the
 //!   merge; the synthetic findings always block.
@@ -77,7 +83,7 @@ use regex_lite::Regex;
 use serde_json::{Number, Value};
 
 pub use model::{
-    has_marker, needs_person, parse_prior_contexts, to_jq_json, AcceptedSignOff, Aggregate,
+    has_marker, needs_person, parse_prior_contexts, to_jq_json, AcceptedEntry, Aggregate,
     AggregateError, CarriedFrom, Finding, Object, OffDiffFinding, PriorContextEntry,
     ReviewerOutput, SettledFinding, Severity, UnverifiedFinding, SECURITY_REVIEWER,
     TEST_COVERAGE_REVIEWER,
@@ -86,8 +92,10 @@ pub use reviewers::{
     derived_name, is_reviewer_step, reviewer_info, reviewer_step, ReviewerInfo, REVIEWERS,
 };
 
+use super::accepted_findings::same_finding;
 use super::accepted_tests::{short, AboutTest, AcceptedTest, HeldAcceptance, ListedTest};
 use crate::github::TRUSTED_ASSOCIATIONS;
+use crate::workflow::review_acceptance::{AcceptedFinding, FindingAcceptance};
 use model::{
     alt, field, iter_values, num, number, objects, prefix_chars, sign_off_of, text, tonumber,
     tostring,
@@ -388,7 +396,7 @@ enum PrevState {
     Open,
     /// A sign-off finding Test Coverage judged again from a full list and didn't raise (#3986).
     SignOffCleared,
-    /// A sign-off finding about tests a person accepted (#4312).
+    /// About tests a person accepted (#4312), or accepted itself and still holding (#4520).
     Accepted,
 }
 
@@ -523,15 +531,80 @@ impl AcceptedList {
 }
 
 /// A sign-off finding set aside because its tests are accepted.
-fn accepted_sign_off(f: &Finding, by: String, commit: String) -> AcceptedSignOff {
-    AcceptedSignOff {
+fn accepted_sign_off(f: &Finding, by: String, commit: String) -> AcceptedEntry {
+    AcceptedEntry {
         reviewer: f.reviewer.clone(),
         file: f.file.clone(),
         line: f.line.clone(),
         severity: f.severity,
         message: strip_carry(&f.message),
+        carried_from: None,
+        also_raised_by: None,
         accepted_by: by,
         accepted_commit: commit,
+    }
+}
+
+/// The accepted findings that hold at HEAD, from this round's `accepted-tests` step (#4520). Empty
+/// without a readable list.
+#[derive(Debug, Default)]
+struct HeldFindings(Vec<FindingAcceptance>);
+
+impl HeldFindings {
+    fn read(step: Option<&Object>) -> Self {
+        let list = step.and_then(|o| o.get("accepted_findings")).cloned();
+        Self(
+            list.and_then(|list| serde_json::from_value(list).ok())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The acceptance of `f`. A sign-off finding has none: [`AcceptedList`] judges it.
+    fn of(&self, f: &Finding) -> Option<&FindingAcceptance> {
+        if f.is_sign_off() {
+            return None;
+        }
+        let f = AcceptedFinding::new(
+            &f.reviewer,
+            &f.file,
+            num(&f.line),
+            f.severity.name(),
+            &f.message,
+        );
+        self.0.iter().find(|held| same_finding(&held.finding, &f))
+    }
+}
+
+impl AcceptedEntry {
+    /// The finding it is, to compare with [`same_finding`].
+    fn key(&self) -> AcceptedFinding {
+        AcceptedFinding::new(
+            &self.reviewer,
+            &self.file,
+            num(&self.line),
+            self.severity.name(),
+            &self.message,
+        )
+    }
+}
+
+/// A finding set aside because `held` accepts it.
+fn accepted_finding(
+    f: &Finding,
+    held: &FindingAcceptance,
+    carried_from: Option<String>,
+    also: Vec<String>,
+) -> AcceptedEntry {
+    AcceptedEntry {
+        reviewer: f.reviewer.clone(),
+        file: f.file.clone(),
+        line: f.line.clone(),
+        severity: f.severity,
+        message: strip_carry(&f.message),
+        carried_from,
+        also_raised_by: (!also.is_empty()).then_some(also),
+        accepted_by: held.accepted_by.clone(),
+        accepted_commit: short(&held.commit).to_string(),
     }
 }
 
@@ -635,16 +708,22 @@ pub fn aggregate(
         reviewer_findings.extend(reviewer_findings_of(v, ruled_open)?);
     }
 
-    // Sign-off findings about tests a person accepted don't block (#4312). They leave the list
-    // here, so they don't cover a previous-round finding about another test nearby either.
+    // Sign-off findings about tests a person accepted (#4312) and other accepted findings that
+    // hold (#4520) don't block. They leave the list here, so they don't cover a previous-round
+    // finding nearby either.
+    let accepted_step = parsed_of("accepted-tests");
     let accepted_list = AcceptedList::read(
-        parsed_of("accepted-tests").as_ref(),
+        accepted_step.as_ref(),
         parsed_of("fetch-pr-replies").as_ref(),
     );
-    let mut accepted_sign_offs: Vec<AcceptedSignOff> = Vec::new();
+    let held_findings = HeldFindings::read(accepted_step.as_ref());
+    let mut accepted_sign_offs: Vec<AcceptedEntry> = Vec::new();
+    let mut raised_again: Vec<AcceptedEntry> = Vec::new();
     reviewer_findings.retain(|w| {
         if !w.f.is_sign_off() {
-            return true;
+            let held = held_findings.of(&w.f).filter(|_| !w.always_block);
+            raised_again.extend(held.map(|h| accepted_finding(&w.f, h, None, Vec::new())));
+            return held.is_none();
         }
         match accepted_list.judge(&w.f, false) {
             Acceptance::Accepted { by, commit } => {
@@ -717,10 +796,15 @@ pub fn aggregate(
     });
     let prev_sha = prefix_chars(&text(&pf, "previous_head"), 8);
     let accepted_fresh = accepted_sign_offs.len();
+    let mut accepted_findings: Vec<AcceptedEntry> = Vec::new();
     let mut prev_classified = Vec::new();
     for raised in prev {
         let ruling = ruling_on(&rulings, &raised);
-        let Raised { f, entry: p, .. } = raised;
+        let Raised { f, entry: p, also } = raised;
+        let carried_from = match text(p, "carried_from") {
+            c if c.is_empty() => prev_sha.clone(),
+            c => c,
+        };
         let s = prev_status.iter().copied().find(|o| matches_prev(o, &f));
         let ans = answers.iter().copied().find(|o| matches_prev(o, &f));
         let who = s
@@ -782,14 +866,17 @@ pub fn aggregate(
             Some(QuoteCheck::Unknown(e)) => Some(e),
             _ => None,
         };
-        let state = if reviewer_findings.iter().any(|w| {
+        let state = if let Some(held) = held_findings.of(&f) {
+            accepted_findings.push(accepted_finding(&f, held, Some(carried_from.clone()), also));
+            PrevState::Accepted
+        } else if reviewer_findings.iter().any(|w| {
             w.f.reviewer == f.reviewer
                 && w.f.is_sign_off() == f.is_sign_off()
                 && same_place(&w.f.file, &w.f.line, &f)
         }) {
             PrevState::Covered
         } else if let Acceptance::Accepted { by, commit } = &acceptance {
-            let nearby = |a: &AcceptedSignOff| same_place(&a.file, &a.line, &f);
+            let nearby = |a: &AcceptedEntry| same_place(&a.file, &a.line, &f);
             if !accepted_sign_offs[..accepted_fresh].iter().any(nearby) {
                 accepted_sign_offs.push(accepted_sign_off(&f, by.clone(), commit.clone()));
             }
@@ -835,10 +922,6 @@ pub fn aggregate(
         } else {
             PrevState::Open
         };
-        let carried_from = match text(p, "carried_from") {
-            c if c.is_empty() => prev_sha.clone(),
-            c => c,
-        };
         let reply = s
             .and_then(|s| field(s, "reply"))
             .or_else(|| ans.and_then(|a| field(a, "reply")))
@@ -863,6 +946,15 @@ pub fn aggregate(
             said_open: status_is("open"),
             file_changed,
         });
+    }
+
+    // One raised again that the previous round has too is listed once, with where it came from.
+    for f in raised_again {
+        let key = f.key();
+        let same = |a: &AcceptedEntry| same_finding(&a.key(), &key);
+        if !accepted_findings.iter().any(same) {
+            accepted_findings.push(f);
+        }
     }
 
     let mut open = Vec::new();
@@ -1089,6 +1181,12 @@ pub fn aggregate(
             accepted_sign_offs.len()
         );
     }
+    if !accepted_findings.is_empty() {
+        summary += &format!(
+            " {} finding(s) a person accepted, in files that didn't change since; not blocking.",
+            accepted_findings.len()
+        );
+    }
     let carried_from = if carried.is_empty() {
         None
     } else {
@@ -1116,6 +1214,7 @@ pub fn aggregate(
         fixed_elsewhere_findings: fixed_elsewhere,
         resolved_findings: resolved,
         accepted_sign_offs,
+        accepted_findings,
         overall_approved: approved,
         context: summary.clone(),
         summary,

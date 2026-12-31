@@ -51,6 +51,7 @@ version = "0.52.3"
 # Raise it to "0.53.0" with the 0.53.0 release: aggregate-reviews.sh relies on conductor pipeline review-state reading the reviewers' `previous` rulings (#4689; an older conductor ignores them, so a finding its reviewer ruled resolved can still block, and one ruled open blocks as "did not approve but listed no finding").
 # Raise it to "0.53.0" with the 0.53.0 release: check-pr-ready.sh calls conductor pipeline pr-facts through lib-pr-facts.sh (#4730; with an older conductor check-pr-ready.sh fails).
 # Raise it to "0.53.0" with the 0.53.0 release: check-pr-ready.sh calls conductor pipeline pr-ready-check through lib-pr-ready.sh, and reads new facts from pr-facts (#4126; with an older conductor check-pr-ready.sh fails).
+# Raise it to "0.53.0" with the 0.53.0 release: accepted-tests.sh, aggregate-reviews.sh and check-pr-ready.sh rely on accepted_findings and ended_acceptances from conductor pipeline accepted-tests, review-state and pr-facts (#4520; with an older conductor an accepted finding blocks again after any commit, and the merge refuses instead of asking).
 min_conductor = "0.51.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.

@@ -60,6 +60,7 @@ fn content(approved: bool) -> ReviewContent {
         decided_findings: vec![],
         nonblocking_warnings: vec![],
         unverified_findings: vec![],
+        accepted_findings: vec![],
     }
 }
 
@@ -74,7 +75,7 @@ fn data_of(body: &str) -> ReviewData {
 
 fn readable(body: &str) -> ReviewContent {
     match data_of(body) {
-        ReviewData::Readable(content) => content,
+        ReviewData::Readable(content) => *content,
         other => panic!("expected readable data, got {other:?}"),
     }
 }
@@ -305,6 +306,7 @@ impl Random {
             decided_findings: self.findings(),
             nonblocking_warnings: self.findings(),
             unverified_findings: self.findings(),
+            accepted_findings: self.findings(),
         }
     }
 }
@@ -328,7 +330,7 @@ fn what_is_written_is_read_back_equal_for_any_text() {
             assert_eq!(answer.reviews.len(), 1, "seed {seed}");
             assert_eq!(
                 answer.reviews[0].data,
-                ReviewData::Readable(content.clone()),
+                ReviewData::Readable(Box::new(content.clone())),
                 "seed {seed}, body {body:?}"
             );
             if delivery == ReviewDelivery::Comment {

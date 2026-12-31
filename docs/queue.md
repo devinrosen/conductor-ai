@@ -1481,7 +1481,8 @@ agent's shell, the TUI and the web routes are a person's and are never limited.
 - **Gate kinds:** `plan` (a plan's approval), `review_stop` (an iterate-pr stop or pushback),
   `pipeline` (a review withheld because the PR changes the pipeline: a merge gate's sign-off, and
   `queue approve` of a `sign-off` item), `removed_tests` (a merge gate for removed or changed tests,
-  and an iterate-pr stop whose `review_stop_reason` has `sign_off`). A gate that asks for several
+  and an iterate-pr stop whose `review_stop_reason` has `sign_off`). A merge gate that asks again
+  about a finding accepted before its code changed is `review_stop` too (#4520). A gate that asks for several
   reasons needs all of them allowed. A gate whose kind can't be told, and one that only asks for a
   confirmation, is a person's.
 - Every gate an agent answers is checked, in a queue item's run or not, against the policy of the

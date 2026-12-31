@@ -221,13 +221,14 @@ assert_context_contains "2 removed or flipped test(s) are accepted for the rest 
 assert_comment_has "**Accepted for the rest of this PR**"
 assert_comment_has '- `src/a.rs`: `gone` (removed)'
 assert_comment_has '- `src/a.rs`: `allows &lt;!-- x` → `denies x` (flipped)'
-assert_comment_has "The other findings are accepted at this commit only."
+assert_comment_has "The other findings are accepted while the files they are about stay the same."
 assert_eq "new body" "$(cat "$stub/edited" 2>/dev/null)" "the PR body"
 
 case_begin "an acceptance without a sign-off finding records no test (#4312)"
 new_case
 run_record
 assert_exit 0
+assert_comment_has "a finding without a file is accepted at this commit only"
 assert_jq '.accepted_tests == []'
 case "$(cat "$stub/comment")" in *"rest of this PR"*) fail "the comment speaks of tests" ;; esac
 

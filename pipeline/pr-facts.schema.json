@@ -287,6 +287,41 @@
       ],
       "type": "object"
     },
+    "EndedAcceptance": {
+      "additionalProperties": false,
+      "description": "An acceptance of a finding that no longer holds, and what ended it.",
+      "properties": {
+        "accepted_at": {
+          "type": "string"
+        },
+        "accepted_by": {
+          "type": "string"
+        },
+        "changed_files": {
+          "description": "The finding's file and those its text names, as far as they changed since.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "diff": {
+          "description": "Their diff since the accepted commit. A long one is cut, and its last line says so.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "accepted_by",
+        "accepted_at",
+        "changed_files",
+        "diff"
+      ],
+      "type": "object"
+    },
     "FailedCheck": {
       "properties": {
         "infrastructure_error": {
@@ -681,6 +716,20 @@
       },
       "type": "array"
     },
+    "ended_acceptances": {
+      "description": "For each blocking finding of the review, in its order, a person's acceptance of that same\nfinding which ended because a file it is about changed (#4520). The merge gate can ask about\nit again. Null without one, for a finding about a removed test, and when the gate can't ask.",
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/EndedAcceptance"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "type": "array"
+    },
     "gate_sign_off": {
       "anyOf": [
         {
@@ -789,6 +838,7 @@
     "github_approval",
     "answered_by",
     "earlier_acceptances",
+    "ended_acceptances",
     "checks",
     "pipeline_files",
     "base",
