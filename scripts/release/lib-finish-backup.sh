@@ -38,7 +38,6 @@ trial=0
 trial_why=
 newer=0
 newer_why=
-dry_newer=0
 trial_dir=
 
 # human KB — a size for a person: KB under 1 MB, else MB (rounded up).
@@ -278,11 +277,11 @@ runkon_lock() {
     | awk '/^name = "runkon-/ { n = $3 } /^version = / && n != "" { print n, $3; n = "" }'
 }
 
-# dry_trial_note — whether there would be a trial; sets trial for the space estimate, and
-# dry_newer, a prediction of whether the new build would migrate the database (#4702).
+# dry_trial_note — whether there would be a trial; sets trial for the space estimate, and newer,
+# a prediction of whether the new build would migrate the database (#4702).
 dry_trial_note() {
   local have latest
-  trial=0 dry_newer=0
+  trial=0 newer=0
   if [[ ! -f $bk_db ]]; then
     echo "[dry-run] no database at $bk_db: no migration trial"
     return 0
@@ -291,14 +290,14 @@ dry_trial_note() {
   latest=$(git show origin/main:conductor-core/src/db/migrations.rs 2>/dev/null \
     | sed -n -E 's/^pub const LATEST_SCHEMA_VERSION: u32 = ([0-9]+);.*/\1/p') || latest=
   if [[ -z $have || -z $latest ]]; then
-    trial=1 dry_newer=1
+    trial=1 newer=1
     echo "[dry-run] prediction: would build conductor $v first, and try its migration on a copy of the database when its schemas differ (the versions can't be read here)"
   elif [[ $have != "$latest" ]]; then
-    trial=1 dry_newer=1
+    trial=1 newer=1
     echo "[dry-run] prediction: would build conductor $v first, and try its migration on a copy of the database: conductor schema $have -> $latest"
   elif ! git rev-parse -q --verify "v${bk_dir##*/}^{commit}" >/dev/null \
     || [[ $(runkon_lock "v${bk_dir##*/}") != "$(runkon_lock origin/main)" ]]; then
-    trial=1 dry_newer=1
+    trial=1 newer=1
     echo "[dry-run] prediction: would build conductor $v first; the runkon crates may have changed since ${bk_dir##*/}, so the new build decides whether there is a migration trial (conductor schema stays $have)"
   else
     echo "[dry-run] prediction: would build conductor $v first; no migration trial: the schemas stay as they are (conductor schema $have)"

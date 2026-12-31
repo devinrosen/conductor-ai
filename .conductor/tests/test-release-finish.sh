@@ -1648,6 +1648,20 @@ conductor queue pause --let-merges-finish --reason installing 0.9.9
 conductor queue resume" "$(cat "$CALLS")" "calls"
 end_runs_case
 
+case_begin "runs outside the queue: an empty or unreadable reply of workflow active stops the install, and the queue is resumed"
+for reply in "" "not json" "[]"; do
+  backup_case
+  active_seq "$reply"
+  NEW_SCHEMAS="$NEWER" FINISH_QUEUE_POLL_SECS=0 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+  assert_exit 1
+  assert_stderr_contains "so it can't tell that no run outside the queue is going; nothing is installed"
+  if installed; then fail "installed on the reply '$reply': $(cat "$CALLS")"; fi
+  assert_eq "install-cli --root
+conductor queue pause --let-merges-finish --reason installing 0.9.9
+conductor queue resume" "$(cat "$CALLS")" "calls"
+  end_runs_case
+done
+
 case_begin "runs outside the queue: the same schema gives a warning and installs"
 backup_case
 export ACTIVE_JSON="$(runs "$OUT1_STEP")"
