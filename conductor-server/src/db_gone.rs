@@ -2,13 +2,13 @@
 //!
 //! Every 30 seconds a task of its own looks whether the path of the database still leads to the
 //! file the server opened first ([`DatabaseFile`]). After two failed looks in a row it prints the
-//! line and ends the process at once with [`DATABASE_GONE_EXIT_CODE`], as a SIGTERM ends it: open
+//! line and ends the process at once with `DATABASE_GONE_EXIT_CODE`, as a SIGTERM ends it: open
 //! requests and event streams are cut off, because no request can be answered from a database that
 //! is gone. A server that launchd keeps running is started again by it.
 
 use std::time::Duration;
 
-use conductor_core::db::{DatabaseFile, Gone, Look, Watcher, DATABASE_GONE_EXIT_CODE};
+use conductor_core::db::{DatabaseFile, Gone, Look, Watcher};
 use tokio::time::MissedTickBehavior;
 
 /// How often the server looks. No setting changes it: tests call [`watch`] with a short one.
@@ -37,17 +37,9 @@ async fn watch<F: FnOnce(Gone)>(period: Duration, mut file: DatabaseFile, on_gon
     }
 }
 
-/// The exit code and the last line of the server `pid` whose database is `gone`.
-fn ending(gone: &Gone, pid: u32) -> (i32, String) {
-    (DATABASE_GONE_EXIT_CODE, gone.line(Watcher::Server, pid))
-}
-
-/// End the server whose database is `gone`: the line in the log and on stderr, then the exit.
+/// End the server whose database is `gone`, as the queue processes end (`Gone::end`).
 fn end_server(gone: Gone) {
-    let (code, line) = ending(&gone, std::process::id());
-    tracing::error!("{line}");
-    eprintln!("{line}");
-    std::process::exit(code);
+    gone.end(Watcher::Server)
 }
 
 #[cfg(test)]
@@ -55,7 +47,6 @@ mod tests {
     use super::*;
     use conductor_core::db::GoneWhy;
     use conductor_core::test_helpers::TestDb;
-    use std::path::PathBuf;
 
     const SHORT: Duration = Duration::from_millis(50);
 
@@ -110,21 +101,5 @@ mod tests {
         std::fs::rename(&aside, db.path()).unwrap();
         tokio::time::sleep(SHORT * 5).await;
         assert!(gone.try_recv().is_err(), "the server goes on");
-    }
-
-    #[test]
-    fn the_server_ends_with_exit_code_77_and_its_line() {
-        let gone = Gone {
-            path: PathBuf::from("/home/me/.conductor/conductor.db"),
-            why: GoneWhy::Replaced,
-        };
-        let (code, line) = ending(&gone, 4712);
-        assert_eq!(code, DATABASE_GONE_EXIT_CODE);
-        assert_eq!(code, 77);
-        assert_eq!(
-            line,
-            "the database /home/me/.conductor/conductor.db was replaced by another file: server \
-             (pid 4712) ends. Start it again with `conductor server run`"
-        );
     }
 }

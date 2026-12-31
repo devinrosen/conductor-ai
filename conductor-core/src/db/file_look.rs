@@ -61,10 +61,12 @@ pub struct Gone {
 }
 
 /// Why a look failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoneWhy {
-    /// Nothing is at the path, or it can't be read.
+    /// Nothing is at the path.
     Missing,
+    /// The path is there but can't be read (permission denied, an I/O error); holds the error.
+    Unreadable(String),
     /// Another file is at the path.
     Replaced,
 }
@@ -136,7 +138,8 @@ impl DatabaseFile {
                 return Look::Same;
             }
             Ok(_) => GoneWhy::Replaced,
-            Err(_) => GoneWhy::Missing,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => GoneWhy::Missing,
+            Err(e) => GoneWhy::Unreadable(e.to_string()),
         };
         self.misses += 1;
         let gone = Gone {
@@ -158,11 +161,24 @@ pub fn look_at(file: &mut Option<DatabaseFile>) -> Look {
 }
 
 impl Gone {
-    fn what(&self) -> &'static str {
-        match self.why {
-            GoneWhy::Missing => "is gone",
-            GoneWhy::Replaced => "was replaced by another file",
+    fn what(&self) -> String {
+        match &self.why {
+            GoneWhy::Missing => "is gone".to_string(),
+            GoneWhy::Unreadable(e) => format!("can't be read ({e})"),
+            GoneWhy::Replaced => "was replaced by another file".to_string(),
         }
+    }
+
+    /// End this process, whose database is gone: the line in the log and on stderr, both flushed,
+    /// then [`DATABASE_GONE_EXIT_CODE`]. The one place the queue runner, `queue serve-outside` and
+    /// the server end this way.
+    pub fn end(&self, who: Watcher) -> ! {
+        let line = self.line(who, std::process::id());
+        tracing::error!("{line}");
+        eprintln!("{line}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        std::process::exit(DATABASE_GONE_EXIT_CODE)
     }
 
     /// The last line of process `pid`, `who`, in its log and on stderr.
@@ -268,7 +284,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_path_that_cant_be_read_counts_as_missing() {
+    fn a_path_that_cant_be_read_is_unreadable_and_says_why() {
         use std::os::unix::fs::PermissionsExt;
         // Root reads any folder.
         // SAFETY: geteuid has no preconditions and can't fail.
@@ -283,12 +299,20 @@ mod tests {
         let first = file.look();
         let second = file.look();
         std::fs::set_permissions(dir, before).unwrap();
-        let gone = Gone {
-            path: db.path().to_path_buf(),
-            why: GoneWhy::Missing,
+        let Look::Missed(first) = first else {
+            panic!("a first miss")
         };
-        assert_eq!(first, Look::Missed(gone.clone()));
-        assert_eq!(second, Look::Gone(gone));
+        let Look::Gone(second) = second else {
+            panic!("a second miss")
+        };
+        for gone in [first, second] {
+            let GoneWhy::Unreadable(e) = &gone.why else {
+                panic!("unreadable, not {:?}", gone.why)
+            };
+            assert!(!e.is_empty());
+            assert!(gone.line(Watcher::Server, 1).contains("can't be read"));
+            assert!(!gone.line(Watcher::Server, 1).contains("is gone"));
+        }
     }
 
     #[test]

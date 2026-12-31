@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use conductor_core::config::Config;
-use conductor_core::db::{file_look, DatabaseFile, Gone, Look, Watcher, DATABASE_GONE_EXIT_CODE};
+use conductor_core::db::{file_look, DatabaseFile, Look, Watcher};
 use conductor_core::queue::assignments::AssignRequest;
 use conductor_core::queue::outside::{self, ServeEnd};
 use conductor_core::queue::runkon::{run_loop, LoopEnd};
@@ -568,22 +568,10 @@ fn serve_outside(conn: &Connection, config: &Config) -> Result<()> {
             ServeEnd::NobodyWaits => "No run started outside the queue waits any more.",
             ServeEnd::QueueRunner => "A queue runner is running, and serves them.",
             ServeEnd::AlreadyServed => "Another process already serves them.",
-            ServeEnd::DatabaseGone(gone) => end_database_gone(&gone, Watcher::ServeOutside, pid),
+            ServeEnd::DatabaseGone(gone) => gone.end(Watcher::ServeOutside),
         }
     );
     Ok(())
-}
-
-/// End this process, whose database is gone (#4701): the line in the log and on stderr, then
-/// [`DATABASE_GONE_EXIT_CODE`]. The caller's first connection is still open, so SQLite closes none
-/// of the old file's last connections and touches nothing at its path.
-fn end_database_gone(gone: &Gone, who: Watcher, pid: u32) -> ! {
-    let line = gone.line(who, pid);
-    tracing::error!("{line}");
-    eprintln!("{line}");
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    let _ = std::io::Write::flush(&mut std::io::stderr());
-    std::process::exit(DATABASE_GONE_EXIT_CODE)
 }
 
 /// `queue run --foreground`: the runner loop, in this process.
@@ -630,12 +618,12 @@ fn run_foreground(conn: &Connection, config: &Config) -> Result<()> {
                             tracing::warn!("{}", miss.warning(Watcher::QueueRunner));
                             std::thread::sleep(DEAD_RUNNER_POLL);
                         }
-                        Look::Gone(gone) => end_database_gone(&gone, Watcher::QueueRunner, pid),
+                        Look::Gone(gone) => gone.end(Watcher::QueueRunner),
                     }
                 }
                 continue;
             }
-            LoopEnd::DatabaseGone(gone) => end_database_gone(&gone, Watcher::QueueRunner, pid),
+            LoopEnd::DatabaseGone(gone) => gone.end(Watcher::QueueRunner),
             LoopEnd::AlreadyRunning { pid: Some(live) } => {
                 println!("Queue runner already running (pid {live}); exiting.")
             }
