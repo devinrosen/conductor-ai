@@ -253,7 +253,7 @@ mod tests {
     fn the_same_file_looks_the_same_every_time() {
         let (db, conn) = TestDb::open();
         let mut file = DatabaseFile::of(&conn).expect("a file");
-        assert_eq!(file.path(), db.path().canonicalize().unwrap());
+        assert_eq!(file.path(), db.path());
         for _ in 0..3 {
             assert_eq!(file.look(), Look::Same);
         }
@@ -391,15 +391,14 @@ mod tests {
     fn an_armed_guard_refuses_to_open_a_replaced_database_and_leaves_it_unchanged() {
         let (db, conn) = TestDb::open();
         let file = DatabaseFile::of(&conn).expect("a file");
-        let path = &db.path().canonicalize().unwrap();
         file.arm_open_guard();
-        assert!(crate::db::open_database(path).is_ok());
-        let bytes = replace(path);
-        assert!(crate::db::open_database(path).is_err());
-        assert!(crate::db::open_database_compat(path).is_err());
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
-        std::fs::remove_file(path).unwrap();
-        assert!(crate::db::open_database(path).is_err());
-        assert!(!path.exists());
+        assert!(crate::db::open_database(db.path()).is_ok());
+        let bytes = replace(db.path());
+        assert!(crate::db::open_database(db.path()).is_err());
+        assert!(crate::db::open_database_compat(db.path()).is_err());
+        assert_eq!(std::fs::read(db.path()).unwrap(), bytes);
+        std::fs::remove_file(db.path()).unwrap();
+        assert!(crate::db::open_database(db.path()).is_err());
+        assert!(!db.path().exists());
     }
 }
