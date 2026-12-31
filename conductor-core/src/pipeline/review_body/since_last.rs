@@ -2,6 +2,8 @@
 //!
 //! The first that holds, from this round's findings and then from git:
 //!
+//! - **Resolved**, with the reason of the reviewer that raised it, which ruled so (#4689). It is
+//!   first, and only at its exact place: an open finding of the same reviewer nearby is another one.
 //! - **Still open**: a reviewer raised it again (the same reviewer and file, within 10 lines, as the
 //!   aggregator matches) or it was carried over. "Not blocking" when it is now a warning that
 //!   doesn't block (#3722).
@@ -15,7 +17,7 @@
 
 use serde_json::{Number, Value};
 
-use super::sections::text;
+use super::sections::{is_sign_off, text};
 use super::{Findings, PrHistory};
 use crate::pipeline::review_state::model::{num, objects, tonumber, tostring, Object};
 
@@ -131,13 +133,22 @@ fn from_findings(finding: &Value, now: &Findings) -> Option<(&'static str, Strin
             format!("{before}{value}")
         }
     };
+    if let Some(ruled) = exact(&now.resolved) {
+        let reason = one_space(&text(&ruled, "reason"));
+        let detail = if reason.is_empty() {
+            " — the reviewer says so".to_string()
+        } else {
+            format!(" — the reviewer: {reason}")
+        };
+        return Some(("Resolved", detail));
+    }
     if same_place(&now.blocking).is_some() {
         return Some(("Still open", String::new()));
     }
     if same_place(&now.warnings).is_some() {
         return Some(("Still open, not blocking (warning)", String::new()));
     }
-    if finding.get("sign_off") == Some(&Value::Bool(true)) {
+    if is_sign_off(finding) {
         if let Some(a) = same_place(&now.accepted) {
             let (by, at) = (text(&a, "accepted_by"), text(&a, "accepted_commit"));
             return Some(("Accepted by a person", format!(" — by {by} at {at}")));

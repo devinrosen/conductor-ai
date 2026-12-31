@@ -19,6 +19,9 @@ const DATA_START: &str = "<!-- conductor-review-data:v1 ";
 struct Told {
     changed_files: Vec<String>,
     changed_lines: ChangedLines,
+    /// Git can't compare HEAD with the base branch, and says this.
+    #[serde(default)]
+    diff_error: Option<String>,
     commits_since: Option<usize>,
     files_since: Option<usize>,
     known: Vec<String>,
@@ -35,10 +38,14 @@ struct LineChange {
 
 impl PrHistory for Told {
     fn changed_files(&self, _: &str) -> Result<Vec<String>, String> {
-        Ok(self.changed_files.clone())
+        self.diff_error
+            .clone()
+            .map_or(Ok(self.changed_files.clone()), Err)
     }
     fn changed_lines(&self, _: &str) -> Result<ChangedLines, String> {
-        Ok(self.changed_lines.clone())
+        self.diff_error
+            .clone()
+            .map_or(Ok(self.changed_lines.clone()), Err)
     }
     fn commits_since(&self, _: &str) -> Result<usize, String> {
         self.commits_since.ok_or_else(|| "no count".to_string())
@@ -530,6 +537,54 @@ fn nothing_is_dropped_without_a_diff() {
         assert_eq!(answer.dropped, []);
         assert!(noted(&answer, "skipping off-diff filter"));
     }
+}
+
+#[test]
+fn a_failed_git_diff_is_told_apart_from_an_empty_one() {
+    let mut aggregate = blocked(json!([finding(3, "m")]));
+    aggregate["off_diff_findings"] = json!([finding(1, "m")]);
+    let failed = Told {
+        diff_error: Some("unknown revision".to_string()),
+        ..Told::default()
+    };
+    let answer = built(&input(aggregate.clone()), &failed);
+    for rest in [
+        "skipping off-diff filter",
+        "off-diff findings are not checked",
+    ] {
+        let note = answer.notes.iter().find(|n| n.contains(rest)).unwrap();
+        let said = "Warning: git diff origin/main...HEAD failed (unknown revision) — ";
+        assert!(note.starts_with(said), "{note}");
+    }
+    let empty = built(&input(aggregate), &Told::default());
+    assert!(noted(
+        &empty,
+        "git diff returned no files for origin/main...HEAD"
+    ));
+    assert!(!noted(&empty, "failed"));
+}
+
+#[test]
+fn a_ruled_resolved_finding_shows_the_reviewers_reason() {
+    let previous =
+        |line: u64| json!({"file": "src/a.txt", "line": line, "reviewer": "Correctness"});
+    let mut aggregate = blocked(json!([finding(38, "another one")]));
+    aggregate["resolved_findings"] = json!([
+        {"file": "src/a.txt", "line": 40, "reviewer": "Correctness", "reason": "one per enum\nstays"},
+        {"file": "src/a.txt", "line": 90, "reviewer": "Correctness", "reason": ""},
+    ]);
+    let answer = answer(
+        aggregate,
+        json!({"previous_round": {
+            "previous_available": "true", "previous_head": SHA,
+            "previous_blocking": [previous(38), previous(40), previous(90)],
+        }}),
+    );
+    let expected = "### Since the last review\n\
+        - **Still open:** `src/a.txt:38` (Correctness)\n\
+        - **Resolved:** `src/a.txt:40` (Correctness) — the reviewer: one per enum stays\n\
+        - **Resolved:** `src/a.txt:90` (Correctness) — the reviewer says so\n";
+    assert!(answer.body.contains(expected), "{}", answer.body);
 }
 
 #[test]

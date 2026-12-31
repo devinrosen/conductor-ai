@@ -11,6 +11,11 @@ use crate::pipeline::verify_plan::git;
 /// at HEAD.
 pub type ChangedLines = BTreeMap<String, Vec<(u64, u64)>>;
 
+/// The PR's own changes against its base branch, as a git range.
+pub(super) fn pr_range(base: &str) -> String {
+    format!("origin/{base}...HEAD")
+}
+
 /// What [`super::build`] asks of the local git history. An error is a git command that failed.
 pub trait PrHistory {
     /// The files the PR changes against `origin/<base>`.
@@ -50,12 +55,12 @@ impl GitPrHistory<'_> {
 
 impl PrHistory for GitPrHistory<'_> {
     fn changed_files(&self, base: &str) -> Result<Vec<String>, String> {
-        let range = format!("origin/{base}...HEAD");
-        Ok(lines(&git(self.repo, &["diff", "--name-only", &range])?))
+        let out = git(self.repo, &["diff", "--name-only", &pr_range(base)])?;
+        Ok(lines(&out))
     }
 
     fn changed_lines(&self, base: &str) -> Result<ChangedLines, String> {
-        let range = format!("origin/{base}...HEAD");
+        let range = pr_range(base);
         let diff = git(
             self.repo,
             &["diff", "--no-color", "--no-ext-diff", "-U0", &range],

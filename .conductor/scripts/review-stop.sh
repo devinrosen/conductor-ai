@@ -101,17 +101,21 @@ emit() { # MARKER_JSON CONTEXT REASON ROUNDS PROMPT [BLOCKING REPEATED MAX_ROUND
 }
 
 # check_result CONTEXTS — fail when the result of the submit-review after the latest
-# review-aggregator doesn't fit.
+# review-aggregator doesn't fit. Contexts that jq can't read are only a warning: the step never
+# fails for them (header).
 check_result() {
-  local file rc=0
+  local file err rc=0
   file=$(mktemp "${TMPDIR:-/tmp}/review-stop.XXXXXX") || return 1
-  jq -c "${FINDINGS_JQ_DEFS}"'
+  if ! err=$(jq -c "${FINDINGS_JQ_DEFS}"'
     run_entries as $entries
     | ([ $entries[] | select(.step == "review-aggregator") ] | last) as $latest
     | select($latest != null and ($latest.o | has("review_id") | not))
     | [ $entries[] | select(.step == "submit-review" and .idx > $latest.idx) ] | last // empty | .o
     | select([ has("review_id", "review_url", "event", "reviewed_sha", "incomplete", "stale", "overall_approved") ] | any)
-  ' > "${file}" 2>/dev/null <<< "$1" || true
+  ' 2>&1 > "${file}" <<< "$1"); then
+    echo "Warning: the result of submit-review is not checked: the run's step outputs can't be read (${err})." >&2
+    : > "${file}"
+  fi
   if [ -s "${file}" ] && ! PC_STDIN_FILE="${file}" pipeline_conductor pipeline review-result; then
     if pipeline_conductor_unavailable; then
       echo "Warning: the result of submit-review is not checked: this conductor has no \`pipeline review-result\` (0.53.0 or later)." >&2

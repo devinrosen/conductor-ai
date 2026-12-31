@@ -213,7 +213,7 @@ if [ "${DRY_RUN:-false}" = "true" ]; then
   jq -r --arg delivery "${DELIVERY}" '"delivery: \($delivery), event: \(.event) \(.comment_reasons | join(", "))",
     (.aggregate as $a | "reviewed_by:", ($a.reviewed_by // ""),
       ("carried_reviewers", "blocking_findings", "answered_findings", "decided_findings", "off_diff_findings",
-       "in_pr_off_diff_findings", "off_diff_duplicates", "nonblocking_warnings", "unverified_findings"
+       "in_pr_off_diff_findings", "off_diff_duplicates", "nonblocking_warnings", "unverified_findings", "resolved_findings"
        | "\(.):", ($a[.] // [] | tojson))),
     "body:", .body' "${WORK}/review.json"
   exit 0

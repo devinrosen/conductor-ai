@@ -23,7 +23,7 @@ use super::posted_review::{self, data_marker, ReviewContent, ReviewScope};
 use super::review_state::model::{
     self, iter_values, num, prefix_chars, to_jq_json, tonumber, tostring, Object, SECURITY_REVIEWER,
 };
-use history::ChangedLines;
+use history::{pr_range, ChangedLines};
 pub use history::{GitPrHistory, PrHistory};
 use sections::{key, shown, text, Review, Roster};
 
@@ -267,10 +267,10 @@ pub fn build(input: &ReviewBodyInput, history: &impl PrHistory) -> Result<Review
     findings.block_unanswered_security();
 
     let base = input.base.as_deref().filter(|b| !b.is_empty());
-    let changed_files = base.map(|base| history.changed_files(base).unwrap_or_default());
+    let changed_files = changed_files(base, history);
     let mut every_finding_dropped = false;
-    match changed_files.as_deref() {
-        Some(files @ [_, ..]) => {
+    match &changed_files {
+        Ok(files) => {
             let blocking_dropped = findings.drop_outside_diff(files, &mut dropped);
             aggregate.insert(
                 "blocking_findings_dropped".to_string(),
@@ -278,12 +278,8 @@ pub fn build(input: &ReviewBodyInput, history: &impl PrHistory) -> Result<Review
             );
             every_finding_dropped = blocking_dropped > 0;
         }
-        _ => notes.push(format!(
-            "Warning: {} — skipping off-diff filter, so that no legitimate finding is dropped silently.",
-            match base {
-                Some(base) => format!("git diff returned no files for origin/{base}...HEAD"),
-                None => "could not resolve the PR's base branch".to_string(),
-            }
+        Err(problem) => notes.push(format!(
+            "Warning: {problem} — skipping off-diff filter, so that no legitimate finding is dropped silently."
         )),
     }
     if !findings.off_diff.is_empty() {
@@ -340,7 +336,7 @@ pub fn build(input: &ReviewBodyInput, history: &impl PrHistory) -> Result<Review
     };
 
     let scope_line = input.sections.coverage.then(|| {
-        let changed = changed_files.as_ref().map(Vec::len);
+        let changed = changed_files.as_ref().ok().map(Vec::len);
         sections::scope_line(&input.scope, changed, history, &mut notes)
     });
     let previous = input.previous_round.as_ref();
@@ -387,6 +383,16 @@ pub fn build(input: &ReviewBodyInput, history: &impl PrHistory) -> Result<Review
     })
 }
 
+/// The files the PR changes, never none of them, or why they can't be told.
+fn changed_files(base: Option<&str>, history: &impl PrHistory) -> Result<Vec<String>, String> {
+    let base = base.ok_or("could not resolve the PR's base branch")?;
+    match history.changed_files(base) {
+        Ok(files) if !files.is_empty() => Ok(files),
+        Ok(_) => Err(format!("git diff returned no files for {}", pr_range(base))),
+        Err(e) => Err(format!("git diff {} failed ({e})", pr_range(base))),
+    }
+}
+
 /// The lines the PR changes, `None` with a note when they can't be told.
 fn changed_lines(
     base: Option<&str>,
@@ -397,8 +403,8 @@ fn changed_lines(
         None => "PR base branch unresolved".to_string(),
         Some(base) => match history.changed_lines(base) {
             Ok(lines) if !lines.is_empty() => return Some(lines),
-            Ok(_) => format!("origin/{base}...HEAD adds or changes no lines"),
-            Err(_) => format!("git diff origin/{base}...HEAD failed"),
+            Ok(_) => format!("{} adds or changes no lines", pr_range(base)),
+            Err(e) => format!("git diff {} failed ({e})", pr_range(base)),
         },
     };
     notes.push(format!(
@@ -478,6 +484,8 @@ struct Findings {
     warnings: Vec<Value>,
     unverified: Vec<Value>,
     fixed_elsewhere: Vec<Value>,
+    /// Ruled resolved by the reviewer that raised them (#4689).
+    resolved: Vec<Value>,
     accepted: Vec<Value>,
     off_diff: Vec<Value>,
     /// Off-diff findings on lines the PR changed.
@@ -500,6 +508,7 @@ impl Findings {
             warnings: list("nonblocking_warnings")?,
             unverified: list("unverified_findings")?,
             fixed_elsewhere: list("fixed_elsewhere_findings")?,
+            resolved: list("resolved_findings")?,
             accepted: list("accepted_sign_offs")?,
             off_diff: list("off_diff_findings")?,
             in_pr_off_diff: Vec::new(),
