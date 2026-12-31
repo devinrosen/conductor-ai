@@ -75,7 +75,7 @@ fn data_of(body: &str) -> ReviewData {
 
 fn readable(body: &str) -> ReviewContent {
     match data_of(body) {
-        ReviewData::Readable(content) => content,
+        ReviewData::Readable(content) => *content,
         other => panic!("expected readable data, got {other:?}"),
     }
 }
@@ -330,7 +330,7 @@ fn what_is_written_is_read_back_equal_for_any_text() {
             assert_eq!(answer.reviews.len(), 1, "seed {seed}");
             assert_eq!(
                 answer.reviews[0].data,
-                ReviewData::Readable(content.clone()),
+                ReviewData::Readable(Box::new(content.clone())),
                 "seed {seed}, body {body:?}"
             );
             if delivery == ReviewDelivery::Comment {

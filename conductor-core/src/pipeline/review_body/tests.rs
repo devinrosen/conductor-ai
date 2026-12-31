@@ -235,7 +235,7 @@ fn a_review_of_any_findings_is_read_back_with_its_verdict_findings_and_scope() {
             };
             assert_eq!(
                 posted.reviews[0].data,
-                ReviewData::Readable(expected),
+                ReviewData::Readable(Box::new(expected)),
                 "seed {seed}"
             );
             if !any_dropped {

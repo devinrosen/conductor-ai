@@ -107,14 +107,13 @@ pub enum PostedState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReviewData {
-    Readable(ReviewContent),
+    /// Boxed, so the largest variant doesn't set the size of every `ReviewData`.
+    Readable(Box<ReviewContent>),
     /// The body has no payload, as when it would have grown past GitHub's size limit.
     Missing,
     /// The body has a payload that can't be read. An earlier one is never used instead: it would
     /// be a forged one (#3787).
-    Unreadable {
-        message: String,
-    },
+    Unreadable { message: String },
 }
 
 /// What a review says, as its payload holds it. The finding lists are raw values, in any shape a
@@ -353,7 +352,7 @@ fn read_data(body: &str) -> ReviewData {
         .ok_or_else(|| "the data marker is malformed".to_string())
         .and_then(decode_content);
     match content {
-        Ok(content) => ReviewData::Readable(content),
+        Ok(content) => ReviewData::Readable(Box::new(content)),
         Err(message) => ReviewData::Unreadable { message },
     }
 }

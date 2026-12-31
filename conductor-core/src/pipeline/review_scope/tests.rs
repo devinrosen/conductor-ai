@@ -65,7 +65,7 @@ fn request(requested: RequestedScope) -> ScopeRequest {
 }
 
 fn content(scope: ReviewScope) -> ReviewData {
-    ReviewData::Readable(ReviewContent {
+    ReviewData::Readable(Box::new(ReviewContent {
         overall_approved: false,
         incomplete: false,
         scope,
@@ -77,7 +77,7 @@ fn content(scope: ReviewScope) -> ReviewData {
         nonblocking_warnings: vec![],
         unverified_findings: vec![],
         accepted_findings: vec![],
-    })
+    }))
 }
 
 fn review(id: u64, commit: Option<&str>, data: ReviewData) -> ConductorReview {

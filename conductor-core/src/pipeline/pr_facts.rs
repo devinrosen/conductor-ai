@@ -793,7 +793,7 @@ impl Standing {
 
     fn facts(&self, covers_head: Option<CoversHead>) -> Review {
         let (data, content) = match &self.review.data {
-            ReviewData::Readable(content) => (DataState::Readable, Some(content)),
+            ReviewData::Readable(content) => (DataState::Readable, Some(content.as_ref())),
             ReviewData::Missing => (DataState::Missing, None),
             ReviewData::Unreadable { .. } => (DataState::Unreadable, None),
         };
