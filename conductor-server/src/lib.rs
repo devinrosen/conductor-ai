@@ -5,6 +5,7 @@ pub mod api_docs;
 pub mod auth;
 pub mod checks;
 pub mod db_events;
+pub(crate) mod db_gone;
 pub mod error;
 pub(crate) mod error_shape;
 pub mod events;

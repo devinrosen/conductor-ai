@@ -22,8 +22,8 @@ use crate::fallback::app_router;
 use crate::state::AppState;
 use crate::timings::Timings;
 use crate::{
-    milestone_sync, pool_assignments, pools, queue_routes, reaper, step_progress, tailscale,
-    ticket_sync,
+    db_gone, milestone_sync, pool_assignments, pools, queue_routes, reaper, step_progress,
+    tailscale, ticket_sync,
 };
 
 /// The options of `conductor server run`.
@@ -95,6 +95,8 @@ async fn serve(options: Options) -> Result<()> {
     conductor_core::config::load_config()?.server.validate()?;
 
     let conductor = Conductor::open()?;
+    // The file the server opened first, which it looks at every 30 seconds (#4701).
+    let database_file = conductor_core::db::DatabaseFile::of(&conductor.conn);
     // The old token becomes a key, so the apps that send it go on working. A failure fails the
     // start: the server would otherwise lock those apps out, or run open.
     if let Some(token) = &token {
@@ -201,6 +203,11 @@ async fn serve(options: Options) -> Result<()> {
 
     // Every 30 seconds: reap orphaned runs and stale worktrees, and notify about ended runs.
     reaper::spawn(state.clone());
+
+    // Every 30 seconds: end the server when its database file is gone or replaced.
+    if let Some(file) = database_file {
+        db_gone::spawn(file);
+    }
 
     // Shortly after startup and then every `sync_interval_minutes`: sync every repo's tickets.
     let _ = ticket_sync::spawn(&state).await;
