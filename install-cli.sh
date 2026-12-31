@@ -11,21 +11,41 @@
 # When conductor-web, the separate server binary of 0.42 and older, is installed,
 # this uninstalls it, so that an outdated server can't be started by mistake.
 #
-# Usage: ./install-cli.sh
+# With --root DIR it only builds: the same `cargo install`, with `--root DIR`, puts the
+# new conductor in DIR/bin and replaces nothing installed (no uninstall, no reconnect).
+# scripts/release/finish.sh builds this way before it holds the queue, to try the new
+# build's migration on a copy of the database; the install after it runs the same
+# command on the same CARGO_TARGET_DIR, which finds the build fresh and compiles nothing.
+#
+# Usage: ./install-cli.sh [--root DIR]
 set -e
 
-for arg in "$@"; do
-  case $arg in
+root=
+while [ "$#" -gt 0 ]; do
+  case $1 in
     --web)
       echo "error: --web was removed: the CLI install covers the server (conductor server run); run $0 without it" >&2
       exit 2 ;;
-    *) echo "usage: $0" >&2; exit 2 ;;
+    --root)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: $0 [--root DIR]" >&2; exit 2; }
+      root=$2
+      shift ;;
+    *) echo "usage: $0 [--root DIR]" >&2; exit 2 ;;
   esac
+  shift
 done
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 # Same target dir as build.sh, so the install reuses its build cache.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.conductor/cargo-target}"
+
+if [ -n "$root" ]; then
+  echo "==> Building conductor CLI from $REPO_ROOT into $root (nothing installed is replaced)..."
+  cd "$REPO_ROOT"
+  cargo install --path conductor-cli --locked --force --root "$root"
+  echo "==> Built: $("$root/bin/conductor" --version)"
+  exit 0
+fi
 
 echo "==> Installing conductor CLI (with the MCP and API servers) from $REPO_ROOT..."
 cd "$REPO_ROOT"
