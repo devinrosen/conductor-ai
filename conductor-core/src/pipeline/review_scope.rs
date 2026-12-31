@@ -369,10 +369,7 @@ fn needs_sign_off(content: &ReviewContent) -> bool {
 
 /// Whether git can take `text` as a commit: never an option or another revision.
 fn is_sha(text: &str) -> bool {
-    (7..=40).contains(&text.len())
-        && text
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    (7..=40).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A commit as the messages name it.

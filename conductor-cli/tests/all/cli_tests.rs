@@ -4579,7 +4579,12 @@ fn pipeline_posted_reviews_reads_what_gh_returned() {
     let older = REVIEW_POST.replace("4011", "4010").replace("-02T", "-01T");
     // Two pages, one array each.
     let pages = format!("[{older}]\n[{REVIEW_POST}]\n");
-    let by_app = ["--delivery", "review", "--trusted-bots", "other[bot], app[bot]"];
+    let by_app = [
+        "--delivery",
+        "review",
+        "--trusted-bots",
+        "other[bot], app[bot]",
+    ];
     let out = run(&by_app, &pages);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");

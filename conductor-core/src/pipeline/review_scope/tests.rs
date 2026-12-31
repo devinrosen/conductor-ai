@@ -102,11 +102,7 @@ fn posted(reviews: Vec<ConductorReview>) -> PostedReviews {
 
 /// The PR's only review, on `commit` with full scope.
 fn reviewed_on(commit: &str) -> PostedReviews {
-    posted(vec![review(
-        4011,
-        Some(commit),
-        content(ReviewScope::Full),
-    )])
+    posted(vec![review(4011, Some(commit), content(ReviewScope::Full))])
 }
 
 fn answer(request: &ScopeRequest, reviews: Option<&PostedReviews>) -> ScopeAnswer {
@@ -123,10 +119,7 @@ fn assert_full(answer: &ScopeAnswer, code: ReasonCode, text: &str) {
 
 #[test]
 fn a_requested_full_review_is_full_whatever_was_reviewed() {
-    let got = answer(
-        &request(RequestedScope::Full),
-        Some(&reviewed_on(LAST)),
-    );
+    let got = answer(&request(RequestedScope::Full), Some(&reviewed_on(LAST)));
     assert_full(
         &got,
         ReasonCode::Requested,
@@ -173,7 +166,13 @@ fn a_requested_incremental_review_keeps_its_commit_and_paths() {
 
 #[test]
 fn incremental_without_a_usable_commit_chooses_as_auto_does() {
-    for since in [None, Some(""), Some("--help"), Some("HEAD"), Some("77AB1C02")] {
+    for since in [
+        None,
+        Some(""),
+        Some("--help"),
+        Some("HEAD"),
+        Some("77AB1C02"),
+    ] {
         let mut asked = request(RequestedScope::Incremental);
         asked.since = since.map(str::to_string);
         let got = answer(&asked, Some(&reviewed_on(LAST)));
@@ -412,11 +411,7 @@ fn a_review_of_head_is_reused_with_its_own_scope() {
         );
     }
     let json: Value = serde_json::from_str(
-        &answer(
-            &request(RequestedScope::Auto),
-            Some(&reviewed_on(HEAD)),
-        )
-        .to_json(),
+        &answer(&request(RequestedScope::Auto), Some(&reviewed_on(HEAD))).to_json(),
     )
     .unwrap();
     assert_eq!(

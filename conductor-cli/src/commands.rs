@@ -2596,7 +2596,12 @@ pub enum PipelineCommands {
         delivery: ReviewDeliveryArg,
         /// The logins of the bots whose reviews count, with their `[bot]` suffix, separated by
         /// commas
-        #[arg(long, value_name = "LOGINS", default_value = "", hide_default_value = true)]
+        #[arg(
+            long,
+            value_name = "LOGINS",
+            default_value = "",
+            hide_default_value = true
+        )]
         trusted_bots: String,
     },
     /// Decide what the next review of a PR covers, or that an earlier one can be reused, and

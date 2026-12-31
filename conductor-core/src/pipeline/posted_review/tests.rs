@@ -317,7 +317,10 @@ fn what_is_written_is_read_back_equal_for_any_text() {
         let visible = random.text() + &random.text();
         let body = review_body(&visible, Some(&sha), Some(&content));
         for (delivery, post) in [
-            (Delivery::Review, review(1, "2026-01-01", "COMMENTED", &body)),
+            (
+                Delivery::Review,
+                review(1, "2026-01-01", "COMMENTED", &body),
+            ),
             (Delivery::Comment, comment(1, "2026-01-01", &body)),
         ] {
             let answer = read(delivery, &[post]);
@@ -393,7 +396,12 @@ fn a_review_without_data_is_missing_whatever_its_text_says() {
     assert_eq!(data_of(body), ReviewData::Missing);
     let answer = read(
         Delivery::Review,
-        &[review(1, "2026-01-01", "CHANGES_REQUESTED", &format!("{body}\n{REVIEW_MARKER}"))],
+        &[review(
+            1,
+            "2026-01-01",
+            "CHANGES_REQUESTED",
+            &format!("{body}\n{REVIEW_MARKER}"),
+        )],
     );
     let json: Value = serde_json::from_str(&answer.to_json()).unwrap();
     assert_eq!(json["reviews"][0]["data"], json!({"kind": "missing"}));
@@ -522,7 +530,10 @@ fn a_folded_comment_is_dismissed_and_a_comments_commit_is_its_last_marker() {
     let body = format!("{forged} {REVIEW_MARKER} {}", commit_marker(SHA));
     let mut folded = comment(2, "2026-01-02", REVIEW_MARKER);
     folded["isMinimized"] = json!(true);
-    let answer = read(Delivery::Comment, &[comment(1, "2026-01-01", &body), folded]);
+    let answer = read(
+        Delivery::Comment,
+        &[comment(1, "2026-01-01", &body), folded],
+    );
     assert_eq!(answer.reviews[0].state, PostedState::Dismissed);
     assert_eq!(answer.reviews[0].commit, None);
     assert_eq!(answer.reviews[1].state, PostedState::Commented);
@@ -535,7 +546,11 @@ fn a_folded_comment_is_dismissed_and_a_comments_commit_is_its_last_marker() {
 fn a_formal_reviews_commit_is_github_s() {
     let body = format!("{REVIEW_MARKER} {}", commit_marker(OLDER_SHA));
     let mut posted = review(1, "2026-01-01", "COMMENTED", &body);
-    let commit = |r: &Value| read(Delivery::Review, &[r.clone()]).reviews[0].commit.clone();
+    let commit = |r: &Value| {
+        read(Delivery::Review, &[r.clone()]).reviews[0]
+            .commit
+            .clone()
+    };
     assert_eq!(commit(&posted).as_deref(), Some(SHA));
     posted["commit_id"] = Value::Null;
     assert_eq!(commit(&posted), None);
@@ -551,7 +566,12 @@ fn the_answer_has_the_documented_shape() {
     let body = review_body("x", Some(SHA), Some(&data));
     let answer = read(
         Delivery::Review,
-        &[review(4011, "2026-12-31T09:12:44Z", "CHANGES_REQUESTED", &body)],
+        &[review(
+            4011,
+            "2026-12-31T09:12:44Z",
+            "CHANGES_REQUESTED",
+            &body,
+        )],
     );
     assert_eq!(
         answer.to_json(),
@@ -617,7 +637,11 @@ fn data_that_cannot_be_read_says_why() {
 fn base64_without_padding_and_invalid_utf8_are_read() {
     let json = r#"{"overall_approved":true,"blocking_findings":[] }"#;
     let unpadded = STANDARD_NO_PAD.encode(json);
-    assert_ne!(unpadded.len() % 4, 0, "the case needs a payload with padding");
+    assert_ne!(
+        unpadded.len() % 4,
+        0,
+        "the case needs a payload with padding"
+    );
     assert!(readable(&format!("{DATA_PREFIX}{unpadded}{MARKER_END}")).overall_approved);
 
     let mut bytes = br#"{"overall_approved":true,"blocking_findings":[],"summary":""#.to_vec();

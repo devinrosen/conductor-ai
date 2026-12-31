@@ -1487,7 +1487,8 @@ pub fn handle_posted_reviews(delivery: ReviewDeliveryArg, trusted_bots: &str) ->
         .map(str::to_string)
         .collect();
     let mut input = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::stdin(), &mut input).context("could not read stdin")?;
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut input)
+        .context("could not read stdin")?;
     match pipeline::read_posted_reviews(delivery, &bots, &String::from_utf8_lossy(&input)) {
         Ok(reviews) => {
             println!("{}", reviews.to_json());
