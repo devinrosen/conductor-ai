@@ -102,7 +102,8 @@ pub fn resolve(
     }
 }
 
-fn short(sha: &str) -> String {
+/// The first 7 characters of `sha`, as the summaries name a commit.
+pub(super) fn short(sha: &str) -> String {
     if sha.is_empty() {
         "no commit".to_string()
     } else {

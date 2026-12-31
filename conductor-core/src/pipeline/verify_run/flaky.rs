@@ -8,6 +8,9 @@ use std::path::Path;
 
 use regex_lite::Regex;
 
+/// The rerun's name in `checks`.
+pub const CHECK_NAME: &str = "flaky tests";
+
 /// The test fns under `krate/` (the crate *name* as a directory, as verify.sh matched it)
 /// whose lines overlap a changed line range of the diff against `merge_base`, sorted and
 /// unique. An untracked file counts as wholly changed. A test starts at its `#[test]`-style

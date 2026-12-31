@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # acceptance-checks.sh (#4364): the checks of verify.toml before the acceptance agent, without
-# those verify passed or CI ran on this commit. The real `conductor pipeline acceptance-checks`
+# those verify or an earlier step passed or CI ran on this commit. The real `conductor pipeline acceptance-checks`
 # (VERIFY_CONFIG_CONDUCTOR, set by run.sh) and ci-check-result.sh and verified-sha.sh, over a
 # scratch repo in cargo mode with stubs for cargo, gh and one device suite. The parts that need
 # neither are in Rust (pipeline::verify_run::acceptance).
@@ -849,6 +849,102 @@ assert_stderr_contains "SPLIT must be empty, wait or run"
 checks device SPLIT=wait
 assert_exit 1
 assert_stderr_contains "SPLIT is for PART checks only"
+
+# --- what an earlier step passed on the same commit (#4706) ---------------------------------------
+
+# in_step STEP — IN_STEP: the variables the engine gives a script step. run.sh clears them, so the
+# other cases keep no pass.
+in_step() { IN_STEP=(CONDUCTOR_STEP="$1" CONDUCTOR_WORKFLOW_RUN_ID="01-$1"); }
+
+case_begin "approval-checks, then the acceptance steps on the same commit: nothing runs again, and the counts line names the reused ones (#4706)"
+new_repo
+ci completed "$FMT_OK"
+in_step approval-checks
+checks checks "${IN_STEP[@]}"
+assert_exit 0
+assert_eq "Checks (checks) on ${HEAD_SHA:0:7}: 3 ran here, 0 passed in verify on this commit, 1 taken from CI." \
+  "$(field context)" "the counts line without a reused check"
+: > "$STUB/calls"
+in_step wait-for-acceptance-checks
+two_steps "${IN_STEP[@]}"
+assert_exit 0
+assert_no_run_step
+assert_no_markers
+assert_eq "" "$(cat "$STUB/calls")" "commands run"
+assert_eq "Checks (checks) on ${HEAD_SHA:0:7}: 0 ran here, 0 passed in verify on this commit, 3 passed in an earlier step on this commit, 1 taken from CI." \
+  "$(field context)" "the counts line with reused checks"
+assert_row "cargo clippy -p core" "| passed | \`${HEAD_SHA:0:7}\` | passed in approval-checks on ${HEAD_SHA:0:7}: no warnings |"
+assert_row "cargo fmt" 'CI job `Checks` passed it on this commit'
+
+case_begin "a new commit after approval-checks: every check runs again (#4706)"
+new_repo "$CONFIG" ""
+in_step approval-checks
+checks checks "${IN_STEP[@]}"
+assert_all_ran
+change core/src/lib.rs
+: > "$STUB/calls"
+in_step acceptance-checks
+checks checks "${IN_STEP[@]}"
+assert_exit 0
+assert_all_ran
+
+case_begin "an earlier step ran a check for fewer changed files: it runs again on the same commit, the others don't (#4706)"
+new_repo "$CONFIG" ""
+git reset -q --hard main
+change data/x.txt
+base_moves core/src/other.rs
+in_step approval-checks
+checks checks "${IN_STEP[@]}"
+assert_exit 0
+assert_ran '^nextest run .*package\(core\) & '
+assert_ran '^fmt '
+: > "$STUB/calls"
+in_step acceptance-checks
+checks checks MERGED_FROM="$FROM" "${IN_STEP[@]}"
+assert_exit 0
+assert_ran '^nextest run .*package\(core\)$'
+assert_not_ran '^fmt '
+assert_row "cargo fmt" "passed in approval-checks on ${HEAD_SHA:0:7}"
+: > "$STUB/calls"
+checks checks MERGED_FROM="$FROM" "${IN_STEP[@]}"
+assert_not_ran '^nextest run '
+assert_row "cargo nextest -p core" "passed in acceptance-checks on ${HEAD_SHA:0:7}"
+
+case_begin "a device check an earlier step passed leaves nothing for the device part (#4706)"
+device_repo "$CONFIG" ""
+in_step approval-suites
+checks device "${IN_STEP[@]}"
+assert_exit 0
+assert_ran '^tw-ui'
+: > "$STUB/calls"
+in_step acceptance-checks
+checks checks "${IN_STEP[@]}"
+assert_exit 0
+assert_no_marker device_checks_left
+assert_not_ran '^tw-ui'
+assert_row "$DEVICE" "passed in approval-suites on ${HEAD_SHA:0:7}"
+: > "$STUB/calls"
+checks device "${IN_STEP[@]}"
+assert_exit 0
+assert_eq "" "$(cat "$STUB/calls")" "commands of the device part"
+
+case_begin "a PR from a fork: an earlier step's passes count, its record and its CI still don't (#4706)"
+new_repo
+record "$HEAD_SHA" "$NAMES"
+echo true > "$STUB/fork"
+in_step approval-checks
+checks checks "${IN_STEP[@]}"
+assert_all_ran
+: > "$STUB/calls"
+in_step acceptance-checks
+two_steps "${IN_STEP[@]}"
+on_wait
+assert_marker checks_left
+on_run
+assert_exit 0
+assert_eq "" "$(cat "$STUB/calls")" "commands run"
+assert_ci_not_read
+assert_row "cargo fmt" "passed in approval-checks on ${HEAD_SHA:0:7}"
 
 # --- the tests listed as proof (#4365) ---------------------------------------------------------------
 
