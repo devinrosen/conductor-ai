@@ -1751,9 +1751,16 @@ GitHub is built in conductor-core, and the scripts keep every `gh` call:
 The Rust tests replay the old scripts' recorded outputs byte for byte, including one quirk kept
 for the same output: a multi-paragraph Summary loses its blank lines in the squash commit.
 
+**The merge check's facts (#4730).** `check-pr-ready.sh` reads the PR from GitHub through
+`lib-pr-facts.sh`, then gets the facts it decides on from `conductor pipeline pr-facts --input <file>`
+(`pipeline::pr_facts`) as one JSON document: what the last review covers, the checks, the base, the
+recipe and the review-pipeline files. A fact that can't be read is null and named in `unreadable`,
+so it never passes for "none". The script decides and acts. The command calls no GitHub and changes
+nothing.
+
 **How scripts call `conductor pipeline`.** Script calls to the `verify-config`, `verify-plan`,
-`changed`, `review-state`, `posted-reviews`, `review-scope`, `review-body`, `review-result`, `hook-context`, `commit-message`, `pr-body`,
-`review-acceptance`, `removed-tests` and `accepted-tests` subcommands go through
+`changed`, `review-state`, `posted-reviews`, `review-scope`, `pr-facts`, `review-body`, `review-result`, `hook-context`,
+`commit-message`, `pr-body`, `review-acceptance`, `removed-tests` and `accepted-tests` subcommands go through
 `pipeline_conductor` in `lib-pipeline-conductor.sh`. It runs `VERIFY_CONFIG_CONDUCTOR`
 (word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
 `verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the

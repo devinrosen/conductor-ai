@@ -14,6 +14,14 @@
 #     CI_RERUN_CONTEXT  one line for the step's context once this process reran something: the run,
 #                       the job and the matched line. Never put it in a refusal: it holds log text.
 #
+# ci_judge_failing FAILING_JSON HEAD, ci_rerun_judged
+#   The two halves of ci_rerun_failing, for a caller that looks at the judgement in between (#4730).
+#   ci_judge_failing reruns nothing. It sets CI_RERUN_VERDICT and CI_RERUN_SUFFIX as above, and
+#   CI_JUDGED_CHECKS to FAILING_JSON with `infrastructure_error` in each check: true when its run
+#   qualifies, false when the failure stands, null when that can't be told yet or wasn't looked at
+#   (another check's failure stands). ci_rerun_judged then reruns the runs that have finished. When
+#   GitHub refuses one, it sets CI_RERUN_VERDICT to refuse.
+#
 # A run's failed jobs are rerun (`gh run rerun RUN --failed`) only when all of this holds:
 # - Every failing check is a GitHub Actions job of a run on HEAD.
 # - The run is on attempt 1. The attempt number is the count, so a rerun happens at most once per
@@ -62,6 +70,9 @@ CI_REAL_FAILURE_RE="${CI_REAL_FAILURE_RE}|^[[:space:]]*(Tests|Test Suites):.*[^0
 CI_RERUN_VERDICT="refuse"
 CI_RERUN_SUFFIX=""
 CI_RERUN_CONTEXT=""
+# shellcheck disable=SC2034
+CI_JUDGED_CHECKS="[]"
+_CI_READY_RUNS=()
 _CI_SUFFIX_TEXT=" (rerun once after an infrastructure error)"
 # How many times a missing log is read while its run is still in progress.
 _CI_LOG_READS=3
@@ -499,14 +510,24 @@ _ci_rerun() {
   return 0
 }
 
-ci_rerun_failing() {
-  local head="$2" links others run runs ids state="" ready="" i
-  local ready_runs=() ready_what=() ready_names=()
+# _ci_judge_run RUN VALUE — records VALUE for RUN's checks in CI_JUDGED_CHECKS.
+_ci_judge_run() {
+  CI_JUDGED_CHECKS=$(jq -c --arg part "/actions/runs/$1/job/" --argjson value "$2" \
+    'map(if (.link // "") | contains($part) then .infrastructure_error = $value else . end)' <<< "${CI_JUDGED_CHECKS}")
+}
+
+ci_judge_failing() {
+  local head="$2" links others run runs ids later=""
   CI_RERUN_VERDICT="refuse"
   CI_RERUN_SUFFIX=""
+  CI_JUDGED_CHECKS="[]"
+  _CI_READY_RUNS=()
+  _CI_READY_WHAT=()
+  _CI_READY_NAMES=()
+  CI_JUDGED_CHECKS=$(jq -c 'map(.infrastructure_error = (if (.link // "") | test("/actions/runs/[0-9]+/job/[0-9]+") then null else false end))' <<< "$1") || return 0
   # "RUN JOB" for each check whose link is an Actions job; the names of the others.
   links=$(jq -r '.[] | (.link // "") | capture("/actions/runs/(?<run>[0-9]+)/job/(?<job>[0-9]+)") | "\(.run) \(.job)"' <<< "$1") || return 0
-  others=$(jq -r 'map(select((.link // "") | test("/actions/runs/[0-9]+/job/[0-9]+") | not) | .name) | join(", ")' <<< "$1") || return 0
+  others=$(jq -r 'map(select(.infrastructure_error == false) | .name) | join(", ")' <<< "${CI_JUDGED_CHECKS}") || return 0
   if [ -n "${others}" ] || [ -z "${links}" ]; then
     _ci_note "not rerunning ${others:-the failing checks}: not a GitHub Actions job"
     return 0
@@ -515,24 +536,36 @@ ci_rerun_failing() {
   runs=$(awk '!seen[$1]++ { print $1 }' <<< "${links}")
   for run in ${runs}; do
     ids=$(awk -v run="${run}" '$1 == run { print $2 }' <<< "${links}")
+    _CI_ANSWER=""
     _ci_look_at_run "${run}" "${ids}" "${head}"
-    [ "${_CI_STATE}" != refuse ] || return 0
-    state="${state} ${_CI_STATE}"
-    if [ "${_CI_STATE}" = ready ]; then
-      ready=1
-      ready_runs+=("${run}")
-      ready_what+=("${_CI_WHAT}")
-      ready_names+=("${_CI_NAMES}")
-    fi
+    case "${_CI_STATE}" in
+      refuse) _ci_judge_run "${run}" false; return 0 ;;
+      later) later=1 ;;
+      ready)
+        _CI_READY_RUNS+=("${run}")
+        _CI_READY_WHAT+=("${_CI_WHAT}")
+        _CI_READY_NAMES+=("${_CI_NAMES}") ;;
+    esac
+    # A stale check, or a log that may still appear, says nothing yet.
+    if [ "${_CI_STATE}" != stale ] && [ "${_CI_ANSWER}" = infra ]; then _ci_judge_run "${run}" true; fi
   done
   # Rerun only once every run qualifies for good: one still in progress can yet fail for real.
-  case "${state} " in *" later "*) ready="" ;; esac
-  if [ -n "${ready}" ]; then
-    for ((i = 0; i < ${#ready_runs[@]}; i++)); do
-      _ci_rerun "${ready_runs[$i]}" "${ready_what[$i]}" "${ready_names[$i]}" || return 0
-    done
-    CI_RERUN_SUFFIX="${_CI_SUFFIX_TEXT}"
-  fi
+  [ -z "${later}" ] || _CI_READY_RUNS=()
   CI_RERUN_VERDICT="wait"
+}
+
+ci_rerun_judged() {
+  local i
+  [ "${CI_RERUN_VERDICT}" = wait ] && [ "${#_CI_READY_RUNS[@]}" -gt 0 ] || return 0
+  for ((i = 0; i < ${#_CI_READY_RUNS[@]}; i++)); do
+    _ci_rerun "${_CI_READY_RUNS[$i]}" "${_CI_READY_WHAT[$i]}" "${_CI_READY_NAMES[$i]}" \
+      || { CI_RERUN_VERDICT="refuse"; return 0; }
+  done
+  CI_RERUN_SUFFIX="${_CI_SUFFIX_TEXT}"
+}
+
+ci_rerun_failing() {
+  ci_judge_failing "$1" "$2"
+  ci_rerun_judged
   return 0
 }

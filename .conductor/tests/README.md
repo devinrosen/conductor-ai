@@ -24,7 +24,9 @@ with `record-review-acceptance.sh`, the merge gate's `merge-gate.sh` and `record
 `detect-declared-reviewers.sh` runs `pipeline changed` (#3899, conductor 0.35.0 or later), and
 the scripts that read a posted review run `pipeline posted-reviews`, through `lib-review-delivery.sh`, and `review-scope.sh`
 runs `pipeline review-scope` (#4125, conductor 0.53.0 or later; the rules are conductor-core's `pipeline::posted_review` and
-`pipeline::review_scope` unit tests, and `test-review-format.sh` fails when a script names the review's markers), and
+`pipeline::review_scope` unit tests, and `test-review-format.sh` fails when a script names the review's markers),
+`check-pr-ready.sh` runs `pipeline pr-facts` through `lib-pr-facts.sh` (#4730, conductor 0.53.0 or later; the rules of its
+document are conductor-core's `pipeline::pr_facts` unit tests, so a new rule gets its case there), and
 `submit-review.sh` runs `pipeline review-body` and `review-stop.sh` runs `pipeline review-result` (#4729, conductor 0.53.0 or
 later; the rules are conductor-core's `pipeline::review_body` and `pipeline::review_result` unit tests, and
 `test-review-override.sh` runs both with a Python override of `submit-review`), all through
