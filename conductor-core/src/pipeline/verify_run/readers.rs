@@ -130,7 +130,8 @@ pub(super) fn clean_line(raw: &[u8]) -> String {
     let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     let s = strip_ansi(&String::from_utf8_lossy(raw));
-    if s.chars().count() > MAX_LINE_CHARS {
+    // A string has at least as many bytes as characters, so a short one needs no count.
+    if s.len() > MAX_LINE_CHARS && s.chars().count() > MAX_LINE_CHARS {
         s.chars().take(MAX_LINE_CHARS).collect()
     } else {
         s
@@ -139,7 +140,11 @@ pub(super) fn clean_line(raw: &[u8]) -> String {
 
 /// The lines of the log at `path`, streamed; none when it can't be read.
 pub fn lines(path: &Path) -> impl Iterator<Item = String> {
-    let mut reader = File::open(path).ok().map(BufReader::new);
+    lines_from(File::open(path).ok().map(BufReader::new))
+}
+
+/// The cleaned lines of `reader`, streamed; none without one.
+fn lines_from<R: BufRead>(mut reader: Option<R>) -> impl Iterator<Item = String> {
     let mut buf: Vec<u8> = Vec::new();
     std::iter::from_fn(move || {
         let r = reader.as_mut()?;
@@ -161,109 +166,392 @@ pub fn head(path: &Path, n: usize) -> Vec<String> {
     lines(path).take(n).collect()
 }
 
+// Collectors (#4695): each reader below takes one cleaned line at a time, so one pass over a
+// log can feed them all. Before a regex runs, a line passes a cheap test ([`Pre`]): a prefix, a
+// character or a word the regex can't match without. The test only saves the regex's work; a
+// line that fails it still counts for line numbers, `grep -A` context and `tail`.
+
+/// A condition a line must meet for a regex to match it.
+type Pre = fn(&str) -> bool;
+
+/// The shortest line, in bytes, any regex of [`read_failure`] can match: `-->`. A shorter one
+/// (an empty line, a lone `y`) only counts for line numbers, `-A` context and `tail`.
+const MIN_MATCH_BYTES: usize = 3;
+
+fn any_line(_: &str) -> bool {
+    true
+}
+
+/// `re_error` and `re_error_summary` start with `error`.
+fn may_be_error(l: &str) -> bool {
+    l.starts_with("error")
+}
+
+/// Each alternative of `re_panic` has its literal.
+fn may_be_panic(l: &str) -> bool {
+    l.contains("panicked at")
+        || l.contains("assertion ")
+        || l.contains("left: ")
+        || l.contains("right: ")
+}
+
+/// `re_cmd_error` ignores case: an ASCII line needs `error` or `fail` in some case. A line that
+/// isn't ASCII always goes to the regex, so its case folding is never second-guessed.
+fn may_be_cmd_error(l: &str) -> bool {
+    if !l.is_ascii() {
+        return true;
+    }
+    let b = l.as_bytes();
+    b.windows(4).any(|w| w.eq_ignore_ascii_case(b"fail"))
+        || b.windows(5).any(|w| w.eq_ignore_ascii_case(b"error"))
+}
+
+/// Every status of `re_nextest_status` starts with a capital letter, after any whitespace, and
+/// is followed by ` [`.
+fn may_be_nextest_status(l: &str) -> bool {
+    l.trim_start().starts_with(|c: char| c.is_ascii_uppercase()) && l.contains(" [")
+}
+
+/// `re_validate_fail`: `FAIL` at the start, or a `✗`.
+fn may_be_validate_fail(l: &str) -> bool {
+    l.starts_with("FAIL") || l.contains('✗')
+}
+
+/// `re_script_fail`: `FAIL  ` at the start.
+fn may_be_script_fail(l: &str) -> bool {
+    l.starts_with("FAIL  ")
+}
+
+/// `grep -E <re> | head -n max`, a line at a time.
+struct Grep<'r> {
+    re: &'r Regex,
+    pre: Pre,
+    max: usize,
+    out: Vec<String>,
+}
+
+impl<'r> Grep<'r> {
+    fn new(re: &'r Regex, pre: Pre, max: usize) -> Self {
+        Grep {
+            re,
+            pre,
+            max,
+            out: Vec::new(),
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.out.len() >= self.max
+    }
+
+    fn feed(&mut self, l: &str) {
+        if !self.full() && (self.pre)(l) && self.re.is_match(l) {
+            self.out.push(l.to_string());
+        }
+    }
+
+    fn finish(self) -> Vec<String> {
+        self.out
+    }
+}
+
+/// `grep -E -A<after> <re> | head -n <max>`, a line at a time; once `max` lines are out it
+/// takes no more.
+struct GrepAfter<'r> {
+    re: &'r Regex,
+    pre: Pre,
+    after: usize,
+    max: usize,
+    out: Vec<String>,
+    last_printed: Option<usize>,
+    left: usize,
+}
+
+impl<'r> GrepAfter<'r> {
+    fn new(re: &'r Regex, pre: Pre, after: usize, max: usize) -> Self {
+        GrepAfter {
+            re,
+            pre,
+            after,
+            max,
+            out: Vec::new(),
+            last_printed: None,
+            left: 0,
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.out.len() >= self.max
+    }
+
+    /// Line `i` (from 0) of the log.
+    fn feed(&mut self, i: usize, l: &str) {
+        if self.full() {
+            return;
+        }
+        let hit = (self.pre)(l) && self.re.is_match(l);
+        if hit || self.left > 0 {
+            if let Some(p) = self.last_printed {
+                if p + 1 != i {
+                    self.out.push("--".to_string());
+                    if self.full() {
+                        return;
+                    }
+                }
+            }
+            self.out.push(l.to_string());
+            self.last_printed = Some(i);
+            self.left = if hit { self.after } else { self.left - 1 };
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.out.truncate(self.max);
+        self.out
+    }
+}
+
+/// `tail -n n`, a line at a time.
+struct Tail {
+    n: usize,
+    q: VecDeque<String>,
+}
+
+impl Tail {
+    fn new(n: usize) -> Self {
+        Tail {
+            n,
+            q: VecDeque::with_capacity(n + 1),
+        }
+    }
+
+    fn feed(&mut self, l: String) {
+        if self.n == 0 {
+            return;
+        }
+        if self.q.len() == self.n {
+            self.q.pop_front();
+        }
+        self.q.push_back(l);
+    }
+
+    fn finish(self) -> Vec<String> {
+        self.q.into_iter().collect()
+    }
+}
+
+/// error_sig, a line at a time.
+#[derive(Default)]
+struct ErrorSig {
+    out: BTreeSet<String>,
+    hdr: String,
+}
+
+impl ErrorSig {
+    fn feed(&mut self, l: &str) {
+        if may_be_error(l) && re_error().is_match(l) {
+            if !self.hdr.is_empty() {
+                self.out.insert(std::mem::take(&mut self.hdr));
+            }
+            if re_error_summary().is_match(l) {
+                self.hdr.clear();
+                return;
+            }
+            self.hdr = l.to_string();
+            return;
+        }
+        if !self.hdr.is_empty() && l.contains("-->") && re_arrow().is_match(l) {
+            let loc = re_arrow_strip().replace(l, "");
+            let entry = format!("{} @ {loc}", self.hdr);
+            self.out.insert(entry);
+            self.hdr.clear();
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if !self.hdr.is_empty() {
+            self.out.insert(self.hdr);
+        }
+        self.out.into_iter().collect()
+    }
+}
+
+/// nextest_failing, a line at a time.
+#[derive(Default)]
+struct NextestFailing {
+    set: BTreeSet<String>,
+}
+
+impl NextestFailing {
+    fn feed(&mut self, l: &str) {
+        if !may_be_nextest_status(l) {
+            return;
+        }
+        let Some(c) = re_nextest_status().captures(l) else {
+            return;
+        };
+        let status = c.get(1).map_or("", |m| m.as_str());
+        let rest = l[c.get(0).expect("group 0").end()..]
+            .trim_end_matches(|ch: char| ch.is_ascii_whitespace())
+            .to_string();
+        let entry = match status {
+            "FAIL" | "FAIL + LEAK" | "LEAK-FAIL" => rest,
+            "TIMEOUT" => format!("{rest} (timed out)"),
+            "XFAIL" => format!("{rest} (could not execute)"),
+            "ABORT" => format!("{rest} (aborted)"),
+            s if s.starts_with("ABORT SIG ") => {
+                format!("{rest} (signal {})", &s["ABORT SIG ".len()..])
+            }
+            s => format!("{rest} ({s})"),
+        };
+        self.set.insert(entry);
+    }
+
+    fn finish(self) -> Vec<String> {
+        self.set.into_iter().collect()
+    }
+}
+
+/// The per-line part of tw_failing_tests: the names XCTest, Swift Testing, libtest, pytest and
+/// jest/vitest printed. nextest's are added in [`RunnerTests::finish`].
+#[derive(Default)]
+struct RunnerTests {
+    set: BTreeSet<String>,
+}
+
+impl RunnerTests {
+    fn add(&mut self, s: &str) {
+        let t = s.trim_end_matches(|c: char| c.is_ascii_whitespace());
+        if !t.is_empty() {
+            self.set.insert(t.to_string());
+        }
+    }
+
+    fn feed(&mut self, l: &str) {
+        // Each runner's literal first: XCTest `Test [Cc]ase '-[`, Swift Testing `✘`, libtest
+        // `test ` and pytest `FAILED ` at the start.
+        let runners: [(bool, &Regex); 4] = [
+            (l.contains("ase '-["), re_xctest()),
+            (l.contains('✘'), re_swift()),
+            (l.starts_with("test "), re_libtest()),
+            (l.starts_with("FAILED "), re_pytest()),
+        ];
+        for (may, re) in runners {
+            if !may {
+                continue;
+            }
+            if let Some(c) = re.captures(l) {
+                self.add(&c[1]);
+            }
+        }
+        if l.contains('✕') || l.contains('×') {
+            if let Some(c) = re_jest().captures(l) {
+                let name = re_jest_time().replace(&c[2], "").into_owned();
+                self.add(&name);
+            }
+        }
+        if l.contains('●') {
+            if let Some(c) = re_jest_suite().captures(l) {
+                self.add(&c[1]);
+            }
+        }
+    }
+
+    /// With nextest's failing tests added: sorted, unique, at most 20.
+    fn finish(mut self, nextest: &[String]) -> Vec<String> {
+        for t in nextest {
+            self.add(t);
+        }
+        self.set.into_iter().take(20).collect()
+    }
+}
+
 /// `tail -n n`.
 pub fn tail(path: &Path, n: usize) -> Vec<String> {
-    let mut q: VecDeque<String> = VecDeque::with_capacity(n + 1);
-    for l in lines(path) {
-        if n == 0 {
-            break;
-        }
-        if q.len() == n {
-            q.pop_front();
-        }
-        q.push_back(l);
+    if n == 0 {
+        return Vec::new();
     }
-    q.into_iter().collect()
+    let mut t = Tail::new(n);
+    for l in lines(path) {
+        t.feed(l);
+    }
+    t.finish()
 }
 
 /// `grep -E -A<after> <re> | head -n <max>`: each matching line and up to `after` lines after
 /// it, with a `--` line between groups that don't touch.
 pub fn grep_after(path: &Path, re: &Regex, after: usize, max: usize) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut last_printed: Option<usize> = None;
-    let mut left = 0usize;
+    grep_after_with(path, re, any_line, after, max)
+}
+
+fn grep_after_with(path: &Path, re: &Regex, pre: Pre, after: usize, max: usize) -> Vec<String> {
+    let mut g = GrepAfter::new(re, pre, after, max);
     for (i, l) in lines(path).enumerate() {
-        if out.len() >= max {
+        if g.full() {
             break;
         }
-        let hit = re.is_match(&l);
-        if hit || left > 0 {
-            if let Some(p) = last_printed {
-                if p + 1 != i {
-                    out.push("--".to_string());
-                    if out.len() >= max {
-                        break;
-                    }
-                }
-            }
-            out.push(l);
-            last_printed = Some(i);
-            left = if hit { after } else { left - 1 };
-        }
+        g.feed(i, &l);
     }
-    out.truncate(max);
-    out
+    g.finish()
 }
 
 /// `grep -E <re> | head -n max`.
 pub fn grep(path: &Path, re: &Regex, max: usize) -> Vec<String> {
-    lines(path).filter(|l| re.is_match(l)).take(max).collect()
+    grep_with(path, re, any_line, max)
+}
+
+fn grep_with(path: &Path, re: &Regex, pre: Pre, max: usize) -> Vec<String> {
+    let mut g = Grep::new(re, pre, max);
+    for l in lines(path) {
+        if g.full() {
+            break;
+        }
+        g.feed(&l);
+    }
+    g.finish()
 }
 
 /// error_sig LOG — one `header @ file:line:col` line per distinct compiler or clippy error,
 /// excluding the "could not compile" and "aborting" summary lines; sorted, unique.
 pub fn error_sig(path: &Path) -> Vec<String> {
-    let mut out: BTreeSet<String> = BTreeSet::new();
-    let mut hdr = String::new();
+    let mut sig = ErrorSig::default();
     for l in lines(path) {
-        if re_error().is_match(&l) {
-            if !hdr.is_empty() {
-                out.insert(std::mem::take(&mut hdr));
-            }
-            if re_error_summary().is_match(&l) {
-                hdr.clear();
-                continue;
-            }
-            hdr = l;
-            continue;
-        }
-        if !hdr.is_empty() && re_arrow().is_match(&l) {
-            let loc = re_arrow_strip().replace(&l, "");
-            out.insert(format!("{hdr} @ {loc}"));
-            hdr.clear();
-        }
+        sig.feed(&l);
     }
-    if !hdr.is_empty() {
-        out.insert(hdr);
+    sig.finish()
+}
+
+/// The hits of `grep -A<after> | head -n <max>`, else the last `n` lines, in one pass.
+fn hits_else_tail(path: &Path, re: &Regex, pre: Pre, after: usize, max: usize, n: usize) -> String {
+    let mut g = GrepAfter::new(re, pre, after, max);
+    let mut t = Tail::new(n);
+    for (i, l) in lines(path).enumerate() {
+        g.feed(i, &l);
+        t.feed(l);
     }
-    out.into_iter().collect()
+    let hits = g.finish();
+    if hits.iter().any(|l| !l.is_empty()) {
+        join_trim(&hits)
+    } else {
+        join_trim(&t.finish())
+    }
 }
 
 /// first_errors LOG — the first compiler or clippy errors (`grep -A10 | head -n 60`), else the
 /// log's last 30 lines.
 pub fn first_errors(path: &Path) -> String {
-    let hits = grep_after(path, re_error(), 10, 60);
-    if hits.iter().any(|l| !l.is_empty()) {
-        join_trim(&hits)
-    } else {
-        join_trim(&tail(path, 30))
-    }
+    hits_else_tail(path, re_error(), may_be_error, 10, 60, 30)
 }
 
 /// The precheck's compile errors: `grep -A12 | head -n 80`, else the last 40 lines.
 pub fn compile_errors(path: &Path) -> String {
-    let hits = grep_after(path, re_error(), 12, 80);
-    if hits.iter().any(|l| !l.is_empty()) {
-        join_trim(&hits)
-    } else {
-        join_trim(&tail(path, 40))
-    }
+    hits_else_tail(path, re_error(), may_be_error, 12, 80, 40)
 }
 
 /// leaky_tests LOG — the sorted, unique names of tests nextest reports as LEAK or LEAK-FAIL.
 pub fn leaky_tests(path: &Path) -> Vec<String> {
     let set: BTreeSet<String> = lines(path)
-        .filter(|l| re_leak().is_match(l))
+        .filter(|l| l.contains("LEAK") && re_leak().is_match(l))
         .map(|l| re_leak_strip().replace(&l, "").into_owned())
         .collect();
     set.into_iter().collect()
@@ -304,7 +592,7 @@ pub fn name_leaky(summary: &str, names: &[String]) -> String {
 pub fn nextest_summary(path: &Path) -> String {
     let mut last = String::new();
     for l in lines(path) {
-        if re_summary().is_match(&l) {
+        if l.contains("Summary [") && re_summary().is_match(&l) {
             last = re_summary_strip().replace(&l, "").into_owned();
         }
     }
@@ -315,28 +603,11 @@ pub fn nextest_summary(path: &Path) -> String {
 /// not capped (#4131), each that didn't just fail with its reason: ` (timed out)`,
 /// ` (SIGKILL)`, ` (signal 40)`, ` (aborted)`, ` (could not execute)`.
 pub fn nextest_failing(path: &Path) -> Vec<String> {
-    let mut set: BTreeSet<String> = BTreeSet::new();
+    let mut n = NextestFailing::default();
     for l in lines(path) {
-        let Some(c) = re_nextest_status().captures(&l) else {
-            continue;
-        };
-        let status = c.get(1).map_or("", |m| m.as_str()).to_string();
-        let rest = l[c.get(0).expect("group 0").end()..]
-            .trim_end_matches(|ch: char| ch.is_ascii_whitespace())
-            .to_string();
-        let entry = match status.as_str() {
-            "FAIL" | "FAIL + LEAK" | "LEAK-FAIL" => rest,
-            "TIMEOUT" => format!("{rest} (timed out)"),
-            "XFAIL" => format!("{rest} (could not execute)"),
-            "ABORT" => format!("{rest} (aborted)"),
-            s if s.starts_with("ABORT SIG ") => {
-                format!("{rest} (signal {})", &s["ABORT SIG ".len()..])
-            }
-            s => format!("{rest} ({s})"),
-        };
-        set.insert(entry);
+        n.feed(&l);
     }
-    set.into_iter().collect()
+    n.finish()
 }
 
 /// The failing tests to show: those with a reason (timed out, a signal) first, so a hung test
@@ -355,15 +626,76 @@ pub fn failing_for_detail(all: &[String]) -> Vec<String> {
 
 /// The panic and assertion lines, at most `max`.
 pub fn panics(path: &Path, max: usize) -> Vec<String> {
-    grep(path, re_panic(), max)
+    grep_with(path, re_panic(), may_be_panic, max)
+}
+
+/// The collector of the panic and assertion lines, at most `max`.
+fn panic_grep(max: usize) -> Grep<'static> {
+    Grep::new(re_panic(), may_be_panic, max)
+}
+
+/// The readers of exit-code, which every reader kind can fall back to: the failing tests of
+/// the test runners, nextest's, the error lines and the last lines. One wiring, fed a line at
+/// a time by [`cmd_errors`], [`tw_failing_tests`] and [`read_failure_from`].
+struct ExitCodeReaders {
+    runner: RunnerTests,
+    nextest: NextestFailing,
+    errs: Grep<'static>,
+    last: Tail,
+}
+
+/// What [`ExitCodeReaders`] read.
+struct ExitCodeRead {
+    /// Every test nextest counts as failed.
+    nextest: Vec<String>,
+    /// The failing tests of the test runners, at most 20.
+    tests: Vec<String>,
+    /// The error lines, else the last lines.
+    errors: String,
+}
+
+impl ExitCodeReaders {
+    fn new() -> Self {
+        Self {
+            runner: RunnerTests::default(),
+            nextest: NextestFailing::default(),
+            errs: Grep::new(re_cmd_error(), may_be_cmd_error, 40),
+            last: Tail::new(30),
+        }
+    }
+
+    fn feed(&mut self, l: String) {
+        if l.len() >= MIN_MATCH_BYTES {
+            self.runner.feed(&l);
+            self.nextest.feed(&l);
+            self.errs.feed(&l);
+        }
+        self.last.feed(l);
+    }
+
+    fn finish(self) -> ExitCodeRead {
+        let nextest = self.nextest.finish();
+        ExitCodeRead {
+            tests: self.runner.finish(&nextest),
+            errors: cmd_errors_text(self.errs.finish(), self.last.finish()),
+            nextest,
+        }
+    }
 }
 
 /// cmd_errors LOG — the first error-like lines of a configured command's log (40), else its
 /// last 30 lines.
 pub fn cmd_errors(path: &Path) -> String {
-    let hits = grep(path, re_cmd_error(), 40);
+    let mut r = ExitCodeReaders::new();
+    for l in lines(path) {
+        r.feed(l);
+    }
+    r.finish().errors
+}
+
+fn cmd_errors_text(hits: Vec<String>, tail: Vec<String>) -> String {
     if hits.is_empty() {
-        join_trim(&tail(path, 30))
+        join_trim(&tail)
     } else {
         join_trim(&hits)
     }
@@ -372,59 +704,35 @@ pub fn cmd_errors(path: &Path) -> String {
 /// tw_failing_tests LOG — the failing test names a test runner printed, sorted, unique, at
 /// most 20: XCTest, Swift Testing, libtest, nextest, pytest, jest/vitest.
 pub fn tw_failing_tests(path: &Path) -> Vec<String> {
-    let mut set: BTreeSet<String> = BTreeSet::new();
-    let mut add = |s: &str| {
-        let t = s.trim_end_matches(|c: char| c.is_ascii_whitespace());
-        if !t.is_empty() {
-            set.insert(t.to_string());
-        }
-    };
+    let mut r = ExitCodeReaders::new();
     for l in lines(path) {
-        for re in [re_xctest(), re_swift(), re_libtest(), re_pytest()] {
-            if let Some(c) = re.captures(&l) {
-                add(&c[1]);
-            }
-        }
-        if let Some(c) = re_jest().captures(&l) {
-            add(&re_jest_time().replace(&c[2], ""));
-        }
-        if let Some(c) = re_jest_suite().captures(&l) {
-            add(&c[1]);
-        }
+        r.feed(l);
     }
-    for t in nextest_failing(path) {
-        add(&t);
-    }
-    set.into_iter().take(20).collect()
+    r.finish().tests
 }
 
 /// The validate log's `FAIL` and `✗` lines, at most `max`.
 pub fn validate_failures(path: &Path, max: usize) -> Vec<String> {
-    grep(path, re_validate_fail(), max)
+    grep_with(path, re_validate_fail(), may_be_validate_fail, max)
 }
 
 /// The script tests' `passed: N, failed: M` line, the last one, "" when there is none.
 pub fn script_summary(path: &Path) -> String {
     lines(path)
-        .filter(|l| re_script_summary().is_match(l))
+        .filter(|l| l.starts_with("passed: ") && re_script_summary().is_match(l))
         .last()
         .unwrap_or_default()
 }
 
 /// The script tests' failing cases: `grep -A3 '^FAIL  ' | head -n 60`, else the last 30 lines.
 pub fn script_failures(path: &Path) -> String {
-    let hits = grep_after(path, re_script_fail(), 3, 60);
-    if hits.iter().any(|l| !l.is_empty()) {
-        join_trim(&hits)
-    } else {
-        join_trim(&tail(path, 30))
-    }
+    hits_else_tail(path, re_script_fail(), may_be_script_fail, 3, 60, 30)
 }
 
 /// The script tests' failing case names, sorted, unique.
 pub fn script_failure_names(path: &Path) -> Vec<String> {
     let set: BTreeSet<String> = lines(path)
-        .filter(|l| re_script_fail().is_match(l))
+        .filter(|l| may_be_script_fail(l) && re_script_fail().is_match(l))
         .map(|l| re_script_fail_strip().replace(&l, "").into_owned())
         .collect();
     set.into_iter().collect()
@@ -447,49 +755,72 @@ pub struct Reading {
 /// is read as `cargo`; a `cargo` log without an `error:` line falls back to `exit-code`, with a
 /// note naming the configured reader.
 pub fn read_failure(kind: ReaderKind, path: &Path) -> Reading {
-    match kind {
-        ReaderKind::ExitCode => Reading {
-            tests: tw_failing_tests(path),
-            errors: cmd_errors(path),
-            items: Vec::new(),
-            note: None,
-        },
-        ReaderKind::Nextest => {
-            let all = nextest_failing(path);
-            if !all.is_empty() {
-                return Reading {
-                    tests: failing_for_detail(&all),
-                    errors: join_trim(&panics(path, 20)),
-                    items: all,
-                    note: None,
-                };
+    read_failure_from(kind, || File::open(path).ok().map(BufReader::new))
+}
+
+/// [`read_failure`] on the log `open` gives, which it calls once (#4695): one pass feeds every
+/// reader `kind` can reach, its fallbacks included, and then the reading is picked from them.
+fn read_failure_from<R: BufRead>(kind: ReaderKind, mut open: impl FnMut() -> Option<R>) -> Reading {
+    let mut base = ExitCodeReaders::new();
+    // nextest's panics, and cargo's errors and signature.
+    let mut panic_lines = (kind == ReaderKind::Nextest).then(|| panic_grep(20));
+    let mut cargo = (kind != ReaderKind::ExitCode).then(|| {
+        (
+            GrepAfter::new(re_error(), may_be_error, 10, 60),
+            ErrorSig::default(),
+        )
+    });
+    for (i, l) in lines_from(open()).enumerate() {
+        if l.len() >= MIN_MATCH_BYTES {
+            if let Some(p) = panic_lines.as_mut() {
+                p.feed(&l);
             }
-            read_cargo(path).unwrap_or_else(|| fallback(kind, path))
+            if let Some((_, sig)) = cargo.as_mut() {
+                sig.feed(&l);
+            }
         }
-        ReaderKind::Cargo => read_cargo(path).unwrap_or_else(|| fallback(kind, path)),
+        // Still fed a short line: it can be another's `-A` context.
+        if let Some((hits, _)) = cargo.as_mut() {
+            hits.feed(i, &l);
+        }
+        base.feed(l);
     }
-}
-
-fn read_cargo(path: &Path) -> Option<Reading> {
-    let hits = grep_after(path, re_error(), 10, 60);
-    if !hits.iter().any(|l| re_error().is_match(l)) {
-        return None;
+    let ExitCodeRead {
+        nextest: all,
+        tests,
+        errors,
+    } = base.finish();
+    if let Some(p) = panic_lines {
+        if !all.is_empty() {
+            return Reading {
+                tests: failing_for_detail(&all),
+                errors: join_trim(&p.finish()),
+                items: all,
+                note: None,
+            };
+        }
     }
-    Some(Reading {
-        tests: Vec::new(),
-        errors: join_trim(&hits),
-        items: error_sig(path),
-        note: None,
-    })
-}
-
-fn fallback(kind: ReaderKind, path: &Path) -> Reading {
+    if let Some((hits, sig)) = cargo {
+        let hits = hits.finish();
+        if hits.iter().any(|l| re_error().is_match(l)) {
+            return Reading {
+                tests: Vec::new(),
+                errors: join_trim(&hits),
+                items: sig.finish(),
+                note: None,
+            };
+        }
+    }
     Reading {
-        note: Some(format!(
-            "reader {} could not read the output; read by exit code",
-            kind.as_str()
-        )),
-        ..read_failure(ReaderKind::ExitCode, path)
+        tests,
+        errors,
+        items: Vec::new(),
+        note: (kind != ReaderKind::ExitCode).then(|| {
+            format!(
+                "reader {} could not read the output; read by exit code",
+                kind.as_str()
+            )
+        }),
     }
 }
 
