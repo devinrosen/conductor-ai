@@ -29,8 +29,9 @@
 //!
 //! `pipeline script tests` (#4275) runs only the `.conductor/tests` files the change can
 //! affect, chosen by [`script_select`], or every file when it can't tell. It sets `RUN_JOBS` to
-//! a fair share of the cores unless it is already set. Its summary adds the selection and the
-//! job count after run.sh's own line.
+//! a fair share of the cores, by the size the `compute` pool has when verify starts
+//! ([`ComputePlaces`]), unless it is already set. Its summary adds the selection and the job
+//! count after run.sh's own line.
 //!
 //! `--stage <s>` runs one stage; without it every stage runs in `[stages] order` and the run
 //! stops at the first that fails (its later stages are `not_run`). A stage with nothing to run
@@ -164,6 +165,28 @@ use crate::pipeline::verify_plan::{
     changed_paths, decide, resolve_crates, run_cargo_metadata, workflow_index, VerifyPlan,
 };
 
+/// The `compute` pool's size as the caller found it, by which [`script_select::run_jobs`] shares
+/// the cores.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComputePlaces {
+    /// How many places the pool has: 0 while it is held. `None` when the caller couldn't tell, and
+    /// verify assumes [`DEFAULT_COMPUTE_PLACES`] and says so in the result line.
+    pub size: Option<u32>,
+    /// What to say in the result line about where `size` comes from, when it isn't the size the
+    /// queue goes by.
+    pub note: Option<String>,
+}
+
+impl ComputePlaces {
+    /// A size there is nothing to say about.
+    pub fn of(size: u32) -> Self {
+        Self {
+            size: Some(size),
+            note: None,
+        }
+    }
+}
+
 /// What `conductor pipeline verify` was asked to do.
 #[derive(Debug, Clone)]
 pub struct VerifyOptions {
@@ -191,9 +214,8 @@ pub struct VerifyOptions {
     /// verify asks again itself, so a stale answer of an earlier step can only run the stage.
     /// The CLI refuses it with `defer`, `early` and `summary`.
     pub device_on_base: bool,
-    /// The `compute` pool's size, which the caller reads from its config; `None` when it
-    /// couldn't, and verify assumes [`DEFAULT_COMPUTE_PLACES`] and says so in the result line.
-    pub compute_places: Option<u32>,
+    /// The size the `compute` pool has now, which the caller reads once, before verify starts.
+    pub compute_places: ComputePlaces,
     /// The `[[test_when]]` suites an earlier step of the same run passed (#4410): the JSON of
     /// [`passed::PassedSuites`], as `--passed-suites` gives it; `None` in every other run.
     pub passed_suites: Option<String>,
@@ -217,20 +239,25 @@ pub enum VerifyOutcome {
     Misfit(String),
 }
 
-/// `RUN_JOBS` for the script tests and, when `compute_places` wasn't given and `RUN_JOBS` isn't
-/// already set, a note that the default pool size was assumed.
+/// `RUN_JOBS` for the script tests and, unless `RUN_JOBS` is already set, the note of
+/// `compute_places`, or one that the default pool size was assumed when it has no size.
 fn jobs_for(
     existing: Option<&str>,
     cpus: usize,
-    compute_places: Option<u32>,
+    compute_places: &ComputePlaces,
 ) -> (String, Option<String>) {
     let jobs = script_select::run_jobs(
         existing,
         cpus,
-        compute_places.unwrap_or(DEFAULT_COMPUTE_PLACES),
+        compute_places.size.unwrap_or(DEFAULT_COMPUTE_PLACES),
     );
-    let note = (compute_places.is_none() && existing.is_none_or(str::is_empty)).then(|| {
-        format!("compute pool size not given, assuming {DEFAULT_COMPUTE_PLACES} compute places")
+    if existing.is_some_and(|v| !v.is_empty()) {
+        return (jobs, None);
+    }
+    let note = compute_places.note.clone().or_else(|| {
+        compute_places.size.is_none().then(|| {
+            format!("compute pool size not given, assuming {DEFAULT_COMPUTE_PLACES} compute places")
+        })
     });
     (jobs, note)
 }
@@ -2046,7 +2073,7 @@ impl Run<'_> {
         let (jobs, places_note) = jobs_for(
             existing.as_deref(),
             script_select::cpus(),
-            self.opts.compute_places,
+            &self.opts.compute_places,
         );
         if existing.as_deref().is_none_or(str::is_empty) {
             env.retain(|(k, _)| k != "RUN_JOBS");

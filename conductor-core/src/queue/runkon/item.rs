@@ -519,7 +519,9 @@ pub(crate) fn pool_size(config: &QueueConfig, pool: &PoolKey) -> u32 {
 }
 
 /// The `compute` pool's size from `config.toml` `[queue.pools]`, else [`DEFAULT_COMPUTE_PLACES`].
-/// The live size `conductor queue pool set` keeps in the database isn't read.
+/// Only the config's part: the live size that `conductor queue pool set` keeps in the database
+/// counts before it, and [`compute_places_now`](crate::queue::pools::compute_places_now) reads that
+/// one and falls back to this.
 pub fn compute_places(config: &crate::config::Config) -> u32 {
     pool_size(&config.queue, &PoolKey::new(COMPUTE_POOL))
 }

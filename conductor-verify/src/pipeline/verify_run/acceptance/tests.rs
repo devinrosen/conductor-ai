@@ -65,7 +65,7 @@ fn options(sc: &Scratch, part: Part) -> AcceptanceOptions {
         evidence: None,
         proof_tests: None,
         list: false,
-        compute_places: Some(2),
+        compute_places: ComputePlaces::of(2),
         step: None,
         run_id: None,
     }
