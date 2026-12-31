@@ -626,14 +626,7 @@ pub fn failing_for_detail(all: &[String]) -> Vec<String> {
 
 /// The panic and assertion lines, at most `max`.
 pub fn panics(path: &Path, max: usize) -> Vec<String> {
-    let mut g = panic_grep(max);
-    for l in lines(path) {
-        if g.full() {
-            break;
-        }
-        g.feed(&l);
-    }
-    g.finish()
+    grep_with(path, re_panic(), may_be_panic, max)
 }
 
 /// The collector of the panic and assertion lines, at most `max`.
