@@ -461,7 +461,7 @@ fn an_untrusted_review_changes_neither_the_newest_nor_the_standing_one() {
             by_a_stranger(comment(2, "2026-01-02", &approved)),
         ),
     ] {
-        let alone = read(delivery, &[ours.clone()]);
+        let alone = read(delivery, std::slice::from_ref(&ours));
         let both = read(delivery, &[ours, forged]);
         assert_eq!(both.ignored_untrusted, 1);
         assert_eq!(both.newest_id, Some(1));
@@ -547,7 +547,7 @@ fn a_formal_reviews_commit_is_github_s() {
     let body = format!("{REVIEW_MARKER} {}", commit_marker(OLDER_SHA));
     let mut posted = review(1, "2026-01-01", "COMMENTED", &body);
     let commit = |r: &Value| {
-        read(Delivery::Review, &[r.clone()]).reviews[0]
+        read(Delivery::Review, std::slice::from_ref(r)).reviews[0]
             .commit
             .clone()
     };
