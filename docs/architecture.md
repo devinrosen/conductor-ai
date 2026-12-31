@@ -73,7 +73,7 @@ The runkon crates, all versioned together:
 | `runkon-http` | Those operations as axum routes. `conductor-server/src/pools.rs` mounts them under `/api/pools`, and `conductor-server/src/queue_routes.rs` the queue's under `/api/queue` |
 | `runkon-stats` | Figures from the run history: the running, waiting and working time of a set of runs that overlap, and interval arithmetic. `conductor-core/src/queue/report.rs` builds the [milestone report](queue.md#how-long-a-milestone-took) on it, through `workflow/stats_history.rs`. Conductor also uses its arithmetic for usual times and ranks ([below](#usual-times-ranks-and-slow-steps)) |
 | `runkon-queue` | A work queue on top of the engine and the pools, its runner, and its SQLite store. The [milestone queue](queue.md#how-it-is-built) runs on it: `conductor-core/src/queue/runkon/` has conductor's `QueueHost`, the driver around runkon's runner, and the mapping of an item. `conductor-cli/src/queue_launcher.rs` starts the runs |
-| `runkon-sql-check` | The [query plan check](development.md#query-plan-check) of the SQL the tests run. Only builds with conductor-core's `test-helpers` feature have it, so the installed binaries don't. `conductor-core/src/db/query_plan/mod.rs` has conductor's configuration |
+| `runkon-sql-check` | The [query plan check](development.md#query-plan-check) of the SQL the tests run. Only builds with conductor-core's `test-helpers` feature have it, so the installed binaries don't. `conductor-core/src/db_base/query_plan/mod.rs` has conductor's configuration |
 
 ### What goes through runkon-ops
 
@@ -155,7 +155,7 @@ A custom DerivedData location set in Xcode isn't looked up. The code is in `cond
 
 ## Database
 
-SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-second busy timeout. Versioned migrations in `conductor-core/src/db/migrations/` manage the schema. They belong to the module `db_base`, whose files are in `src/db/`; the module `db` (`src/db_open.rs`) runs them with the two functions they need from the queue and the workflows ([basic modules](#the-basic-modules-of-conductor-core)). [diagrams/database-schema.mmd](diagrams/database-schema.mmd) shows the schema, without the `runkon_*` tables, which the runkon crates create themselves. Key tables by domain:
+SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-second busy timeout. Versioned migrations in `conductor-core/src/db_base/migrations/` manage the schema. They belong to the module `db_base`, whose files are in `src/db_base/`; the module `db` (`src/db.rs`) runs them with the two functions they need from the queue and the workflows ([basic modules](#the-basic-modules-of-conductor-core)). [diagrams/database-schema.mmd](diagrams/database-schema.mmd) shows the schema, without the `runkon_*` tables, which the runkon crates create themselves. Key tables by domain:
 
 | Domain | Tables |
 |---|---|
@@ -173,7 +173,7 @@ SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-se
 
 ### How a commit waits for the disk
 
-Every read-write connection sets `synchronous = NORMAL` with WAL (`conductor-core/src/db/mod.rs`). A commit then doesn't wait until the WAL is on the disk: SQLite syncs at checkpoints. That keeps a busy disk from holding the write lock for seconds, and other connections from giving up after the busy timeout. It covers `open_database`, the compat openers, and the connections conductor opens and configures for runkon's stores, which it passes to their `open_checked`: the queue runner's queue, pool and wake-signal stores, the pool stores of runs and of the API server's pool routes, and the notification dedup store. The read-only openers never write and leave the setting alone.
+Every read-write connection sets `synchronous = NORMAL` with WAL (`conductor-core/src/db_base/mod.rs`). A commit then doesn't wait until the WAL is on the disk: SQLite syncs at checkpoints. That keeps a busy disk from holding the write lock for seconds, and other connections from giving up after the busy timeout. It covers `open_database`, the compat openers, and the connections conductor opens and configures for runkon's stores, which it passes to their `open_checked`: the queue runner's queue, pool and wake-signal stores, the pool stores of runs and of the API server's pool routes, and the notification dedup store. The read-only openers never write and leave the setting alone.
 
 Migrations, runkon's store migrations included, run at `synchronous = FULL`, and the connection switches to `NORMAL` once they finish, so a schema change is on the disk before anything relies on it.
 
@@ -204,9 +204,9 @@ Up to migration 115, conductor migrated the workflow tables itself (runkon#131) 
 
 1. conductor's migrations up to and including 117;
 2. runkon-flow's own migration (`create_canonical_schema`), outside a transaction, skipped when `runkon_flow_schema_versions` is already at the version the binary knows;
-3. conductor's later migrations (`LATER_MIGRATIONS` in `db/migrations.rs`), which may use what runkon-flow's adds.
+3. conductor's later migrations (`LATER_MIGRATIONS` in `db_base/migrations.rs`), which may use what runkon-flow's adds.
 
-A database that is already past 117 gets runkon-flow's migration before the first later one it lacks. Conductor keeps its own columns in these tables, and runkon-flow keeps them when it migrates. **A new conductor column in these tables starts with `conductor_`**, so that a later runkon-flow column can't have its name; the columns that were there before keep their names. Two tests in `db/workflow_table_rules.rs` keep to this: one fails when a new conductor column lacks the prefix or a conductor column has the name of a runkon-flow column, and one fails when a file with SQL on `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items`, `workflow_step_usage` or `workflow_run_waits` isn't on `db/workflow_table_sql_files.txt`, or a listed file has none any more. So no file gets new SQL on these tables, and the list only shrinks.
+A database that is already past 117 gets runkon-flow's migration before the first later one it lacks. Conductor keeps its own columns in these tables, and runkon-flow keeps them when it migrates. **A new conductor column in these tables starts with `conductor_`**, so that a later runkon-flow column can't have its name; the columns that were there before keep their names. Two tests in `db_base/workflow_table_rules.rs` keep to this: one fails when a new conductor column lacks the prefix or a conductor column has the name of a runkon-flow column, and one fails when a file with SQL on `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items`, `workflow_step_usage` or `workflow_run_waits` isn't on `db/workflow_table_sql_files.txt`, or a listed file has none any more. So no file gets new SQL on these tables, and the list only shrinks.
 
 Migration 112 only adds indexes, for the statements that read all agent runs or workflow runs ([#4348](https://github.com/devinrosen/conductor-ai/issues/4348)): `agent_runs` by status (active runs only), `started_at`, `ended_at` (runs with a cost) and `runtime` (taken-over sessions), and `workflow_runs` by `started_at`. The SQL file says which statements each one serves.
 
@@ -224,7 +224,7 @@ runkon-queue, runkon-pool and runkon-flow keep their own tables in the same file
 
 `CONDUCTOR_DB_PATH` names the database file and wins over `CONDUCTOR_HOME`, so when it is set, a scratch `CONDUCTOR_HOME` moves everything except the database. Conductor sets the variable itself for some processes it starts, such as the queue runner. To keep it from reaching agent and script steps, each conductor binary removes it from its own environment at startup when it only repeats the default, `<its home>/conductor.db` (`config::drop_redundant_db_path_env`, #3828). A value that names any other file is kept, and everything the process starts inherits it. Unset it yourself anyway: the shell you are in may have such a value, or have been started by an older conductor.
 
-**A debug build refuses to migrate the real database** ([#4601](https://github.com/devinrosen/conductor-ai/issues/4601), `db/dev_guard.rs`). `open_database`, `open_database_compat` and `open_database_compat_with_busy_timeout`, every opener that migrates, so hooks and drain threads too, check before anything is migrated, and fail when all of these hold:
+**A debug build refuses to migrate the real database** ([#4601](https://github.com/devinrosen/conductor-ai/issues/4601), `db_base/dev_guard.rs`). `open_database`, `open_database_compat` and `open_database_compat_with_busy_timeout`, every opener that migrates, so hooks and drain threads too, check before anything is migrated, and fail when all of these hold:
 
 1. the binary is a debug build (`debug_assertions`);
 2. the file existed before the open, and is the default database of the user's home, `~/.conductor/conductor.db` from `HOME`, compared after resolving symlinks, however it was named: no setting, `CONDUCTOR_HOME` or `CONDUCTOR_DB_PATH`;

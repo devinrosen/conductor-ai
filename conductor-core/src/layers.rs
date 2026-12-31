@@ -61,11 +61,7 @@ fn broken_links(basic: &[&str], read: impl Fn(&str) -> Option<String>) -> Vec<St
     // Each module still to read: its path from the crate root, and the files it can be in.
     let mut unread: Vec<(Vec<String>, [String; 2])> = basic
         .iter()
-        .map(|name| {
-            // `lib.rs` gives `db_base` the folder `db`.
-            let folder = if *name == "db_base" { "db" } else { *name };
-            (vec![name.to_string()], files_of(folder))
-        })
+        .map(|name| (vec![name.to_string()], files_of(name)))
         .collect();
     while let Some((module, files)) = unread.pop() {
         let Some((file, text)) = files.iter().find_map(|f| Some((f, read(f)?))) else {
@@ -565,14 +561,14 @@ fn helper() -> crate::workflow::Run {}
 #[test]
 fn a_link_in_the_folder_of_db_base_is_found() {
     let files = [
-        ("db/mod.rs", "pub mod migrations;\n"),
-        ("db/migrations.rs", "use crate::queue::store;\n"),
+        ("db_base/mod.rs", "pub mod migrations;\n"),
+        ("db_base/migrations.rs", "use crate::queue::store;\n"),
     ];
     let found = broken_links(&["db_base"], |path| {
         let mut texts = files.iter().filter(|(p, _)| *p == path);
         texts.next().map(|(_, text)| text.to_string())
     });
-    assert_eq!(found, ["db/migrations.rs:1 uses queue"]);
+    assert_eq!(found, ["db_base/migrations.rs:1 uses queue"]);
 }
 
 #[test]

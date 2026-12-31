@@ -46,7 +46,7 @@ The cumulative effect: diagrams are maintained by hand on an ad-hoc basis, drift
 
 | Diagram | Source |
 |---|---|
-| `database-schema.mmd` | Migrations in `conductor-core/src/db/migrations/` |
+| `database-schema.mmd` | Migrations in `conductor-core/src/db_base/migrations/` |
 | CLI command tree (new) | `conductor-cli/src/commands.rs` (clap definitions) |
 | `WorkflowRunStatus` / `WorkflowStepStatus` state machine | Rust enum `CHECK` constraints + engine transitions |
 

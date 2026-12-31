@@ -17,7 +17,7 @@ cd "$repo" || die "cd failed"
 commit_file "$repo" README.md base base
 git update-ref refs/remotes/origin/main HEAD
 git checkout -q -b feature
-commit_file "$repo" conductor-core/src/db/migrations/001_x.sql "select 1;" "A1"
+commit_file "$repo" conductor-core/src/db_base/migrations/001_x.sql "select 1;" "A1"
 commit_file "$repo" src/lib.rs "fn x() {}" "A2"
 A=$(git rev-parse HEAD)
 commit_file "$repo" docs/x.md "docs" "B"

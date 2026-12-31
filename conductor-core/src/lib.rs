@@ -36,9 +36,7 @@ pub mod build_info;
 #[cfg(test)]
 mod build_profile;
 pub mod config;
-#[path = "db_open.rs"]
 pub mod db;
-#[path = "db/mod.rs"]
 pub mod db_base;
 pub mod disk;
 pub mod error;

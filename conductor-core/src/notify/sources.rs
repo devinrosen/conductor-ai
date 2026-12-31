@@ -1,8 +1,8 @@
 //! The hook set every `fire_*` function dispatches through: the user's `[[notify.hooks]]`
 //! plus the hooks of the event's own repo, when the user trusts that repo.
 //!
-//! [`HookDispatch::effective`] is the one place the two lists are merged. Every fire path
-//! asks it (through [`HookDispatch::runner_for`]) so a call site never merges them itself.
+//! [`NotifyHooks::effective`] is the one place the two lists are merged. Every fire path
+//! asks it (through [`NotifyHooks::runner_for`]) so a call site never merges them itself.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -44,29 +44,14 @@ pub struct EffectiveHook {
     pub hook: runkon_notify::HookConfig,
 }
 
-/// What the hook set does for an event. A trait, because [`NotifyHooks`] itself is plain settings
-/// data of [`crate::config`].
-pub trait HookDispatch {
+impl NotifyHooks<'_> {
     /// The hooks that apply to an event of repo `repo_slug`: the user's, then that repo's
     /// trusted hooks. An empty slug (an event with no repo) gets the user's hooks only, as
     /// does a repo that isn't trusted (no git is run for it).
     ///
     /// `event_kind` lets the repo lookup skip git when no repo hook listens to that event, and
     /// leaves out the hooks that didn't ask for an opt-in event ([`opts_in`]).
-    fn effective(
-        &self,
-        conn: &rusqlite::Connection,
-        repo_slug: &str,
-        event_kind: &str,
-    ) -> Vec<EffectiveHook>;
-
-    /// One runner over [`Self::effective`] for `event`'s repo (its `repo_slug` field), so
-    /// user and repo hooks share one dedup claim. Logs each repo hook that fires.
-    fn runner_for(&self, conn: &rusqlite::Connection, event: &Event) -> HookRunner;
-}
-
-impl HookDispatch for NotifyHooks<'_> {
-    fn effective(
+    pub fn effective(
         &self,
         conn: &rusqlite::Connection,
         repo_slug: &str,
@@ -105,7 +90,9 @@ impl HookDispatch for NotifyHooks<'_> {
         out
     }
 
-    fn runner_for(&self, conn: &rusqlite::Connection, event: &Event) -> HookRunner {
+    /// One runner over [`Self::effective`] for `event`'s repo (its `repo_slug` field), so
+    /// user and repo hooks share one dedup claim. Logs each repo hook that fires.
+    pub fn runner_for(&self, conn: &rusqlite::Connection, event: &Event) -> HookRunner {
         let slug = event
             .fields
             .get("repo_slug")

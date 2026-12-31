@@ -211,7 +211,7 @@ const CRATES: [&str; 4] = [
 const LIST: &str = include_str!("workflow_table_sql_files.txt");
 
 /// The list's path, for its messages.
-const LIST_PATH: &str = "conductor-core/src/db/workflow_table_sql_files.txt";
+const LIST_PATH: &str = "conductor-core/src/db_base/workflow_table_sql_files.txt";
 
 /// Whether `text` has SQL on one of the [`TABLES`]: a keyword that names a table before the
 /// table's name, or a `pragma_table_info` of it. Prose with such a keyword before a table's

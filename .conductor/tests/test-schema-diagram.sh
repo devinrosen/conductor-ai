@@ -17,7 +17,7 @@ if [ -f "$CARGO_STUB_DIR/fail_gen" ]; then
 fi
 if [ "$1" = "run" ] && [ -f "$CARGO_STUB_DIR/count_header" ]; then
   # Like the real generator's header: the number of migration files, which CI's Count job checks.
-  n=$(find conductor-core/src/db/migrations -name '*.sql' | wc -l | tr -d ' ')
+  n=$(find conductor-core/src/db_base/migrations -name '*.sql' | wc -l | tr -d ' ')
   mkdir -p docs/diagrams
   printf '%%%% Entity-relationship diagram for conductor.db (%s migrations)\n' "$n" > docs/diagrams/database-schema.mmd
 elif [ "$1" = "run" ] && [ -f "$CARGO_STUB_DIR/diagram" ]; then
@@ -29,7 +29,7 @@ STUB
 chmod +x "$STUB_DIR/bin/cargo"
 export PATH="$STUB_DIR/bin:$PATH"
 
-MIG=conductor-core/src/db/migrations
+MIG=conductor-core/src/db_base/migrations
 DIAGRAM=docs/diagrams/database-schema.mmd
 
 # new_repo — scratch repo with a committed diagram, on branch feature off main; cd into it.

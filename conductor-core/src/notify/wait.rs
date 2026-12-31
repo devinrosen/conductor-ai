@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use runkon_notify::Event;
 
 use super::sources::{runner_from, EffectiveHook};
-use super::{HookDispatch, NotifyHooks};
+use super::NotifyHooks;
 
 const DEFAULT_HOOK_TIMEOUT_MS: u64 = 10_000;
 const WAIT_GRACE: Duration = Duration::from_secs(2);

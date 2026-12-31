@@ -396,7 +396,7 @@ smoke_home() {
 }
 # with_schema N — commit a migrations.rs declaring LATEST_SCHEMA_VERSION = N to $repo.
 with_schema() {
-  commit_file "$repo" conductor-core/src/db/migrations.rs "pub const LATEST_SCHEMA_VERSION: u32 = $1;" schema
+  commit_file "$repo" conductor-core/src/db_base/migrations.rs "pub const LATEST_SCHEMA_VERSION: u32 = $1;" schema
 }
 
 case_begin "same schema: smokes run on the real home with no db_note"

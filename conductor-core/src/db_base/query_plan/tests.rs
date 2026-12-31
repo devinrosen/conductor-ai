@@ -218,7 +218,7 @@ fn the_scan_reads_this_workspace() {
     let origins = Origins::scan(&config(&workspace_root())).unwrap();
     let report = check(
         &[
-            // The migration probes have it (`db/migrations.rs`).
+            // The migration probes have it (`db_base/migrations.rs`).
             "SELECT id FROM workflow_runs LIMIT 0",
             "SELECT metadata FROM agent_run_events",
         ],

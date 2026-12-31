@@ -530,7 +530,7 @@ assert_jq '[.checks[] | select(.name == "verify runner")][0].summary | contains(
 
 case_begin "static validate runs in the caller's home and leaves an older-schema database unchanged"
 new_repo "$PASSING"
-commit_file "$repo" conductor-core/src/db/migrations.rs "pub const LATEST_SCHEMA_VERSION: u32 = 90;" migration
+commit_file "$repo" conductor-core/src/db_base/migrations.rs "pub const LATEST_SCHEMA_VERSION: u32 = 90;" migration
 commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
 home=$(scratch_conductor_home 89)
 before=$(cksum < "$home/conductor.db")

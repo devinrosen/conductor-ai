@@ -7,7 +7,7 @@
 #
 # Two kinds of migration count (#4120):
 #   - conductor's own: the files added since origin/DEFAULT_BRANCH directly in
-#     conductor-core/src/db/migrations/ and named <number>_<name>.sql. Files under fixtures/ or
+#     conductor-core/src/db_base/migrations/ and named <number>_<name>.sql. Files under fixtures/ or
 #     another subfolder, and files of another form, aren't migrations (#4158).
 #   - a runkon store's (runkon-queue, runkon-pool, any later runkon_*_schema_versions table):
 #     the schema versions the release's build supports, compared with those of the previous
@@ -44,7 +44,7 @@ fail() { printf 'release: %s\n' "$*" >&2; exit 1; }
 [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "conductor-ai versions are X.Y.Z, got '${VERSION}'"
 [ -n "${DEFAULT_BRANCH}" ] || fail "no default branch"
 
-MIGRATIONS_DIR="conductor-core/src/db/migrations"
+MIGRATIONS_DIR="conductor-core/src/db_base/migrations"
 git fetch --quiet origin "${DEFAULT_BRANCH}" || fail "could not fetch ${DEFAULT_BRANCH} from origin"
 PREV_REF="origin/${DEFAULT_BRANCH}"
 ADDED=$(git diff --name-only --diff-filter=A "${PREV_REF}...HEAD" -- "${MIGRATIONS_DIR}/") \
