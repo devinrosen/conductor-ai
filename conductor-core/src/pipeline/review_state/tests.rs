@@ -270,7 +270,10 @@ fn strip_carry_undoes_every_carry_prefix() {
         CARRY_UNCONFIRMED.to_string(),
         format!("{CARRY_UNCONFIRMED} (cut off)"),
         CARRY_RULED.to_string(),
-        format!("{CARRY_RULED}: {}", partly_reason("a.rs still has it. So does b.rs.")),
+        format!(
+            "{CARRY_RULED}: {}",
+            partly_reason("a.rs still has it. So does b.rs.")
+        ),
     ] {
         let prefixed = format!("{}old message", carry_prefix("abcdef01", &how));
         assert_eq!(strip_carry(&prefixed), "old message", "how: {how}");
@@ -1849,10 +1852,7 @@ fn an_open_ruling_blocks_once() {
         ),
         prev_round(json!(true), json!({})),
     ]);
-    assert_eq!(
-        a.blocking_findings[0].message,
-        format!("{RULED_OPEN}. old")
-    );
+    assert_eq!(a.blocking_findings[0].message, format!("{RULED_OPEN}. old"));
     // Also listed in findings: the fresh finding covers it.
     let a = agg(vec![
         ruling(
@@ -2135,10 +2135,7 @@ fn a_ruled_open_prefix_is_replaced_not_stacked() {
     let first = round("old", "Still there. Twice.");
     let second = round(&first, "");
     assert_eq!(second, format!("{RULED_OPEN}. old"));
-    assert_eq!(
-        round(&second, "once"),
-        format!("{RULED_OPEN}: once. old")
-    );
+    assert_eq!(round(&second, "once"), format!("{RULED_OPEN}: once. old"));
 }
 
 // --- accepted tests (#4312) ---------------------------------------------------------------
