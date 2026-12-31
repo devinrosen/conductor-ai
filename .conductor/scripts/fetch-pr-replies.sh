@@ -11,8 +11,8 @@
 # Emits a FLOW_OUTPUT block whose `replies` field (read by review-reply-check
 # as structured_output) lists issue comments, review bodies and inline review
 # comments posted after the most recent conductor review, excluding the
-# conductor reviews themselves (a trusted author's marked review, or with comment
-# delivery the marked review comments). It never filters by the reviewer's login:
+# conductor reviews themselves (a trusted author's marked review or, with comment
+# delivery, marked comment). It never filters by the reviewer's login:
 # with no separate reviewer App, that login is the person whose replies this step
 # collects (#4164). Other posts by the reviewer's login, a bot's included, are
 # returned; each carries author/author_type, and a reader that must ignore bots or
@@ -21,7 +21,7 @@
 # GitHub returns dismissed reviews too, and triaging stale findings is the trap
 # triage-reviews guards against. Only the latest review's timestamp is used.
 # A review carrying the marker counts only when its author is trusted
-# (lib-trusted-review.sh): anyone can post the marker, and an untrusted one
+# (`conductor pipeline posted-reviews`, #4125): anyone can post the marker, and an untrusted one
 # would otherwise set the window and hide or inject replies. It is treated as an
 # ordinary reply instead.
 #
@@ -41,8 +41,6 @@ set -euo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
-# shellcheck source=lib-trusted-review.sh
-source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-review-delivery.sh
 source "$(lib_path lib-review-delivery.sh)"
 
@@ -79,32 +77,32 @@ if [ -z "${OWNER_REPO}" ]; then
 fi
 
 DELIVERY=$(review_delivery) || DELIVERY=""
-if [ -z "${DELIVERY}" ] || ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
+if [ -z "${DELIVERY}" ] || ! posted_reviews "${OWNER_REPO}" "${PR_NUMBER}"; then
   emit "Could not fetch reviews for PR #${PR_NUMBER}; no replies fetched." "[]"
   exit 0
 fi
 
 # Most recent conductor review: its timestamp bounds the window. Its author is not
 # excluded, since that login often belongs to the person whose replies we collect (#4164).
-LAST_REVIEW=$(echo "${REVIEWS}" | jq -c --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
-  [.[] | select((.body // "") | contains("<!-- conductor-review -->"))
-       | select(trusted_author($bots))]
-  | sort_by(.submitted_at) | last // empty')
+LAST_REVIEW=$(jq -c '.newest_id as $id | .reviews[] | select(.id == $id)' <<< "${POSTED}")
 if [ -z "${LAST_REVIEW}" ]; then
   emit "No earlier conductor review on PR #${PR_NUMBER}; no replies to consider." "[]"
   exit 0
 fi
-SINCE=$(echo "${LAST_REVIEW}" | jq -r '.submitted_at')
-REVIEW_COMMIT=$(echo "${LAST_REVIEW}" | jq -r '.commit_id // ""')
+SINCE=$(echo "${LAST_REVIEW}" | jq -r '.posted_at')
+REVIEW_COMMIT=$(echo "${LAST_REVIEW}" | jq -r '.commit // ""')
 
 if ! ISSUE_COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" --jq '.[]' | jq -s '.'); then
   echo "Note: could not read the PR comments on PR #${PR_NUMBER}; continuing without them." >&2
   ISSUE_COMMENTS="[]"
 fi
-# Comment delivery: the reviews are issue comments (already in REVIEWS), so drop the marked ones
-# from the comments below. Formal delivery drops the trusted marked reviews in the filter below.
+# The conductor reviews themselves are no replies. With comment delivery they are among the issue
+# comments, and the PR's formal reviews aren't read.
+CONDUCTOR_IDS=$(jq -c '[.reviews[].id]' <<< "${POSTED}")
+REVIEWS="${POSTED_RAW}"
 if [ "${DELIVERY}" = "comment" ]; then
-  ISSUE_COMMENTS=$(echo "${ISSUE_COMMENTS}" | jq -c '[.[] | select((.body // "") | contains("<!-- conductor-review -->") | not)]')
+  REVIEWS="[]"
+  ISSUE_COMMENTS=$(echo "${ISSUE_COMMENTS}" | jq -c --argjson ids "${CONDUCTOR_IDS}" 'map(select(.id as $id | any($ids[]; . == $id) | not))')
 fi
 if ! INLINE_COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/comments" --jq '.[]' | jq -s '.'); then
   echo "Note: could not read the inline comments on PR #${PR_NUMBER}; continuing without them." >&2
@@ -117,14 +115,14 @@ REPLIES=$(jq -cn \
   --argjson inline "${INLINE_COMMENTS}" \
   --arg since "${SINCE}" \
   --argjson max "${MAX_REPLIES}" \
-  --arg bots "${TRUSTED_REVIEW_BOTS:-}" \
-  --argjson maxchars "${MAX_BODY_CHARS}" "$(trusted_author_jq)"'
+  --argjson ids "${CONDUCTOR_IDS}" \
+  --argjson maxchars "${MAX_BODY_CHARS}" '
   def trim_body: if length > $maxchars then .[0:$maxchars] + " [truncated]" else . end;
   [
     ($issue[] | {kind: "comment", id: .id, url: .html_url, author: .user.login, author_type: .user.type, author_association: (.author_association // "NONE"),
                  at: .created_at, body: (.body // "")}),
     ($reviews[] | select((.body // "") != "")
-                | select(((.body | contains("<!-- conductor-review -->")) and trusted_author($bots)) | not)
+                | select(.id as $id | any($ids[]; . == $id) | not)
                 | {kind: "review", id: .id, url: .html_url, author: .user.login, author_type: .user.type, author_association: (.author_association // "NONE"),
                    at: .submitted_at, body: .body}),
     ($inline[] | {kind: "inline", id: .id, url: .html_url, author: .user.login, author_type: .user.type, author_association: (.author_association // "NONE"),

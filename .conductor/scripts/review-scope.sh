@@ -55,17 +55,21 @@
 # - reuse (marker `reuse_review`): HEAD is the commit the latest conductor review
 #   was submitted on, so re-reviewing identical code only produces new,
 #   non-deterministic findings (#3307). The review is reused when it isn't
-#   DISMISSED, its author is OWNER/MEMBER/COLLABORATOR
-#   or a bot listed in TRUSTED_REVIEW_BOTS (lib-trusted-review.sh) and its body carries a
-#   readable conductor-review-data payload (see submit-review.sh). The scope
+#   dismissed and its data is readable. The scope
 #   fields then carry that review's own scope, for a pushback-only re-review.
 #   FORCE_REVIEW=true, or any failed check, gives a full review instead. So does a review with
 #   a sign-off finding (a removed or flipped test) whose findings a person accepted at HEAD
 #   (#4312): reusing it would raise the accepted tests again, and a new review doesn't. That
 #   needs WORKFLOW_RUN_ID, the run that asks; without it the review is reused.
+#
+# Those choices are made by `conductor pipeline review-scope` (#4125) from the PR's reviews, the
+# git history and, for an accepted sign-off finding, `conductor pipeline review-acceptance`; this
+# script fetches the reviews and passes the answer on. Only the reviews of an
+# OWNER/MEMBER/COLLABORATOR or of a bot listed in TRUSTED_REVIEW_BOTS count: anyone can post the
+# marker, so a review by anyone else is ignored.
 # The reviews are formal PR reviews or, with `[review] delivery = "comment"`, marked review
-# comments (lib-review-delivery.sh, #3626): a folded comment counts as DISMISSED, its commit
-# comes from its conductor-review-commit marker and reuse_review_id is the comment's id.
+# comments (lib-review-delivery.sh, #3626): a folded comment counts as dismissed, its commit
+# comes from its commit marker and reuse_review_id is the comment's id.
 # - full: no earlier conductor review, its commit is no longer in HEAD's
 #   history (rebase, force-push), or anything here fails. The first review of a
 #   PR always covers the whole PR, whatever the commit layout.
@@ -74,8 +78,6 @@ set -euo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
-# shellcheck source=lib-trusted-review.sh
-source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-review-delivery.sh
 source "$(lib_path lib-review-delivery.sh)"
 # shellcheck source=lib-pipeline-conductor.sh
@@ -119,90 +121,54 @@ emit() {
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
-# nul_list_json — NUL-separated names on stdin -> a JSON array of them.
-nul_list_json() {
-  jq -Rsc 'split("\u0000") | map(select(. != ""))'
+# ask_scope ARGS... — run `conductor pipeline review-scope` with SCOPE_ARGS and ARGS, and set ANSWER
+# to its answer. When it fails, ANSWER stays as it is.
+ANSWER=""
+ask_scope() {
+  local rc=0
+  pipeline_conductor pipeline review-scope "${SCOPE_ARGS[@]}" "$@" || rc=1
+  [ -z "${PC_ERR}" ] || printf '%s\n' "${PC_ERR}" >&2
+  [ "${rc}" -ne 0 ] || ANSWER="${PC_OUT}"
+  return "${rc}"
 }
 
-# resolution_paths SINCE BASE — the JSON array scope `resolution` limits the review to (see
-# the header): the candidates, kept where they changed in SINCE..HEAD. Fails when a git
-# call fails.
-resolution_paths() {
-  local since="$1" base="$2" now at merged="[]" merges changed merge files
-  now=$(git diff --name-only -z --no-renames "origin/${base}...HEAD" | nul_list_json) || return 1
-  at=$(git diff --name-only -z --no-renames "origin/${base}...${since}" | nul_list_json) || return 1
-  merges=$(git rev-list --merges "${since}..HEAD") || return 1
-  for merge in ${merges}; do
-    files=$(git diff-tree -r --cc --name-only --no-commit-id -z "${merge}" | nul_list_json) || return 1
-    merged=$(jq -cn --argjson a "${merged}" --argjson b "${files}" '$a + $b')
-  done
-  changed=$(git diff --name-only -z --no-renames "${since}" HEAD | nul_list_json) || return 1
-  jq -cn --argjson now "${now}" --argjson at "${at}" --argjson merged "${merged}" \
-    --argjson changed "${changed}" \
-    '($now + $at + $merged | unique) as $cand | [$changed[] | select(. as $f | $cand | index([$f]))] | unique'
+answer() { jq -r "$1" <<< "${ANSWER}"; }
+
+# emit_answer [CONTEXT] — emit ANSWER, with its own reason as the context by default. A reused
+# review hands on its own scope.
+emit_answer() {
+  local covers='(.next.scope // .next)'
+  emit "$(answer "${covers}.kind")" "$(answer "${covers}.since // \"\"")" \
+    "${1:-$(answer '.reason.text')}" "$(answer '.next.review_id // ""')" \
+    "$(answer "${covers}.paths // [] | tojson")"
+  exit 0
 }
 
-# sign_offs_accepted PAYLOAD HEAD — whether the review data has a sign-off finding and a person
-# accepted the review's findings at HEAD, with the acceptance posted on the PR (#4312). No on any
-# doubt.
-sign_offs_accepted() {
-  printf '%s' "$1" | jq -e 'any((.blocking_findings // [])[]; type == "object" and .sign_off == true)' >/dev/null 2>&1 \
-    || return 1
-  [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]] || return 1
-  if ! pipeline_conductor pipeline review-acceptance --for-run "${WORKFLOW_RUN_ID}" --pr "${PR_NUMBER}" --head "$2"; then
-    echo "Note: could not look up whether the review's findings were accepted (exit ${PC_RC}); reusing the review." >&2
-    return 1
-  fi
-  printf '%s' "${PC_OUT}" | jq -e '.accepted == true and .recorded == true' >/dev/null 2>&1
+# scope_failed — the command gave no answer: the whole PR is the safe choice.
+scope_failed() {
+  emit full "" "Could not work out what to review (conductor pipeline review-scope, exit ${PC_RC}); reviewing the full PR."
+  exit 0
 }
 
+SCOPE_ARGS=("--requested=${SCOPE:-auto}")
+[ "${FORCE_REVIEW:-}" != "true" ] || SCOPE_ARGS+=(--force)
 if [ "${REVIEW_PR_MODE}" = "true" ]; then
+  SCOPE_ARGS+=("--since=${REQUESTED_SINCE}" "--paths=${REQUESTED_PATHS}" "--base=${BASE_BRANCH:-}")
   case "${SCOPE}" in
-    full)
-      emit full "" "Scope full requested; reviewing the full PR."
-      exit 0
-      ;;
-    incremental)
-      if [[ "${REQUESTED_SINCE}" =~ ^[0-9a-f]{7,40}$ ]]; then
-        if [ "${REQUESTED_PATHS}" != "[]" ]; then
-          emit incremental "${REQUESTED_SINCE}" "Scope incremental requested; reviewing the commits since ${REQUESTED_SINCE:0:8} in $(printf '%s' "${REQUESTED_PATHS}" | jq 'length') file(s)." "" "${REQUESTED_PATHS}"
-          exit 0
-        fi
-        emit incremental "${REQUESTED_SINCE}" "Scope incremental requested; reviewing the commits since ${REQUESTED_SINCE:0:8}."
-        exit 0
-      fi
-      # No usable commit: choose from the last review, as auto does.
-      ;;
-    resolution)
-      # The re-review after a base conflict was resolved (#4211). Any doubt reviews the
-      # whole PR: that is the safe direction.
-      BASE="${BASE_BRANCH:-}"
-      if ! [[ "${REQUESTED_SINCE}" =~ ^[0-9a-f]{7,40}$ ]] \
-        || ! git merge-base --is-ancestor "${REQUESTED_SINCE}" HEAD 2>/dev/null; then
-        emit full "" "Scope resolution requested, but '${REQUESTED_SINCE}' is not a commit in HEAD's history; reviewing the full PR."
-        exit 0
-      fi
-      if [ -z "${BASE}" ]; then
-        emit full "" "Scope resolution requested without a base branch; reviewing the full PR."
-        exit 0
-      fi
-      if ! RES_PATHS=$(resolution_paths "${REQUESTED_SINCE}" "${BASE}") || [ -z "${RES_PATHS}" ]; then
-        emit full "" "Scope resolution requested, but the files changed since ${REQUESTED_SINCE:0:8} could not be listed; reviewing the full PR."
-        exit 0
-      fi
-      if [ "${RES_PATHS}" = "[]" ]; then
-        emit full "" "Scope resolution requested, but no PR file changed since ${REQUESTED_SINCE:0:8}; reviewing the full PR."
-        exit 0
-      fi
-      emit incremental "${REQUESTED_SINCE}" "Scope resolution: reviewing the base merge and its resolution since ${REQUESTED_SINCE:0:8} in $(printf '%s' "${RES_PATHS}" | jq 'length') PR file(s): $(printf '%s' "${RES_PATHS}" | jq -r 'join(", ")')." "" "${RES_PATHS}"
-      exit 0
-      ;;
     auto) ;;
+    full | incremental | resolution)
+      # Asked without the reviews first: an explicit scope needs no gh call. An incremental one
+      # without a usable commit is chosen from the last review, as auto is.
+      ask_scope || scope_failed
+      case "$(answer '.reason.code')" in requested | resolution) emit_answer ;; esac
+      ;;
     *)
       echo "review-scope.sh: unknown review scope '${SCOPE}' (expected auto, full, incremental or resolution)" >&2
       exit 1
       ;;
   esac
+else
+  SCOPE_ARGS+=(--allow-reuse)
 fi
 
 # pr_number is injected only when the branch has a PR; not a declared input (#3454).
@@ -216,64 +182,33 @@ fi
 
 OWNER_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)
 if [ -z "${OWNER_REPO}" ] \
-  || ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
+  || ! posted_reviews "${OWNER_REPO}" "${PR_NUMBER}"; then
   emit full "" "Could not read earlier reviews; reviewing the full PR."
   exit 0
 fi
 
-LATEST=$(echo "${REVIEWS}" | jq -c '
-  [.[] | select((.body // "") | contains("<!-- conductor-review -->"))]
-  | sort_by(.submitted_at) | last // {}')
-SINCE=$(echo "${LATEST}" | jq -r '.commit_id // empty')
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-scope.XXXXXX")
+trap 'rm -rf "${WORK}"' EXIT
+printf '%s\n' "${POSTED}" > "${WORK}/reviews.json"
+SCOPE_ARGS+=("--reviews=${WORK}/reviews.json")
+ask_scope || scope_failed
 
-if [ -z "${SINCE}" ]; then
-  emit full "" "No earlier conductor review on PR #${PR_NUMBER}; reviewing the full PR."
-  exit 0
-fi
-if ! git merge-base --is-ancestor "${SINCE}" HEAD 2>/dev/null; then
-  emit full "" "Last reviewed commit ${SINCE:0:8} is not in HEAD's history (rebase or force-push); reviewing the full PR."
-  exit 0
-fi
-if [ "$(git rev-parse HEAD)" = "$(git rev-parse "${SINCE}")" ]; then
-  if [ "${FORCE_REVIEW:-}" = "true" ]; then
-    emit full "" "No commits since the last review (${SINCE:0:8}) but force_review is set; reviewing the full PR."
-    exit 0
+# A review with a sign-off finding isn't reused once a person accepted its findings at HEAD
+# (#4312). On any doubt it is.
+if [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]] \
+  && jq -se '.[0].next.review_id as $id
+      | any(.[1].reviews[] | select(.id == $id) | .data.blocking_findings[]?;
+            type == "object" and .sign_off == true)' \
+    >/dev/null <<< "${ANSWER}${POSTED}"; then
+  if pipeline_conductor pipeline review-acceptance --for-run "${WORKFLOW_RUN_ID}" --pr "${PR_NUMBER}" --head "$(git rev-parse HEAD)"; then
+    printf '%s\n' "${PC_OUT}" > "${WORK}/acceptance.json"
+    ask_scope "--acceptance=${WORK}/acceptance.json" || true
+  else
+    echo "Note: could not look up whether the review's findings were accepted (exit ${PC_RC}); reusing the review." >&2
   fi
-  if [ "${REVIEW_PR_MODE}" = "true" ]; then
-    emit full "" "No commits since the last review (${SINCE:0:8}) and a review was requested; reviewing the full PR."
-    exit 0
-  fi
-  REVIEW_ID=$(echo "${LATEST}" | jq -r '.id // empty')
-  if [ "$(echo "${LATEST}" | jq -r '.state // ""')" = "DISMISSED" ]; then
-    emit full "" "The last conductor review (${SINCE:0:8}) was dismissed; reviewing the full PR."
-    exit 0
-  fi
-  if ! echo "${LATEST}" | jq -e --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq) trusted_author(\$bots)" >/dev/null; then
-    emit full "" "The last conductor review (${SINCE:0:8}) is not from a trusted author; reviewing the full PR."
-    exit 0
-  fi
-  PAYLOAD=$(echo "${LATEST}" | jq -c "$(review_payload_jq)" 2>/dev/null || true)
-  if [ -z "${REVIEW_ID}" ] || [ -z "${PAYLOAD}" ]; then
-    emit full "" "The last conductor review (${SINCE:0:8}) has no reusable review data; reviewing the full PR."
-    exit 0
-  fi
-  if sign_offs_accepted "${PAYLOAD}" "$(git rev-parse HEAD)"; then
-    emit full "" "A person accepted the removed or flipped tests of the last conductor review (${SINCE:0:8}); reviewing the full PR, which doesn't ask about them again."
-    exit 0
-  fi
-  R_SCOPE=$(echo "${PAYLOAD}" | jq -r '.scope // "full"')
-  R_SINCE=$(echo "${PAYLOAD}" | jq -r '.since // ""')
-  # The reused review's path limit (a resolution review, #4211), [] without one.
-  R_PATHS=$(echo "${PAYLOAD}" | jq -c 'if (.paths | type) == "array" then [.paths[] | strings | select(. != "")] else [] end' 2>/dev/null || echo "[]")
-  if [ "${R_SCOPE}" != "incremental" ] || [ -z "${R_SINCE}" ] \
-    || ! git merge-base --is-ancestor "${R_SINCE}" HEAD 2>/dev/null; then
-    R_SCOPE="full"
-    R_SINCE=""
-    R_PATHS="[]"
-  fi
-  emit "${R_SCOPE}" "${R_SINCE}" "HEAD is the commit the last conductor review covered (${SINCE:0:8}); reusing review ${REVIEW_ID} instead of re-reviewing (#3307)." "${REVIEW_ID}" "${R_PATHS}"
-  exit 0
 fi
 
-COUNT=$(git rev-list --count "${SINCE}..HEAD")
-emit incremental "${SINCE}" "Reviewing ${COUNT} commit(s) since the last review (${SINCE:0:8})."
+if [ "$(answer '.reason.code')" = "first_review" ]; then
+  emit_answer "No earlier conductor review on PR #${PR_NUMBER}; reviewing the full PR."
+fi
+emit_answer

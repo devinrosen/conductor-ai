@@ -297,7 +297,7 @@ ACCEPTED_BY=""
 NOT_ACCEPTED=""
 find_acceptance() {
   local commit answer
-  commit=$(printf '%s' "$1" | jq -r '.commit_id // ""')
+  commit=$(printf '%s' "$1" | jq -r '.commit // ""')
   if post_conflict_recheck; then
     NOT_ACCEPTED="after a conflict an agent resolved, the review on the resolved head must be All Clear; earlier acceptances don't count. Run iterate-pr to fix or answer the findings"
     return 1
@@ -325,16 +325,16 @@ find_acceptance() {
   # for it) the findings can't be compared, so it must be the very review the gate was about.
   local verdict err_file err rc=0
   err_file=$(mktemp) || fail "could not create a temporary file"
-  verdict=$(printf '%s' "$1" | jq -r --argjson a "${answer}" "${FINDINGS_JQ_DEFS}$(review_data_jq)"'
-    ([ try review_data catch empty ] | .[0]) as $payload
-    | if ($payload | type) == "object" and ($payload.blocking_findings | type) == "array" then
+  verdict=$(printf '%s' "$1" | jq -r --argjson a "${answer}" "${FINDINGS_JQ_DEFS}"'
+    .data as $data
+    | if $data.kind == "readable" then
         [ $a.findings[] | finding_key ] as $shown
-        | if ($payload.blocking_findings | length) > 0
-             and all($payload.blocking_findings[]; finding_key as $f | any($shown[]; . == $f))
+        | if ($data.blocking_findings | length) > 0
+             and all($data.blocking_findings[]; finding_key as $f | any($shown[]; . == $f))
           then "covered" else "unshown" end
-      elif ((.body // "") | contains("<!-- conductor-review-data:v1 ") | not)
+      elif $data.kind == "missing"
            and (.id | tostring) == $a.review_id
-           and ((.body // "") | split("\n") | (.[0] // "") | rtrimstr("\r")) == "## Conductor Review Swarm — Changes Requested"
+           and (.body | split("\n") | (.[0] // "") | rtrimstr("\r")) == "## Conductor Review Swarm — Changes Requested"
       then "covered"
       else "no_data" end' 2>"${err_file}") || rc=$?
   err=$(head -c 300 "${err_file}")
@@ -350,17 +350,16 @@ find_acceptance() {
 }
 
 # blocking_state REVIEW: whether a re-review can check this review's blocking findings (#3870).
-# Prints "carryable" when its payload is readable as fetch-previous-round.sh reads it and every
+# Prints "carryable" when its data is readable, as fetch-previous-round.sh needs it, and every
 # blocking finding has a file, "fileless" when one has none (a synthetic finding such as a
 # reviewer that returned nothing, which the carry-over skips), "none" when it lists none, and
 # "unreadable" otherwise.
 blocking_state() {
-  printf '%s' "$1" | jq -r "$(review_data_jq)"'
-    ([ try review_data catch empty ] | .[0]) as $p
-    | if ($p | type) != "object" or ($p.blocking_findings | type) != "array"
-         or (($p.answered_findings // []) | type) != "array" then "unreadable"
-      elif ($p.blocking_findings | length) == 0 then "none"
-      elif all($p.blocking_findings[];
+  printf '%s' "$1" | jq -r '
+    .data
+    | if .kind != "readable" then "unreadable"
+      elif (.blocking_findings | length) == 0 then "none"
+      elif all(.blocking_findings[];
                type == "object" and (((.file // "") | tostring | gsub("^\\s+|\\s+$"; "")) != ""))
       then "carryable"
       else "fileless" end' 2>/dev/null || echo unreadable
@@ -371,13 +370,11 @@ blocking_state() {
 # prints nothing and returns 1.
 sign_off_only() {
   local out
-  out=$(printf '%s' "$1" | jq -c "${FINDINGS_JQ_DEFS}$(review_data_jq)"'
-    ([ try review_data catch empty ] | .[0]) as $p
-    | if ($p | type) == "object" and ($p.blocking_findings | type) == "array"
-         and ($p.blocking_findings | length) > 0
-         and all($p.blocking_findings[];
-                 type == "object" and .sign_off == true and ((.file // "") | trim) != "")
-      then $p.blocking_findings else empty end' 2>/dev/null) || return 1
+  out=$(printf '%s' "$1" | jq -c "${FINDINGS_JQ_DEFS}"'
+    .data.blocking_findings // []
+    | if length > 0
+         and all(.[]; type == "object" and .sign_off == true and ((.file // "") | trim) != "")
+      then . else empty end' 2>/dev/null) || return 1
   [ -n "${out}" ] || return 1
   printf '%s\n' "${out}"
 }
@@ -399,7 +396,7 @@ sign_off_replied() {
   files=$(sign_off_only "$1") || return 1
   files=$(jq -c "${FINDINGS_JQ_DEFS}"'[ .[] | .file | trim ] | unique' <<<"${files}" 2>/dev/null) || return 1
   [ -n "${files}" ] || return 1
-  since=$(printf '%s' "$1" | jq -r '.submitted_at // ""' 2>/dev/null) || return 1
+  since=$(printf '%s' "$1" | jq -r '.posted_at // ""' 2>/dev/null) || return 1
   [ -n "${since}" ] || return 1
   err_file=$(mktemp) || { replies_unread "could not create a temporary file"; return 1; }
   out=$(PR_NUMBER="${PR_NUMBER}" TRUSTED_REVIEW_BOTS="${TRUSTED_REVIEW_BOTS:-}" \
@@ -442,18 +439,15 @@ sign_off_replied() {
 # blocking_list REVIEW: up to 3 of the review's blocking findings as `reviewer file:line`, comma
 # separated, plus "+N more"; empty when its payload can't be read.
 blocking_list() {
-  printf '%s' "$1" | jq -r "$(review_data_jq)"'
+  printf '%s' "$1" | jq -r '
     def part: tostring | gsub("\\s+"; " ") | gsub("^ | $"; "") | .[0:100];
-    ([ try review_data catch empty ] | .[0]) as $p
-    | if ($p | type) == "object" and ($p.blocking_findings | type) == "array" then
-        [ $p.blocking_findings[] | objects ] as $b
-        | [ $b[:3][]
-            | ((.reviewer // "reviewer") | part) + " "
-              + (if ((.file // "") | part) == "" then "(no file)"
-                 else ((.file | part) + (((.line // 0) | tonumber? // 0 | floor) as $l
-                                        | if $l > 0 then ":\($l)" else "" end)) end) ]
-        | join(", ") + (if ($b | length) > 3 then ", +\(($b | length) - 3) more" else "" end)
-      else "" end' 2>/dev/null || true
+    [ (.data.blocking_findings // [])[] | objects ] as $b
+    | [ $b[:3][]
+        | ((.reviewer // "reviewer") | part) + " "
+          + (if ((.file // "") | part) == "" then "(no file)"
+             else ((.file | part) + (((.line // 0) | tonumber? // 0 | floor) as $l
+                                    | if $l > 0 then ":\($l)" else "" end)) end) ]
+    | join(", ") + (if ($b | length) > 3 then ", +\(($b | length) - 3) more" else "" end)' 2>/dev/null || true
 }
 
 # find_earlier: adds `earlier` to each of SIGN_OFF_FINDINGS (header): null, or the newest acceptance
@@ -470,12 +464,10 @@ find_earlier() {
   [[ "${run}" =~ ^[0-9A-Za-z_-]+$ ]] || run="${WORKFLOW_RUN_ID:-}"
   [[ "${run}" =~ ^[0-9A-Za-z_-]+$ ]] || { earlier_note "no workflow run ID"; return 0; }
   # The commits that conductor reviewed before the head, newest review first.
-  commits=$(printf '%s' "${REVIEWS}" | jq -r --arg bots "${TRUSTED_REVIEW_BOTS:-}" --arg head "${PR_HEAD}" "$(trusted_author_jq)"'
-    [ .[] | select((.body // "") | contains("<!-- conductor-review -->")) | select(trusted_author($bots)) ]
-    | sort_by(.submitted_at // "") | reverse
-    | reduce (.[] | .commit_id // "" | select(test("^[0-9a-f]{40}$") and . != $head)) as $c
+  commits=$(jq -r --arg head "${PR_HEAD}" '
+    reduce (.reviews[] | .commit // "" | select(test("^[0-9a-f]{40}$") and . != $head)) as $c
         ([]; if index($c) then . else . + [$c] end)
-    | .[:10][]' 2>/dev/null) || { earlier_note "the PR's reviews can't be read"; return 0; }
+    | .[:10][]' <<<"${POSTED}" 2>/dev/null) || { earlier_note "the PR's reviews can't be read"; return 0; }
   [ -n "${commits}" ] || return 0
   for c in ${commits}; do
     if ! pipeline_conductor pipeline review-acceptance --for-run "${run}" --pr "${PR_NUMBER}" --head "${c}"; then
@@ -695,34 +687,27 @@ LOCAL_HEAD=$(git rev-parse HEAD)
 
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"
 # Formal reviews or review comments, whichever the repo's review delivery uses (#3626).
-REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}") \
-  || fail "could not list the reviews of PR #${PR_NUMBER}"
-# Trusted: an OWNER/MEMBER/COLLABORATOR author, or a Bot listed in TRUSTED_REVIEW_BOTS
-# (the rule lives in lib-trusted-review.sh).
-REVIEW=$(printf '%s' "${REVIEWS}" | jq -c --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
-  [ .[] | select((.body // "") | contains("<!-- conductor-review -->"))
-        | select(.state != "DISMISSED")
-        | select(trusted_author($bots)) ]
-  | sort_by(.submitted_at // "") | last // empty')
+posted_reviews "${OWNER_REPO}" "${PR_NUMBER}" || fail "could not list the reviews of PR #${PR_NUMBER}"
+# The standing review: the newest one by a trusted author that isn't dismissed, with the text it
+# was posted with.
+REVIEW=$(printf '%s\n%s\n' "${POSTED}" "${POSTED_RAW}" | jq -sc '
+  .[1] as $raw | .[0] | .standing_id as $id | .reviews[] | select(.id == $id)
+  | . + {body: (first($raw[] | select((.databaseId // .id) == $id) | .body) // "")}') \
+  || fail "could not read the reviews of PR #${PR_NUMBER}"
 [ -n "${REVIEW}" ] || refuse "no conductor review by a trusted author on PR #${PR_NUMBER}"
-REVIEW_COMMIT=$(printf '%s' "${REVIEW}" | jq -r '.commit_id // ""')
+REVIEW_COMMIT=$(printf '%s' "${REVIEW}" | jq -r '.commit // ""')
 # The verdict is the payload's. A body too long for its payload is posted without one: then
 # only the first line counts, the heading submit-review.sh writes (review_heading). The rest
 # of the body holds agents' text, which may quote the All Clear heading (#3835).
-APPROVED=$(printf '%s' "${REVIEW}" | jq -r "$(review_data_jq)"'
-  (.body // "") as $b
-  | ( [ try (review_data | .overall_approved) catch empty ]
-      | .[0] ) as $payload
-  | if ($payload | type) == "boolean" then $payload
-    else ($b | split("\n") | (.[0] // "") | rtrimstr("\r")
-          | . == "## Conductor Review Swarm — All Clear"
-            or startswith("## Conductor Review Swarm — All Clear (partial: ")) end')
+APPROVED=$(printf '%s' "${REVIEW}" | jq -r '
+  if .data.kind == "readable" then .data.overall_approved
+  else (.body | split("\n") | (.[0] // "") | rtrimstr("\r")
+        | . == "## Conductor Review Swarm — All Clear"
+          or startswith("## Conductor Review Swarm — All Clear (partial: ")) end')
 # An Incomplete review (a reviewer that should have run didn't, #3665) keeps overall_approved
 # but says incomplete: true in its payload; its heading isn't All Clear either.
 INCOMPLETE=""
-if printf '%s' "${REVIEW}" | jq -e "$(review_data_jq)"'
-  [ try (review_data | .incomplete) catch empty ]
-  | .[0] == true' >/dev/null 2>&1; then
+if printf '%s' "${REVIEW}" | jq -e '.data.incomplete == true' >/dev/null 2>&1; then
   INCOMPLETE=1
 fi
 # Findings a person accepted stand in for the All Clear (#3853). Never for an Incomplete review.

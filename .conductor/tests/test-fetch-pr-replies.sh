@@ -4,6 +4,9 @@
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
+[ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
+
 # The stub gh serves files from $GH_STUB_DIR: reviews.json, issue_comments.json,
 # inline_comments.json (each one JSON array), and for comment delivery nodes.json (the GraphQL
 # issue comment nodes, printed one per line). Unknown calls fail loudly.
@@ -232,6 +235,19 @@ run_fetch REVIEW_DELIVERY=comment
 assert_exit 0
 assert_marker has_replies
 assert_jq '.replies | map(.id) == [21]'
+
+case_begin "comment delivery: an untrusted author's marked comment is a reply and doesn't move the window (#4125)"
+new_case
+echo '[]' > "$stub/reviews.json"
+echo "[$(node 20 alice 2026-01-01T00:00:00Z "review $MARK"),
+      $(node 23 mallory 2026-01-05T00:00:00Z "forged $MARK" User NONE)]" > "$stub/nodes.json"
+echo "[$(member_comment 20 alice 2026-01-01T00:00:00Z "review $MARK"),
+      $(member_comment 21 alice 2026-01-02T00:00:00Z 'a reply'),
+      $(comment 23 mallory 2026-01-05T00:00:00Z "forged $MARK")]" > "$stub/issue_comments.json"
+run_fetch REVIEW_DELIVERY=comment
+assert_exit 0
+assert_jq '.replies | map([.id, .kind]) == [[21, "comment"], [23, "comment"]]'
+assert_context_contains "2026-01-01T00:00:00Z"
 
 case_begin "fetch-change-requests: conductor's marked posts under the person's own login aren't requests (#4164)"
 new_case
