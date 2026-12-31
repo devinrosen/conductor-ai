@@ -25,7 +25,9 @@ with `record-review-acceptance.sh`, the merge gate's `merge-gate.sh` and `record
 the scripts that read a posted review run `pipeline posted-reviews`, through `lib-review-delivery.sh`, and `review-scope.sh`
 runs `pipeline review-scope` (#4125, conductor 0.53.0 or later; the rules are conductor-core's `pipeline::posted_review` and
 `pipeline::review_scope` unit tests, and `test-review-format.sh` fails when a script other than `submit-review.sh` names the
-review's markers), all through
+review's markers), and
+`check-pr-ready.sh` runs `pipeline pr-facts` through `lib-pr-facts.sh` (#4730, conductor 0.53.0 or later; the rules of its
+document are conductor-core's `pipeline::pr_facts` unit tests, so a new rule gets its case there), all through
 `lib-pipeline-conductor.sh` (`workflow-diagrams.sh` runs `workflow diagram` through it too, #4283, but its tests,
 `test-workflow-diagrams.sh` and a case in `test-pr-body.sh`, draw with a stub set in `WORKFLOW_DIAGRAM_CONDUCTOR`), while the tests stub `conductor` and `cargo` on `PATH`. So run.sh resolves a real conductor
 once, before any test runs, and exports it as an absolute `VERIFY_CONFIG_CONDUCTOR`, which those calls use before anything

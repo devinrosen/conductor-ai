@@ -239,7 +239,7 @@ STUB
 #!/usr/bin/env bash
 d="${GH_STUB_DIR:?}"
 # The posted reviews are read by the real conductor (#4125).
-case "$1 $2" in "pipeline posted-reviews" | "pipeline review-scope") exec ${REAL_CONDUCTOR:?} "$@" ;; esac
+case "$1 $2" in "pipeline posted-reviews" | "pipeline review-scope" | "pipeline pr-facts") exec ${REAL_CONDUCTOR:?} "$@" ;; esac
 echo "$*" >> "$d/conductor.calls"
 case "$1 $2" in
   "pipeline review-acceptance")

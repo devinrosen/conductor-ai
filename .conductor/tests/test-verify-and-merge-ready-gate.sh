@@ -275,7 +275,7 @@ acceptance_stub() {
 #!/usr/bin/env bash
 d="${GH_STUB_DIR:?}"
 # The posted reviews are read by the real conductor (#4125).
-case "$1 $2" in "pipeline posted-reviews" | "pipeline review-scope") exec ${REAL_CONDUCTOR:?} "$@" ;; esac
+case "$1 $2" in "pipeline posted-reviews" | "pipeline review-scope" | "pipeline pr-facts") exec ${REAL_CONDUCTOR:?} "$@" ;; esac
 echo "$*" >> "$d/conductor.calls"
 [ "$1 $2" = "pipeline review-acceptance" ] || { echo "conductor stub: unexpected call: $*" >&2; exit 1; }
 if [ -f "$d/old_conductor" ]; then echo "error: unrecognized subcommand 'review-acceptance'" >&2; exit 2; fi

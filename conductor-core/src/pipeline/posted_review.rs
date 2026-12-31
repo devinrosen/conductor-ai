@@ -185,6 +185,22 @@ pub fn read_posted_reviews(
     })
 }
 
+/// The text of the post `id` in `input`, read as [`read_posted_reviews`] reads it; `None` when no
+/// post has that ID.
+pub(super) fn body_of(
+    delivery: ReviewDelivery,
+    input: &str,
+    id: u64,
+) -> Result<Option<String>, String> {
+    for item in posts(input)? {
+        let post = Post::read(delivery, &item)?;
+        if post.id == id {
+            return Ok(Some(post.body));
+        }
+    }
+    Ok(None)
+}
+
 fn posts(input: &str) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     for value in serde_json::Deserializer::from_str(input).into_iter::<Value>() {

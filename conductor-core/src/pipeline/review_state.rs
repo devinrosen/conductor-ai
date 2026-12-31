@@ -409,8 +409,8 @@ const AGENT_PREFIXES: [&str; 3] = ["[Pushback on", "[Clarify on", "[Checked for"
 const CONDUCTOR_MARKER: &str = "<!-- conductor-";
 
 impl TrustedReply {
-    /// Written by a person: not an app's, an agent's or conductor's own post. check-pr-ready.sh's
-    /// `sign_off_replied` applies the same rule.
+    /// Written by a person: not an app's, an agent's or conductor's own post. The merge check's
+    /// `answered_by` (`pr_facts`) has its own list.
     fn is_persons_own(&self) -> bool {
         self.author_type != "Bot"
             && !self.author.ends_with("[bot]")
@@ -1455,7 +1455,7 @@ impl Replies<'_> {
         }
         self.trusted
             .iter()
-            .rfind(|r| r.author == who && extra(r) && names_file(r, file))
+            .rfind(|r| r.author == who && extra(r) && names_file(&r.path, &r.body, file))
     }
 
     fn can_answer(&self, who: &str, f: &Finding) -> bool {
@@ -1562,8 +1562,8 @@ pub fn sign_off_replies(prior_contexts: &str) -> Result<SignOffReplies, String> 
 
 /// A reply is about a file when it is an inline comment on it or its body names it, by full
 /// path or by basename as a whole token (`queries.rs:181`).
-fn names_file(r: &TrustedReply, file: &str) -> bool {
-    r.path == file || r.body.contains(file) || names_basename(&r.body, file)
+pub(super) fn names_file(path: &str, body: &str, file: &str) -> bool {
+    path == file || body.contains(file) || names_basename(body, file)
 }
 
 /// `(^|[^A-Za-z0-9_./-])<basename>($|[^A-Za-z0-9_])` without a regex.

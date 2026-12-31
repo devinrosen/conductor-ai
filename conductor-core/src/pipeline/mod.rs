@@ -18,6 +18,7 @@ pub mod models;
 pub mod pin;
 pub mod posted_review;
 pub mod pr_body;
+pub mod pr_facts;
 pub mod queue_config;
 pub mod removed_tests;
 pub mod resolve;
@@ -84,6 +85,10 @@ pub use posted_review::{
 pub use pr_body::{
     pr_body, pr_body_at, replace_section, replace_smokes_section, replace_verification_section,
     PrBodyError, Section as PrBodySection, REMOVED_TESTS_HEADING, VERIFICATION_HEADING,
+};
+pub use pr_facts::{
+    collect as collect_pr_facts, Collected as CollectedPrFacts, Database as PrFactsDatabase,
+    Input as PrFactsInput, PrFacts,
 };
 pub use queue_config::{
     long_tool_calls, read_agent_policy, read_branch_suites, read_hold_merge_rules,

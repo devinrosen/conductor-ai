@@ -23,6 +23,7 @@ Commands:
   review-state       Aggregate the review swarm's outputs and print the review-aggregator result as one line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT
   posted-reviews     Read the conductor reviews of a PR from what `gh` returned, and print them as one line of JSON (#4125)
   review-scope       Decide what the next review of a PR covers, or that an earlier one can be reused, and print it as one line of JSON (#4125)
+  pr-facts           Collect the facts about the PR checked out here that decide whether it can merge, and print them as one line of JSON (#4730)
   hook-context       Print the caller values a non-review hook receives as one line of JSON (#3707), as hook-context.sh's FLOW_OUTPUT
   commit-message     Print the squash commit message for a PR (#3708), for verify-and-merge's squash-merge.sh
   pr-body            Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` or `## Verification` section into an existing PR body
@@ -596,6 +597,29 @@ Options:
 
       --allow-reuse
           Allow the last review to be reused when it covers HEAD
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline pr-facts
+
+```text
+Collect the facts about the PR checked out here that decide whether it can merge, and print them as one line of JSON (#4730).
+
+It decides nothing. `--input` holds what the caller read from GitHub: a JSON object with `pr`, `default_branch`, `reviews`, `checks`, `base_fetch` and `replies` (or null), each as `exit`, `stdout` and `stderr` of the command that read it; `delivery`, `trusted_bots`, `recipe_path`, `pipeline_file_pattern`, `ticket` (or null) and `run_id` (or null); and `request`, the step's eight true-or-false inputs.
+
+Prints `pr`, `local_head`, `verify_recipe`, `review`, `acceptance`, `sign_off`, `github_approval`, `answered_by`, `checks`, `pipeline_files`, `base`, `request` and `unreadable`. A fact that can't be read is null and `unreadable` names it, with the reason. A null fact it doesn't name means that there is none. Fetch the base branch first.
+
+Reads the git history of the current directory and, with a `run_id`, conductor's database, opened read-only. Calls no GitHub and changes nothing.
+
+Exit status: 0 for any answer, 1 when the input can't be read (the reason on stderr), 2 for a wrong call.
+
+Usage: conductor pipeline pr-facts --input <FILE>
+
+Options:
+      --input <FILE>
+          What the caller read from GitHub, as JSON
 
   -h, --help
           Print help (see a summary with '-h')

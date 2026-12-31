@@ -202,6 +202,11 @@
 # With base_conflicts and no earlier merge it is the PR head (resolve-base-conflict makes the
 # merge). Left out when the branch has no base merge. merged-suites.sh runs the [[test_when]]
 # suites that the PR or the changes since it touch, before verify-acceptance.
+#
+# The facts come from one JSON document (#4730): lib-pr-facts.sh reads the PR from GitHub and calls
+# `conductor pipeline pr-facts`, which adds what git says. This script decides on them, and acts: the
+# base merge, its push, the rerun of a check and the waiting. A fact the document has as null because
+# it couldn't be read is never taken for "none". What is still read here is marked with #4126.
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -209,8 +214,6 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
 source "$(lib_path lib-gh-retry.sh)"
-# shellcheck source=lib-trusted-review.sh
-source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-git-retry.sh
 source "$(lib_path lib-git-retry.sh)"
 # shellcheck source=lib-base-merge.sh
@@ -229,6 +232,8 @@ source "$(lib_path lib-findings.sh)"
 source "$(lib_path lib-pipeline-conductor.sh)"
 # shellcheck source=lib-sign-off.sh
 source "$(lib_path lib-sign-off.sh)"
+# shellcheck source=lib-pr-facts.sh
+source "$(lib_path lib-pr-facts.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -241,45 +246,30 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 
 is_true() { [ "${1:-}" = "true" ]; }
 
-# base_merge_only REVIEW_COMMIT HEAD BASE: true when REVIEW_COMMIT is an ancestor of HEAD
-# and every first-parent commit after it is a merge whose other parents are all on
-# origin/BASE, i.e. the head differs from the review only by merges of the base
-# (lib-base-merge.sh). Refuses when that can't be told.
-base_merge_only() {
-  local r="$1" head="$2" base="$3" rc=0
-  [ -n "${r}" ] || refuse "the last conductor review has no commit id, so the head ${head:0:7} can't be checked against it"
-  git cat-file -e "${r}^{commit}" 2>/dev/null \
-    || refuse "the last conductor review's commit ${r:0:7} is not in this checkout, so the head ${head:0:7} can't be checked against it"
-  base_merges_since "${r}" "${head}" "${base}" || rc=$?
-  case "${rc}" in
-    0 | 1) return "${rc}" ;;
-    2) refuse "last conductor review (${r:0:7}) predates head ${head:0:7} and is not an ancestor of it (branch rebased or force-pushed?)" ;;
-    *) fail "could not list commits ${r:0:7}..${head:0:7}: ${BASE_MERGE_ERROR}" ;;
+# merges_only PURPOSE: true when the head differs from the review only by merges of the base
+# (review.covers_head). Sets MERGES_BY_HAND when one of them isn't git's own merge of its parents.
+# Refuses or fails when that can't be told. PURPOSE goes into the message about a base that couldn't
+# be fetched.
+MERGES_BY_HAND=""
+merges_only() {
+  local why
+  held_ok base_fetch || fail "could not fetch origin/${BASE_BRANCH} $1: $(held_error base_fetch)"
+  case "$(fact '.review.covers_head.kind // ""')" in
+    plain_base_merges) return 0 ;;
+    hand_changed_base_merges) MERGES_BY_HAND=1; return 0 ;;
+    new_commits) return 1 ;;
+    not_an_ancestor) refuse "last conductor review (${REVIEW_COMMIT:0:7}) predates head ${PR_HEAD:0:7} and is not an ancestor of it (branch rebased or force-pushed?)" ;;
   esac
-}
-
-# plain_merges REVIEW_COMMIT HEAD: true when every first-parent commit after REVIEW_COMMIT is a
-# two-parent merge whose tree is git's own merge of the parents: no conflict, nothing resolved or
-# added by hand. A git command that fails is an error, not a "no": merge-tree exits 1 for a
-# conflict and higher when it can't merge at all, as before git 2.38 (no --write-tree).
-plain_merges() {
-  local line out tree merged rc err_file err
-  out=$(git rev-list --first-parent --parents "$1..$2" 2>&1) \
-    || fail "could not list commits ${1:0:7}..${2:0:7}: ${out}"
-  [ -n "${out}" ] || return 1
-  while read -r -a line; do
-    [ "${#line[@]}" -eq 3 ] || return 1
-    tree=$(git rev-parse "${line[0]}^{tree}" 2>&1) \
-      || fail "could not read the tree of ${line[0]:0:7}: ${tree}"
-    err_file=$(mktemp) || fail "could not create a temporary file"
-    rc=0
-    merged=$(git merge-tree --write-tree "${line[1]}" "${line[2]}" 2>"${err_file}") || rc=$?
-    err=$(head -c 300 "${err_file}")
-    rm -f "${err_file}"
-    [ "${rc}" -le 1 ] \
-      || fail "could not redo the merge ${line[0]:0:7} to check it (this needs git 2.38 or later): git merge-tree exited ${rc}: ${err}"
-    [ "${rc}" -eq 0 ] && [ "${merged}" = "${tree}" ] || return 1
-  done <<<"${out}"
+  why=$(unread review.covers_head)
+  case "${why}" in
+    "the last conductor review"*) refuse "${why}" ;;
+    # They are merges of the base, but not known to be plain ones, which only a review with
+    # findings to answer needs to know. Its hand-changed files are asked for below.
+    "could not redo the merge "* | "could not tell which files were changed by hand "*)
+      if [ "${APPROVED}" = "true" ] || [ -n "${INCOMPLETE}" ]; then return 0; fi
+      case "${why}" in "could not tell "*) MERGES_BY_HAND=1; return 0 ;; esac ;;
+  esac
+  fail "${why}"
 }
 
 # post_conflict_recheck: true for recheck-after-start-conflicts, the recheck after an agent
@@ -292,6 +282,7 @@ post_conflict_recheck() {
 
 # find_acceptance REVIEW: true when a person accepted this review's blocking findings at its
 # commit (see the header); sets ACCEPTED_BY. Otherwise sets NOT_ACCEPTED to the reason.
+# #4126: read here until the document's `acceptance` has the reason why one doesn't count.
 ACCEPTED=""
 ACCEPTED_BY=""
 NOT_ACCEPTED=""
@@ -379,61 +370,19 @@ sign_off_only() {
   printf '%s\n' "${out}"
 }
 
-# sign_off_replied REVIEW: true when every blocking finding of REVIEW is a sign-off finding with a
-# file (a removed or flipped test, #3986) and a person replied on the PR after REVIEW naming each
-# file (#4141, header); sets SIGN_OFF_REPLY_BY to the logins whose replies named them. The replies
-# are fetch-pr-replies.sh's, the ones the next review reads. A file is named by an inline comment
-# on it, by its full path or by its basename as a whole token: the review aggregator's rule
-# (names_file in conductor-core's pipeline/review_state.rs). A failure to read them counts as no
-# reply and is noted on stderr.
+# sign_off_replied: true when every blocking finding of the review is a sign-off finding with a file
+# (a removed or flipped test, #3986) and a person replied on the PR after it naming each file
+# (#4141, header); sets SIGN_OFF_REPLY_BY to the logins whose replies named them (answered_by). The
+# replies are fetched only then. A failure to read them counts as no reply and is noted on stderr.
 SIGN_OFF_REPLY_BY=""
-replies_unread() {
-  echo "Note: could not read the replies on PR #${PR_NUMBER} ($(printf '%s' "$*" | tr '\r\n' '  ' | cut -c1-300)); treating the sign-off findings as unanswered." >&2
-}
 sign_off_replied() {
-  local files since out replies who err_file err context rc=0
-  SIGN_OFF_REPLY_BY=""
-  files=$(sign_off_only "$1") || return 1
-  files=$(jq -c "${FINDINGS_JQ_DEFS}"'[ .[] | .file | trim ] | unique' <<<"${files}" 2>/dev/null) || return 1
-  [ -n "${files}" ] || return 1
-  since=$(printf '%s' "$1" | jq -r '.posted_at // ""' 2>/dev/null) || return 1
-  [ -n "${since}" ] || return 1
-  err_file=$(mktemp) || { replies_unread "could not create a temporary file"; return 1; }
-  out=$(PR_NUMBER="${PR_NUMBER}" TRUSTED_REVIEW_BOTS="${TRUSTED_REVIEW_BOTS:-}" \
-    bash "$(lib_path fetch-pr-replies.sh)" 2>"${err_file}") || rc=$?
-  err=$(tail -c 300 "${err_file}")
-  # Its warnings (a comment list it couldn't read) are shown even when it succeeds.
-  cat "${err_file}" >&2
-  rm -f "${err_file}"
-  [ "${rc}" -eq 0 ] || { replies_unread "fetch-pr-replies.sh exited ${rc}: ${err}"; return 1; }
-  out=$(printf '%s\n' "${out}" | sed -n '/^<<<FLOW_OUTPUT>>>$/,/^<<<END_FLOW_OUTPUT>>>$/p' | sed '1d;$d')
-  replies=$(printf '%s' "${out}" | jq -ce '.replies | arrays' 2>/dev/null) \
-    || { replies_unread "fetch-pr-replies.sh returned no reply list"; return 1; }
-  # An empty list with a context that says why (no repository, reviews not fetched).
-  context=$(printf '%s' "${out}" | jq -r '.context // ""' 2>/dev/null) || context=""
-  case "${context}" in *"no replies fetched"*) replies_unread "${context}"; return 1 ;; esac
-  # Not a reply that counts: a bot's or an agent's ([Pushback on / [Clarify on, posted under the
-  # developer's login, as fetch-change-requests.sh drops them), conductor's own posts (marked
-  # `<!-- conductor-…`), an untrusted author's, or one from before the review (fetch-pr-replies
-  # dates its window from its own pick of the last review, which may be a dismissed one).
-  who=$(jq -rn --argjson files "${files}" --argjson replies "${replies}" --arg since "${since}" "$(trusted_author_jq)"'
-    def esc: gsub("(?<c>[.^$*+?()\\[\\]{}|\\\\])"; "\\\(.c)");
-    def names($f):
-      ($f | split("/") | last) as $base
-      | (.path // "") == $f
-        or ((.body // "") | contains($f))
-        or ((.body // "") | test("(^|[^A-Za-z0-9_./-])" + ($base | esc) + "($|[^A-Za-z0-9_])"));
-    [ $replies[] | objects
-      | select(trusted_author(""))
-      | select((.author_type // "") != "Bot" and ((.author // "") | endswith("[bot]") | not))
-      | select((.body // "") | contains("<!-- conductor-") | not)
-      | select((.body // "") | (startswith("[Pushback on") or startswith("[Clarify on")) | not)
-      | select((.at // "") > $since) ] as $ok
-    | if all($files[]; . as $f | any($ok[]; names($f))) then
-        [ $ok[] | . as $r | select(any($files[]; . as $f | $r | names($f))) | .author ] | unique | join(", ")
-      else empty end' 2>&1) || { replies_unread "jq could not match them: ${who}"; return 1; }
-  [ -n "${who}" ] || return 1
-  SIGN_OFF_REPLY_BY="${who}"
+  sign_off_only "${REVIEW}" >/dev/null || return 1
+  gather_replies "${PR_NUMBER}" || return 1
+  read_facts || fail "${FACTS_ERROR}"
+  SIGN_OFF_REPLY_BY=$(unread answered_by)
+  if [ -n "${SIGN_OFF_REPLY_BY}" ]; then replies_unread "${SIGN_OFF_REPLY_BY}"; return 1; fi
+  SIGN_OFF_REPLY_BY=$(fact '.answered_by | join(", ")')
+  [ -n "${SIGN_OFF_REPLY_BY}" ]
 }
 
 # blocking_list REVIEW: up to 3 of the review's blocking findings as `reviewer file:line`, comma
@@ -453,6 +402,7 @@ blocking_list() {
 # find_earlier: adds `earlier` to each of SIGN_OFF_FINDINGS (header): null, or the newest acceptance
 # of a finding about the same test at an earlier commit of the PR. It is only shown at the gate and
 # accepts nothing, so whatever fails here is a note on stderr and leaves `earlier` null.
+# #4126: read here, since the document has no field for it.
 earlier_note() {
   echo "Note: could not look up earlier acceptances of the sign-off findings ($(printf '%s' "$*" | tr '\r\n' '  ' | cut -c1-300)); the gate won't name one." >&2
 }
@@ -564,6 +514,7 @@ emit() {
 
 # sign_off_covers_head: after the gate, does the answer given for SIGNED_OFF_SHA cover PR_HEAD
 # (lib-sign-off.sh's sign_off_gap)? Returns only when it does.
+# #4126: read here, since the document has only the sign-off of an earlier run.
 sign_off_covers_head() {
   local rc=0 again="run verify-and-merge again to be asked"
   [ -n "${SIGNED_OFF_SHA}" ] \
@@ -585,7 +536,6 @@ BASE_DEFERRED=false
 STALE_BASE_MERGE=""
 STALE_REREVIEW=""
 REREVIEW_SCOPE=incremental
-HAND_MERGES=""
 CHECKS_PENDING=""
 WAIT_FOR_RERUN=""
 PENDING=""
@@ -633,83 +583,71 @@ LIST=$(gh_retry gh pr list --head "${BRANCH}" --state open --json number -q '.[0
 [[ "${LIST}" =~ ^[0-9]+$ ]] || refuse "no open PR for branch ${BRANCH}"
 PR_NUMBER="${LIST}"
 
-PR=$(gh_retry gh pr view "${PR_NUMBER}" \
-  --json number,title,body,isDraft,state,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,url) \
-  || fail "could not read PR #${PR_NUMBER}"
-pr() { printf '%s' "${PR}" | jq -r "$1"; }
+# Every fact is read before the first decision (lib-pr-facts.sh). The error of a read that failed is
+# shown only when that fact ends the check.
+RECIPE_PATH="${RECIPE_PATH:-.conductor/verify-recipe.md}"
+facts_start || fail "could not create a temporary directory"
+hold pr gh_retry gh pr view "${PR_NUMBER}" \
+  --json number,title,body,isDraft,state,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,latestReviews,url
+held_ok pr || { show_held pr; fail "could not read PR #${PR_NUMBER}"; }
+gather_facts "${PR_NUMBER}"
+read_facts || fail "${FACTS_ERROR}"
+[ "$(fact '.pr != null')" = "true" ] || fail "could not read PR #${PR_NUMBER}: $(unread pr)"
 
-[ "$(pr '.state')" = "OPEN" ] || refuse "PR #${PR_NUMBER} is not open"
-[ "$(pr '.isDraft')" = "false" ] || refuse "PR #${PR_NUMBER} is a draft"
-BASE_BRANCH=$(pr '.baseRefName')
-HEAD_BRANCH=$(pr '.headRefName')
-PR_HEAD=$(pr '.headRefOid')
-PR_TITLE=$(pr '.title')
-PR_URL=$(pr '.url // ""')
+[ "$(fact '.pr.state')" = "open" ] || refuse "PR #${PR_NUMBER} is not open"
+[ "$(fact '.pr.draft')" = "false" ] || refuse "PR #${PR_NUMBER} is a draft"
+PR_HEAD=$(fact '.pr.head')
+PR_TITLE=$(fact '.pr.title')
+PR_URL=$(fact '.pr.url')
+github_approved() { [ "$(fact '.github_approval != null')" = "true" ]; }
 
 # 2. release/* -> default branch is a manual rebase-merge.
-DEFAULT_BRANCH=$(gh_retry gh repo view --json defaultBranchRef -q .defaultBranchRef.name) \
-  || fail "could not resolve the default branch"
-case "${HEAD_BRANCH}" in
-  release/*)
-    if [ "${BASE_BRANCH}" = "${DEFAULT_BRANCH}" ]; then
-      refuse "${HEAD_BRANCH} -> ${DEFAULT_BRANCH} PRs are rebase-merged by hand, then finish.sh"
-    fi ;;
+case "$(fact '.pr.release_pr')" in
+  false) ;;
+  # #4126: the document has no field for the head branch's name.
+  true) refuse "$(jq -r '.headRefName' "${FACTS_DIR}/pr.out") -> ${BASE_BRANCH} PRs are rebase-merged by hand, then finish.sh" ;;
+  *) show_held default_branch; fail "could not resolve the default branch" ;;
 esac
 
-# 3. The repo's recipe.
-RECIPE_PATH="${RECIPE_PATH:-.conductor/verify-recipe.md}"
-has_recipe() { git cat-file -e "$1:${RECIPE_PATH}" 2>/dev/null; } # has_recipe COMMIT
-# base_adds_recipe: true when origin/BASE gained the recipe after the branch forked, so the
-# base merge in step 7 brings it in. When the merge base already has it, the branch deleted
-# it and a merge would keep the deletion.
-base_adds_recipe() {
-  local fork
-  has_recipe "origin/${BASE_BRANCH}" || return 1
-  ! has_recipe HEAD || return 1
-  fork=$(git merge-base HEAD "origin/${BASE_BRANCH}" 2>/dev/null) || return 1
-  [ -n "${fork}" ] || return 1
-  ! has_recipe "${fork}"
-}
-if [ ! -f "${RECIPE_PATH}" ]; then
-  # A PR older than the recipe gets it from its base (#3780).
-  FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
-    || fail "could not fetch origin/${BASE_BRANCH} to look for ${RECIPE_PATH}: ${FETCH_ERR}"
-  base_adds_recipe || fail "no ${RECIPE_PATH}; add one (see docs/workflow/verify-and-merge.md)"
-  if is_true "${DRY_RUN}"; then
-    refuse "origin/${BASE_BRANCH} has ${RECIPE_PATH} but the branch doesn't; update the branch first (dry run: not merging it in)"
-  fi
-  echo "Note: no ${RECIPE_PATH} on the branch; merging origin/${BASE_BRANCH} brings it in." >&2
-fi
+# 3. The repo's recipe. A PR older than the recipe gets it from its base, in step 7 (#3780).
+case "$(fact '.verify_recipe // ""')" in
+  present) ;;
+  missing) fail "no ${RECIPE_PATH}; add one (see docs/workflow/verify-and-merge.md)" ;;
+  arrives_with_base)
+    if is_true "${DRY_RUN}"; then
+      refuse "origin/${BASE_BRANCH} has ${RECIPE_PATH} but the branch doesn't; update the branch first (dry run: not merging it in)"
+    fi
+    echo "Note: no ${RECIPE_PATH} on the branch; merging origin/${BASE_BRANCH} brings it in." >&2 ;;
+  *)
+    held_ok base_fetch || fail "could not fetch origin/${BASE_BRANCH} to look for ${RECIPE_PATH}: $(held_error base_fetch)"
+    fail "could not look for ${RECIPE_PATH}: $(unread verify_recipe)" ;;
+esac
 
 # 4. The conductor review on the head.
-LOCAL_HEAD=$(git rev-parse HEAD)
+LOCAL_HEAD=$(fact '.local_head // ""')
+[ -n "${LOCAL_HEAD}" ] || fail "could not read the commit checked out here: $(unread local_head)"
 [ "${LOCAL_HEAD}" = "${PR_HEAD}" ] || refuse "local branch (${LOCAL_HEAD:0:7}) is not the PR head (${PR_HEAD:0:7}); pull or push first"
 
-OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"
-# Formal reviews or review comments, whichever the repo's review delivery uses (#3626).
-posted_reviews "${OWNER_REPO}" "${PR_NUMBER}" || fail "could not list the reviews of PR #${PR_NUMBER}"
+held_ok repository || { show_held repository; fail "could not resolve the repository"; }
+held_ok reviews || { show_held reviews; fail "could not list the reviews of PR #${PR_NUMBER}"; }
+REVIEW_UNREAD=$(unread review)
+[ -z "${REVIEW_UNREAD}" ] || fail "could not read the reviews of PR #${PR_NUMBER}: ${REVIEW_UNREAD}"
 # The standing review: the newest one by a trusted author that isn't dismissed, with the text it
-# was posted with.
-REVIEW=$(printf '%s\n%s\n' "${POSTED}" "${POSTED_RAW}" | jq -sc '
-  .[1] as $raw | .[0] | .standing_id as $id | .reviews[] | select(.id == $id)
-  | . + {body: (first($raw[] | select((.databaseId // .id) == $id) | .body) // "")}') \
+# was posted with (for the withheld notice and an acceptance of a review without data, #4126).
+REVIEW=$(jq -c --slurpfile raw "${FACTS_DIR}/reviews.out" '
+  .review | select(. != null) | .id as $id
+  | {id, commit, data: {kind: .data, overall_approved, incomplete, blocking_findings},
+     body: (first($raw[0][] | select((.databaseId // .id) == $id) | .body) // "")}' <<<"${FACTS}") \
   || fail "could not read the reviews of PR #${PR_NUMBER}"
 [ -n "${REVIEW}" ] || refuse "no conductor review by a trusted author on PR #${PR_NUMBER}"
-REVIEW_COMMIT=$(printf '%s' "${REVIEW}" | jq -r '.commit // ""')
-# The verdict is the payload's. A body too long for its payload is posted without one: then
-# only the first line counts, the heading submit-review.sh writes (review_heading). The rest
-# of the body holds agents' text, which may quote the All Clear heading (#3835).
-APPROVED=$(printf '%s' "${REVIEW}" | jq -r '
-  if .data.kind == "readable" then .data.overall_approved
-  else (.body | split("\n") | (.[0] // "") | rtrimstr("\r")
-        | . == "## Conductor Review Swarm — All Clear"
-          or startswith("## Conductor Review Swarm — All Clear (partial: ")) end')
+REVIEW_COMMIT=$(fact '.review.commit // ""')
+# The verdict is the payload's, or the first line's for a body too long for one: the rest of the
+# body holds agents' text, which may quote the All Clear heading (#3835).
+APPROVED=$(fact '.review.overall_approved')
 # An Incomplete review (a reviewer that should have run didn't, #3665) keeps overall_approved
 # but says incomplete: true in its payload; its heading isn't All Clear either.
 INCOMPLETE=""
-if printf '%s' "${REVIEW}" | jq -e '.data.incomplete == true' >/dev/null 2>&1; then
-  INCOMPLETE=1
-fi
+if [ "$(fact '.review.incomplete')" = "true" ]; then INCOMPLETE=1; fi
 # Findings a person accepted stand in for the All Clear (#3853). Never for an Incomplete review.
 if [ "${APPROVED}" != "true" ] && [ -z "${INCOMPLETE}" ] && find_acceptance "${REVIEW}"; then
   ACCEPTED=1
@@ -719,38 +657,29 @@ fi
 if [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ] && [ -n "${ACCEPTED}" ]; then
   # An acceptance covers its commit and plain merges of the base. No re-review of those: it would
   # raise the accepted findings again. Any other change gets one (#4301, header).
-  FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
-    || fail "could not fetch origin/${BASE_BRANCH} to check the head against the accepted commit: ${FETCH_ERR}"
-  ONLY_MERGES=1
-  base_merge_only "${REVIEW_COMMIT}" "${PR_HEAD}" "${BASE_BRANCH}" || ONLY_MERGES=""
-  if [ -z "${ONLY_MERGES}" ] || ! plain_merges "${REVIEW_COMMIT}" "${PR_HEAD}"; then
+  if ! merges_only "to check the head against the accepted commit" || [ -n "${MERGES_BY_HAND}" ]; then
     NOT_ACCEPTED="the acceptance at ${REVIEW_COMMIT:0:7} doesn't cover the later changes in head ${PR_HEAD:0:7}, which are not a plain merge of ${BASE_BRANCH}"
     is_true "${AUTO_REREVIEW}" \
       || refuse "the review findings were accepted at ${REVIEW_COMMIT:0:7}, and head ${PR_HEAD:0:7} has changes since then that are not a plain merge of ${BASE_BRANCH}; run iterate-pr"
     ACCEPTED=""
     STALE_REREVIEW=1
-    if [ -n "${ONLY_MERGES}" ]; then
+    if [ -n "${MERGES_BY_HAND}" ]; then
       # Merges of the base with changes by hand: the review leaves out the base's own files.
       REREVIEW_SCOPE=$(review_rereview_after_conflict 2>&1) || fail "${REREVIEW_SCOPE}"
-      HAND_MERGES="${BASE_MERGES}"
     fi
     echo "Note: the findings accepted at ${REVIEW_COMMIT:0:7} don't cover the changes since then; review-pr reviews them." >&2
   fi
 elif [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ]; then
   # An earlier run that merged the base leaves a head nothing re-reviewed (#3452).
   if is_true "${AUTO_REREVIEW}"; then
-    FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
-      || fail "could not fetch origin/${BASE_BRANCH} to check the head against the review: ${FETCH_ERR}"
-    # base_merge_only refuses a missing, unknown or non-ancestor review commit; returning
+    # merges_only refuses a missing, unknown or non-ancestor review commit; returning
     # 1 means the review is an ancestor but the commits since it are more than base merges.
-    if base_merge_only "${REVIEW_COMMIT}" "${PR_HEAD}" "${BASE_BRANCH}"; then
-      if [ "${APPROVED}" != "true" ] && [ -z "${INCOMPLETE}" ] \
-        && ! plain_merges "${REVIEW_COMMIT}" "${PR_HEAD}"; then
+    if merges_only "to check the head against the review"; then
+      if [ "${APPROVED}" != "true" ] && [ -z "${INCOMPLETE}" ] && [ -n "${MERGES_BY_HAND}" ]; then
         # Blocking findings, then merges of the base changed by hand: the hand changes can answer
         # a finding, so review-pr decides; it leaves out the base's own files (#4487, header).
         STALE_REREVIEW=1
         REREVIEW_SCOPE=$(review_rereview_after_conflict 2>&1) || fail "${REREVIEW_SCOPE}"
-        HAND_MERGES="${BASE_MERGES}"
         echo "Note: a merge of ${BASE_BRANCH} since the review on ${REVIEW_COMMIT:0:7} was changed by hand; review-pr reviews it." >&2
       else
         STALE_BASE_MERGE=1
@@ -778,7 +707,7 @@ if [ "${APPROVED}" != "true" ] && [ -z "${ACCEPTED}" ]; then
   # A review on the head blocked only by sign-off findings that a person answered since: a full
   # re-review reads the reply and decides (#4141, header).
   if [ -z "${STALE_REREVIEW}" ] && [ -z "${STALE_BASE_MERGE}" ] && is_true "${AUTO_REREVIEW}" \
-    && ! is_true "${DRY_RUN}" && sign_off_replied "${REVIEW}"; then
+    && ! is_true "${DRY_RUN}" && sign_off_replied; then
     REPLY_REREVIEW=1
     echo "Note: the review on ${REVIEW_COMMIT:0:7} is blocked only by sign-off findings, and ${SIGN_OFF_REPLY_BY} replied naming each test file since; review-pr runs again." >&2
   fi
@@ -818,8 +747,9 @@ fi
 # #3496) is that person's say-so without the pre-merge gate confirm opens. The queue runner
 # parks an item on this refusal's "a person must approve" wording. With ask_sign_off the
 # question is asked at the human_review gate instead (#3846).
+# #4126: the notice is read from the review's text, since the document has no field for it.
 if printf '%s' "${REVIEW}" | jq -e '(.body // "") | contains("changes the review pipeline") or contains("Couldn'"'"'t check whether this PR changes the review pipeline")' >/dev/null; then
-  if [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${SIGNED_OFF}"; then
+  if ! github_approved && ! is_true "${SIGNED_OFF}"; then
     if ! is_true "${CONFIRM}" && ! is_true "${ASK_SIGN_OFF}"; then
       refuse "review pipeline changed; a person must approve, or re-run with confirm=true"
     fi
@@ -837,21 +767,18 @@ fi
 # spending a re-review the recheck would refuse anyway. With ask_sign_off the gate asks about
 # them, but not when a sign_off came along: the recheck would take it for the new commits too.
 if [ -n "${STALE_REREVIEW}" ]; then
-  # Only the PR's own commits: a two-dot diff would also list files a merge of the base
-  # brought in, which submit-review's three-dot diff leaves out.
-  RANGE_FILES=$(git rev-list --no-merges "${REVIEW_COMMIT}..${PR_HEAD}" "^origin/${BASE_BRANCH}" 2>&1 \
-    | git diff-tree --stdin --no-commit-id --name-only -r --no-renames 2>&1) \
-    || fail "could not list the files changed since the last review (${REVIEW_COMMIT:0:7}..${PR_HEAD:0:7}): $(printf '%s' "${RANGE_FILES}" | tr '\n' ' ' | head -c 300)"
-  # What a merge of the base changed by hand is the PR's own too (#4301).
-  for c in ${HAND_MERGES}; do
-    hand_changed_files "${c}" \
-      || refuse "could not tell which files were changed by hand in the merge ${c:0:7} (${BASE_MERGE_ERROR}); run iterate-pr"
-    RANGE_FILES="${RANGE_FILES}"$'\n'"${HAND_CHANGED_FILES}"
-  done
+  # The files the PR's own commits change, or what a merge of the base changed by hand, which is
+  # the PR's own too (#4301).
+  if [ -n "${MERGES_BY_HAND}" ]; then
+    [ "$(fact '.review.covers_head != null')" = "true" ] || refuse "$(unread review.covers_head); run iterate-pr"
+    PIPELINE_CHANGED=$(fact '.review.covers_head.files[]' | review_pipeline_files_in_range "${REVIEW_COMMIT}" "${PR_HEAD}")
+  else
+    PIPELINE_CHANGED=$(fact '.review.covers_head.pipeline_files[]')
+  fi
   # awk reads to the end: head would stop early and end the check with exit 141 when the
   # names fill more than a pipe (#4543).
-  PIPELINE_CHANGED=$(printf '%s\n' "${RANGE_FILES}" | review_pipeline_files_in_range "${REVIEW_COMMIT}" "${PR_HEAD}" | awk 'NR <= 5' | paste -sd, - | sed 's/,/, /g')
-  if [ -n "${PIPELINE_CHANGED}" ] && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${CONFIRM}"; then
+  PIPELINE_CHANGED=$(printf '%s\n' "${PIPELINE_CHANGED}" | awk 'NR <= 5' | paste -sd, - | sed 's/,/, /g')
+  if [ -n "${PIPELINE_CHANGED}" ] && ! github_approved && ! is_true "${CONFIRM}"; then
     if ! is_true "${ASK_SIGN_OFF}"; then
       refuse "review pipeline changed in commits after the last review (${PIPELINE_CHANGED}); a person must approve, or re-run with confirm=true"
     elif is_true "${SIGNED_OFF}"; then
@@ -861,13 +788,15 @@ if [ -n "${STALE_REREVIEW}" ]; then
 fi
 
 # 5. Required checks (read by lib-pr-checks.sh: gh's JSON counts whatever its exit code).
-read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
+held_ok checks || { gh_retry_relay_marker "${FACTS_DIR}/checks.err"; fail "${CHECKS_ERROR}"; }
 # No checks yet may mean GitHub hasn't registered them for a fresh push (#3642): read again
 # for a short window before treating the list as empty, unless the base branch says that the
 # repo's PRs run no CI (#3812).
 if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ] && [ "${EMPTY_CHECKS_POLLS}" -gt 0 ] && ! is_true "${DRY_RUN}"; then
-  if pr_runs_no_ci "${BASE_BRANCH}"; then
-    echo "Note: origin/${BASE_BRANCH} sets [ci] ${SETTING_KEY_USED} = false; not waiting for checks to register." >&2
+  # Called for its notes on a setting that can't be used, and for the name the file has for it.
+  pr_runs_no_ci "${BASE_BRANCH}" || true
+  if [ "$(fact '.checks.kind // ""')" = "none_expected" ]; then
+    echo "Note: origin/${BASE_BRANCH} sets [ci] ${SETTING_KEY_USED:-runs_on_prs} = false; not waiting for checks to register." >&2
   else
     echo "Note: ${CHECKS_EMPTY_REASON:-no required checks reported} yet for PR #${PR_NUMBER}; waiting up to $((EMPTY_CHECKS_POLLS * EMPTY_CHECKS_INTERVAL))s for them to register." >&2
     polls=0
@@ -877,17 +806,25 @@ if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ] && [ "${EMPTY_CHECKS_POL
       polls=$((polls + 1))
       [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ] || break
     done
+    read_facts || fail "${FACTS_ERROR}"
   fi
 fi
+CHECKS_UNREAD=$(unread checks)
+[ -z "${CHECKS_UNREAD}" ] || fail "could not read the required checks of PR #${PR_NUMBER}: ${CHECKS_UNREAD}"
+# #4126: the names come from gh's list, whose order the document doesn't keep.
 REQUIRED_NAMES=$(printf '%s' "${CHECKS}" | jq -r '[.[].name] | join(",")')
 if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ]; then
   echo "Warning: ${CHECKS_EMPTY_REASON:-no required checks reported} for PR #${PR_NUMBER}; continuing." >&2
 else
-  FAILING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
+  FAILING=$(fact '[.checks.failed[]?.name] | join(", ")')
   if [ -n "${FAILING}" ]; then
     # An infrastructure error gets one rerun (#4304, header); the check then counts as pending.
     if ! is_true "${DRY_RUN}"; then
-      ci_rerun_failing "$(printf '%s' "${CHECKS}" | jq -c '[.[] | select(.bucket == "fail" or .bucket == "cancel")]')" "${PR_HEAD}"
+      ci_judge_failing "$(printf '%s' "${CHECKS}" | jq -c '[.[] | select(.bucket == "fail" or .bucket == "cancel")]')" "${PR_HEAD}"
+      CHECKS=$(printf '%s' "${CHECKS}" | jq -c --argjson judged "${CI_JUDGED_CHECKS}" \
+        'map(. as $c | first($judged[] | select(.name == $c.name and .link == $c.link)) // $c)')
+      read_facts || fail "${FACTS_ERROR}"
+      [ "$(fact 'any(.checks.failed[]?; .infrastructure_error == false)')" = "true" ] || ci_rerun_judged
     fi
     [ "${CI_RERUN_VERDICT}" = "wait" ] || refuse "required check failing: ${FAILING}${CI_RERUN_SUFFIX}"
   fi
@@ -923,7 +860,8 @@ if is_true "${AUTO_REREVIEW}" && ! is_true "${DRY_RUN}"; then
     CONFLICT_SUFFIX="; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
   fi
 fi
-if [ "$(pr '.mergeable')" = "CONFLICTING" ]; then
+# #4126: GitHub's own report has no field in the document, whose `base` is what git says.
+if [ "$(jq -r '.mergeable' "${FACTS_DIR}/pr.out")" = "CONFLICTING" ]; then
   if is_true "${DEFER_BASE}"; then
     BASE_DEFERRED=true
   elif [ -z "${AGENT_RESOLVES}" ]; then
@@ -933,24 +871,20 @@ if [ "$(pr '.mergeable')" = "CONFLICTING" ]; then
   fi
 fi
 
-# Linked issues: the rule close-linked-issues.yml uses, same-repo only.
-LINKED=$(pr '.body // ""' | tr -d '\r' | grep -oiE '(closes|fixes|resolves)[[:space:]]+#[0-9]+' | grep -oE '[0-9]+' | sort -un | tr '\n' ' ' | sed 's/ $//' || true)
-if [ -z "${LINKED}" ] && [[ "${TICKET_SOURCE_ID:-}" =~ ^[0-9]+$ ]]; then
-  LINKED="${TICKET_SOURCE_ID}"
-fi
+# Same-repo issues the PR closes, else the ticket's.
+LINKED=$(fact '.pr.linked_issues | map(tostring) | join(" ")')
 
 # 7. The branch must contain its base.
-git fetch --quiet origin "${BASE_BRANCH}" || fail "could not fetch origin/${BASE_BRANCH}"
+held_ok base_fetch || { show_held base_fetch; fail "could not fetch origin/${BASE_BRANCH}"; }
 # What the gate shows for a withheld review: the whole PR's review-pipeline files, as
-# lib-review-notice.sh lists them. NUL-terminated, so git doesn't quote unusual names.
+# lib-review-notice.sh lists them.
 # With ask_sign_off the files also decide: a re-review written by the changed pipeline may carry
 # no notice, and that must not skip the question.
 if { is_true "${REVIEW_WITHHELD}" || is_true "${ASK_SIGN_OFF}"; } \
-  && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${SIGNED_OFF}"; then
-  PR_FILES=$(git diff -z --no-renames --name-only "origin/${BASE_BRANCH}...HEAD" | tr '\n\0' '?\n') \
-    || fail "could not list the files PR #${PR_NUMBER} changes"
-  PR_PIPELINE_FILES=$(printf '%s\n' "${PR_FILES}" | review_pipeline_files_in_range "$(git merge-base "origin/${BASE_BRANCH}" HEAD 2>/dev/null)" HEAD | jq -Rnc '[inputs | select(. != "")]') \
-    || fail "could not list the review-pipeline files PR #${PR_NUMBER} changes"
+  && ! github_approved && ! is_true "${SIGNED_OFF}"; then
+  PR_PIPELINE_FILES=$(jq -c '.pipeline_files' <<<"${FACTS}")
+  [ "${PR_PIPELINE_FILES}" != "null" ] \
+    || fail "could not list the review-pipeline files PR #${PR_NUMBER} changes: $(unread pipeline_files)"
   [ "${PR_PIPELINE_FILES}" = "[]" ] || REVIEW_WITHHELD=true
   [ -n "${PIPELINE_UNCHECKED}" ] || WITHHELD_FILES="${PR_PIPELINE_FILES}"
 fi
@@ -958,8 +892,10 @@ if is_true "${REVIEW_WITHHELD}" && is_true "${AFTER_GATE}"; then
   sign_off_covers_head
 fi
 # An earlier prepare-merge run's sign-off that still covers the head (#4649, header).
+# #4126: read here until the document's `sign_off` has the reason why one doesn't count.
 is_true "${AFTER_GATE}" || earlier_sign_off
-if git merge-base --is-ancestor "origin/${BASE_BRANCH}" HEAD; then
+# A base that can't be compared counts as one to merge in: the merge below is the authority.
+if [ "$(fact '.base.kind // ""')" = "contained" ]; then
   # GitHub says it conflicts, yet there is nothing to merge: refuse as before.
   [ -z "${GH_CONFLICT}" ] || refuse "${GH_CONFLICT_MSG}"
   BASE_DEFERRED=false # gh's mergeable can lag behind a push
@@ -988,9 +924,12 @@ else
           fail "${CONFLICT_SCOPE}"
         fi
         CONFLICT_SINCE="${PR_HEAD}"
-        if [ -n "${REVIEW_COMMIT}" ] && git merge-base --is-ancestor "${REVIEW_COMMIT}" "${PR_HEAD}" 2>/dev/null; then
-          CONFLICT_SINCE="${REVIEW_COMMIT}"
-        fi
+        case "$(fact '.review.covers_head.kind // ""')" in
+          not_an_ancestor) ;;
+          # Unknown only when a merge since the review can't be checked, and then it is an ancestor.
+          "") [ -z "${STALE_BASE_MERGE}${MERGES_BY_HAND}" ] || CONFLICT_SINCE="${REVIEW_COMMIT}" ;;
+          *) CONFLICT_SINCE="${REVIEW_COMMIT}" ;;
+        esac
         if [ "${CONFLICT_SCOPE}" = "full" ]; then
           CONFLICT_REVIEW="a full review"
         else
@@ -1029,7 +968,9 @@ if [ -n "${STALE_BASE_MERGE}" ]; then
 fi
 
 if [ -n "${STALE_REREVIEW}" ]; then
-  NEW_COMMITS=$(git rev-list --count "${REVIEW_COMMIT}..${PR_HEAD}" 2>/dev/null || echo "?")
+  NEW_COMMITS=$(fact '.review.covers_head.count // ""')
+  # The document counts no merges of the base.
+  [ -n "${NEW_COMMITS}" ] || NEW_COMMITS=$(git rev-list --count "${REVIEW_COMMIT}..${PR_HEAD}" 2>/dev/null || echo "?")
   if [ -n "${REREVIEW_BLOCKING}" ]; then
     emit needs_rereview "${PR_HEAD}" "head ${PR_HEAD:0:7} has ${NEW_COMMITS} commit(s) since the last review (${REVIEW_COMMIT:0:7}), which had blocking findings; running review-pr (scope ${REREVIEW_SCOPE}), which checks whether each is fixed" "${REVIEW_COMMIT}" "" "${REREVIEW_SCOPE}"
     exit 0

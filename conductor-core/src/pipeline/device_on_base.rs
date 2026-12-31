@@ -136,7 +136,7 @@ pub fn registered_checkout(repo: &Path) -> PathBuf {
 
 /// Run git in `repo`: its exit code (`None` when it couldn't run or was killed), stdout and
 /// stderr.
-fn git_run(repo: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+pub(super) fn git_run(repo: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     match std::process::Command::new("git")
         .args(args)
         .current_dir(repo)
