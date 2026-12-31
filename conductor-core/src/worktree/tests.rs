@@ -4089,10 +4089,8 @@ fn test_create_refuses_unsafe_names_and_changes_nothing() {
 #[test]
 fn test_safe_worktree_names_are_accepted() {
     use super::manager::ensure_safe_worktree_name;
-    let from_ticket = worktree_name_for_ticket(
-        "12",
-        "Crash: `#(id)` & $HOME; \"quoted\" (über) 100%!",
-    );
+    let from_ticket =
+        worktree_name_for_ticket("12", "Crash: `#(id)` & $HOME; \"quoted\" (über) 100%!");
     for name in [
         "fix-1-thing",
         "release-0.4.2",

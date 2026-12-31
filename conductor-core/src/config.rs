@@ -1085,7 +1085,9 @@ impl QueueConfig {
     /// Refuse a `[queue.pools]` name that is one of the queue's own pools or can't name a pool,
     /// and a `[[queue.pool_assignments]]` entry that can't count.
     fn validate_pools(&self) -> Result<()> {
-        use crate::queue_settings::{is_reserved_pool, pool_name_problem, AGENT_POOL, EXTERNAL_POOL};
+        use crate::queue_settings::{
+            is_reserved_pool, pool_name_problem, AGENT_POOL, EXTERNAL_POOL,
+        };
         for name in self.pools.keys() {
             if let Some(problem) = pool_name_problem(name) {
                 return Err(ConductorError::Config(format!(

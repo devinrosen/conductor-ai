@@ -30,7 +30,9 @@ use super::runkon::mapping::RunkonItem;
 use crate::config::{Config, PriorityConfig};
 use crate::error::Result;
 use crate::pipeline::hook_context::PUSH_AND_PR_STEP;
-pub use crate::queue_settings::{parse_max_wait, RankKey, MAX_RANK, MAX_WAIT_KEY, MAX_WAIT_PATTERN};
+pub use crate::queue_settings::{
+    parse_max_wait, RankKey, MAX_RANK, MAX_WAIT_KEY, MAX_WAIT_PATTERN,
+};
 
 /// The workflow of a `run` phase that works on a PR that is open already.
 pub const ITERATE_WORKFLOW: &str = "iterate-pr";

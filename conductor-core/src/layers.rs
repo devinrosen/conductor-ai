@@ -623,8 +623,14 @@ mod tests {
 #[test]
 fn a_super_path_inside_the_module_is_not_found() {
     let files = [
-        ("a.rs", "mod child;\n\nmod inner {\n    use super::Fine;\n}\n"),
-        ("a/child.rs", "use super::{self as parent, Fine};\nuse self::x::Y;\n"),
+        (
+            "a.rs",
+            "mod child;\n\nmod inner {\n    use super::Fine;\n}\n",
+        ),
+        (
+            "a/child.rs",
+            "use super::{self as parent, Fine};\nuse self::x::Y;\n",
+        ),
     ];
     assert_eq!(found_in(&files), Vec::<String>::new());
 }

@@ -16,7 +16,9 @@ use super::{
 };
 use crate::config::{Config, UsageConfig};
 use crate::error::{ConductorError, Result};
-pub use crate::refusals::{AdmissionDecision, AdmissionReason, RunSize, RunSizeSource, WindowCheck};
+pub use crate::refusals::{
+    AdmissionDecision, AdmissionReason, RunSize, RunSizeSource, WindowCheck,
+};
 
 /// Fewer completed runs than this and the next fallback is used for the run size.
 pub const MIN_SIZE_SAMPLES: usize = 3;
