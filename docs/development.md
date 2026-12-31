@@ -88,7 +88,20 @@ Existing `target/` directories can stay. The first build in each recompiles once
 
 ### What a change compiles
 
-`scripts/measure-rebuild.py COMMIT` clones a commit, builds the tests once, then appends one line to a file and builds again (`cargo test --workspace --no-run --features conductor-core/test-helpers`), twice per edit. Measured on an M4 Pro, 12 cores, before the split of conductor-verify (`337dc3b8`) and after it (`baa42423`). Seconds, with the 1-minute load average just before each build:
+`scripts/measure-rebuild.py COMMIT` clones a commit, builds the tests once, then appends one line to a file and builds again (`cargo test --workspace --no-run --features conductor-core/test-helpers`), twice per edit.
+
+**0.52.1 against 0.52.2,** the release that merged the integration test programs and split off conductor-base and conductor-verify. Measured on an M4 Pro, 12 cores, with nothing else building, in the order 0.52.1, 0.52.2, 0.52.2, 0.52.1. Seconds of all four builds of each edit:
+
+| edit in | 0.52.1 | 0.52.2 | mean |
+|---|---|---|---|
+| `text_util.rs` (conductor-base) | 16.7, 14.7, 17.8, 15.9 | 11.6, 11.4, 12.2, 11.6 | 16.3 → 11.7 (28% less) |
+| `verify_run/mod.rs` (conductor-verify) | 14.2, 14.1, 14.3, 14.8 | 10.8, 11.1, 11.0, 10.9 | 14.4 → 11.0 (24% less) |
+| `queue/mod.rs` (conductor-core) | 22.1, 22.8, 21.7, 21.8 | 16.9, 16.9, 16.7, 17.0 | 22.1 → 16.9 (24% less) |
+| nothing: the first build | 75, 73 | 64, 65 | 74 → 64.5 (13% less) |
+
+In 0.52.1 all three files are in conductor-core. To measure it again, add `conductor-core/src/text_util.rs` to the script's `EDITS`.
+
+**The split of conductor-verify alone,** before (`337dc3b8`) and after (`baa42423`), with the 1-minute load average just before each build:
 
 | edit in | before: s (load) | after: s (load) |
 |---|---|---|
@@ -96,7 +109,7 @@ Existing `target/` directories can stay. The first build in each recompiles once
 | conductor-verify (`verify_run/mod.rs`; in conductor-core before) | 12.5 (13.9), 12.1 (14.2) | 11.9 (8.5), 11.7 (7.8) |
 | `conductor-core/src/queue/mod.rs` | 18.7 (12.6), 18.2 (9.7) | 17.9 (9.6), 17.9 (8.8) |
 
-The first build from nothing took 88 s before and 70 s after. The "before" run had other builds going (load 10 to 17), so its times are higher than the "after" run's (load 8 to 10); read differences of 1 s or less as noise.
+Other builds were going during the "before" run (load 10 to 17, against 8 to 10 after), so its times are too high: read differences of 1 s or less as noise, and don't compare these times with the first table's.
 
 What cargo compiles, from the `Compiling` lines of the second build of each edit:
 
@@ -138,10 +151,10 @@ Edit in conductor-base, after: conductor-core unit tests 8.3, conductor-server u
 
 **What the table says:**
 
+- 0.52.2 takes about a quarter off a rebuild. The split of conductor-verify is a small part of it. What each of the other changes saved wasn't measured.
 - Moving verify out of conductor-core saved little: about 0.5 s on an edit in verify's own code. Only about 21,000 of conductor-core's 306,000 lines left, and what is slow is not conductor-core's library (3 s) but its unit tests (8 s) and what links on top of it: conductor-server, conductor-cli and conductor-tui, which are compiled again after every change in conductor-core. Together those pieces take more than the crate itself.
-- An edit in `queue` is the slowest of the three (about 18 s) and didn't change, because queue stays in conductor-core.
+- An edit in `queue` is the slowest of the three and the split didn't change it, because queue stays in conductor-core.
 - Splitting off the queue and the workflow code, about half of what is left, would make an edit in either compile a smaller crate, but the crates above still link again, and conductor-core's unit tests would still be the largest piece for whatever stays. Expect a saving of a few seconds per edit, not a halving. It pays only if the new crates also stop conductor-cli, conductor-server and conductor-tui from being compiled again, which they won't while those depend on conductor-core, which re-exports everything.
-- The first build from nothing got 18 s shorter, because the crates compile side by side.
 
 ### The scripts' shared target directory
 
