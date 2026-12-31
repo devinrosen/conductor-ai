@@ -550,6 +550,30 @@ async fn every_change_over_the_api_adds_one_row_with_its_key_and_a_refused_one_n
     }
 }
 
+/// A pause over the API is recorded with its reason and its end, as the CLI's is (#4700).
+#[tokio::test]
+async fn a_pause_over_the_api_is_recorded_with_its_reason_and_end() {
+    let server = Server::new();
+    let before = server.last_row();
+    let until = (server.now + chrono::Duration::hours(2)).to_rfc3339();
+    let pause = json!({"reason": "release", "allow": "started_runs", "until": until});
+    let (status, answer) = server
+        .send("PUT", "/api/queue/pause", &body(pause), &server.person)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let (note, detail): (Option<String>, Option<String>) = server
+        .conn
+        .query_row(
+            "SELECT note, detail FROM queue_actions WHERE rowid > ?1 AND kind = 'pause'",
+            [before],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(note.as_deref(), Some("release"));
+    let detail = detail.expect("an end time");
+    assert!(detail.starts_with("{\"until\":"), "{detail}");
+}
+
 /// A call the route itself refuses, with the person key, adds no row.
 #[tokio::test]
 async fn a_change_the_route_refuses_adds_no_row() {

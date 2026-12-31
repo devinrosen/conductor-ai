@@ -268,6 +268,11 @@ pub struct AfterRelease {
     /// warning of `queue.release_started` names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_at_ship: Vec<String>,
+    /// When the runner saw that the release had shipped and marked it `shipped` (#4700): the end
+    /// of the item's wait, as the milestone report reads it. `None` until then, and for a release
+    /// marked shipped before #4700.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shipped_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl AfterRelease {
