@@ -90,6 +90,9 @@ exclude = [
   "tests/test-check-test-leftovers.sh",
   # Tests conductor-ai's root scripts/check-script-size.sh (its bash scripts' size limit, #4426).
   "tests/test-script-size.sh",
+  # Tests that conductor-ai's own prompts name the rule for actions in its docs/interfaces.md (#4736);
+  # the base has neutral prompts and no such doc.
+  "tests/test-action-rule.sh",
   # Tests conductor-ai's own .config/nextest.toml with the real nextest (#4131).
   "tests/test-nextest-limit.sh",
   # Builds a cargo fixture to show verify-acceptance's warm probe ([acceptance] probe_copy,

@@ -41,7 +41,7 @@ There is no Makefile or justfile. Each worktree has its own `target/`. Why not t
 
 The `runkon-*` workflow engine crates come from crates.io and live in [runkon/runkon](https://github.com/runkon/runkon).
 
-**Library-first.** No daemon, no IPC and no async runtime in core. The binaries import `conductor-core` directly, and SQLite in WAL mode handles concurrency. All domain structs derive `Serialize`/`Deserialize`, so a daemon can be extracted later.
+**Library-first.** No daemon, no IPC and no async runtime in core. The binaries import `conductor-core` directly, and SQLite in WAL mode handles concurrency. All domain structs derive `Serialize`/`Deserialize`, so a daemon can be extracted later. Each action that the CLI, the MCP server or the API server offers has one function in `conductor-core` (or `runkon-ops`) that holds its rules and follow-ups, and the interfaces only call it ([One function for each action](docs/interfaces.md#one-function-for-each-action)).
 
 **Managers.** Domain logic is organized into structs that take `&Connection` + `&Config`:
 

@@ -34,6 +34,21 @@ The plan and the code don't change an approved interface. If it turns out not to
 5. **An error has a `code` for programs and a `message` for people.** The message says what to do next. Codes don't change.
 6. **Add, don't change.** A new field may come at any time, so readers ignore what they don't know. Removing or renaming one is a break.
 
+## One function for each action
+
+An action changes something: it creates, removes, answers, syncs or starts. Each action has one function in `conductor-core`, or in `runkon-ops` for what runkon owns. The CLI, the MCP server and the API server call it.
+
+- **It takes a typed request and gives a typed result.** A refusal has a code. The request says who asks, when a rule depends on it.
+- **It holds every rule and every follow-up:** checks, defaults, what is recorded, what is synced afterwards.
+- **An interface only** reads its input, asks a person when it needs to, calls the function, and shows the result in its own form.
+- **Following up is part of the action.** Two calls that belong together, such as registering a repo and noting its visibility, are one function.
+- **Not every interface has to offer every action.** That is a decision of the ticket. But the second interface to offer one never copies the first.
+- **When an action has its function,** the manager methods below it that no interface needs any more become `pub(crate)`. Then the compiler keeps the rule.
+
+Reads may call a manager directly. A read that joins or filters in the same way for two interfaces has one function too.
+
+Older actions don't all follow this. A ticket that changes what such an action does moves it into one function first. A ticket that only changes its wording or its output leaves it.
+
 ## For apps and services
 
 7. The top of an answer is an object, never a bare list, so a field can be added.
