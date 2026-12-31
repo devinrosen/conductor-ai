@@ -125,8 +125,10 @@ assert_stderr_contains "no 'release: 0.9.9' commit"
 # CONDUCTOR_RC), except the read-only `dev processes --json` (prints $PROCESSES_FILE when it
 # exists, else $PROCESSES_JSON, default []), `queue status --json` (prints, in turn, the files
 # 1.json, 2.json, ... of $QUEUE_SEQ_DIR and then its last one again, else $QUEUE_JSON, default
-# an idle, unpaused queue with no runner) and `workflow active --json` (prints $ACTIVE_JSON,
-# default no runs), which log to $CALLS.probe. So do `--version` (prints `conductor 0.9.8`) and,
+# an idle, unpaused queue with no runner) and `workflow active --json` (prints, in turn, the files
+# 1.json, 2.json, ... of $ACTIVE_SEQ_DIR and then its last one again, else $ACTIVE_JSON, default
+# no runs; with ACTIVE_RC set and not 0 it prints nothing and exits ACTIVE_RC), which log to
+# $CALLS.probe. So do `--version` (prints `conductor 0.9.8`) and,
 # with STUB_MIGRATION_FAIL=1 once install-cli ran, `queue status --json` printing a migration
 # error and exiting 42 (#4548). So does `server status --json`: it prints
 # $AGENT_JSON (default: not installed), or $AGENT_AFTER, when set, once another `server` command
@@ -216,7 +218,14 @@ case "$*" in
     exit "${AGENT_RC:-0}" ;;
   "workflow active --json")
     echo "conductor $*" >> "$CALLS.probe"
-    if [ -n "${ACTIVE_JSON:-}" ]; then
+    if [ "${ACTIVE_RC:-0}" != 0 ]; then exit "$ACTIVE_RC"; fi
+    if [ -n "${ACTIVE_SEQ_DIR:-}" ]; then
+      n=$(cat "$ACTIVE_SEQ_DIR/n" 2>/dev/null || echo 0)
+      n=$((n + 1))
+      echo "$n" > "$ACTIVE_SEQ_DIR/n"
+      while [ "$n" -gt 1 ] && [ ! -f "$ACTIVE_SEQ_DIR/$n.json" ]; do n=$((n - 1)); done
+      cat "$ACTIVE_SEQ_DIR/$n.json"
+    elif [ -n "${ACTIVE_JSON:-}" ]; then
       echo "$ACTIVE_JSON"
     else
       echo '{"runs":[],"pending_usage_resumes":[]}'
@@ -1528,6 +1537,157 @@ assert_stderr_contains "nothing is paused or installed"
 assert_eq "install-cli --root" "$(cat "$CALLS")" "calls"
 [ ! -e "$BK" ] || fail "a backup was made"
 end_backup_case
+
+# --- Runs outside the queue, with a migration (#4702) ---------------------------------------------
+# active_seq LIST... — `workflow active --json` answers these in turn, then the last one again.
+active_seq() {
+  local i=0 j
+  ACTIVE_SEQ_DIR=$(scratch_dir)
+  export ACTIVE_SEQ_DIR
+  for j in "$@"; do
+    i=$((i + 1))
+    printf '%s\n' "$j" > "$ACTIVE_SEQ_DIR/$i.json"
+  done
+}
+end_runs_case() { unset ACTIVE_SEQ_DIR ACTIVE_JSON ACTIVE_RC QUEUE_SEQ_DIR QUEUE_JSON; end_backup_case; }
+# run_json ID WORKFLOW STEP STATUS GATE_TYPE [WAIT] — a top-level live run at its one active step.
+run_json() {
+  printf '{"id":"%s","workflow_name":"%s","parent_workflow_run_id":null,"wait":%s,"active_steps":[{"step_name":"%s","status":"%s","position":3,"gate_type":%s}]}' \
+    "$1" "$2" "${6:-null}" "$3" "$4" "$5"
+}
+# runs RUN... — the `workflow active --json` output with these runs.
+runs() { local IFS=,; printf '{"runs":[%s],"pending_usage_resumes":[]}' "$*"; }
+# line_of TEXT — the number of the first line of STDOUT with TEXT (0: none).
+line_of() { local n; n=$(grep -n -F -m1 -- "$1" <<<"$STDOUT" | cut -d: -f1); echo "${n:-0}"; }
+active_probes() { grep -c -x "conductor workflow active --json" "$CALLS.probe" 2>/dev/null || true; }
+NEWER=$'conductor\t_conductor_meta\t6'
+OUT1_STEP=$(run_json OUT1 iterate-pr run-tests running null)
+OUT1_GATE=$(run_json OUT1 iterate-pr review-stop waiting '"human_review"')
+WAITING="waiting for runs outside the queue, because this release migrates the database: "
+TIMEOUT0="error: runs outside the queue are still going after 0s: OUT1 (iterate-pr, at gate review-stop); nothing is installed (wait longer with FINISH_RUNS_WAIT_SECS)"
+GATED_QUEUE='{"in_flight":false,"runner":{"pause":null,"running":false},"items":[
+  {"repo":"app","ticket":"7","state":"gated","workflow_run_id":"G7","merge_run_id":null,"check":null}]}'
+
+case_begin "runs outside the queue: with a newer schema, waits until the run outside the queue has ended, then installs; a gated item's run stays a warning"
+backup_case
+export QUEUE_JSON="$GATED_QUEUE"
+G7=$(run_json G7 ticket-to-pr human-review waiting '"human_review"')
+active_seq "$(runs "$OUT1_STEP" "$G7")" "$(runs "$OUT1_STEP" "$G7")" "$(runs "$G7")"
+NEW_SCHEMAS="$NEWER" FINISH_QUEUE_POLL_SECS=0 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "${WAITING}OUT1 (iterate-pr, at step run-tests)"
+assert_stdout_contains "no run outside the queue is going"
+assert_stdout_contains "warning: run G7 (ticket-to-pr) of a gated queue item waits at a gate"
+assert_stdout_not_contains "G7 (ticket-to-pr, at"
+assert_eq 3 "$(active_probes)" "workflow active readings"
+installed || fail "didn't install: $(cat "$CALLS")"
+(( $(line_of "no run outside the queue is going") > $(line_of "$WAITING") )) \
+  && (( $(line_of "backup of conductor 0.9.8") > $(line_of "no run outside the queue is going") )) \
+  || fail "the wait didn't end before the backup and the install: $STDOUT"
+end_runs_case
+
+case_begin "runs outside the queue: when the limit runs out it stops before the install, names the run and its gate, and resumes the queue it paused"
+backup_case
+export ACTIVE_JSON="$(runs "$OUT1_GATE")"
+NEW_SCHEMAS="$NEWER" FINISH_RUNS_WAIT_SECS=0 FINISH_QUEUE_POLL_SECS=0 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "$TIMEOUT0"
+assert_stdout_contains "resumed the queue (nothing was installed)"
+assert_eq "install-cli --root
+conductor queue pause --let-merges-finish --reason installing 0.9.9
+conductor queue resume" "$(cat "$CALLS")" "calls"
+[ ! -e "$BK/0.9.8" ] || fail "a backup was made before a stop"
+case "$STDERR" in *"left paused"*) fail "the queue it resumed is reported as left paused: $STDERR" ;; esac
+end_runs_case
+
+case_begin "runs outside the queue: when the limit runs out, a queue paused before stays paused"
+backup_case
+export QUEUE_JSON='{"in_flight":false,"runner":{"pause":{"reason":"a person"},"running":false},"items":[]}'
+export ACTIVE_JSON="$(runs "$OUT1_GATE")"
+NEW_SCHEMAS="$NEWER" FINISH_RUNS_WAIT_SECS=0 FINISH_QUEUE_POLL_SECS=0 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "$TIMEOUT0"
+assert_stderr_contains "the queue was paused before finish.sh and stays paused"
+assert_eq "install-cli --root" "$(cat "$CALLS")" "calls"
+end_runs_case
+
+case_begin "runs outside the queue: a run that starts during the wait is waited for"
+backup_case
+active_seq "$(runs "$(run_json OUT2 iterate-pr run-tests running null)")" \
+  "$(runs "$(run_json OUT3 review-pr review-security running null)")" "$(runs)"
+NEW_SCHEMAS="$NEWER" FINISH_QUEUE_POLL_SECS=0 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "${WAITING}OUT2 (iterate-pr, at step run-tests)"
+assert_stdout_contains "${WAITING}OUT3 (review-pr, at step review-security)"
+assert_eq 3 "$(active_probes)" "workflow active readings"
+(( $(line_of "backup of conductor 0.9.8") > $(line_of "${WAITING}OUT3") )) \
+  || fail "installed before the run that started during the wait ended: $STDOUT"
+installed || fail "didn't install: $(cat "$CALLS")"
+end_runs_case
+
+case_begin "runs outside the queue: a paused run isn't waited for"
+backup_case
+export ACTIVE_JSON="$(runs "$(run_json OUT4 iterate-pr fix-verify waiting null \
+  '{"resource":{"kind":"paused","by":"me","reason":null,"since":"2026-12-01T00:00:00Z","step":"fix-verify"}}')")"
+NEW_SCHEMAS="$NEWER" FINISH_QUEUE_POLL_SECS=0 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_not_contains "OUT4 ("
+assert_stdout_not_contains "run OUT4"
+assert_stdout_contains "no run outside the queue is going"
+installed || fail "didn't install: $(cat "$CALLS")"
+end_runs_case
+
+case_begin "runs outside the queue: runs that can't be listed stop the install, and the queue is resumed"
+backup_case
+NEW_SCHEMAS="$NEWER" ACTIVE_RC=1 FINISH_QUEUE_POLL_SECS=0 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "could not list the live runs (conductor workflow active --json), so it can't tell that no run outside the queue is going; nothing is installed"
+if installed; then fail "installed without the live runs: $(cat "$CALLS")"; fi
+assert_eq "install-cli --root
+conductor queue pause --let-merges-finish --reason installing 0.9.9
+conductor queue resume" "$(cat "$CALLS")" "calls"
+end_runs_case
+
+case_begin "runs outside the queue: the same schema gives a warning and installs"
+backup_case
+export ACTIVE_JSON="$(runs "$OUT1_STEP")"
+FINISH_QUEUE_POLL_SECS=0 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "warning: run OUT1 (iterate-pr) started outside the queue is still running"
+assert_stdout_not_contains "waiting for runs outside the queue"
+assert_eq 1 "$(active_probes)" "workflow active readings"
+installed || fail "didn't install: $(cat "$CALLS")"
+end_runs_case
+
+case_begin "runs outside the queue: a prepare-merge run of a queue item is never called a run outside the queue"
+PREP_BUSY='{"in_flight":true,"runner":{"pause":null,"running":false},"items":[{"repo":"app","ticket":"9","state":"preparing","workflow_run_id":"R9","merge_run_id":null,"prepare_run_id":"P9","check":null}]}'
+PREP_IDLE='{"in_flight":false,"runner":{"pause":{"reason":"installing 0.9.9"},"running":false},"items":[{"repo":"app","ticket":"9","state":"preparing","workflow_run_id":"R9","merge_run_id":null,"prepare_run_id":"P9","check":null}]}'
+P9=$(run_json P9 prepare-merge merge-base running null)
+for schemas in "" "$NEWER"; do
+  backup_case
+  queue_seq "$PREP_BUSY" "$PREP_IDLE"
+  export ACTIVE_JSON="$(runs "$P9")"
+  NEW_SCHEMAS="$schemas" FINISH_QUEUE_POLL_SECS=0 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+  assert_exit 0
+  assert_stdout_contains "waiting for the queue to drain: app#9 (preparing)"
+  assert_stdout_not_contains "P9 (prepare-merge"
+  assert_stdout_not_contains "run P9"
+  assert_stdout_not_contains "waiting for runs outside the queue"
+  installed || fail "didn't install (NEW_SCHEMAS='$schemas'): $(cat "$CALLS")"
+  end_runs_case
+done
+assert_stdout_contains "no run outside the queue is going"
+
+case_begin "runs outside the queue: --dry-run names the runs it would wait for, and waits for none"
+backup_case
+export ACTIVE_JSON="$(runs "$OUT1_STEP")"
+GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_exit 0
+assert_stdout_contains "[dry-run] would wait up to 1800s for runs outside the queue, because this release may migrate the database (a prediction; the new build decides): OUT1 (iterate-pr, at step run-tests)"
+assert_stdout_not_contains "$WAITING"
+assert_eq 1 "$(active_probes)" "workflow active readings"
+if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
+end_runs_case
 
 # --- install-cli.sh and the old server binary (#4326) -------------------------------------------
 # cargo stub: `install --list` prints $CARGO_LIST; every other call logs to $CALLS.

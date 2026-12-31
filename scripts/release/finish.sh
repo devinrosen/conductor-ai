@@ -34,9 +34,22 @@
 #      `conductor queue pause --let-merges-finish --reason "installing X.Y.Z"` unless the queue
 #      is paused already (that pause is kept as it is, and never ended here); wait until
 #      `in_flight` is false, polling every FINISH_QUEUE_POLL_SECS (default 10) for up to
-#      FINISH_QUEUE_WAIT_SECS (default 1800), then stop with what is still in flight; warn
-#      about live top-level runs the queue doesn't count (`conductor workflow active --json`:
-#      runs started outside the queue, and runs of `gated` items); when a queue runner is up,
+#      FINISH_QUEUE_WAIT_SECS (default 1800), then stop with what is still in flight (an item
+#      `preparing` its merge is named too). Then the live top-level runs of `conductor workflow
+#      active --json` that the queue doesn't count (an item's own run, merge run, merge
+#      preparation `prepare_run_id` and check are the queue's): when the new build's schema
+#      (conductor's, runkon-queue's or runkon-pool's) is higher than the database's, or the
+#      database lacks its table, the release migrates the database and locks the old conductor
+#      out, so finish.sh waits for the runs outside the queue that aren't paused (a paused one's
+#      engine has ended, and the new conductor resumes it), read again every
+#      FINISH_QUEUE_POLL_SECS, so a run that starts during the wait is waited for too, for up to
+#      FINISH_RUNS_WAIT_SECS (default 1800). With --no-backup there is no new build to compare
+#      with, so it waits as for a migration, and says so. When the time runs out, or the runs
+#      can't be listed, it stops before the runner stop and the install, naming each run with
+#      its workflow and the step or gate it is at, and resumes the queue when it paused it (a
+#      queue paused before stays paused). Without a newer schema, or with no database, a run
+#      outside the queue is only a warning, and so is a run of a `gated` item in every case (it
+#      waits for a person, and the queue looks after it). When a queue runner is up,
 #      `conductor queue stop` and wait up to FINISH_RUNNER_STOP_SECS (default 120) for it to
 #      exit. Then the backup (lib-finish-backup.sh, #4698): the installed `conductor` (and
 #      `conductor-tui` when installed), config.toml and the database (sqlite3's online backup,
@@ -116,7 +129,9 @@
 # It lists the running servers it would report as needing a restart (when
 # the installed conductor predates `dev processes --json`, it says so), and the systemd user
 # unit restart it would run (it calls only `systemctl --user show`), and reads the queue
-# status and live runs to print the pause, wait, runner restart and resume it would make.
+# status and live runs to print the pause, wait, runner restart and resume it would make. When
+# the backup's prediction says the release migrates the database (or with --no-backup), it names
+# the runs outside the queue it would wait for, from one reading; it waits for none.
 # It doesn't pull; when the script differs on origin/main it says it would re-exec the
 # updated copy, and carries on with the current one.
 #
@@ -472,6 +487,7 @@ queue_wait_secs=$(number_env FINISH_QUEUE_WAIT_SECS 1800)
 queue_poll_secs=$(number_env FINISH_QUEUE_POLL_SECS 10)
 runner_stop_secs=$(number_env FINISH_RUNNER_STOP_SECS 120)
 unit_wait_secs=$(number_env FINISH_UNIT_WAIT_SECS 30)
+runs_wait_secs=$(number_env FINISH_RUNS_WAIT_SECS 1800)
 # The backups (lib-finish-backup.sh): how many to keep, and where they go.
 backup_keep=${FINISH_BACKUP_KEEP:-2}
 [[ $backup_keep =~ ^[1-9][0-9]*$ ]] || die "FINISH_BACKUP_KEEP must be a whole number, at least 1, got '$backup_keep'"
@@ -486,7 +502,7 @@ proc_root=${FINISH_PROC_ROOT:-/proc}
 # The items `in_flight` counts, as `repo#ticket (state)`. An item whose run is paused
 # (`queue pause --in-flight`, `workflow pause`) isn't in flight.
 in_flight_jq='[ (.items // [])[]
-  | select(.state == "running" or .state == "merging" or .state == "approved"
+  | select(.state == "running" or .state == "merging" or .state == "approved" or .state == "preparing"
            or ((.check // {}).state == "checking"))
   | select((try .wait.resource.kind catch null) != "paused")
   | "\(.repo)#\(.ticket) (\(if (.check // {}).state == "checking" then "check running" else .state end))" ]
@@ -511,32 +527,100 @@ read_queue() {
   q_running=$(jq -r '.runner.running // false | tostring' <<<"$q" 2>/dev/null) || return 1
 }
 
-# Warn about live top-level runs the queue doesn't count, from `conductor workflow active
-# --json` and the last status in $q: runs started outside the queue, and runs of `gated`
-# items (not in flight, but their engine still runs the old conductor). Never fatal.
-warn_live_runs() {
-  local active ids lines line
+# read_live_runs — reads `conductor workflow active --json` against the last status in $q, and
+# sets gated_lines (one text per run of a `gated` item: not in flight, but its engine still runs
+# the old conductor), outside (`ID (workflow, at step|gate NAME), ...`: the top-level runs of no
+# queue item that aren't paused, #4702) and outside_lines (one text per such run). A queue item's
+# own run, merge run, merge preparation (prepare_run_id) and check are the queue's. Returns 1,
+# with live_err, when the runs can't be listed or read.
+read_live_runs() {
+  local active ids got
+  gated_lines= outside= outside_lines= live_err=
   if ! active=$(conductor workflow active --json 2>/dev/null); then
-    echo "warning: could not list live runs (conductor workflow active --json)"
-    return 0
+    live_err="could not list live runs (conductor workflow active --json)"
+    return 1
   fi
   ids=$(jq -c '{
       gated: [ (.items // [])[] | select(.state == "gated") | .workflow_run_id | strings ],
-      queued: [ (.items // [])[] | .workflow_run_id, .merge_run_id, (.check // {}).run_id | strings ] }' \
+      queued: [ (.items // [])[] | .workflow_run_id, .merge_run_id, .prepare_run_id, (.check // {}).run_id | strings ] }' \
     <<<"$q" 2>/dev/null) || ids='{"gated":[],"queued":[]}'
-  if ! lines=$(jq -r --argjson ids "$ids" '
-      (.runs // [])[] | select(.parent_workflow_run_id == null) | .id as $id
-      | if ($ids.gated | any(. == $id)) then "run \($id) (\(.workflow_name)) of a gated queue item waits at a gate"
-        elif ($ids.queued | any(. == $id)) then empty
-        else "run \($id) (\(.workflow_name)) started outside the queue is still running" end' \
+  if ! got=$(jq -c --argjson ids "$ids" '
+      [ (.runs // [])[] | select(.parent_workflow_run_id == null) ] as $top
+      | { gated: [ $top[] | .id as $id | select($ids.gated | any(. == $id))
+                   | "run \($id) (\(.workflow_name)) of a gated queue item waits at a gate" ],
+          outside: [ $top[] | .id as $id
+                     | select(($ids.gated + $ids.queued) | any(. == $id) | not)
+                     | select((try .wait.resource.kind catch null) != "paused")
+                     | ((.active_steps // []) | sort_by(.position) | first) as $s
+                     | { warn: "run \($id) (\(.workflow_name)) started outside the queue is still running",
+                         desc: "\($id) (\(.workflow_name)\(if $s == null then ""
+                                 elif ($s.gate_type != null or $s.status == "waiting") then ", at gate \($s.step_name)"
+                                 else ", at step \($s.step_name)" end))" } ] }' \
       <<<"$active" 2>/dev/null); then
-    echo "warning: could not read the live runs (conductor workflow active --json)"
-    return 0
+    live_err="could not read the live runs (conductor workflow active --json)"
+    return 1
   fi
+  gated_lines=$(jq -r '.gated[]' <<<"$got")
+  outside_lines=$(jq -r '.outside[].warn' <<<"$got")
+  outside=$(jq -r '[.outside[].desc] | join(", ")' <<<"$got")
+}
+
+# warn_lines TEXTS — each line of TEXTS as a warning that the run keeps the old conductor.
+warn_lines() {
+  local line
   while IFS= read -r line; do
     [[ -n $line ]] || continue
     echo "warning: $line; it keeps the old conductor until it ends (a release with a migration locks it out)"
-  done <<<"$lines"
+  done <<<"$1"
+}
+
+# Warn about live top-level runs the queue doesn't count (read_live_runs): runs started outside
+# the queue, and runs of `gated` items. Never fatal: the install goes on.
+warn_live_runs() {
+  if ! read_live_runs; then
+    echo "warning: $live_err"
+    return 0
+  fi
+  warn_lines "$gated_lines"
+  warn_lines "$outside_lines"
+}
+
+# stop_before_install MSG — stop before the runner stop and the install: resume the queue when
+# finish.sh paused it (a queue paused before stays paused), then die with MSG.
+stop_before_install() {
+  if [[ $we_paused == 1 ]]; then
+    if conductor queue resume; then
+      echo "resumed the queue (nothing was installed)"
+      holding=0
+    else
+      echo "warning: conductor queue resume failed" >&2
+    fi
+  fi
+  die "$1"
+}
+
+# wait_runs_outside — with a migration: wait, up to runs_wait_secs and looking every
+# queue_poll_secs, until no run outside the queue is going (read_live_runs, read again each time,
+# so a run that starts during the wait is waited for). The time running out, or runs that can't
+# be listed, stop before the install (stop_before_install).
+wait_runs_outside() {
+  local start=$SECONDS shown=0
+  while :; do
+    read_live_runs \
+      || stop_before_install "could not list the live runs (conductor workflow active --json), so it can't tell that no run outside the queue is going; nothing is installed"
+    if [[ $shown == 0 ]]; then
+      warn_lines "$gated_lines"
+      shown=1
+    fi
+    [[ -n $outside ]] || break
+    if (( SECONDS - start >= runs_wait_secs )); then
+      stop_before_install "runs outside the queue are still going after ${runs_wait_secs}s: $outside; nothing is installed (wait longer with FINISH_RUNS_WAIT_SECS)"
+    fi
+    echo "waiting for runs outside the queue, because this release migrates the database: $outside"
+    sleep "$queue_poll_secs"
+    read_queue || die "could not read the milestone queue (conductor queue status --json) while waiting for the runs outside the queue; nothing is installed"
+  done
+  echo "no run outside the queue is going"
 }
 
 # migration_failed_message ERR PREV — what to print when the new conductor can't migrate the
@@ -798,6 +882,18 @@ done
 say "Step 4: hold the queue, install the CLI, update the plugin"
 plugin_cmds="claude plugin marketplace update $marketplace && claude plugin update $plugin"
 if [[ $dry == 1 ]]; then
+  # The backup first, as the real run builds and compares before the pause: it predicts
+  # whether the release migrates the database (dry_newer), which the runs line needs.
+  if [[ $no_backup == 1 ]]; then
+    echo "[dry-run] would skip the backup and the migration trial (--no-backup)"
+  else
+    prev_version=
+    if command -v conductor >/dev/null; then
+      prev_version=$(conductor --version 2>/dev/null | awk '{print $2}') || prev_version=
+    fi
+    [[ $prev_version =~ $installed_version_re ]] || prev_version=
+    dry_run_backup "$prev_version"
+  fi
   if command -v conductor >/dev/null && read_queue; then
     echo "queue: paused $q_paused, in flight $q_in_flight, runner running $q_running"
     if [[ $q_paused == true ]]; then
@@ -812,22 +908,26 @@ if [[ $dry == 1 ]]; then
     else
       echo "[dry-run] would wait up to ${queue_wait_secs}s for nothing in flight${busy:+ (now: $busy)}"
     fi
-    warn_live_runs
+    if [[ $dry_newer == 1 || $no_backup == 1 ]]; then
+      # Read once: the dry run polls nothing.
+      if read_live_runs; then
+        warn_lines "$gated_lines"
+        if [[ -n $outside ]]; then
+          echo "[dry-run] would wait up to ${runs_wait_secs}s for runs outside the queue, because this release may migrate the database (a prediction; the new build decides): $outside"
+        else
+          echo "[dry-run] no run outside the queue is going"
+        fi
+      else
+        echo "[dry-run] could not list the live runs; the install would stop when this release migrates the database"
+      fi
+    else
+      warn_live_runs
+    fi
     [[ $q_running == false ]] || echo "[dry-run] would run: conductor queue stop, and wait for the runner to exit"
   else
     q_paused=false
     q_running=false
     echo "[dry-run] could not read the queue status; would pause the queue ($pause_cmd) and wait for nothing in flight"
-  fi
-  if [[ $no_backup == 1 ]]; then
-    echo "[dry-run] would skip the backup and the migration trial (--no-backup)"
-  else
-    prev_version=
-    if command -v conductor >/dev/null; then
-      prev_version=$(conductor --version 2>/dev/null | awk '{print $2}') || prev_version=
-    fi
-    [[ $prev_version =~ $installed_version_re ]] || prev_version=
-    dry_run_backup "$prev_version"
   fi
   echo "[dry-run] would run: ./install-cli.sh"
   echo "[dry-run] would open the database with the new build (conductor queue status --json)"
@@ -862,8 +962,13 @@ else
   # Before the pause: the installed version, and the new build when there is a database to
   # try it on, so that neither the build nor a failure of it holds the queue.
   prev_version=$(conductor --version 2>/dev/null | awk '{print $2}') || prev_version=
+  # migrates: whether the new build's schemas are newer than the database's, so the runs outside
+  # the queue are waited for before the install (#4702).
+  migrates=0
   if [[ $no_backup == 1 ]]; then
     echo "skipping the backup and the migration trial (--no-backup)"
+    migrates=1
+    echo "the schemas weren't compared (--no-backup): waiting for runs outside the queue as for a migration"
   else
     [[ $prev_version =~ $installed_version_re ]] \
       || die "could not read the installed conductor's version (conductor --version gave '${prev_version}'); nothing is paused or installed (--no-backup installs without a backup)"
@@ -873,6 +978,7 @@ else
       ./install-cli.sh --root "$prebuild_root" \
         || die "could not build conductor $v (./install-cli.sh --root $prebuild_root); nothing is paused or installed"
       compute_trial "$prebuild_root/bin/conductor"
+      migrates=$newer
     else
       echo "no database at $bk_db: nothing to migrate, no migration trial"
     fi
@@ -906,7 +1012,11 @@ else
     read_queue || die "could not read the milestone queue (conductor queue status --json) while waiting for it to drain; nothing is installed"
   done
   echo "the queue has nothing in flight"
-  warn_live_runs
+  if [[ $migrates == 1 ]]; then
+    wait_runs_outside
+  else
+    warn_live_runs
+  fi
   if [[ $runner_was_running == true ]]; then
     conductor queue stop || die "could not stop the queue runner (conductor queue stop); nothing is installed"
     runner_stopped=1
