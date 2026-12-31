@@ -107,7 +107,8 @@
 //! the same checks before the acceptance verification. Each check first passes a gate
 //! ([`gate`]) that takes its result from what already ran on this commit ([`evidence`]) instead
 //! of running it. Here the gate is absent, and every check runs. It also says what is known
-//! about the tests a PR lists as the proof of its criteria ([`proof_tests`], #4365).
+//! about the tests a PR lists as the proof of its criteria ([`proof_tests`], #4365). A check it
+//! ran and passed is kept for the later steps on the same commit ([`kept_checks`], #4706).
 //!
 //! The quick check (#4367): `conductor pipeline quick-check` ([`quick`]) builds, lints and runs
 //! the tests near a review fix ([`near`]) with the same runner, and keeps no result.
@@ -125,6 +126,7 @@ pub mod evidence;
 pub mod exec;
 pub mod flaky;
 mod gate;
+mod kept_checks;
 pub mod memo;
 pub mod near;
 pub mod passed;
@@ -374,6 +376,12 @@ impl Tested {
             String::new()
         }
     }
+}
+
+/// `repo` is at `sha` with no changed and no untracked file (ignored ones aside).
+fn clean_at(repo: &Path, sha: &str) -> bool {
+    let now = Tested::read(repo);
+    now.clean && now.sha == sha && memo::untracked(repo).is_some_and(|u| u.is_empty())
 }
 
 /// Run verify as `opts` asks.
@@ -1717,7 +1725,7 @@ impl Run<'_> {
 
     /// The flaky-test rerun (#3485), for the crates whose main nextest run passed.
     fn flaky(&mut self, rec: &mut Recorder, passed: &[String]) {
-        const NAME: &str = "flaky tests";
+        const NAME: &str = flaky::CHECK_NAME;
         if !self.cfg.flaky.enabled {
             return;
         }

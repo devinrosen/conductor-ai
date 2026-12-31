@@ -16,6 +16,9 @@
 //! and the key of what the tests read ([`super::script_memo`]). It is kept raw, so a memo that
 //! can't be read leaves the rest of the record readable; a record without it reads as before.
 //!
+//! Beside the stage records, `checks.json` holds the checks that `pipeline acceptance-checks` ran
+//! and passed on the commit (#4706, [`super::kept_checks`]), written and pruned the same way.
+//!
 //! `--summary` takes each stage's result from `PRIOR_CONTEXTS` (the engine sets it) when a
 //! `verify-<stage>` step left one, so an override that never calls conductor still counts, and
 //! from the records otherwise.
@@ -38,6 +41,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::kept_checks::KeptChecks;
 use super::memo::Memo;
 use super::result::{
     context_from, pass_names, signature, unique_sorted, CheckRecord, StageStatus, VerifyResult,
@@ -48,6 +52,8 @@ use crate::pipeline::verify_config::{OutputSettings, Stage};
 pub const KEEP: usize = 20;
 /// The records' directory under the git directory.
 pub const DIR: &str = "conductor-verify";
+/// The checks kept for a commit (#4706), beside its stage records.
+const CHECKS_FILE: &str = "checks.json";
 
 /// One stage's record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,11 +119,6 @@ impl Store {
         memo: Option<&Memo>,
         script_tests: Option<Value>,
     ) -> Result<(), String> {
-        if sha.is_empty() {
-            return Err("no commit to record the result for".to_string());
-        }
-        let dir = self.root.join(sha);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let rec = StageRecord {
             result: result.clone(),
             clean,
@@ -126,12 +127,36 @@ impl Store {
             script_tests,
         };
         let json = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+        self.write_file(sha, &format!("{stage}.json"), &json)
+    }
+
+    /// Write `json` as `file` of `sha`'s records, through a temp file and a rename, then prune
+    /// old commits.
+    fn write_file(&self, sha: &str, file: &str, json: &str) -> Result<(), String> {
+        if sha.is_empty() {
+            return Err("no commit to record the result for".to_string());
+        }
+        let dir = self.root.join(sha);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
         std::io::Write::write_all(&mut tmp, json.as_bytes()).map_err(|e| e.to_string())?;
-        tmp.persist(self.path(sha, stage))
-            .map_err(|e| e.to_string())?;
+        tmp.persist(dir.join(file)).map_err(|e| e.to_string())?;
         self.prune(sha);
         Ok(())
+    }
+
+    /// The checks kept for `sha` (#4706); an empty record when there is none this build can use.
+    pub fn read_checks(&self, sha: &str) -> KeptChecks {
+        std::fs::read_to_string(self.root.join(sha).join(CHECKS_FILE))
+            .ok()
+            .and_then(|json| KeptChecks::parse(&json, sha))
+            .unwrap_or_else(|| KeptChecks::empty(sha))
+    }
+
+    /// Write the checks kept for their commit, as [`Store::write`] writes a stage's record.
+    pub fn write_checks(&self, checks: &KeptChecks) -> Result<(), String> {
+        let json = serde_json::to_string(checks).map_err(|e| e.to_string())?;
+        self.write_file(&checks.head, CHECKS_FILE, &json)
     }
 
     /// `stage`'s record for `sha`: `None` when there is none, `Err` when it can't be read.

@@ -484,6 +484,8 @@ mod tests {
             reason: String::new(),
             commit: String::new(),
             source: String::new(),
+            step: String::new(),
+            run_id: String::new(),
             job: String::new(),
             url: String::new(),
             tests: tests.iter().map(|t| t.to_string()).collect(),

@@ -2418,12 +2418,26 @@ brought in.
 - **Which checks.** Verify's own, with verify's names, readers and limits, for the PR's paths and
   those a base merge brought in. `conductor pipeline acceptance-checks` decides and runs them. The
   first failing stage ends it.
-- **What it skips.** Only a check that passed on exactly this commit: one that verify recorded in
-  the PR body ([below](#skipping-a-repeated-suite-at-merge-the-verified-sha)), or one that CI
-  reports. A new commit or a base merge makes verify's record worthless. When a base merge widened
-  what a check covers, a verify pass with the narrower scope doesn't count either.
-- **PRs from forks** skip nothing: a fork can edit the PR body and its workflows. The same holds when
-  the PR can't be read.
+- **What it skips.** Only a check that passed on exactly this commit, looked up in this order: one
+  that verify recorded in the PR body
+  ([below](#skipping-a-repeated-suite-at-merge-the-verified-sha)), one that an earlier step ran and
+  passed (next point), or one that CI reports. A new commit or a base merge makes the first two
+  worthless. When a base merge widened what a check covers, a pass with the narrower scope doesn't
+  count either.
+- **What an earlier step passed** (conductor 0.52.2+, #4706). Each of these steps keeps the checks it
+  ran and passed, so `acceptance-checks` doesn't repeat what `approval-checks` ran on the same commit.
+  - They are in the worktree's git directory, in `<git dir>/conductor-verify/<sha>/checks.json`, so
+    another worktree never finds them. Each entry has the step and the run that did the work.
+  - A pass is kept only when the tree had no changed or untracked file at the start and after the
+    stage, and HEAD didn't move. It counts only on a clean tree, with the same scope, the same
+    conductor version, `verify.toml`, pipeline scripts and base pin.
+  - A failure removes the check's entry. A result that was itself reused or came from CI is never
+    written, nor is one of a run by hand (no `CONDUCTOR_STEP` and `CONDUCTOR_WORKFLOW_RUN_ID`).
+  - A stage in which the real conductor database changed keeps nothing, and `flaky tests` is kept
+    only when no check of its stage failed.
+- **PRs from forks** skip nothing that verify's record or CI reports: a fork can edit the PR body and
+  its workflows. The same holds when the PR can't be read. What an earlier step in this worktree
+  passed still counts.
 - **Device checks** (the `device` stage) run in a step of their own, `merged-suites` (`fixed-suites`
   after a fix), which starts only when one is left
   ([A pool for a script step](#a-pool-for-a-script-step-step_pools)).
@@ -2432,14 +2446,14 @@ brought in.
   verification](../docs/workflow/verify-and-merge.md#one-fix-after-a-failed-verification));
   otherwise it stops.
 - **The report** in the PR comment and in the agent's brief lists each check with its result, its
-  commit and why it ran or was skipped.
+  commit and why it ran or was skipped (`passed in <step> on <sha>` for an earlier step's pass).
 - **Without `.conductor/verify.toml`** the step does nothing, and the agent follows the recipe as
   before.
 - **A release run** doesn't use this step. conductor-ai's `hook-release-ci` reads the same report
   for the release commit, after the push ([Release workflow](#release-workflow)).
 
 **Telling the pipeline what CI ran.** A repo's workflows report it with two conventions. Without
-them, whatever verify didn't pass on this commit runs on the machine.
+them, whatever neither verify nor an earlier step passed on this commit runs on the machine.
 
 1. **`ran:` steps.** Right after the step that runs a check, add a step named `ran: <check>`, where
    `<check>` is the name verify gives it (`cargo fmt`, `cargo clippy -p <crate>`,
@@ -3137,6 +3151,8 @@ error belongs to no stage.
   round: when that round has a `verify-<stage>` entry, only that round's entries count (no
   record, no earlier round's entry), merged in the order they ran, so a stage the loop didn't
   reach after a failure is `not_run` whatever `[stages] order` says.
+  The same folder has `checks.json`, the checks that `pipeline acceptance-checks` ran and passed on
+  the commit ([What CI already ran](#what-ci-already-ran), #4706). verify never reads it.
 - **A `[stages] order` other than the default** is a warning of `conductor pipeline
   verify-config` (#4115): `verify.wf`'s stage loop runs build, lint, test, device whatever it
   says, and the order applies to a run without `--stage`, such as `merge-prepared`'s `verify`.
