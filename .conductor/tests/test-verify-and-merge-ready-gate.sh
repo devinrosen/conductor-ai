@@ -337,31 +337,6 @@ assert_exit 1
 assert_stderr_contains "no acceptance can be looked up without a workflow run ID and the reviewed commit"
 case "$STDERR" in *"after a conflict an agent resolved"*) fail "a call without POST_CONFLICT got the post-conflict refusal: $STDERR" ;; esac
 
-case_begin "accepted findings: one that is not posted on the PR doesn't count"
-accepted_case
-so_not_posted "$head"
-run_accepted
-assert_exit 1
-assert_stderr_contains "not posted on the PR"
-
-case_begin "accepted findings: a blocking finding the gate didn't show refuses"
-accepted_case
-so_accept "$head" "[$F1]"
-run_accepted
-assert_exit 1
-assert_stderr_contains "a blocking finding that the approved review stop didn't show"
-# The same place and reviewer, but another message.
-so_accept "$head" "[$F1,$(jq -c '.message = "something else"' <<< "$F2")]"
-run_accepted
-assert_exit 1
-assert_stderr_contains "didn't show"
-# Changes requested with no finding at all.
-so_accept "$head" "[$F1,$F2]"
-set_review "$(blocked_body "[]")"
-run_accepted
-assert_exit 1
-assert_stderr_contains "not All Clear"
-
 case_begin "accepted findings: what pushback-disputed.sh records covers the review, and nothing more (#3865)"
 accepted_case
 mkdir -p "$stub/nogh"
@@ -380,13 +355,6 @@ set_review "$(blocked_body "[$F1,$F2,$(jq -c '.message = "a new one"' <<< "$F2")
 run_accepted
 assert_exit 1
 assert_stderr_contains "a blocking finding that the approved review stop didn't show"
-
-case_begin "accepted findings: an incomplete review is refused"
-accepted_case
-set_review "$(blocked_body "[$F1,$F2]" '{"incomplete": true}')"
-run_accepted
-assert_exit 1
-assert_stderr_contains "is incomplete"
 
 case_begin "accepted findings: a withheld review still needs a person's sign-off"
 accepted_case
@@ -430,28 +398,6 @@ run_accepted AUTO_REREVIEW=true
 assert_exit 1
 assert_stop_marker
 assert_stderr_contains "PR #7 has merge conflicts with release/0.22.2; run rebase-and-fix; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
-
-case_begin "accepted findings: a review with no payload is covered only when it is the accepted one"
-accepted_case
-BARE=$'## Conductor Review Swarm — Changes Requested\n\ntoo long for its data\n\n<!-- conductor-review -->'
-set_review "$BARE"
-run_accepted
-assert_exit 0
-assert_marker pr_ready
-set_review "$BARE" 2
-run_accepted
-assert_exit 1
-assert_stderr_contains "not All Clear"
-set_review $'## Conductor Review Swarm — Incomplete\n\n## Conductor Review Swarm — Changes Requested\n\n<!-- conductor-review -->'
-run_accepted
-assert_exit 1
-assert_stderr_contains "not All Clear"
-assert_stderr_contains "no readable data and is not the one the gate showed"
-# A payload that can't be read is not the same as none.
-set_review "$BARE"$'\n\n<!-- conductor-review-data:v1 AAAA -->'
-run_accepted
-assert_exit 1
-assert_stderr_contains "no readable data and is not the one the gate showed"
 
 case_begin "accepted findings: a finding that can't be compared is an error, not an unshown finding"
 accepted_case

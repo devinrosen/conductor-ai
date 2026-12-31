@@ -12,7 +12,7 @@ import importlib.util
 import sys
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 
@@ -140,10 +140,11 @@ def failed(name: str, infrastructure_error: Optional[bool]) -> Json:
     return {"name": name, "infrastructure_error": infrastructure_error}
 
 
-NEW_COMMITS = {"kind": "new_commits", "count": 2, "pipeline_files": []}
-PLAIN = {"kind": "plain_base_merges"}
-BY_HAND = {"kind": "hand_changed_base_merges", "files": ["src/a.rs"], "pipeline_files": []}
-REBASED = {"kind": "not_an_ancestor"}
+EXACT: Json = {"kind": "exact"}
+NEW_COMMITS: Json = {"kind": "new_commits", "count": 2, "pipeline_files": []}
+PLAIN: Json = {"kind": "plain_base_merges"}
+BY_HAND: Json = {"kind": "hand_changed_base_merges", "files": ["src/a.rs"], "pipeline_files": []}
+REBASED: Json = {"kind": "not_an_ancestor"}
 
 
 def stale(covers: Optional[Json], **changes: Any) -> Json:
@@ -261,12 +262,14 @@ class TheReviewedCommit(RulesTest):
         )
 
     def test_without_auto_rereview_an_older_review_refuses(self) -> None:
+        reviews: List[Callable[..., Json]] = [facts, blocked]
         for covers in (NEW_COMMITS, PLAIN, BY_HAND, REBASED):
-            self.refuses(
-                facts(**stale(covers), request__auto_rereview=False),
-                "review_covers_head",
-                "last conductor review (bbbbbbb) predates head aaaaaaa",
-            )
+            for review in reviews:
+                self.refuses(
+                    review(**stale(covers), request__auto_rereview=False),
+                    "review_covers_head",
+                    "last conductor review (bbbbbbb) predates head aaaaaaa",
+                )
 
     def test_new_commits_get_an_incremental_review(self) -> None:
         got = self.check(
@@ -358,6 +361,11 @@ class TheReviewedCommit(RulesTest):
             "last conductor review (aaaaaaa) is incomplete "
             "(a reviewer that should have run didn't); re-run review-pr",
         )
+        # Nor can anyone accept its findings, or a new commit answer them.
+        cases: List[Json] = [{}, stale(NEW_COMMITS)]
+        for changes in cases:
+            document = blocked(**changes, review__incomplete=True, acceptance_gap=None)
+            self.refuses(document, "review_complete", "is incomplete")
 
 
 class TheFindings(RulesTest):
@@ -474,7 +482,8 @@ class TheFindings(RulesTest):
         self.refuses(document, "review_all_clear", "not All Clear")
 
     def test_the_gate_does_not_ask_about_other_findings(self) -> None:
-        for findings in ([removed_test(), finding()], [removed_test("")], []):
+        cases: List[List[Json]] = [[removed_test(), finding()], [removed_test("")], []]
+        for findings in cases:
             self.refuses(
                 blocked(findings, request__ask_sign_off=True), "review_all_clear", "not All Clear"
             )
@@ -548,7 +557,7 @@ class ThePipeline(RulesTest):
         )
 
     def test_the_sign_off_at_the_gate_covers_plain_merges(self) -> None:
-        for covers in ({"kind": "exact"}, PLAIN, BY_HAND):
+        for covers in (EXACT, PLAIN, BY_HAND):
             self.ready(self.after_gate(covers))
 
     def test_the_sign_off_at_the_gate_covers_nothing_else(self) -> None:
@@ -620,8 +629,18 @@ class TheChecks(RulesTest):
         )
 
     def test_a_review_that_follows_waits_for_them_later(self) -> None:
-        document = self.checks(["Test"], [], **stale(NEW_COMMITS), request__wait_for_checks=False)
-        self.check(document, "review_again", "review_covers_head")
+        for wait in (True, False):
+            changes = {**stale(NEW_COMMITS), "request__wait_for_checks": wait}
+            document = self.checks(["Test"], [], **changes)
+            self.check(document, "review_again", "review_covers_head")
+
+    def test_a_failed_check_refuses_before_a_review_that_would_follow(self) -> None:
+        for covers in (NEW_COMMITS, PLAIN):
+            self.refuses(
+                self.checks([], [failed("Test", False)], **stale(covers)),
+                "required_checks",
+                "required check failing: Test",
+            )
 
 
 class TheBase(RulesTest):

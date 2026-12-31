@@ -25,7 +25,7 @@ own_rules() {
   printf '%s\n' "$2" > "$own/scripts/$1"
   chmod +x "$own/scripts/$1"
 }
-run_own() { run_ready CONDUCTOR_PIPELINE_BASE="$REPO_ROOT/.conductor" CONDUCTOR_PIPELINE_REPO="$own" "$@"; }
+run_own() { run_ready CONDUCTOR_PIPELINE_BASE="$(dirname "$SCRIPTS")" CONDUCTOR_PIPELINE_REPO="$own" "$@"; }
 
 case_begin "a repo's own rules, in bash, replace the base's (#4126)"
 own_rules pr-ready-rules.sh '#!/usr/bin/env bash

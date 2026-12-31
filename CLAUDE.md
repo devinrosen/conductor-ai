@@ -164,6 +164,7 @@ Read the matching section of [pipeline/README.md](pipeline/README.md) before cha
 - **After changing a route, parameter or response** in `conductor-server`, run `cargo run --bin gen-api-docs` and commit `docs/api/` ([details](docs/development.md#generated-api-reference)).
 - **After changing a command, argument or its help text** in `conductor-cli`, run `cargo run --bin gen-cli-docs` and commit `docs/cli/` ([details](docs/development.md#generated-cli-reference)).
 - **After changing a type that reads `pipeline.toml`, `verify.toml` or `config.toml`** (or verify's `schema_model.rs`), run `cargo run --bin gen-config-schemas` and commit `docs/schemas/`; a new key goes into the all-keys fixture too ([details](docs/development.md#generated-settings-schemas)).
+- **After changing a type of the merge check's facts or decision** (`pipeline::pr_facts`, `pipeline::pr_ready`), run `cargo run --bin gen-pipeline-types` and commit `pipeline/*.schema.json` and `.conductor/scripts/pr_ready_types.py` ([details](docs/development.md#generated-types-of-the-merge-check)).
 - Ticket upserts use `ON CONFLICT DO UPDATE` on `(repo_id, source_type, source_id)` for idempotency.
 
 ## Further reading

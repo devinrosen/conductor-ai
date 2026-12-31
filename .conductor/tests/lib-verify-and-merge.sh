@@ -279,9 +279,6 @@ review_body_blocking() {
 # "a person must approve" as a request for a sign-off.
 BF1='{"reviewer":"review-architecture","file":"src/a.rs","line":10,"severity":"warning","message":"a person must approve this layering"}'
 BF2='{"reviewer":"review-security","file":"src/b.rs","line":3,"severity":"critical","message":"unchecked path"}'
-BF3='{"reviewer":"review-test-coverage","file":"tests/c.sh","line":0,"severity":"warning","message":"no case"}'
-BF4='{"reviewer":"review-dry-abstraction","file":"src/d.rs","line":7,"severity":"warning","message":"dup"}'
-BF_NOFILE='{"reviewer":"review-performance","file":"","line":0,"severity":"critical","message":"review-performance returned no output"}'
 # blocked_review COMMIT FINDINGS_JSON [EXTRA_JSON] [ID] [AT] — one review entry with blocking findings.
 blocked_review() {
   review "${4:-1}" MEMBER CHANGES_REQUESTED "$1" "$(review_body_blocking "$2" "${3:-}")" "${5:-2026-01-02T00:00:00Z}"

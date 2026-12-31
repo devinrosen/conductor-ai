@@ -26,7 +26,11 @@ the scripts that read a posted review run `pipeline posted-reviews`, through `li
 runs `pipeline review-scope` (#4125, conductor 0.53.0 or later; the rules are conductor-core's `pipeline::posted_review` and
 `pipeline::review_scope` unit tests, and `test-review-format.sh` fails when a script names the review's markers),
 `check-pr-ready.sh` runs `pipeline pr-facts` through `lib-pr-facts.sh` (#4730, conductor 0.53.0 or later; the rules of its
-document are conductor-core's `pipeline::pr_facts` unit tests, so a new rule gets its case there), and
+document are conductor-core's `pipeline::pr_facts` unit tests, so a new fact gets its case there) and
+`pipeline pr-ready-check` through `lib-pr-ready.sh` (#4126; the floor's unit tests are in `pipeline::pr_ready`). The rules of
+the merge check are Python, and a new or changed rule gets its case in `pr_ready_rules_test.py`, which starts no process;
+`test-pr-ready-rules.sh` runs that file, and rules of a repo's own through the script. The bash cases keep what the script
+does with a decision, and read approvals from a scratch database (`conductor_home`, `db_run` and `db_step` in `lib.sh`), and
 `submit-review.sh` runs `pipeline review-body` and `review-stop.sh` runs `pipeline review-result` (#4729, conductor 0.53.0 or
 later; the rules are conductor-core's `pipeline::review_body` and `pipeline::review_result` unit tests, and
 `test-review-override.sh` runs both with a Python override of `submit-review`), all through
