@@ -98,7 +98,9 @@ impl Goldens {
         assert!(!name.contains("__"), "golden name {name:?} contains '__'");
         let actual = normalise(actual, &self.names);
         let path = self.dir.join(format!("{}__{name}.snap", self.test_file));
-        let pending = self.dir.join(format!("{}__{name}.snap.new", self.test_file));
+        let pending = self
+            .dir
+            .join(format!("{}__{name}.snap.new", self.test_file));
         if self.mode.update {
             write(&path, &actual);
             let _ = std::fs::remove_file(&pending);
