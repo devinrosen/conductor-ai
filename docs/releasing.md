@@ -150,7 +150,7 @@ scripts/release/bump.sh X.Y.Z
 It bumps the version in three places, turns on a waiting `verify.toml` line and refreshes the lockfile:
 
 - `[workspace.package] version` in `Cargo.toml`;
-- `version` in `plugin/.claude-plugin/plugin.json`, so the plugin and binary of one release agree on the hook contract (`conductor-cli/tests/plugin_tests.rs` fails when the two differ);
+- `version` in `plugin/.claude-plugin/plugin.json`, so the plugin and binary of one release agree on the hook contract (`conductor-cli/tests/all/plugin_tests.rs` fails when the two differ);
 - `version` in `pipeline/base.toml`, the [pipeline base](../pipeline/README.md#release)'s version, and `min_conductor` with its comment line when the file asks for a raise (below);
 - `.conductor/verify.toml`, only when it has a line to turn on with this release (below);
 - `Cargo.lock`, through `cargo update -w --offline`. The script fails if the lockfile changes anything beyond the workspace crates' own versions.

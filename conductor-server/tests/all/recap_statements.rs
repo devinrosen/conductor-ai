@@ -22,8 +22,6 @@ use conductor_server::fallback::app_router;
 use conductor_server::pools;
 use conductor_server::state::AppState;
 
-conductor_core::isolate_test_home!();
-
 /// The most statements one recap may run, apart from opening its connection.
 const LIMIT: u64 = 50;
 

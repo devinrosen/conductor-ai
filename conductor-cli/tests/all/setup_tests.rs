@@ -11,9 +11,7 @@ use std::process::{Command, Output};
 use assert_cmd::prelude::*;
 use tempfile::TempDir;
 
-mod common;
-
-conductor_core::isolate_test_home!();
+use crate::common;
 
 /// The stub `claude`. `@STATE@` is replaced by the state directory when it is written.
 const STUB: &str = r#"#!/bin/sh

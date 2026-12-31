@@ -11,7 +11,7 @@ use assert_cmd::prelude::*;
 use conductor_core::test_helpers::open_test_db_file;
 use serde_json::{json, Value};
 
-mod common;
+use crate::common;
 
 use common::conductor_cmd;
 use common::engine::{
@@ -19,8 +19,6 @@ use common::engine::{
 };
 use common::mcp::Mcp;
 use common::server::{fetch, get, start_server, status_of, TIMEOUT};
-
-conductor_core::isolate_test_home!();
 
 const REPORTER: &str = r#"workflow reporter {
   meta { trigger = "manual" targets = ["worktree"] }

@@ -2894,7 +2894,8 @@ ends `(filtered: -E '<filter>')`, which the PR's Verification list shows. The fl
 filtered crate. A key that is in both `[path_crates]` and `[path_tests]` is an error (keep it in
 one), as is a crate that isn't checked, and the table is cargo-only. Unit tests in a library run
 in the library's test binary, so filter them by module path (`test(/^queue::check::tests::/)`);
-an integration test file is `binary(<file stem>)`. To find a repo's tests that read a path,
+an integration test file is `binary(<file stem>)`, and one that is a module of a test program
+(`tests/<program>/main.rs`) is `binary(<program>) & test(/^<module>::/)`. To find a repo's tests that read a path,
 search the crates for `include_str!`/`include_bytes!` paths holding it and for
 `CARGO_MANIFEST_DIR` paths that go up to the repo root and into it; a test the filter misses is a
 test a change under that path no longer runs. A conductor older than 0.39.0 rejects the table as
@@ -3091,7 +3092,10 @@ job, a release's `local_suite` (`release-test-suite.sh`) and a hand `run.sh` sti
 
 `test targets compile` (`cargo test --workspace --no-run`) and `pending snapshots` (one `cargo
 test --workspace --test <bin> …` of the test binaries with tracked insta snapshots, then a look
-for `*.snap.new`) are the checks precheck-tests.sh ran before verify until 0.39.0. `pending snapshots` runs when the change
+for `*.snap.new`) are the checks precheck-tests.sh ran before verify until 0.39.0. A snapshot's
+prefix (`<prefix>__<name>.snap`) is its test binary. When there is none of that name but a
+`tests/<program>/<prefix>.rs` beside a `tests/<program>/main.rs`, it is that module, and a second
+call runs only the modules' tests (`--test <program> -- <prefix>::`). `pending snapshots` runs when the change
 touches a Rust file, a `Cargo.toml`, `Cargo.lock` or a snapshot, and only in a repo that tracks
 snapshots.
 

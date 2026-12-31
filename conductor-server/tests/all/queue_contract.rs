@@ -35,8 +35,6 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-conductor_core::isolate_test_home!();
-
 const LOCALHOST: &str = "127.0.0.1:4000";
 const OTHER_MACHINE: &str = "192.168.1.100:4000";
 

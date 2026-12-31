@@ -879,6 +879,67 @@ fn snap_new_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The integration tests that write the snapshots with one prefix.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SnapshotTests {
+    /// A test program of its own.
+    Program(String),
+    /// A module of a test program that holds several files (#4707).
+    Module { program: String, module: String },
+}
+
+/// The tests that write `<krate>/tests/snapshots/<prefix>__*.snap`: module `<prefix>` of program
+/// `<p>` when only `tests/<p>/<prefix>.rs` beside a `tests/<p>/main.rs` has that name, otherwise
+/// the program `<prefix>`.
+fn snapshot_tests(krate: &Path, prefix: &str) -> SnapshotTests {
+    let tests = krate.join("tests");
+    let file = format!("{prefix}.rs");
+    if !tests.join(&file).is_file() && !tests.join(prefix).join("main.rs").is_file() {
+        let mut programs: Vec<String> = std::fs::read_dir(&tests)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().join("main.rs").is_file() && e.path().join(&file).is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        programs.sort();
+        if let Some(program) = programs.into_iter().next() {
+            return SnapshotTests::Module {
+                program,
+                module: prefix.to_string(),
+            };
+        }
+    }
+    SnapshotTests::Program(prefix.to_string())
+}
+
+/// What to add to `cargo test --workspace` to run `targets`, per call: the programs, then the
+/// modules. A call with nothing to run is left out.
+fn snapshot_test_args(targets: &[SnapshotTests]) -> Vec<Vec<String>> {
+    let mut programs = Vec::new();
+    let mut modules = Vec::new();
+    let mut filters = Vec::new();
+    for target in targets {
+        match target {
+            SnapshotTests::Program(name) => {
+                programs.extend(["--test".to_string(), name.clone()]);
+            }
+            SnapshotTests::Module { program, module } => {
+                modules.extend(["--test".to_string(), program.clone()]);
+                filters.push(format!("{module}::"));
+            }
+        }
+    }
+    if !filters.is_empty() {
+        modules.push("--".to_string());
+        modules.extend(filters);
+    }
+    [programs, modules]
+        .into_iter()
+        .filter(|args| !args.is_empty())
+        .collect()
+}
+
 /// `cargo build`'s check name.
 const CARGO_BUILD: &str = "cargo build";
 /// The test-target build's check name, the compile gate of a run that tests crates (#4205).
@@ -1304,20 +1365,21 @@ impl Run<'_> {
     }
 
     /// precheck-tests.sh's second check (#3238): no insta snapshot is pending. Recorded only
-    /// when the repo tracks snapshots (`<crate>/tests/snapshots/<test binary>__<name>.snap`).
+    /// when the repo tracks snapshots (`<crate>/tests/snapshots/<prefix>__<name>.snap`, where the
+    /// prefix is a test binary or a module of one, [`snapshot_tests`]).
     fn snapshots(&mut self, rec: &mut Recorder) {
         const NAME: &str = "pending snapshots";
         let tracked =
             git_out(&self.opts.repo, &["ls-files", "*/tests/snapshots/*.snap"]).unwrap_or_default();
-        let mut targets: Vec<(String, String)> = tracked
+        let mut targets: Vec<SnapshotTests> = tracked
             .lines()
             .filter_map(|l| {
                 let (krate, rest) = l.split_once("/tests/snapshots/")?;
                 if krate.contains('/') || rest.contains('/') {
                     return None;
                 }
-                let (bin, _) = rest.split_once("__")?;
-                Some((krate.to_string(), bin.to_string()))
+                let (prefix, _) = rest.split_once("__")?;
+                Some(snapshot_tests(&self.opts.repo.join(krate), prefix))
             })
             .collect();
         targets.sort();
@@ -1338,21 +1400,18 @@ impl Run<'_> {
         }
         let t0 = Instant::now();
         // One call for every snapshot test binary, with the workspace's feature resolution, so
-        // it reuses the test targets just built (#4205). A failing snapshot assertion fails the
-        // test; only the .snap.new files matter.
+        // it reuses the test targets just built (#4205), and one for the modules of a binary, which
+        // leaves out its other tests (#4707). A failing snapshot assertion fails the test; only
+        // the .snap.new files matter.
         self.begin(NAME);
-        let log = self.log("snap");
-        let mut a = workspace_cargo(&["test"], &[], self.cfg.workspace_features_args());
-        let mut bins: Vec<String> = targets.into_iter().map(|(_, bin)| bin).collect();
-        bins.sort();
-        bins.dedup();
-        for bin in bins {
-            a.push("--test".to_string());
-            a.push(bin);
-        }
-        self.cargo(&a, &log, &[("INSTA_UPDATE", "new")]);
-        if self.cancelled {
-            return;
+        for args in snapshot_test_args(&targets) {
+            let log = self.log("snap");
+            let mut a = workspace_cargo(&["test"], &[], self.cfg.workspace_features_args());
+            a.extend(args);
+            self.cargo(&a, &log, &[("INSTA_UPDATE", "new")]);
+            if self.cancelled {
+                return;
+            }
         }
         let secs = t0.elapsed().as_secs();
         let pending = snap_new_files(&self.opts.repo);

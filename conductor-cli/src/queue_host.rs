@@ -1663,7 +1663,7 @@ mod tests {
     }
 
     /// The runner gets the caller's database as `CONDUCTOR_DB_PATH`. What its runs then do
-    /// with it is covered by `scratch_home_in_agent_step` in `tests/cli_tests.rs` (#3828).
+    /// with it is covered by `scratch_home_in_agent_step` in `tests/all/cli_tests.rs` (#3828).
     #[test]
     fn the_runner_is_started_on_the_callers_database() {
         use std::os::unix::fs::PermissionsExt;

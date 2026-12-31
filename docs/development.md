@@ -244,11 +244,11 @@ cargo run --bin gen-config-schemas
 
 The milestone queue's outward shapes are a contract: the iPhone app, scripts, notification hooks and MCP clients read them. Golden files store each one in full, taken from one fixture database with an item in every state, so a changed field name, type or value fails a test ([#4017](https://github.com/devinrosen/conductor-ai/issues/4017)).
 
-| Test binary | What it locks |
+| Test file | What it locks |
 |---|---|
 | `conductor-core/tests/queue_contract.rs` | the `queue.item_parked`, `queue.items_not_ready` and `queue.empty` notifications, as a hook receives them, the list of the pools, and the workflows assigned to them |
-| `conductor-cli/tests/queue_contract.rs` | `conductor queue status --json`, `conductor queue wait --json` with each outcome, and the MCP queue tools (status, wait, add, remove, clear, approve, retry, recheck, fixing, hold, pool set, reset, assign and unassign), with refusals |
-| `conductor-server/tests/queue_contract.rs` | `GET /api/queue`, whose `detail`, `runner_status` and `in_flight` are also compared with the status golden of `conductor-cli`, the routes that change the queue: each one's change, the `message` and `runner_live` of a retry's answer, and the refusals of a retry, `close-as-fixed`, `fix-from-note` and `recheck`; `PUT` and `DELETE /api/pools/{pool}/capacity` with a refusal, and the `queue_changed` and `pools_changed` events |
+| `conductor-cli/tests/all/queue_contract.rs` | `conductor queue status --json`, `conductor queue wait --json` with each outcome, and the MCP queue tools (status, wait, add, remove, clear, approve, retry, recheck, fixing, hold, pool set, reset, assign and unassign), with refusals |
+| `conductor-server/tests/all/queue_contract.rs` | `GET /api/queue`, whose `detail`, `runner_status` and `in_flight` are also compared with the status golden of `conductor-cli`, the routes that change the queue: each one's change, the `message` and `runner_live` of a retry's answer, and the refusals of a retry, `close-as-fixed`, `fix-from-note` and `recheck`; `PUT` and `DELETE /api/pools/{pool}/capacity` with a refusal, and the `queue_changed` and `pools_changed` events |
 
 A test in `conductor-cli/src/queue_host.rs` compares the runner's own notifications with the files of `conductor-core`. The list of the pools has one golden, also there: `conductor queue pool list --json`, `conductor_queue_pool_list` and `GET /api/pools` are compared with it. So has the list of the assignments, with `GET /api/pool-assignments`. These tests only compare: only `conductor-core`'s test updates those files, `UPDATE_GOLDEN=1` or not. The `conductor-cli` binary also runs the jq programs of `check-release-ready.sh` on the real status, which needs `jq`.
 
@@ -261,8 +261,8 @@ When a change of the output is intended, update the files and review the diff:
 
 ```bash
 UPDATE_GOLDEN=1 cargo test -p conductor-core --test queue_contract
-UPDATE_GOLDEN=1 cargo test -p conductor-cli --test queue_contract
-UPDATE_GOLDEN=1 cargo test -p conductor-server --test queue_contract
+UPDATE_GOLDEN=1 cargo test -p conductor-cli --test all queue_contract::
+UPDATE_GOLDEN=1 cargo test -p conductor-server --test all queue_contract::
 ```
 
 The parts of [#3915](https://github.com/devinrosen/conductor-ai/issues/3915) that move the queue onto `runkon-queue` must not change the golden files. They change how the fixture writes its rows instead.
@@ -274,6 +274,7 @@ Tests never touch the real conductor home (`~/.conductor`).
 A debug build, which is what `cargo test` and `cargo build` make, also refuses to migrate `~/.conductor/conductor.db` when a schema in it is older than the build's, however the path was named ([Schema compatibility](architecture.md#schema-compatibility)). The error names the database and the versions, says that nothing was changed, and gives the scratch home command. Set `CONDUCTOR_ALLOW_DEV_MIGRATION=1` only to migrate the real database with a debug build on purpose. So after pulling a release with a migration, `./restart.sh` (a debug TUI) refuses until `./install-cli.sh` has migrated the database with the release build. A test of the refusal passes its own settings with a temporary user home (`db/dev_guard.rs`), or sets `HOME` on a spawned binary; none changes the process's environment.
 
 - **Every test binary** sets `CONDUCTOR_HOME` to its own temp dir before `main` runs, through `conductor_core::isolate_test_home!()`. The same hook removes an inherited `CONDUCTOR_DB_PATH`, which would win over that home. A new test binary (a new `tests/*.rs` file or a new crate) must invoke `conductor_core::isolate_test_home!();` at the top level, which needs conductor-core's `test-helpers` feature. Under nextest, `conductor_dir()` panics when `CONDUCTOR_HOME` is unset, so a binary without it fails CI.
+- **A new integration test file of `conductor-cli` or `conductor-server`** goes in the crate's `tests/all/` and gets a `mod` line in `tests/all/main.rs`, which has the macro for all of them. Each program links all of conductor again after an edit in core, so these crates have one ([#4707](https://github.com/devinrosen/conductor-ai/issues/4707)). Only a file whose tests need a process of their own under plain `cargo test`, for example because they set `PATH`, stays a program in `tests/`, with its own macro and the reason in its header comment (`conductor-server/tests/milestones.rs`). To run one file's tests: `cargo test -p conductor-cli --test all pool_run::`.
 - **Code that spawns a thread** which opens its own connection must pass the caller's database path down (`db::connection_db_path(conn)`, `Conductor::conn_db_path()`), never fall back to `config::db_path()`. Before this was enforced, such threads made `cargo test` migrate the developer's real database.
 - **Test databases** come from `test_helpers::create_test_conn()` (in-memory) and `test_helpers::TestDb` (a file, [below](#a-database-file-for-a-test)). `create_test_conn()`, `TestDb::open()` and `test_helpers::open_test_db_file(path)` copy a per-build migrated template instead of running every migration. The template lives in the system temp dir, never under `CONDUCTOR_HOME`, so nextest's per-test processes share it. A test of the migrations themselves calls `migrations::run` on a fresh connection.
 - **Tests that spawn the `conductor` binary** build the command with `conductor_cmd()` from `conductor-cli/tests/common/mod.rs`. It clears the environment and pins `PATH` to `/usr/bin:/bin`, so output doesn't depend on which tools (`gh`, `tmux`, `claude`) or variables (`TMUX`, `CLAUDE_PID`, `CONDUCTOR_DB_PATH`) the developer has. A test that needs a variable sets it explicitly. Without this, a test can pass locally and fail only in CI.
@@ -295,7 +296,7 @@ let db = TestDb::new();           // an empty file at db.path()
 
 **The check.** CI runs the tests with `TMPDIR` set to an empty folder, and fails with the count when a `*-wal` or `*-shm` file is left in it at any depth. There is no retry and no allowance. Verify runs the check only when the script changes.
 
-Each test process works in a temp folder of its own: `isolate_test_home!()` makes a `ct-*` folder in `TMPDIR`, writes the test's name to a `.conductor-test` file in it, and points `TMPDIR` and the isolated home there. Under nextest the name is the binary and the test, such as `cli_tests workflow_run_background_accepts_a_worktree_path`; under plain `cargo test`, where one process runs many tests, it is the binary alone. At exit the folder is removed only when nothing but `.conductor-test` is left in it, so a leftover keeps its name. The check prints `(test: <name>)` after each leftover it lists, and the names of all of them under `Left by:`, or `Left by: no test's folder` for leftovers made outside a test process. The database templates stay in the shared temp folder. Without a `TMPDIR`, the script makes its temp folder in `/dev/shm` where there is one (Linux), because on a disk the suite takes many times longer. To run it by hand:
+Each test process works in a temp folder of its own: `isolate_test_home!()` makes a `ct-*` folder in `TMPDIR`, writes the test's name to a `.conductor-test` file in it, and points `TMPDIR` and the isolated home there. Under nextest the name is the binary and the test, such as `all cli_tests::workflow_run_background_accepts_a_worktree_path`; under plain `cargo test`, where one process runs many tests, it is the binary alone, `all` for the files in `tests/all/`. At exit the folder is removed only when nothing but `.conductor-test` is left in it, so a leftover keeps its name. The check prints `(test: <name>)` after each leftover it lists, and the names of all of them under `Left by:`, or `Left by: no test's folder` for leftovers made outside a test process. The database templates stay in the shared temp folder. Without a `TMPDIR`, the script makes its temp folder in `/dev/shm` where there is one (Linux), because on a disk the suite takes many times longer. To run it by hand:
 
 ```bash
 scripts/check-test-leftovers.sh                      # the whole suite with nextest
@@ -316,7 +317,7 @@ A test doesn't read the real clock (`Utc::now()`, `Local::now()`, `SystemTime::n
 
 ## Tests that depend on the version
 
-A test whose result can change when the release raises the version goes in a module named `release_version`, inside the file's `tests` module or at the top level of a `tests/*.rs` file. Examples are a test that compares a file with `CARGO_PKG_VERSION`, or one that refuses the version in generated docs.
+A test whose result can change when the release raises the version goes in a module named `release_version`, inside the file's `tests` module or at the top level of an integration test file. Examples are a test that compares a file with `CARGO_PKG_VERSION`, or one that refuses the version in generated docs.
 
 The `release` workflow runs every test in a `release_version` module on the release commit, before the push (`release-version-checks.sh`, [Release workflow](releasing.md#release-workflow)). It selects them by the module's name, so a new test there joins by itself. The whole suite runs only after the push, in the release PR's CI, where a failure means dropping a release commit that is already on the branch ([#4322](https://github.com/devinrosen/conductor-ai/issues/4322)).
 

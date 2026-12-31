@@ -17,11 +17,9 @@ use conductor_core::workflow::step_env::{RUN_ID_ENV, STEP_ENV};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-mod common;
+use crate::common;
 
 use common::{apply_fixed_env, conductor_cmd};
-
-conductor_core::isolate_test_home!();
 
 /// How long anything here may take: a waiting command asks for its place every 5 s, and an ended
 /// one has 10 s.

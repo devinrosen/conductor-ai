@@ -16,9 +16,7 @@ use conductor_core::test_helpers::{
 use conductor_core::tickets::TicketSyncer;
 use rusqlite::Connection;
 
-mod common;
-
-conductor_core::isolate_test_home!();
+use crate::common;
 
 const REQUESTS: &str = "● 1 decide ● 1 answer ● 1 fix";
 const WITH_RUNNING: &str = "● 1 decide ● 1 answer ● 1 fix  │  ▶ 1 running";

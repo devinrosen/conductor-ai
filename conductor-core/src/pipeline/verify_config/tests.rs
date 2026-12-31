@@ -1762,7 +1762,8 @@ fn downstream_conductor_ai() {
             "pipeline",
             "docs/schemas",
             ".github/workflows/ci.yml",
-            "conductor-server"
+            "conductor-server",
+            "conductor-cli/tests/all"
         ]
     );
 }

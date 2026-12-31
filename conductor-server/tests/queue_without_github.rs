@@ -1,6 +1,7 @@
 //! `GET /api/queue` never runs `gh` (#3817).
 //!
-//! A test binary of its own with a single test, because it changes `PATH` for the process.
+//! A test binary of its own with a single test, not a module of `tests/all`, because it changes
+//! `PATH` for the process: under plain `cargo test` the other tests there would see it.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;

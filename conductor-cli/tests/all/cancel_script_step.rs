@@ -12,15 +12,13 @@ use conductor_core::workflow::{get_workflow_run, list_child_workflow_runs, Workf
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-mod common;
+use crate::common;
 
 use common::conductor_cmd;
 use common::engine::{
     create_queue_run, put_script, put_workflow, read_pid, wait_for, Engine, START_TIMEOUT,
 };
 use common::mcp::Mcp;
-
-conductor_core::isolate_test_home!();
 
 /// How long a cancel may take: the engine's 10 s grace, its check of the store once a second, and
 /// some slack.
