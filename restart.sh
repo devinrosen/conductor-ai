@@ -32,7 +32,7 @@ case "$HEAD_SHA" in
     ;;
   *)
     echo "==> Warning: the installed CLI / MCP server ($INSTALLED_VERSION) isn't built from HEAD."
-    echo "    Run ./install-cli.sh, then reconnect the MCP server (/mcp in Claude Code)."
+    echo "    Run ./install-cli.sh. An MCP server from 0.52.1 on switches to it by itself; reconnect an older one (/mcp in Claude Code)."
     ;;
 esac
 

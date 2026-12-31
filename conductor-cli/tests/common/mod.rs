@@ -145,10 +145,11 @@ pub fn output_and_wait_for_all(
 /// The stdio client of `conductor mcp serve`.
 #[cfg(unix)]
 pub mod mcp {
+    use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, ChildStdin, Command, Stdio};
-    use std::sync::mpsc::{channel, Receiver};
-    use std::time::Duration;
+    use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+    use std::time::{Duration, Instant};
 
     use conductor_core::test_helpers::queue_fixture::mask_delays;
     use serde_json::{json, Value};
@@ -162,16 +163,28 @@ pub mod mcp {
         stdin: ChildStdin,
         lines: Receiver<String>,
         next_id: u64,
+        /// The notifications the server sent, in order.
+        pub notifications: Vec<Value>,
+        /// Every reply read, by its ID, also those already handed out: a second reply to one
+        /// request shows here.
+        replies: HashMap<u64, Vec<Value>>,
+        /// How many replies to each ID were handed out.
+        taken: HashMap<u64, usize>,
     }
 
     impl Mcp {
         /// Start the server with `conductor`, a command of the binary with its environment set.
-        pub fn start(mut conductor: Command) -> Self {
+        pub fn start(conductor: Command) -> Self {
+            Self::start_with_stderr(conductor, Stdio::null())
+        }
+
+        /// [`Self::start`], with the server's stderr going to `stderr`.
+        pub fn start_with_stderr(mut conductor: Command, stderr: Stdio) -> Self {
             let mut child = conductor
                 .args(["mcp", "serve"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(stderr)
                 .spawn()
                 .unwrap();
             let stdin = child.stdin.take().unwrap();
@@ -191,6 +204,9 @@ pub mod mcp {
                 stdin,
                 lines,
                 next_id: 0,
+                notifications: Vec::new(),
+                replies: HashMap::new(),
+                taken: HashMap::new(),
             };
             mcp.request(
                 "initialize",
@@ -204,32 +220,130 @@ pub mod mcp {
             mcp
         }
 
+        /// The server's process ID.
+        pub fn pid(&self) -> u32 {
+            self.child.id()
+        }
+
+        /// Whether the server's process is still there.
+        pub fn is_running(&mut self) -> bool {
+            self.child.try_wait().unwrap().is_none()
+        }
+
         fn send(&mut self, message: &Value) {
             writeln!(self.stdin, "{message}").unwrap();
             self.stdin.flush().unwrap();
         }
 
-        fn request(&mut self, method: &str, params: Value) -> Value {
+        /// Write `bytes` to the server as they are.
+        pub fn write_raw(&mut self, bytes: &[u8]) {
+            self.stdin.write_all(bytes).unwrap();
+            self.stdin.flush().unwrap();
+        }
+
+        /// A new request ID.
+        pub fn new_id(&mut self) -> u64 {
             self.next_id += 1;
-            let id = self.next_id;
+            self.next_id
+        }
+
+        /// The line of a request, without its newline.
+        pub fn request_line(id: u64, method: &str, params: Value) -> String {
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+        }
+
+        /// Send a request without waiting for its reply; returns its ID.
+        pub fn send_request(&mut self, method: &str, params: Value) -> u64 {
+            let id = self.new_id();
             self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+            id
+        }
+
+        /// File a message the server sent.
+        fn file(&mut self, line: &str) {
+            let message: Value = serde_json::from_str(line).unwrap();
+            match message["id"].as_u64() {
+                Some(id) if message.get("method").is_none() => {
+                    self.replies.entry(id).or_default().push(message)
+                }
+                _ => self.notifications.push(message),
+            }
+        }
+
+        /// Read what the server sends for up to `timeout`, or until it stops sending.
+        fn read_for(&mut self, timeout: Duration) -> Result<(), RecvTimeoutError> {
+            let line = self.lines.recv_timeout(timeout)?;
+            self.file(&line);
+            Ok(())
+        }
+
+        /// The next reply to `id` not yet handed out, whole: its `result` or `error`.
+        pub fn reply(&mut self, id: u64) -> Value {
+            let deadline = Instant::now() + REPLY_TIMEOUT;
             loop {
-                let line = self.lines.recv_timeout(REPLY_TIMEOUT).unwrap_or_else(|e| {
-                    panic!("no reply to {method} from conductor mcp serve: {e}")
+                let taken = self.taken.get(&id).copied().unwrap_or(0);
+                if let Some(reply) = self.replies.get(&id).and_then(|r| r.get(taken)) {
+                    let reply = reply.clone();
+                    *self.taken.entry(id).or_default() += 1;
+                    return reply;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                self.read_for(left).unwrap_or_else(|e| {
+                    panic!("no reply to request {id} from conductor mcp serve: {e}")
                 });
-                let mut reply: Value = serde_json::from_str(&line).unwrap();
-                // Anything else is a notification.
-                if reply["id"] == id {
-                    assert!(reply.get("error").is_none(), "{method}: {reply}");
-                    return reply["result"].take();
+            }
+        }
+
+        /// How many replies to `id` arrived.
+        pub fn reply_count(&self, id: u64) -> usize {
+            self.replies.get(&id).map_or(0, Vec::len)
+        }
+
+        /// Read whatever the server sends within `wait`.
+        pub fn drain(&mut self, wait: Duration) {
+            let deadline = Instant::now() + wait;
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                if self.read_for(left).is_err() {
+                    break;
                 }
             }
+        }
+
+        /// The first notification of `method`, waiting up to `timeout` for it.
+        pub fn notification(&mut self, method: &str, timeout: Duration) -> Option<Value> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(n) = self.notifications.iter().find(|n| n["method"] == method) {
+                    return Some(n.clone());
+                }
+                let left = deadline.checked_duration_since(Instant::now())?;
+                if self.read_for(left).is_err() {
+                    return self
+                        .notifications
+                        .iter()
+                        .find(|n| n["method"] == method)
+                        .cloned();
+                }
+            }
+        }
+
+        /// Send a request and wait for its `result`; fail the test on an error.
+        pub fn request(&mut self, method: &str, params: Value) -> Value {
+            let id = self.send_request(method, params);
+            let mut reply = self.reply(id);
+            assert!(reply.get("error").is_none(), "{method}: {reply}");
+            reply["result"].take()
         }
 
         /// Call `tool`: its `isError`, and its content with any JSON text parsed and its delays
         /// masked, as the queue's goldens have them.
         pub fn call(&mut self, tool: &str, args: Value) -> Value {
             let result = self.request("tools/call", json!({"name": tool, "arguments": args}));
+            Self::content(&result)
+        }
+
+        /// The content of a `tools/call` result, as [`Self::call`] gives it.
+        pub fn content(result: &Value) -> Value {
             let content: Vec<Value> = result["content"]
                 .as_array()
                 .unwrap()

@@ -2,9 +2,10 @@
 # Install the conductor CLI from this checkout into ~/.cargo/bin.
 #
 # That binary is also the conductor MCP server (`conductor mcp serve`) and the
-# API server (`conductor server run`), so run this after pulling, then reconnect
-# the MCP server (/mcp in Claude Code) and restart a running API server
-# (`conductor dev processes` flags it as STALE).
+# API server (`conductor server run`), so run this after pulling, then restart a
+# running API server (`conductor dev processes` flags it as STALE). An MCP server
+# from 0.52.1 on switches to the new build by itself; an older one needs
+# /mcp reconnect conductor in Claude Code once.
 # It works even when the installed binary is too old to have
 # `conductor dev reinstall`.
 #
@@ -59,4 +60,4 @@ if printf '%s\n' "$installed" | grep '^conductor-web v' >/dev/null; then
   cargo uninstall conductor-web
 fi
 
-echo "==> Reconnect the conductor MCP server (/mcp in Claude Code) to use it."
+echo "==> A conductor MCP server from 0.52.1 on switches to it by itself; reconnect an older one (/mcp reconnect conductor in Claude Code)."
