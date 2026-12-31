@@ -404,7 +404,8 @@ assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
 install-cli
 conductor pipeline fetch 0.9.9
 conductor queue resume" "$(cat "$CALLS")" "calls"
-assert_eq "conductor dev processes --json" "$(grep -F "dev processes" "$CALLS.probe")" "probe calls"
+assert_eq "conductor dev processes --json
+conductor dev processes --json" "$(grep -F "dev processes" "$CALLS.probe")" "probe calls (the MCP servers before the install, the stale servers after it)"
 assert_stdout_contains "no running server predates the install"
 
 case_begin "an open milestone is closed, then the tickets are synced before the install"
@@ -578,7 +579,8 @@ assert_exit 0
 assert_stdout_not_contains "Left over from this run"
 grep -qF "restart conductor-web pid $WEB_PID (tmux pane work:3.1): binary rebuilt after process started; stop it and start \`conductor server run\` there" <<<"$(manual_section)" \
   || fail "the stale web is not under the manual steps: $STDOUT"
-assert_eq "conductor dev processes --json" "$(grep -F "dev processes" "$CALLS.probe")" "probe calls"
+assert_eq "conductor dev processes --json
+conductor dev processes --json" "$(grep -F "dev processes" "$CALLS.probe")" "probe calls (the MCP servers before the install, the stale servers after it)"
 end_web_fixture
 
 case_begin "a stale web with a tty and no tmux pane names the tty"
@@ -1138,6 +1140,103 @@ assert_exit 0
 assert_stdout_contains "would keep that pause and not resume it"
 assert_stdout_not_contains "would run: conductor queue resume"
 end_queue_case
+
+# --- The MCP servers to reconnect (#4699) -------------------------------------------------------
+# mcp_exe NAME LINE — a fake MCP server binary that logs `mcp-version NAME` to $CALLS and prints LINE
+# for --version, or exits 1 when LINE is empty. Prints its path.
+MSTUB=$(scratch_dir)
+mcp_exe() {
+  local f="$MSTUB/$1"
+  if [ -n "$2" ]; then
+    printf '#!/bin/sh\necho "mcp-version %s" >> "$CALLS"\necho "%s"\n' "$1" "$2" > "$f"
+  else
+    printf '#!/bin/sh\necho "mcp-version %s" >> "$CALLS"\nexit 1\n' "$1" > "$f"
+  fi
+  chmod +x "$f"
+  echo "$f"
+}
+# mcp_record PID EXE CWD — a `dev processes --json` record of an MCP server.
+mcp_record() {
+  printf '{"pid":%s,"kind":"mcp","exe":"%s","cwd":"%s","stale":false,"reason":null}' "$1" "$2" "$3"
+}
+RECONNECT="run /mcp reconnect conductor in the Claude Code session of MCP server pid"
+
+case_begin "an MCP server from before 0.52.1 gets a reconnect step with its pid and folder"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+old=$(mcp_exe old "conductor 0.52.0 (abc1234 2026-12-01T00:00:00Z)")
+new=$(mcp_exe new "conductor 0.52.1 (def5678 2026-12-20T00:00:00Z)")
+PROCESSES_JSON="[$(mcp_record 4242 "$old" /work/app),$(mcp_record 4343 "$new" /work/other)]" \
+  GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_not_contains "Left over from this run"
+grep -qF "$RECONNECT 4242 (/work/app): its MCP server is from before 0.52.1 (0.52.0)" <<<"$(manual_section)" \
+  || fail "no reconnect step for the old MCP server: $STDOUT"
+if grep -qF "pid 4343" <<<"$(manual_section)"; then fail "a reconnect step for the new MCP server: $STDOUT"; fi
+grep -qF "restart Claude Code (loads the updated plugin)" <<<"$(manual_section)" \
+  || fail "no plugin restart step: $STDOUT"
+# Read before the install, when the file is still the build that runs.
+assert_eq "mcp-version old
+mcp-version new
+install-cli" "$(grep -E '^(mcp-version|install-cli)' "$CALLS")" "the versions are read before the install"
+
+case_begin "only MCP servers from 0.52.1 on: no reconnect step, only the plugin restart"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+a=$(mcp_exe a "conductor 0.52.1 (def5678 2026-12-20T00:00:00Z)")
+b=$(mcp_exe b "conductor 0.53.0 (fed8765 2027-01-20T00:00:00Z)")
+PROCESSES_JSON="[$(mcp_record 51 "$a" /work/a),$(mcp_record 52 "$b" /work/b)]" \
+  GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "every running MCP server switches to the new build by itself"
+assert_eq "  restart Claude Code (loads the updated plugin)" "$(manual_section | sed -n 2p)" "the manual steps"
+if grep -qF "/mcp" <<<"$(manual_section)"; then fail "a reconnect step: $STDOUT"; fi
+
+case_begin "no MCP server: only the plugin restart"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_eq "  restart Claude Code (loads the updated plugin)" "$(manual_section | sed -n 2p)" "the manual steps"
+if grep -qF "/mcp" <<<"$(manual_section)"; then fail "a reconnect step: $STDOUT"; fi
+
+case_begin "an MCP server whose version can't be read counts as old"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+failing=$(mcp_exe failing "")
+garbled=$(mcp_exe garbled "no version here")
+PROCESSES_JSON="[$(mcp_record 61 "$failing" /work/f),$(mcp_record 62 "$garbled" /work/g),$(mcp_record 63 "$MSTUB/missing" /work/m)]" \
+  GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_not_contains "Left over from this run"
+for pid_cwd in "61 (/work/f)" "62 (/work/g)" "63 (/work/m)"; do
+  grep -qF "$RECONNECT $pid_cwd: the version of its MCP server can't be read" <<<"$(manual_section)" \
+    || fail "no reconnect step for $pid_cwd: $STDOUT"
+done
+
+case_begin "--dry-run names the MCP server to reconnect and installs nothing"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+old=$(mcp_exe old "conductor 0.51.0 (abc1234 2026-11-01T00:00:00Z)")
+PROCESSES_JSON="[$(mcp_record 71 "$old" /work/d)]" GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_exit 0
+assert_stdout_contains "[dry-run] would run: ./install-cli.sh"
+grep -qF "$RECONNECT 71 (/work/d): its MCP server is from before 0.52.1 (0.51.0)" <<<"$(manual_section)" \
+  || fail "no reconnect step in the dry run: $STDOUT"
+if grep -q "^install-cli" "$CALLS"; then fail "the dry run installed: $(cat "$CALLS")"; fi
+
+case_begin "unreadable processes: the reconnect step for every session, as before"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+PROCESSES_JSON="not json" GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+grep -qF "restart Claude Code (loads the updated plugin), or run /mcp reconnect conductor in each session whose MCP server is from before 0.52.1" <<<"$(manual_section)" \
+  || fail "no generic reconnect step: $STDOUT"
 
 # --- An old config section (#4326) --------------------------------------------------------------
 case_begin "a [web] section with settings stops before anything runs, naming the file and line"
