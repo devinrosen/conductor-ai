@@ -1670,7 +1670,10 @@ fn collecting_the_facts_changes_nothing() {
             files: files.clone()
         })
     );
-    let covers_head = Some(CoversHead::HandChangedBaseMerges { files });
+    let covers_head = Some(CoversHead::HandChangedBaseMerges {
+        files,
+        pipeline_files: vec![],
+    });
     assert_eq!(facts.acceptance.unwrap().covers_head, covers_head);
     assert!(facts.sign_off.is_some());
 }
