@@ -486,6 +486,9 @@ struct Findings {
     fixed_elsewhere: Vec<Value>,
     /// Ruled resolved by the reviewer that raised them (#4689).
     resolved: Vec<Value>,
+    /// Sign-off findings about tests a person accepted (#4312).
+    accepted_sign_offs: Vec<Value>,
+    /// Other findings a person accepted, which still hold (#4520).
     accepted: Vec<Value>,
     off_diff: Vec<Value>,
     /// Off-diff findings on lines the PR changed.
@@ -509,7 +512,8 @@ impl Findings {
             unverified: list("unverified_findings")?,
             fixed_elsewhere: list("fixed_elsewhere_findings")?,
             resolved: list("resolved_findings")?,
-            accepted: list("accepted_sign_offs")?,
+            accepted_sign_offs: list("accepted_sign_offs")?,
+            accepted: list("accepted_findings")?,
             off_diff: list("off_diff_findings")?,
             in_pr_off_diff: Vec::new(),
             off_diff_duplicates: Vec::new(),
@@ -609,6 +613,7 @@ impl Findings {
             decided_findings: self.decided.clone(),
             nonblocking_warnings: self.warnings.clone(),
             unverified_findings: self.unverified.clone(),
+            accepted_findings: self.accepted.clone(),
         }
     }
 }

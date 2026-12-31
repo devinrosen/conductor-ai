@@ -536,7 +536,7 @@ impl<'a> TestHistory<'a> {
 }
 
 /// A full commit SHA, so a recorded value is never read as an option or another revision.
-fn check_sha(commit: &str) -> Result<(), String> {
+pub(super) fn check_sha(commit: &str) -> Result<(), String> {
     if commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(())
     } else {

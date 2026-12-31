@@ -562,7 +562,23 @@ case_begin "a merged finding keeps its other reviewers in both outputs (#4689)"
 assert_jq '.previous_blocking[0].also_raised_by == ["Architecture"] and (.previous_blocking[1] | has("also_raised_by") | not)'
 assert_jq '.previous_round | contains("two copies (Also raised by: Architecture)")'
 
+case_begin "findings a person accepted come after the blocking ones, apart and without gate feedback (#4520)"
+accepted='{"file":"src/a.rs","line":1,"severity":"warning","reviewer":"Performance","message":"allocates","carried_from":"abcdef01","accepted_by":"devin","accepted_commit":"abcdef0"}'
+new_case "$(review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z \
+  "$(body "$(payload "$TWO" | jq -c --argjson a "$accepted" '. + {accepted_findings: [$a]}')")")"
+run_prev GATE_FEEDBACK="keep it"
+assert_exit 0
+assert_jq '(.previous_blocking | length) == 3 and .previous_blocking[2].message == "allocates" and .previous_blocking[2].carried_from == "abcdef01"'
+assert_jq '.previous_blocking[2] | has("gate_feedback") | not'
+assert_jq '.previous_round | contains("2 blocking finding(s)") and contains("\nAccepted by a person in an earlier round:\n- [warning] Performance — src/a.rs:1 — allocates")'
+# After an All Clear review they are all there is.
+new_case "$(review 1 "$BOT" Bot NONE COMMENTED 2026-01-01T00:00:00Z \
+  "$(body "$(payload '[]' | jq -c --argjson a "$accepted" '. + {accepted_findings: [$a]}')")")"
+run_prev
+assert_jq '(.previous_blocking | length) == 1 and (.previous_round | contains("All Clear"))'
+
 case_begin "gate feedback is capped at 4000 characters (#4689)"
+two_findings
 run_prev GATE_FEEDBACK="$(printf 'x%.0s' $(seq 1 4100))"
 assert_exit 0
 assert_jq '.previous_blocking[0].gate_feedback | length == 4012 and endswith("x [truncated]")'

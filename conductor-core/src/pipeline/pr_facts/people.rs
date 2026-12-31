@@ -4,17 +4,19 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::super::accepted_findings::{same_finding, FindingsState};
 use super::super::review_state::model::{alt, num, number, text, tostring, Object};
 use super::super::review_state::{names_file, written_by_person};
 use super::history::{GoneTest, History};
 use super::{
-    one_line, Acceptance, CoversHead, DataState, EarlierAcceptance, GithubApproval, Pr, RawPr,
-    Read, Request, Review, Standing, FINDINGS_NOT_COMPARED, PR_UNREADABLE,
+    one_line, Acceptance, CoversHead, DataState, EarlierAcceptance, EndedAcceptance,
+    GithubApproval, Pr, RawPr, Read, Request, Review, Standing, FINDINGS_NOT_COMPARED,
+    PR_UNREADABLE,
 };
 use crate::github::TRUSTED_ASSOCIATIONS;
 use crate::workflow::review_acceptance::{
-    acceptances_for_pr, repo_of_run, withheld_sign_off_for_pr, AcceptanceLookup, AcceptedFinding,
-    ReviewAcceptance, WithheldLookup, WithheldSignOff,
+    acceptances_for_pr, accepted_findings_for_pr, repo_of_run, withheld_sign_off_for_pr,
+    AcceptanceLookup, AcceptedFinding, ReviewAcceptance, WithheldLookup, WithheldSignOff,
 };
 
 /// The first line of a review that asks for changes.
@@ -160,12 +162,7 @@ impl Asked<'_> {
         notes: &mut Vec<String>,
     ) -> Vec<Option<EarlierAcceptance>> {
         let none = || vec![None; review.blocking_findings.len()];
-        if !request.ask_sign_off
-            || request.after_gate
-            || review.incomplete
-            || review.covers_head != Some(CoversHead::Exact)
-            || sign_off_files(&review.blocking_findings).is_none()
-        {
+        if !gate_can_ask(review, request) || sign_off_files(&review.blocking_findings).is_none() {
             return none();
         }
         let accepted = match self.earlier_reviews_accepted(standing, history.head()) {
@@ -205,6 +202,77 @@ impl Asked<'_> {
                 })
             })
             .collect()
+    }
+
+    /// For each blocking finding that isn't about a removed or flipped test, the acceptance of it
+    /// that ended because a file it is about changed, when the merge gate can still ask (#4520).
+    /// Whatever fails here is a note, and the finding then blocks as one nobody accepted.
+    pub(super) fn ended_acceptances(
+        &self,
+        review: &Review,
+        request: &Request,
+        history: &History,
+        notes: &mut Vec<String>,
+    ) -> Vec<Option<EndedAcceptance>> {
+        let none = || vec![None; review.blocking_findings.len()];
+        if !gate_can_ask(review, request) || !review.blocking_findings.iter().any(is_ordinary) {
+            return none();
+        }
+        let state = match self.accepted_findings(history) {
+            Ok(state) => state,
+            Err(why) => {
+                notes.push(format!(
+                    "could not look up earlier acceptances of the findings ({}); the gate won't \
+                     ask about them.",
+                    one_line(&why)
+                ));
+                return none();
+            }
+        };
+        notes.extend(state.warnings);
+        let mut ended = Vec::new();
+        for finding in &review.blocking_findings {
+            let key = finding.as_object().filter(|_| is_ordinary(finding));
+            let key = key.map(finding_key);
+            let found = key.and_then(|key| {
+                let mut all = state.ended.iter();
+                all.find(|e| same_finding(&e.acceptance.finding, &key))
+            });
+            let Some(found) = found else {
+                ended.push(None);
+                continue;
+            };
+            let acceptance = &found.acceptance;
+            match history.diff_since(&acceptance.commit, &found.changed_files) {
+                Ok(diff) => ended.push(Some(EndedAcceptance {
+                    commit: acceptance.commit.clone(),
+                    accepted_by: acceptance.accepted_by.clone(),
+                    accepted_at: acceptance.accepted_at.clone(),
+                    changed_files: found.changed_files.clone(),
+                    diff,
+                })),
+                Err(why) => {
+                    notes.push(format!(
+                        "could not show what changed since a finding in {} was accepted ({why}); \
+                         the gate won't ask about it.",
+                        one_line(&acceptance.finding.file)
+                    ));
+                    ended.push(None);
+                }
+            }
+        }
+        ended
+    }
+
+    /// The PR's accepted findings at its head: those that hold and those that ended.
+    fn accepted_findings(&self, history: &History) -> Result<FindingsState, String> {
+        let run_id = self.run_id.ok_or("no workflow run ID")?;
+        let pr = self.pr.ok_or(PR_UNREADABLE)?;
+        let RepoOfRun::Known(conn, repo_id) = self.repo(run_id)? else {
+            return Ok(FindingsState::default());
+        };
+        let records = accepted_findings_for_pr(conn, &repo_id, pr.number).map_err(unreadable)?;
+        Ok(history.accepted_findings(&records))
     }
 
     /// The posted acceptances of reviews of the PR before the one on `head`, newest review first.
@@ -302,16 +370,15 @@ fn shown(blocking: &[Value], accepted: &[AcceptedFinding]) -> Result<bool, Strin
 
 /// A finding as the gate records it (`finding_key` in `lib-findings.sh`).
 fn finding_key(finding: &Object) -> AcceptedFinding {
-    let trimmed = |key: &str| text(finding, key).trim().to_string();
     let severity = alt(finding.get("severity")).map_or("warning".to_string(), tostring);
     let message = alt(finding.get("message")).or_else(|| alt(finding.get("title")));
-    AcceptedFinding {
-        reviewer: trimmed("reviewer"),
-        file: trimmed("file"),
-        line: num(&number(finding, "line")).floor() as i64,
-        severity: severity.trim().to_string(),
-        message: message.map(tostring).unwrap_or_default().trim().to_string(),
-    }
+    AcceptedFinding::new(
+        &text(finding, "reviewer"),
+        &text(finding, "file"),
+        num(&number(finding, "line")),
+        &severity,
+        &message.map(tostring).unwrap_or_default(),
+    )
 }
 
 /// GitHub's approval of the PR.
@@ -371,6 +438,22 @@ pub(super) fn answered_by(
     people.sort_unstable();
     people.dedup();
     Ok(people)
+}
+
+/// Whether the merge gate can ask about the review's findings: it is still to come, and the review
+/// is complete and on the head.
+fn gate_can_ask(review: &Review, request: &Request) -> bool {
+    request.ask_sign_off
+        && !request.after_gate
+        && !review.incomplete
+        && review.covers_head == Some(CoversHead::Exact)
+}
+
+/// Whether the finding names a file and isn't about a removed or flipped test.
+fn is_ordinary(finding: &Value) -> bool {
+    finding.as_object().is_some_and(|f| {
+        f.get("sign_off") != Some(&Value::Bool(true)) && !text(f, "file").trim().is_empty()
+    })
 }
 
 /// The files of the findings when each one is about a removed or flipped test and names its file.

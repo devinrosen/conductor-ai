@@ -107,14 +107,13 @@ pub enum PostedState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReviewData {
-    Readable(ReviewContent),
+    /// Boxed, so the largest variant doesn't set the size of every `ReviewData`.
+    Readable(Box<ReviewContent>),
     /// The body has no payload, as when it would have grown past GitHub's size limit.
     Missing,
     /// The body has a payload that can't be read. An earlier one is never used instead: it would
     /// be a forged one (#3787).
-    Unreadable {
-        message: String,
-    },
+    Unreadable { message: String },
 }
 
 /// What a review says, as its payload holds it. The finding lists are raw values, in any shape a
@@ -133,6 +132,10 @@ pub struct ReviewContent {
     pub decided_findings: Vec<Value>,
     pub nonblocking_warnings: Vec<Value>,
     pub unverified_findings: Vec<Value>,
+    /// Findings a person accepted that held at the reviewed commit (#4520). The next round gets
+    /// them too, so that a later change to their files raises them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_findings: Vec<Value>,
 }
 
 /// What a review covers.
@@ -349,7 +352,7 @@ fn read_data(body: &str) -> ReviewData {
         .ok_or_else(|| "the data marker is malformed".to_string())
         .and_then(decode_content);
     match content {
-        Ok(content) => ReviewData::Readable(content),
+        Ok(content) => ReviewData::Readable(Box::new(content)),
         Err(message) => ReviewData::Unreadable { message },
     }
 }
@@ -386,6 +389,7 @@ fn decode_content(payload: &str) -> Result<ReviewContent, String> {
         decided_findings: findings(data, "decided_findings")?,
         nonblocking_warnings: findings(data, "nonblocking_warnings")?,
         unverified_findings: findings(data, "unverified_findings")?,
+        accepted_findings: findings(data, "accepted_findings")?,
     })
 }
 
@@ -440,6 +444,8 @@ struct Payload<'a> {
     decided_findings: &'a [Value],
     nonblocking_warnings: &'a [Value],
     unverified_findings: &'a [Value],
+    #[serde(skip_serializing_if = "<[Value]>::is_empty")]
+    accepted_findings: &'a [Value],
 }
 
 /// The marker that names the reviewed commit, which is where a review comment's commit is read
@@ -472,6 +478,7 @@ pub fn data_marker(content: &ReviewContent) -> String {
         decided_findings: &content.decided_findings,
         nonblocking_warnings: &content.nonblocking_warnings,
         unverified_findings: &content.unverified_findings,
+        accepted_findings: &content.accepted_findings,
     });
     format!("{DATA_PREFIX}{}{MARKER_END}", STANDARD.encode(payload))
 }

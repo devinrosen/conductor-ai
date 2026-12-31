@@ -648,7 +648,7 @@ Collect the facts about the PR checked out here that decide whether it can merge
 
 It decides nothing. `--input` holds what the caller read from GitHub: a JSON object with `pr`, `default_branch`, `reviews`, `checks`, `base_fetch` and `replies` (or null), each as `exit`, `stdout` and `stderr` of the command that read it; `delivery`, `trusted_bots`, `recipe_path` and `pipeline_file_pattern`; `ticket`, `run_id`, `shown_run_id` and `signed_off_sha`, each of which can be null; and `request`, the step's nine true-or-false inputs.
 
-Prints `pr`, `local_head`, `verify_recipe`, `verify_recipe_path`, `review`, `acceptance`, `acceptance_gap`, `sign_off`, `gate_sign_off`, `github_approval`, `answered_by`, `earlier_acceptances`, `checks`, `pipeline_files`, `base`, `request` and `unreadable`, as pipeline/pr-facts.schema.json describes them. A fact that can't be read is null and `unreadable` names it, with the reason. A null fact it doesn't name means that there is none. Fetch the base branch first.
+Prints `pr`, `local_head`, `verify_recipe`, `verify_recipe_path`, `review`, `acceptance`, `acceptance_gap`, `sign_off`, `gate_sign_off`, `github_approval`, `answered_by`, `earlier_acceptances`, `ended_acceptances`, `checks`, `pipeline_files`, `base`, `request` and `unreadable`, as pipeline/pr-facts.schema.json describes them. A fact that can't be read is null and `unreadable` names it, with the reason. A null fact it doesn't name means that there is none. Fetch the base branch first.
 
 Reads the git history of the current directory and, with a `run_id` or a `shown_run_id`, conductor's database, opened read-only. Calls no GitHub and changes nothing.
 
@@ -896,6 +896,8 @@ A person accepts such a test at one of iterate-pr's review gates, at prepare-mer
 `--gate-run` prints what the approved gate of one iterate-pr or prepare-merge run accepts, for record-review-acceptance.sh and record-gate-answer.sh, with the state at the commit it was about. `--for-run` with `--pr` prints the state at `--head`, for detect-removed-tests.sh and accepted-tests.sh, and adds this round's replies from $PRIOR_CONTEXTS (or the file $PRIOR_CONTEXTS_FILE names) when it is set.
 
 Prints `head`, `accepted_tests` (`file`, `name`, `kind`, `new_name`, `count`, `accepted_by`, `accepted_at`, `via`, `commit`, `url`, `lines`), `open_tests` (the listed tests that still need a decision), `new_acceptances` (what the gate or this round's replies accept, for the step to record), `section` (the PR body's `## Removed or changed tests`) and `warnings` (why an acceptance could not be checked).
+
+`--for-run` also prints `accepted_findings` (#4520): the other findings a person accepted on the PR, at any of those gates, that still hold at `--head`, because the finding's file and every file its text names are the same as at the accepted commit. Each has `reviewer`, `file`, `line`, `severity`, `message`, `accepted_by`, `accepted_at`, `commit` and `via`.
 
 Exit status: 0, or 1 on an error, printed on stderr.
 

@@ -7,7 +7,9 @@
 //! - **Still open**: a reviewer raised it again (the same reviewer and file, within 10 lines, as the
 //!   aggregator matches) or it was carried over. "Not blocking" when it is now a warning that
 //!   doesn't block (#3722).
-//! - **Accepted by a person**: a removed or flipped test a person accepted (#4312).
+//! - **Accepted by a person**: a removed or flipped test a person accepted (#4312). Any other
+//!   accepted finding (#4520) comes before "Still open", and only when its message is the same too:
+//!   a new finding of its reviewer nearby, or at its line, is another one.
 //! - **Fixed** in another file, with the reply check's reason (#3783).
 //! - **Answered**, under the aggregator's trusted-author rules.
 //! - **Decided at the plan gate**.
@@ -20,6 +22,7 @@ use serde_json::{Number, Value};
 use super::sections::{is_sign_off, text};
 use super::{Findings, PrHistory};
 use crate::pipeline::review_state::model::{num, objects, tonumber, tostring, Object};
+use crate::pipeline::review_state::strip_carry;
 
 /// Two findings this many lines apart or fewer are taken for the same one.
 const NEAR: f64 = 10.0;
@@ -142,6 +145,18 @@ fn from_findings(finding: &Value, now: &Findings) -> Option<(&'static str, Strin
         };
         return Some(("Resolved", detail));
     }
+    let accepted_by = |a: &Value| {
+        let (by, at) = (text(a, "accepted_by"), text(a, "accepted_commit"));
+        ("Accepted by a person", format!(" — by {by} at {at}"))
+    };
+    let message = |x: &Value| strip_carry(&text(x, "message")).trim().to_string();
+    let held = now
+        .accepted
+        .iter()
+        .find(|a| exact(std::slice::from_ref(*a)).is_some() && message(a) == message(finding));
+    if let Some(held) = held {
+        return Some(accepted_by(held));
+    }
     if same_place(&now.blocking).is_some() {
         return Some(("Still open", String::new()));
     }
@@ -149,9 +164,8 @@ fn from_findings(finding: &Value, now: &Findings) -> Option<(&'static str, Strin
         return Some(("Still open, not blocking (warning)", String::new()));
     }
     if is_sign_off(finding) {
-        if let Some(a) = same_place(&now.accepted) {
-            let (by, at) = (text(&a, "accepted_by"), text(&a, "accepted_commit"));
-            return Some(("Accepted by a person", format!(" — by {by} at {at}")));
+        if let Some(accepted) = same_place(&now.accepted_sign_offs) {
+            return Some(accepted_by(&accepted));
         }
     }
     if let Some(fixed) = exact(&now.fixed_elsewhere) {

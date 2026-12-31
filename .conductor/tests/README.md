@@ -20,7 +20,8 @@ The scripts read `.conductor/verify.toml` through `vc_load`, which runs `conduct
 `detect-removed-tests.sh` runs `pipeline removed-tests` and `pr-body` (#3986, `test-detect-removed-tests.sh`), and
 `accepted-tests.sh` runs `pipeline accepted-tests` (#4312, conductor 0.44.0 or later; `test-accepted-tests.sh` runs it
 with `record-review-acceptance.sh`, the merge gate's `merge-gate.sh` and `record-gate-answer.sh` (#4381),
-`detect-removed-tests.sh` and `aggregate-reviews.sh` on a scratch database), and
+`detect-removed-tests.sh` and `aggregate-reviews.sh` on a scratch database, and has the cases of the other accepted
+findings, which hold while their files stay the same, #4520), and
 `detect-declared-reviewers.sh` runs `pipeline changed` (#3899, conductor 0.35.0 or later), and
 the scripts that read a posted review run `pipeline posted-reviews`, through `lib-review-delivery.sh`, and `review-scope.sh`
 runs `pipeline review-scope` (#4125, conductor 0.53.0 or later; the rules are conductor-core's `pipeline::posted_review` and

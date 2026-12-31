@@ -273,6 +273,45 @@ for c in "false|hasn't changed since" "true|has changed since" "unknown|couldn't
   assert_jq '.review_stop_findings[0] | has("earlier") | not'
 done
 
+GA='{"kind":"accepted_finding","reviewer":"Performance","file":"src/a.rs","line":10,"severity":"warning","message":"allocates per call","earlier":{"commit":"abcdef0123456789abcdef0123456789abcdef01","accepted_by":"devin","accepted_at":"2026-01-02T01:00:00Z","changed_files":["src/a.rs","src/`b`.rs"],"diff":"-slow\n+```\n+# slower <!-- x"}}'
+
+case_begin "merge-gate: a finding accepted before its file changed asks, with the acceptance and the change (#4520)"
+run_gate "$(so_contexts "$OK_REPORT" "[$GA]")" HEAD_SHA="$SHA" PR_URL=https://github.com/o/r/pull/7
+assert_exit 0
+assert_jq '.markers == ["ask_person"] and .asked_person == "true" and .asked_sign_off == "false"'
+assert_context_contains "1 finding(s) accepted before"
+assert_prompt_has "The review of PR #7 still has a finding that a person accepted before, and the code changed since."
+assert_prompt_has "https://github.com/o/r/pull/7"
+assert_prompt_has '**Finding:** `src/a.rs:10` (Performance, warning): allocates per call'
+assert_prompt_has '**Accepted** by devin at `abcdef0`. Changed since: `src/a.rs`, `src/b.rs`.'
+assert_prompt_has "    -slow"
+assert_prompt_has "    +# slower &lt;!-- x"
+assert_prompt_has "**Approve** accepts it again at this head"
+assert_prompt_has "other new commits are reviewed again"
+assert_prompt_lacks "removes or flips"
+assert_eq 0 "$(gate_prompt | grep -cE '^(#|```)')" "headings and fences"
+assert_eq 1 "$(gate_prompt | grep -c 'This answer is for head')" "head lines"
+assert_jq '.asked_findings | fromjson | .[0].kind == "accepted_finding" and (.[0] | has("earlier") | not)'
+# An approval is an ordinary acceptance at this head, and accepts no test.
+assert_jq ".review_stop_head == \"$SHA\" and .review_stop_sign_offs == []"
+assert_jq '.review_stop_findings == [{reviewer: "Performance", file: "src/a.rs", line: 10, severity: "warning", message: "allocates per call"}]'
+
+case_begin "merge-gate: a removed test and a finding accepted before share one gate (#4520)"
+run_gate "$(so_contexts "$OK_REPORT" "[$GF1,$GA]")" HEAD_SHA="$SHA"
+assert_exit 0
+assert_prompt_has '- `Tests/UI/LoginUITests.swift:12`: removed test testLogin'
+assert_prompt_has '**Finding:** `src/a.rs:10`'
+assert_eq 1 "$(gate_prompt | grep -c 'This answer is for head')" "head lines"
+assert_jq '(.review_stop_findings | length) == 2 and [.review_stop_sign_offs[].file] == ["Tests/UI/LoginUITests.swift"]'
+
+case_begin "merge-gate: a finding accepted before without its acceptance, or of an unknown kind, fails (#4520)"
+for change in '.earlier = null' '.earlier.changed_files = []' 'del(.earlier.diff)' '.kind = "other"'; do
+  run_gate "$(so_contexts "$OK_REPORT" "[$(jq -c "$change" <<< "$GA")]")" HEAD_SHA="$SHA"
+  assert_exit 1
+  assert_no_stop_marker
+  assert_stderr_contains "could not read the sign-off findings"
+done
+
 case_begin "merge-gate: no findings record nothing, and the last check decides (#4301)"
 run_gate "$(contexts "$OK_REPORT")"
 assert_no_markers
@@ -357,7 +396,7 @@ rm "$stub/comment"
 run_answer approved "fine" ASKED_FINDINGS="not json"
 assert_exit 1
 assert_no_stop_marker
-assert_stderr_contains "could not read the removed or flipped tests"
+assert_stderr_contains "could not read the findings accepted at human_review"
 assert_commented no
 for v in "not json" "[$GF1]"; do
   run_answer rejected "restore testLogin" ASKED_FINDINGS="$v"
@@ -400,6 +439,23 @@ run_answer approved "fine" ASKED_FINDINGS="[$GF1]" DRY_RUN=true
 assert_exit 0
 assert_no_marker acceptance_recorded
 assert_eq "no" "$([ -f "$stub/edited" ] && echo yes || echo no)" "the PR body edited in a dry run"
+
+case_begin "record-gate-answer: a finding accepted again is listed apart from the tests, and asks for none (#4520)"
+new_case
+accepts_tests
+again=$(jq -c 'del(.earlier)' <<< "$GA")
+run_answer approved "fine" ASKED_FINDINGS="[$again]"
+assert_exit 0
+assert_jq ".markers == [\"answer_recorded\", \"acceptance_recorded\"] and .accepted_findings_sha == \"$head\" and .accepted_tests == []"
+assert_comment_has "Accepted again at \`${head:0:7}\`: this review finding"
+assert_comment_has '- `src/a.rs:10`: allocates per call'
+assert_comment_lacks "removed or flipped"
+[ ! -e "$stub/answer.calls" ] || fail "conductor was asked for tests: $(cat "$stub/answer.calls")"
+run_answer approved "fine" ASKED_FINDINGS="[$GF1,$again]"
+assert_exit 0
+assert_comment_has "Accepted at \`${head:0:7}\`: this removed or flipped test"
+assert_comment_has "Accepted again at \`${head:0:7}\`: this review finding"
+assert_context_contains "2 removed or flipped test(s) are accepted for the rest of the PR"
 
 case_begin "record-gate-answer: a rejection, or an approval that asked about no test, never asks for the tests (#4381)"
 new_case

@@ -55,6 +55,33 @@
             "earlier"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The review blocks on a finding a person accepted, and a file it is about changed since.",
+          "properties": {
+            "earlier": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/EndedAcceptance"
+                }
+              ],
+              "description": "That acceptance, and what changed."
+            },
+            "finding": {
+              "$ref": "#/definitions/AskedFinding"
+            },
+            "kind": {
+              "const": "accepted_finding",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "finding",
+            "earlier"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -149,6 +176,41 @@
         "accepted_by",
         "accepted_at",
         "file_changed"
+      ],
+      "type": "object"
+    },
+    "EndedAcceptance": {
+      "additionalProperties": false,
+      "description": "An acceptance of a finding that no longer holds, and what ended it.",
+      "properties": {
+        "accepted_at": {
+          "type": "string"
+        },
+        "accepted_by": {
+          "type": "string"
+        },
+        "changed_files": {
+          "description": "The finding's file and those its text names, as far as they changed since.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "diff": {
+          "description": "Their diff since the accepted commit. A long one is cut, and its last line says so.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "accepted_by",
+        "accepted_at",
+        "changed_files",
+        "diff"
       ],
       "type": "object"
     },

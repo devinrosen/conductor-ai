@@ -22,7 +22,8 @@
 #
 # Refuses (FLOW_STOP) when the PR head, the local HEAD and HEAD_SHA differ, or the working tree
 # has changes: a record for a head that wasn't verified would let it merge unverified. It also
-# refuses when the last check-pr-ready.sh result in PRIOR_CONTEXTS has sign-off findings (#4301) and
+# refuses when the last check-pr-ready.sh result in PRIOR_CONTEXTS has findings a person must decide on
+# (sign_off_findings: removed or flipped tests, #4301, and findings accepted before, #4520) and
 # ACCEPTED_FINDINGS_SHA isn't HEAD_SHA: nobody was asked about them, for example because the run has
 # an older workflow definition or a repo's own older merge-gate.sh.
 #
@@ -33,7 +34,7 @@
 # that covers the head; without SIGNED_OFF_SHA and with REVIEW_WITHHELD=true, a valid one is recorded
 # as signed_off_sha, so merge-prepared and squash-merge check it as any sign-off, and the line says
 # `sign-off: yes (given at <sha>, run <run>)`), ACCEPTED_FINDINGS_SHA (record-gate-answer's, empty when the gate didn't ask about
-# sign-off findings), ACCEPTED_UNVERIFIED and ASKED_PERSON (merge-gate's), PRIOR_CONTEXTS, WORKFLOW_RUN_ID,
+# findings), ACCEPTED_UNVERIFIED and ASKED_PERSON (merge-gate's), PRIOR_CONTEXTS, WORKFLOW_RUN_ID,
 # DRY_RUN (print the section instead of posting it). PRIOR_CONTEXTS may arrive as PRIOR_CONTEXTS_FILE
 # instead, a file holding it, when it is too large for the environment (#4413). Empty means not set.
 #
@@ -115,16 +116,19 @@ if [ "${REPORT}" = "null" ] && jq -e "${CRITERIA_JQ_DEFS}"'[ .[]? | select(crit_
   fail "the verify-acceptance report in PRIOR_CONTEXTS can't be read, so its verdict can't be recorded"
 fi
 
-# How many sign-off findings the last check of the PR left to a person (header).
-FINDINGS=$(jq -e '
+# How many findings the last check of the PR left to a person (header), and what to call them.
+FINDINGS=$(jq -er '
   [ .[]? | objects | [ .structured_output, .context ]
     | map(strings | try fromjson catch empty | objects) | first // empty
     | select(has("sign_off_findings")) ] | last
-  | if . == null then 0
-    else .sign_off_findings | if type == "string" then fromjson else . end | arrays | length end
+  | if . == null then "0 finding(s)"
+    else .sign_off_findings | if type == "string" then fromjson else . end | arrays
+      | "\(length) \(if any(.[]; .kind? == "accepted_finding") then "" else "removed or flipped test " end)finding(s)" end
 ' <<< "${PRIOR_CONTEXTS:-[]}" 2>/dev/null) || fail "the sign-off findings of the last check in PRIOR_CONTEXTS can't be read"
+FINDINGS_TEXT="${FINDINGS}"
+FINDINGS="${FINDINGS%% *}"
 if [ "${FINDINGS}" -gt 0 ] && [ "${ACCEPTED_FINDINGS_SHA}" != "${HEAD_SHA}" ]; then
-  refuse "the review of ${HEAD_SHA:0:7} is blocked by ${FINDINGS} removed or flipped test finding(s) that nobody was asked about; run verify-and-merge again to be asked"
+  refuse "the review of ${HEAD_SHA:0:7} is blocked by ${FINDINGS_TEXT} that nobody was asked about; run verify-and-merge again to be asked"
 fi
 
 EVIDENCE=$(jq -cn --arg head "${HEAD_SHA}" --arg base "${PREPARED_BASE}" --arg branch "${BASE_BRANCH}" \
@@ -148,7 +152,7 @@ SIGNED="no"
 LINE="Verified at \`${HEAD_SHA:0:7}\` against \`${BASE_BRANCH}\` \`${PREPARED_BASE:0:7}\`${WORKFLOW_RUN_ID:+ by run \`${WORKFLOW_RUN_ID}\`}: ${PASSED} criteria pass, ${PERSON} need a person"
 [ "${ASKED_PERSON}" = "true" ] && LINE="${LINE} (accepted at the gate)"
 [ "${ACCEPTED}" -eq 0 ] || LINE="${LINE}, ${ACCEPTED} accepted unverified"
-[ "${FINDINGS}" -eq 0 ] || LINE="${LINE}, ${FINDINGS} removed or flipped test finding(s) accepted"
+[ "${FINDINGS}" -eq 0 ] || LINE="${LINE}, ${FINDINGS_TEXT} accepted"
 LINE="${LINE}, sign-off: ${SIGNED}."
 
 SECTION=$(printf '## Prepared for merge\n\n%s\n\n<!-- conductor:prepared-head %s -->\n<!-- conductor:prepared-base %s -->\n<!-- conductor:prepared-evidence %s -->' \

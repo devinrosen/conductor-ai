@@ -109,6 +109,12 @@ Rules for findings that touch the previous round (these apply to every scope):
   finding that a removed or flipped test needs a sign-off is the exception: while it holds,
   raise it again in `findings` as your brief says, since a ruling never settles it. Leave
   other reviewers' findings to them unless you have something new to add.
+- **Rule on your own accepted findings, and don't raise them again.** An entry under
+  "Accepted by a person in an earlier round" is a finding a person chose to merge with. When
+  it is yours, give it one entry in `previous` like a blocking finding, with `file` and
+  `line` copied exactly. Never list it again in `findings`, in the same or other words, even
+  when the problem is still there: say `open`, and the aggregator decides whether the
+  acceptance still holds. A different problem in the same file is a normal finding.
 - **Leave answered findings alone.** An entry under "Answered by a reply in that round"
   was accepted, so its code is often unchanged on purpose. Raise it again only if you
   have something new that shows the answer doesn't hold, and say what that is in your
@@ -219,7 +225,7 @@ Your `FLOW_OUTPUT` `context` field must be a **JSON object** (not plain text) so
 - `decision` (optional): only on a finding that just disputes a listed decision; omit it otherwise
 - `off_diff_findings`: issues in **unchanged/removed code** — never affect `approved`, filed as separate GitHub issues; only include `critical` or `warning` severity
 - Omit `off_diff_findings` entirely if there are none
-- `previous`: one ruling for each of your own blocking findings under **Previous review round**; an `open` one means `approved: false`. Omit it when none is yours
+- `previous`: one ruling for each of your own blocking or accepted findings under **Previous review round**; an `open` one means `approved: false`. Omit it when none is yours
 
 If you find **critical** or **warning** `findings`, or rule a previous finding `open`, include `has_review_issues` in your FLOW_OUTPUT markers.
 Otherwise, do NOT include that marker.

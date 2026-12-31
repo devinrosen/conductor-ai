@@ -107,6 +107,14 @@ impl Severity {
         self == Severity::Critical
     }
 
+    /// As it is written in JSON.
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Critical => "critical",
+            Severity::Warning => "warning",
+        }
+    }
+
     /// Critical is the higher one.
     pub fn rank(self) -> u8 {
         match self {
@@ -401,17 +409,23 @@ pub struct SettledFinding {
     pub message: String,
 }
 
-/// A sign-off finding whose tests a person already accepted (#4312): listed, not blocking.
+/// A finding a person accepted, listed and not blocking: a sign-off finding whose tests they
+/// accepted (#4312), or any other finding that still holds (#4520).
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct AcceptedSignOff {
+pub struct AcceptedEntry {
     pub reviewer: String,
     pub file: String,
     pub line: Number,
     pub severity: Severity,
     pub message: String,
-    /// Who accepted the tests, comma separated.
+    /// The review a previous-round finding came from, which the next round compares its file with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub also_raised_by: Option<Vec<String>>,
+    /// Who accepted it, comma separated for a sign-off.
     pub accepted_by: String,
-    /// The short SHAs of the commits they were accepted at, comma separated.
+    /// The short SHAs of the commits it was accepted at, comma separated for a sign-off.
     pub accepted_commit: String,
 }
 
@@ -455,7 +469,10 @@ pub struct Aggregate {
     pub resolved_findings: Vec<SettledFinding>,
     /// Absent when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub accepted_sign_offs: Vec<AcceptedSignOff>,
+    pub accepted_sign_offs: Vec<AcceptedEntry>,
+    /// Absent when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accepted_findings: Vec<AcceptedEntry>,
     pub overall_approved: bool,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]

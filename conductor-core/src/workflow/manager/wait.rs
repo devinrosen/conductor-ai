@@ -579,9 +579,12 @@ pub(crate) struct PrecedingOutput {
     /// How many entries merge-gate's `shown_criteria` lists: a JSON array inside a string, or
     /// a real JSON array. An unparseable value is `None`.
     pub shown_criteria: Option<usize>,
-    /// How many sign-off findings merge-gate's `asked_findings` lists, read as
-    /// `shown_criteria` is. `None` before #4301.
+    /// How many findings about removed or flipped tests merge-gate's `asked_findings` lists, read
+    /// as `shown_criteria` is. `None` before #4301.
     pub asked_findings: Option<usize>,
+    /// How many findings it lists that a person accepted before (`kind: "accepted_finding"`,
+    /// #4520).
+    pub asked_accepted: Option<usize>,
     /// iterate-pr's `review-stop` `review_stop_reason`: why the review stopped, which names
     /// `sign_off` when removed or changed tests stopped it (#3999).
     pub review_stop_reason: Option<String>,
@@ -670,13 +673,18 @@ pub(crate) fn preceding_from_row(
         _ => None,
     };
     let context: Option<String> = row.get(first + 1)?;
+    let asked = match row.get(first + 5)? {
+        Value::Text(t) => count_asked_findings(&t),
+        _ => None,
+    };
     Ok(PrecedingOutput {
         plan_path: row.get(first)?,
         context: context.map(|c| cap_context(&c)),
         step_name: row.get(first + 2)?,
         asked_sign_off: parse_asked_sign_off(row.get(first + 3)?),
         shown_criteria: count(row.get(first + 4)?),
-        asked_findings: count(row.get(first + 5)?),
+        asked_findings: asked.map(|(tests, _)| tests),
+        asked_accepted: asked.map(|(_, accepted)| accepted),
         review_stop_reason: row.get::<_, Value>(first + 6).map(|v| match v {
             Value::Text(t) => Some(t),
             _ => None,
@@ -706,6 +714,17 @@ fn count_json_array(text: &str) -> Option<usize> {
     serde_json::from_str::<Vec<serde_json::Value>>(text)
         .ok()
         .map(|v| v.len())
+}
+
+/// How many of the findings merge-gate asked about are removed or flipped tests, and how many a
+/// person accepted before.
+fn count_asked_findings(text: &str) -> Option<(usize, usize)> {
+    let findings: Vec<serde_json::Value> = serde_json::from_str(text).ok()?;
+    let accepted = findings
+        .iter()
+        .filter(|f| f["kind"] == "accepted_finding")
+        .count();
+    Some((findings.len() - accepted, accepted))
 }
 
 /// The `plan_path` the step just before `step` stored in its structured output.
@@ -2941,6 +2960,14 @@ mod tests {
             assert_eq!(out.asked_findings, findings, "{output}");
             assert_eq!(out.context.as_deref(), Some("ctx"), "{output}");
         }
+    }
+
+    #[test]
+    fn findings_accepted_before_are_counted_apart_from_the_tests() {
+        let findings = r#"[{}, {"kind": "accepted_finding"}, {"kind": "accepted_finding"}]"#;
+        assert_eq!(count_asked_findings(findings), Some((1, 2)));
+        assert_eq!(count_asked_findings("[]"), Some((0, 0)));
+        assert_eq!(count_asked_findings("x"), None);
     }
 
     fn gate_after_step_with_context(context: Option<&str>) -> WaitSummary {

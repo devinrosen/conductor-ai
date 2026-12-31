@@ -44,6 +44,11 @@
 # - A sign-off finding (a removed or flipped test, #3986) whose tests a person accepted, as the
 #   accepted-tests step says from conductor's records, moves to accepted_sign_offs and doesn't
 #   block (#4312). A test that isn't accepted is asked about as before.
+# - Any other finding a person accepted at a gate moves to accepted_findings and doesn't block while
+#   its file, and every file its text names, is the same as at the accepted commit (#4520). The
+#   accepted-tests step lists those that hold, from conductor's records. This is decided before any
+#   ruling or reply. A finding of this round counts as accepted only when it is the same to the
+#   letter; any other one blocks, also at the same line.
 # - The reviewer that raised a blocking finding of the previous review rules on it, in its output's
 #   optional `previous` list (#4689), and the ruling counts before anything review-reply-check says.
 #   `resolved` settles it (resolved_findings, with the reviewer's reason) when git shows a change
@@ -115,7 +120,7 @@
 #
 # Emits the review-aggregator schema fields (reviewed_by, blocking_findings,
 # answered_findings, decided_findings, off_diff_findings, nonblocking_warnings, unverified_findings,
-# fixed_elsewhere_findings, resolved_findings and accepted_sign_offs (each when not empty),
+# fixed_elsewhere_findings, resolved_findings, accepted_sign_offs and accepted_findings (each when not empty),
 # overall_approved, summary) and, since a
 # script step can't derive schema markers, the markers themselves: approved,
 # has_review_issues, has_blocking_findings, has_warnings.
