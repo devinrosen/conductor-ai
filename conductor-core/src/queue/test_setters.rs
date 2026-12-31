@@ -473,6 +473,12 @@ pub(crate) fn pool_store(conn: &Connection, sizes: &[(&str, u32)]) -> SqlitePool
     SqlitePoolStore::open_checked(Arc::new(Mutex::new(shared)), specs.collect()).unwrap()
 }
 
+/// Record `sizes` as the config's, as a runner that starts does: `queue pool set` refuses a pool
+/// that nobody recorded.
+pub fn record_pool_sizes(conn: &Connection, sizes: &[(&str, u32)]) {
+    drop(pool_store(conn, sizes));
+}
+
 /// `holder` has a place in `pool`, which has room for one.
 pub fn fill_pool(conn: &Connection, pool: &PoolKey, holder: &Holder) {
     fill_pool_at(conn, pool, holder, t0());

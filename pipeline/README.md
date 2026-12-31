@@ -3102,10 +3102,14 @@ It runs every file instead when the diff is unknown, when `.conductor/tests/lib.
 changed path under `.conductor/` or `pipeline/` maps to no test file: a change that maps to
 nothing can't skip tests. The check's summary follows run.sh's own line with the selection, `N
 of M files: <changed> → <test files>` or `all: <reason>`, and the job count. Unless `RUN_JOBS`
-is already set, verify sets it to the CPU count divided by the `compute` pool's size from
-`config.toml` `[queue.pools]` (2 when unset; at least 2 jobs), so two suites on 12 cores run 6
-jobs each. A size set live with `conductor queue pool set` isn't read. CI's `Pipeline Scripts`
-job, a release's `local_suite` (`release-test-suite.sh`) and a hand `run.sh` still run every file.
+is already set, verify sets it to the CPU count divided by the size the `compute` pool has when
+verify starts (at least 2 jobs), so with 2 places on 12 cores two suites run 6 jobs each. That is
+the size `conductor queue pool list` shows: the live one, set with `conductor queue pool set`, while
+it lasts, else the one from `config.toml` `[queue.pools]`, else 2. A live size of 0, which holds the
+pool, counts as 1. Verify only reads the database. Without one it uses the config's size.
+When it can't read the database, it uses that size too and says why after the job count. CI's
+`Pipeline Scripts` job, a release's `local_suite` (`release-test-suite.sh`) and a hand `run.sh`
+still run every file.
 
 `test targets compile` (`cargo test --workspace --no-run`) and `pending snapshots` (one `cargo
 test --workspace --test <bin> …` of the test binaries with tracked insta snapshots, then a look

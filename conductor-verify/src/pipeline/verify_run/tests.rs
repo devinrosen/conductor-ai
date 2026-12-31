@@ -1644,7 +1644,7 @@ impl Scratch {
             defer,
             early,
             device_on_base: false,
-            compute_places: Some(2),
+            compute_places: ComputePlaces::of(2),
             passed_suites: None,
             run_id: None,
         };
@@ -2288,13 +2288,32 @@ fn the_merge_keeps_a_deferred_stage_as_a_pass() {
 #[test]
 fn run_jobs_follow_the_compute_size_the_caller_passes() {
     // 12 cores over 3 places: 4 jobs, no note.
-    assert_eq!(jobs_for(None, 12, Some(3)), ("4".to_string(), None));
+    assert_eq!(
+        jobs_for(None, 12, &ComputePlaces::of(3)),
+        ("4".to_string(), None)
+    );
+    // A held pool has 0 places, which count as 1: all the cores.
+    assert_eq!(
+        jobs_for(None, 12, &ComputePlaces::of(0)),
+        ("12".to_string(), None)
+    );
+    // The caller's note goes with the size it gave.
+    let noted = ComputePlaces {
+        size: Some(4),
+        note: Some("from elsewhere".to_string()),
+    };
+    assert_eq!(
+        jobs_for(None, 12, &noted),
+        ("3".to_string(), Some("from elsewhere".to_string()))
+    );
     // Not given: the default size is assumed, and the result line says so.
-    let (jobs, note) = jobs_for(None, 12, None);
+    let (jobs, note) = jobs_for(None, 12, &ComputePlaces::default());
     assert_eq!(jobs, "6");
     assert!(note.unwrap().contains("not given"));
     // A RUN_JOBS already set is kept, with no note.
-    assert_eq!(jobs_for(Some("5"), 12, None), ("5".to_string(), None));
+    for places in [ComputePlaces::default(), noted] {
+        assert_eq!(jobs_for(Some("5"), 12, &places), ("5".to_string(), None));
+    }
 }
 
 // --- progress (#4329) -----------------------------------------------------------------------
@@ -2323,7 +2342,7 @@ fn run_with_progress(cmds: &[&str]) -> (VerifyResult, Vec<String>) {
         defer: false,
         early: false,
         device_on_base: false,
-        compute_places: Some(2),
+        compute_places: ComputePlaces::of(2),
         passed_suites: None,
         run_id: None,
     };
@@ -2450,7 +2469,7 @@ fn run_passed(sc: &Scratch, stage: Stage, record: &str, run_id: Option<&str>) ->
         defer: false,
         early: false,
         device_on_base: false,
-        compute_places: Some(2),
+        compute_places: ComputePlaces::of(2),
         passed_suites: Some(record.to_string()),
         run_id: run_id.map(str::to_string),
     };
@@ -2607,7 +2626,7 @@ fn verify_all(sc: &Scratch) -> VerifyOutcome {
         defer: false,
         early: false,
         device_on_base: false,
-        compute_places: Some(2),
+        compute_places: ComputePlaces::of(2),
         passed_suites: None,
         run_id: None,
     };
@@ -2685,7 +2704,7 @@ fn verify_test(sc: &Scratch, progress: Reporter, passed_suites: Option<&str>) ->
         defer: false,
         early: false,
         device_on_base: false,
-        compute_places: Some(2),
+        compute_places: ComputePlaces::of(2),
         passed_suites: passed_suites.map(str::to_string),
         run_id: None,
     };
@@ -3077,7 +3096,7 @@ fn a_full_disk_stops_verify_with_the_same_command_with_the_copy() {
         defer: false,
         early: false,
         device_on_base: false,
-        compute_places: Some(2),
+        compute_places: ComputePlaces::of(2),
         passed_suites: None,
         run_id: None,
     };

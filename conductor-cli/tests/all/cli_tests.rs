@@ -4022,6 +4022,125 @@ fn verify_cmd_repo(repo: &std::path::Path, test: &str) {
     git_fixture(repo, &["commit", "-q", "-am", "change"]);
 }
 
+/// The summary of `pipeline script tests` in a `pipeline verify` with the conductor home `home` and
+/// the variables `env`. The repo is a new one each time, so that no kept pass is used again. Its
+/// run.sh fails when it isn't given the job count the summary names.
+fn script_tests_summary(home: &std::path::Path, env: &[(&str, &str)]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    verify_cmd_repo(repo, "true");
+    write_fixture(repo, ".conductor/scripts/foo.sh", "echo foo\n");
+    write_fixture(
+        repo,
+        ".conductor/tests/run.sh",
+        "echo \"passed: ${RUN_JOBS:-0}, failed: 0\"\n",
+    );
+    git_fixture(repo, &["add", "-A"]);
+    git_fixture(repo, &["commit", "-q", "-m", "scripts"]);
+    let out = conductor_cmd(home)
+        .envs(env.iter().copied())
+        .args([
+            "pipeline", "verify", "--stage", "test", "--base", "main", "--repo",
+        ])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = the_one_block(&out.stdout);
+    let checks = v["checks"].as_array().unwrap();
+    let check = checks
+        .iter()
+        .find(|c| c["name"] == "pipeline script tests")
+        .unwrap_or_else(|| panic!("no script tests: {v}"));
+    let summary = check["summary"].as_str().unwrap().to_string();
+    let given = summary
+        .strip_prefix("passed: ")
+        .and_then(|s| s.split(',').next())
+        .unwrap_or_else(|| panic!("not run.sh's line: {summary}"));
+    assert!(
+        summary.contains(&format!("; RUN_JOBS={given}")),
+        "{summary}"
+    );
+    summary
+}
+
+/// `RUN_JOBS` on this machine with `places` places in the `compute` pool.
+fn jobs_with_places(places: u32) -> String {
+    use conductor_core::pipeline::verify_run::script_select::{cpus, run_jobs};
+    format!("; RUN_JOBS={}", run_jobs(None, cpus(), places))
+}
+
+/// Verify shares the cores by the size `queue pool list` shows for `compute`, a live one included,
+/// and a `RUN_JOBS` that is set wins over it (#4738).
+#[test]
+fn pipeline_verify_takes_the_compute_size_that_the_pool_list_shows() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let conn = conductor_core::test_helpers::open_test_db_file(&home.join("conductor.db"));
+    conductor_core::queue::record_pool_sizes(&conn, &[("compute", 2)]);
+    drop(conn);
+    for live in [1, 3] {
+        conductor_cmd(home)
+            .args(["queue", "pool", "set", "compute", &live.to_string()])
+            .assert()
+            .success();
+        let out = conductor_cmd(home)
+            .args(["queue", "pool", "list", "--json"])
+            .output()
+            .unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let pools = list["pools"].as_array().unwrap();
+        let compute = pools.iter().find(|p| p["key"] == "compute").unwrap();
+        let shown = compute["size"]["places"].as_u64().unwrap();
+        assert_eq!(shown, live, "{list}");
+
+        let summary = script_tests_summary(home, &[]);
+        let expected = jobs_with_places(u32::try_from(shown).unwrap());
+        assert!(summary.ends_with(&expected), "{summary}, not {expected}");
+    }
+    // This machine's share is one number, so it can't be both.
+    for jobs in ["5", "7"] {
+        let summary = script_tests_summary(home, &[("RUN_JOBS", jobs)]);
+        let expected = format!("; RUN_JOBS={jobs}");
+        assert!(summary.ends_with(&expected), "{summary}");
+    }
+}
+
+/// Without a database verify uses the config's size and makes none; with a newer one it uses the
+/// config's too, says why, and leaves the database as it is (#4738).
+#[test]
+fn pipeline_verify_uses_the_configs_compute_size_when_it_cant_read_the_live_one() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    write_fixture(home, "config.toml", "[queue.pools]\ncompute = 1\n");
+    let db = home.join("conductor.db");
+    let expected = jobs_with_places(1);
+    let summary = script_tests_summary(home, &[]);
+    assert!(summary.ends_with(&expected), "{summary}, not {expected}");
+    assert!(!db.exists(), "verify made a database");
+
+    let conn = conductor_core::test_helpers::open_test_db_file(&db);
+    conductor_core::queue::record_pool_sizes(&conn, &[("compute", 3)]);
+    conn.execute(
+        "UPDATE _conductor_meta SET value = '99999' WHERE key = 'schema_version'",
+        [],
+    )
+    .unwrap();
+    let summary = script_tests_summary(home, &[]);
+    let expected =
+        format!("{expected} (compute pool's live size not read, using the config's: schema error:");
+    assert!(summary.contains(&expected), "{summary}, not {expected}");
+    assert!(summary.contains("(99999) is newer"), "{summary}");
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM _conductor_meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "99999");
+}
+
 /// The JSON of the one FLOW_OUTPUT block that is the whole of `stdout`.
 fn the_one_block(stdout: &[u8]) -> serde_json::Value {
     let stdout = std::str::from_utf8(stdout).unwrap();
