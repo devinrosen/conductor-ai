@@ -3,6 +3,9 @@
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
+[ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
+
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   review.json   what `gh api repos/o/r/pulls/7/reviews/ID` prints
 #   reviews.json  one JSON array: the PR's reviews (`gh api --paginate .../reviews`, which the

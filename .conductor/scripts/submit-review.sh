@@ -83,8 +83,6 @@ source "$(lib_path lib-review-pipeline.sh)"
 source "$(lib_path lib-pin-change.sh)"
 # shellcheck source=lib-review-notice.sh
 source "$(lib_path lib-review-notice.sh)"
-# shellcheck source=lib-trusted-review.sh
-source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-review-delivery.sh
 source "$(lib_path lib-review-delivery.sh)"
 # shellcheck source=lib-review-sections.sh
@@ -398,9 +396,10 @@ EARLIER_COMMENT_IDS=""
 if [ "${DELIVERY}" = "comment" ]; then
   # Only trusted, not yet folded conductor comments: anyone can post the marker, and folding
   # someone else's comment isn't this step's business.
-  if EARLIER_JSON=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
-    EARLIER_COMMENT_IDS=$(printf '%s' "${EARLIER_JSON}" | jq -r --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
-      .[] | select(.state != "DISMISSED") | select(trusted_author($bots)) | .node_id // empty' 2>/dev/null || true)
+  if posted_reviews "${OWNER_REPO}" "${PR_NUMBER}"; then
+    EARLIER_COMMENT_IDS=$(printf '%s\n%s\n' "${POSTED}" "${POSTED_RAW}" | jq -rs '
+      [.[0].reviews[] | select(.state != "dismissed") | .id] as $ids
+      | .[1][] | select(.databaseId as $id | any($ids[]; . == $id)) | .id // empty' 2>/dev/null || true)
   else
     echo "Warning: could not list conductor review comments on PR #${PR_NUMBER}; earlier ones are not folded" >&2
   fi
@@ -1237,14 +1236,14 @@ if [ "${DELIVERY}" = "comment" ]; then
   REVIEW_URL=$(printf '%s\n' "${POSTED_OUT}" | grep -oE 'https://[^[:space:]]+#issuecomment-[0-9]+' | tail -n 1 || true)
   if [ -n "${REVIEW_URL}" ]; then
     REVIEW_ID="${REVIEW_URL##*#issuecomment-}"
-  elif LOOKUP_JSON=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
-    LOOKUP=$(printf '%s' "${LOOKUP_JSON}" | jq -r --arg commit "${REVIEWED_SHA}" \
+  elif posted_reviews "${OWNER_REPO}" "${PR_NUMBER}"; then
+    LOOKUP=$(jq -r --arg commit "${REVIEWED_SHA}" \
       --argjson since "$((STEP_STARTED_EPOCH - POSTED_REVIEW_CLOCK_SKEW))" '
-      [.[] | select(($commit == "" or .commit_id == $commit)
-                    and (.submitted_at != null)
-                    and ((.submitted_at | fromdateiso8601? // 0) >= $since))]
-      | sort_by(.submitted_at, .id) | last // empty
-      | "\(.id)\t\(.html_url)"' 2>/dev/null || true)
+      [.reviews[] | select(($commit == "" or .commit == $commit)
+                           and (.posted_at != null)
+                           and ((.posted_at | fromdateiso8601? // 0) >= $since))]
+      | sort_by(.posted_at, .id) | last // empty
+      | "\(.id)\t\(.url)"' <<< "${POSTED}" 2>/dev/null || true)
     if [ -n "${LOOKUP}" ]; then
       REVIEW_ID="${LOOKUP%%$'\t'*}"
       REVIEW_URL="${LOOKUP#*$'\t'}"

@@ -77,6 +77,7 @@ pub use reviewers::{
 };
 
 use super::accepted_tests::{short, AboutTest, AcceptedTest, HeldAcceptance, ListedTest};
+use crate::github::TRUSTED_ASSOCIATIONS;
 use model::{
     alt, field, iter_values, num, number, objects, prefix_chars, sign_off_of, text, tonumber,
     tostring,
@@ -1246,7 +1247,7 @@ fn trusted_replies(parsed: Option<&Object>) -> Vec<TrustedReply> {
         .filter(|r| {
             let assoc = field(r, "author_association");
             let trusted_assoc = matches!(assoc, Some(Value::String(s))
-                if s == "OWNER" || s == "MEMBER" || s == "COLLABORATOR");
+                if TRUSTED_ASSOCIATIONS.contains(&s.as_str()));
             trusted_assoc || r.get("author_type") == Some(&Value::String("Bot".into()))
         })
         .map(|r| TrustedReply {

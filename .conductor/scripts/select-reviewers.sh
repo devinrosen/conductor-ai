@@ -16,16 +16,16 @@
 #   CARRY                "true" in review-pr: carry the other reviewers from the latest
 #                        conductor review, after checking it can be carried (below).
 #   PR_NUMBER, TRUSTED_REVIEW_BOTS  (CARRY only) which PR, and the bot logins whose reviews
-#                        are trusted (lib-trusted-review.sh).
+#                        are trusted.
 #
 # Full mode (no ONLY_REVIEWERS, or the carry check fails): marker run_<step> (each "-" as
 # "_") for every REVIEWERS entry whose gate holds; no subset or skip_* marker, so review-pr
 # runs its reviewers as it always has. Exports selected_reviewers "" and carried_reviewers [].
 #
-# The carry check (CARRY=true): the latest conductor review on the PR (formal review or review
-# comment, lib-review-delivery.sh) is not dismissed, is from a trusted author, is on HEAD
-# (commit_id == git rev-parse HEAD: carried results count only on the commit they reviewed),
-# has a readable conductor-review-data payload and is not incomplete. Any failure, including a
+# The carry check (CARRY=true): the latest conductor review by a trusted author on the PR (formal
+# review or review comment, lib-review-delivery.sh) is not dismissed, is on HEAD (its commit is
+# git rev-parse HEAD: carried results count only on the commit they reviewed), has readable data
+# and is not incomplete. A review by anyone else is ignored (#4125). Any failure, including a
 # failed gh call, gives full mode with a context naming the reason. Never fails the step.
 #
 # Subset mode: selected = ONLY_REVIEWERS plus every reviewer still blocking in that review's
@@ -47,8 +47,6 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
 source "$(lib_path lib-gh-retry.sh)"
-# shellcheck source=lib-trusted-review.sh
-source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-review-delivery.sh
 source "$(lib_path lib-review-delivery.sh)"
 # shellcheck source=lib-reviewers.sh
@@ -134,31 +132,30 @@ if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]]; then
   emit_full "No PR number, so the disputed review can't be carried; running the full review."
 fi
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)
-if [ -z "${OWNER_REPO}" ] || ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}" 2>/dev/null); then
+if [ -z "${OWNER_REPO}" ] || ! posted_reviews "${OWNER_REPO}" "${PR_NUMBER}" 2>/dev/null; then
   emit_full "Could not read the PR's reviews, so the disputed review can't be carried; running the full review."
 fi
-LATEST=$(jq -c '[.[] | select((.body // "") | contains("<!-- conductor-review -->"))]
-  | sort_by(.submitted_at) | last // empty' <<< "${REVIEWS}" 2>/dev/null || true)
+LATEST=$(jq -c '.newest_id as $id | .reviews[] | select(.id == $id)' <<< "${POSTED}")
 if [ -z "${LATEST}" ]; then
+  if [ "$(jq -r '.ignored_untrusted' <<< "${POSTED}")" -gt 0 ]; then
+    emit_full "The disputed review is not from a trusted author; running the full review."
+  fi
   emit_full "No earlier conductor review on PR #${PR_NUMBER} to carry; running the full review."
 fi
-REVIEW_ID=$(jq -r '.id // "" | tostring' <<< "${LATEST}")
-REVIEW_SHA=$(jq -r '.commit_id // ""' <<< "${LATEST}")
-if [ "$(jq -r '.state // ""' <<< "${LATEST}")" = "DISMISSED" ]; then
+REVIEW_ID=$(jq -r '.id' <<< "${LATEST}")
+REVIEW_SHA=$(jq -r '.commit // ""' <<< "${LATEST}")
+if [ "$(jq -r '.state' <<< "${LATEST}")" = "dismissed" ]; then
   emit_full "The disputed review (${REVIEW_SHA:0:8}) was dismissed; running the full review."
-fi
-if ! jq -e --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq) trusted_author(\$bots)" >/dev/null <<< "${LATEST}"; then
-  emit_full "The disputed review (${REVIEW_SHA:0:8}) is not from a trusted author; running the full review."
 fi
 HEAD_SHA=$(git rev-parse HEAD 2>/dev/null || true)
 if [ -z "${HEAD_SHA}" ] || [ "${REVIEW_SHA}" != "${HEAD_SHA}" ]; then
   emit_full "HEAD moved since the disputed review (${REVIEW_SHA:0:8} → ${HEAD_SHA:0:8}); running the full review."
 fi
-PAYLOAD=$(jq -c "$(review_payload_jq)" <<< "${LATEST}" 2>/dev/null || true)
+PAYLOAD=$(jq -c '.data | select(.kind == "readable")' <<< "${LATEST}")
 if [ -z "${PAYLOAD}" ]; then
   emit_full "The disputed review (${REVIEW_SHA:0:8}) has no readable review data; running the full review."
 fi
-if [ "$(jq -r '.incomplete // false' <<< "${PAYLOAD}")" = "true" ]; then
+if [ "$(jq -r '.incomplete' <<< "${PAYLOAD}")" = "true" ]; then
   emit_full "The disputed review (${REVIEW_SHA:0:8}) was incomplete; running the full review."
 fi
 
@@ -166,11 +163,11 @@ fi
 # reviewed_by.
 SELECTION=$(jq -c --argjson req "${REQUESTED_STEPS}" "$(reviewers_jq)"'
   . as $p
-  | [ ($p.blocking_findings // [])[]? | objects | (.reviewer // empty), ((.also_raised_by // [])[]?)
+  | [ $p.blocking_findings[] | objects | (.reviewer // empty), ((.also_raised_by // [])[]?)
     | strings | select(. != "") ] | unique as $blocking
   | [ $blocking[] | {name: ., step: reviewer_step} ] as $bsteps
   | ($req + [ $bsteps[].step | select(. != "") ] | unique) as $sel
-  | [ (($p.reviewed_by // "") | tostring | split(","))[] | gsub("^\\s+|\\s+$"; "") | select(. != "")
+  | [ $p.reviewed_by[]
       | {name: ., step: reviewer_step} | .step as $s | select($s != "" and ($sel | index($s)) == null) | .name ]
     | unique as $carried
   | {selected: $sel, carried: $carried,

@@ -7,6 +7,9 @@ use crate::error::{ConductorError, Result, SubprocessFailure};
 use crate::process_utils::output_within;
 use crate::ticket_input::{ClosedAs, IssueDates, TicketInput, TicketLabelInput};
 
+/// GitHub's `author_association`s that count as trusted: people with write access to the repo.
+pub const TRUSTED_ASSOCIATIONS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
+
 /// Build an `"owner/repo"` slug from its two components.
 fn repo_slug(owner: &str, repo: &str) -> String {
     format!("{owner}/{repo}")

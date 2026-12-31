@@ -4565,6 +4565,116 @@ impl SpawnWithStdin for std::process::Command {
     }
 }
 
+const REVIEW_POST: &str = r#"{"id":4011,"user":{"login":"app[bot]","type":"Bot"},"author_association":"NONE","state":"APPROVED","commit_id":"COMMIT","submitted_at":"2026-01-02T00:00:00Z","body":"x <!-- conductor-review -->"}"#;
+
+#[test]
+fn pipeline_posted_reviews_reads_what_gh_returned() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], input: &str| {
+        conductor_cmd(home.path())
+            .args(["pipeline", "posted-reviews"])
+            .args(args)
+            .spawn_with_stdin(input)
+    };
+    let older = REVIEW_POST.replace("4011", "4010").replace("-02T", "-01T");
+    // Two pages, one array each.
+    let pages = format!("[{older}]\n[{REVIEW_POST}]\n");
+    let by_app = ["--delivery", "review", "--trusted-bots", "other[bot], app[bot]"];
+    let out = run(&by_app, &pages);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["newest_id"], 4011);
+    assert_eq!(v["reviews"][1]["id"], 4010);
+    assert_eq!(v["reviews"][0]["data"]["kind"], "missing");
+
+    // Without the bot in the list nothing counts, and stdin can be empty.
+    let out = run(&["--delivery", "review"], &pages);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ignored_untrusted"], 2);
+    let out = run(&["--delivery", "comment"], "");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "{\"newest_id\":null,\"standing_id\":null,\"ignored_untrusted\":0,\"reviews\":[]}\n"
+    );
+
+    // Not the reviews: exit 1, the reason on stderr and nothing on stdout.
+    let out = run(&["--delivery", "review"], r#"{"message":"Not Found"}"#);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("numeric id"));
+
+    for wrong in [&["--delivery", "email"][..], &[]] {
+        conductor_cmd(home.path())
+            .args(["pipeline", "posted-reviews"])
+            .args(wrong)
+            .assert()
+            .code(2);
+    }
+    assert!(!home.path().join("conductor.db").exists());
+}
+
+#[test]
+fn pipeline_review_scope_decides_from_the_posted_reviews() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    git_fixture(repo.path(), &["init", "-q"]);
+    git_fixture(repo.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let first = conductor_core::test_helpers::git_rev(repo.path(), "HEAD");
+    git_fixture(repo.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let reviews = conductor_cmd(home.path())
+        .args(["pipeline", "posted-reviews", "--delivery", "review"])
+        .args(["--trusted-bots", "app[bot]"])
+        .spawn_with_stdin(&REVIEW_POST.replace("COMMIT", &first));
+    std::fs::write(files.path().join("reviews.json"), &reviews.stdout).unwrap();
+    write_fixture(files.path(), "bad.json", "not json");
+    let file = |name: &str| files.path().join(name).to_str().unwrap().to_string();
+
+    let run = |args: &[&str]| {
+        conductor_cmd(home.path())
+            .current_dir(repo.path())
+            .args(["pipeline", "review-scope"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["--requested", "auto", "--reviews", &file("reviews.json")]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!({
+            "next": {"kind": "incremental", "since": first, "paths": null},
+            "reason": {
+                "code": "new_commits",
+                "text": format!("Reviewing 1 commit(s) since the last review ({}).", &first[..8]),
+            },
+        })
+    );
+    // An empty value is no value, as a step with an unset input passes it.
+    let out = run(&["--requested", "incremental", "--since=", "--paths=[]"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("reviews_unreadable"));
+
+    for option in ["--reviews", "--acceptance"] {
+        for name in ["bad.json", "gone.json"] {
+            let out = run(&["--requested", "auto", option, &file(name)]);
+            assert_eq!(out.status.code(), Some(1), "{option} {name}: {out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains(name));
+        }
+    }
+    for wrong in [
+        &["--requested", "some"][..],
+        &["--requested", "incremental", "--paths", "a.rs"],
+        &[],
+    ] {
+        assert_eq!(run(wrong).status.code(), Some(2), "{wrong:?}");
+    }
+    assert!(!home.path().join("conductor.db").exists());
+}
+
 #[test]
 fn pipeline_changed_matches_globs() {
     let home = tempfile::tempdir().unwrap();

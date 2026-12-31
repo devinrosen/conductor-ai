@@ -4,6 +4,9 @@
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
+[ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
+
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   reviews.json  one JSON array: the PR's reviews (printed one per line for --paginate --jq)
 #   fail          when present, every call fails
@@ -118,6 +121,15 @@ echo "[$(review "$head" "$(payload "$PERF_BLOCKING")" COMMENTED 'github-actions[
 run_select ONLY_REVIEWERS="review-performance"
 assert_full_mode
 assert_context_contains "trusted"
+
+case_begin "an untrusted author's newer review doesn't stop the carry from the trusted one (#4125)"
+new_case
+echo "[$(review "$head" "$(payload "$PERF_BLOCKING")"),
+  $(review "$head" "$(payload '[]')" APPROVED mallory User | jq -c '.id = 66 | .submitted_at = "2026-01-05T00:00:00Z"')]" > "$stub/reviews.json"
+run_select ONLY_REVIEWERS="review-performance"
+assert_exit 0
+assert_marker subset
+assert_jq '.selected_reviewers == "review-performance" and .carried_review_id == "55"'
 
 case_begin "an incomplete disputed review: full mode"
 new_case

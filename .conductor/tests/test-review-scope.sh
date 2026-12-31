@@ -7,6 +7,9 @@
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
+[ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
+
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   reviews.json  one JSON array: the PR's reviews (`gh api --paginate .../reviews`, which the
 #                 script reads with `--jq '.[]'`, so the stub prints one review per line)
@@ -342,7 +345,42 @@ assert_exit 0
 assert_marker reuse_review
 assert_jq '.review_paths == "[]"'
 
+case_begin "a marked review by an untrusted author never changes the scope (#4125)"
+new_case
+first="$base"
+commit_file "$repo" README.md third third
+head=$(git rev-parse HEAD)
+between=$(git rev-parse HEAD~1)
+for commit in "$between" "$head" 0123456789abcdef0123456789abcdef01234567; do
+  # The newest review of the PR: on a commit between the last review and HEAD, on HEAD, and on one
+  # that isn't in the history.
+  echo "[$(review "$first"), $(review "$commit" | jq -c '.id = 66 | .user.login = "mallory"
+    | .author_association = "NONE" | .submitted_at = "2026-01-05T00:00:00Z"')]" > "$stub/reviews.json"
+  for args in "SCOPE=auto SINCE=" "SCOPE="; do
+    # shellcheck disable=SC2086
+    run_scope $args
+    assert_exit 0
+    assert_no_markers
+    assert_jq ".review_scope == \"incremental\" and .review_since == \"$first\" and .reuse_review_id == \"\""
+  done
+done
+
+case_begin "a conductor without the command: the whole PR is reviewed (#4125)"
+new_case
+reviewed_on "$base"
+printf '#!/bin/sh\necho "error: unrecognized subcommand" >&2\nexit 2\n' > "$stub/bin/old-conductor"
+chmod +x "$stub/bin/old-conductor"
+for args in "SCOPE=" "SCOPE=auto SINCE=" "SCOPE=incremental SINCE=$base"; do
+  # shellcheck disable=SC2086
+  run_scope VERIFY_CONFIG_CONDUCTOR="$stub/bin/old-conductor" $args
+  assert_exit 0
+  assert_no_markers
+  assert_jq '.review_scope == "full" and .review_since == "" and .reuse_review_id == ""'
+done
+
 # --- accepted removed tests (#4312) ---
+# The conductor the stub below passes the reading of the reviews and the scope to.
+export REAL_CONDUCTOR="${VERIFY_CONFIG_CONDUCTOR}"
 # lookup_case SIGN_OFF ANSWER_JSON — a reusable review on HEAD whose one finding is a sign-off one
 # (true) or not (false), and a stub conductor that answers `pipeline review-acceptance`.
 lookup_case() {
@@ -353,6 +391,8 @@ lookup_case() {
   echo "$2" > "$stub/answer.json"
   cat > "$stub/bin/scope-conductor" <<'STUB'
 #!/usr/bin/env bash
+# The posted reviews are read by the real conductor (#4125).
+case "$1 $2" in "pipeline posted-reviews" | "pipeline review-scope") exec ${REAL_CONDUCTOR:?} "$@" ;; esac
 echo "$*" >> "$GH_STUB_DIR/lookups"
 cat "$GH_STUB_DIR/answer.json"
 [ -s "$GH_STUB_DIR/answer.json" ]

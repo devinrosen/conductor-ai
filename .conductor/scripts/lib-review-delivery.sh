@@ -33,41 +33,27 @@
 #   rereview_after_conflict` from the same files as review_delivery; else "resolution". Any
 #   other value: a message on stderr naming the key and exit 1.
 #
-# conductor_reviews OWNER/REPO PR
-#   Prints a JSON array of the PR's conductor reviews in the REST review shape, whatever the
-#   delivery, so a reader's jq doesn't change:
-#     review:  the PR's reviews (GET .../pulls/PR/reviews), every one of them, as before.
-#     comment: only the PR's issue comments carrying <!-- conductor-review -->, each as
-#              {id, node_id, user: {login, type}, author_association, body, submitted_at,
-#               created_at, html_url, state, commit_id}: a minimized (folded) comment has
-#              state "DISMISSED", any other "COMMENTED"; commit_id comes from the body's
-#              <!-- conductor-review-commit: SHA --> marker ("" without one).
-#   The comments are read through GraphQL: the REST API doesn't say whether one is minimized.
-#   GraphQL leaves the "[bot]" suffix off an app's login, so a Bot author's login gets it here,
-#   as REST reports it and TRUSTED_REVIEW_BOTS names it; a User's login is unchanged (#3779).
-#   Exits non-zero when the lookup fails or the setting is invalid.
-#
-# conductor_review_by_id OWNER/REPO PR ID
-#   The one review (or review comment) with that id, in the same shape. Exits non-zero when
-#   it can't be fetched or (comment delivery) isn't a conductor review comment of the PR.
-#
-# review_data_jq
-#   Prints a jq definition to prepend to a jq program:
-#     review_data   review object (REST review shape) -> the conductor-review-data payload
-#                   submit-review.sh embeds in its body, or nothing without a marker. It reads
-#                   the LAST marker, the one submit-review.sh appends, so a marker forged in the
-#                   text before it loses (#3787). An unreadable last payload is an error, never
-#                   a fallback to an earlier marker.
-#
-# review_payload_jq
-#   Prints a jq program that reads a review object and outputs its review_data, or nothing when
-#   that isn't a usable review (no blocking_findings array or boolean overall_approved).
+# posted_reviews OWNER/REPO PR [ID]
+#   Reads the PR's conductor reviews, whatever the delivery, and sets two variables, so never
+#   call it in a command substitution:
+#     POSTED      the answer of `conductor pipeline posted-reviews` (#4125), which owns the format
+#                 of a posted review: {newest_id, standing_id, ignored_untrusted, reviews}, with
+#                 only the reviews of trusted authors (TRUSTED_REVIEW_BOTS), newest first.
+#     POSTED_RAW  a JSON array of every review of the PR as REST returns it or, with comment
+#                 delivery, every issue comment as a GraphQL node (REST doesn't say whether a
+#                 comment is folded). A post's id in POSTED is its `.databaseId // .id` here.
+#   With ID, both hold only that review or comment. Fails, with the reason on stderr, when the
+#   lookup or the command fails, the setting is invalid, or ID isn't a conductor review.
 #
 # minimize_review_comment NODE_ID
 #   Folds an issue comment (minimizeComment, classifier OUTDATED). Exits non-zero on failure.
 #
 # gh calls go through gh_retry when the caller has loaded lib-gh-retry.sh.
 # Bash 3.2 compatible.
+
+# shellcheck source=lib-pipeline-conductor.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); if [ -f "$d/lib-pipeline-conductor.sh" ]; then
+  echo "$d/lib-pipeline-conductor.sh"; else lib_path lib-pipeline-conductor.sh; fi)"
 
 _review_delivery_gh() {
   if declare -F gh_retry >/dev/null 2>&1; then
@@ -218,67 +204,49 @@ _review_comment_nodes() {
     --jq '.data.repository.pullRequest.comments.nodes[]'
 }
 
-# The jq that turns comment nodes (slurped; a page array is flattened) into review-shaped
-# conductor reviews. The commit is the LAST marker in the body: submit-review.sh appends the
-# real one at the end, so a marker forged earlier in a finding message loses.
-# shellcheck disable=SC2016  # jq source, not shell
-_REVIEW_COMMENT_JQ='
-  [.[] | if type == "array" then .[] else . end
-   | select((.body // "") | contains("<!-- conductor-review -->"))
-   | {id: .databaseId, node_id: .id,
-      user: {login: ((.author.login // "") as $l
-                     | if .author.__typename == "Bot" and $l != "" and ($l | endswith("[bot]") | not)
-                       then $l + "[bot]" else $l end),
-             type: (.author.__typename // "")},
-      author_association: (.authorAssociation // "NONE"),
-      body: (.body // ""),
-      submitted_at: .createdAt, created_at: .createdAt,
-      html_url: .url,
-      state: (if .isMinimized == true then "DISMISSED" else "COMMENTED" end),
-      commit_id: ([(.body // "") | match("<!-- conductor-review-commit: ([0-9a-fA-F]{7,40}) -->"; "g") | .captures[0].string] | last // "")}]'
-
-conductor_reviews() {
-  local repo="$1" pr="$2" mode
-  mode=$(review_delivery) || return 1
-  if [ "${mode}" = "comment" ]; then
-    _review_comment_nodes "${repo}" "${pr}" | jq -s "${_REVIEW_COMMENT_JQ}"
+# _review_posts OWNER/REPO PR ID DELIVERY — what gh returns: one post per line, or one array per
+# page.
+_review_posts() {
+  if [ "$4" = "comment" ]; then
+    _review_comment_nodes "$1" "$2"
+  elif [ -n "$3" ]; then
+    _review_delivery_gh api "repos/$1/pulls/$2/reviews/$3"
   else
-    # One review per line (--jq), or one array per page: flatten either.
-    _review_delivery_gh api --paginate "repos/${repo}/pulls/${pr}/reviews" --jq '.[]' \
-      | jq -s '[.[] | if type == "array" then .[] else . end]'
+    _review_delivery_gh api --paginate "repos/$1/pulls/$2/reviews" --jq '.[]'
   fi
 }
 
-conductor_review_by_id() {
-  local repo="$1" pr="$2" id="$3" mode all one
+posted_reviews() {
+  local id="${3:-}" mode file rc=0
+  POSTED=""
+  POSTED_RAW="[]"
   mode=$(review_delivery) || return 1
-  if [ "${mode}" = "comment" ]; then
-    all=$(conductor_reviews "${repo}" "${pr}") || return 1
-    one=$(printf '%s' "${all}" | jq -c --arg id "${id}" 'first(.[] | select((.id | tostring) == $id)) // empty') || return 1
-    if [ -z "${one}" ]; then
-      echo "no conductor review comment ${id} on PR #${pr}" >&2
-      return 1
+  file=$(mktemp "${TMPDIR:-/tmp}/posted-reviews.XXXXXX") || return 1
+  # gh prints an error's body on stdout, so its status is checked before anything reads that.
+  _review_posts "$1" "$2" "${id}" "${mode}" > "${file}" || rc=1
+  if [ "${rc}" -eq 0 ]; then
+    POSTED_RAW=$(jq -sc --arg id "${id}" '
+      [.[] | if type == "array" then .[] else . end
+       | select($id == "" or ((.databaseId // .id | tostring) == $id))]' "${file}") || rc=1
+  fi
+  if [ "${rc}" -eq 0 ]; then
+    printf '%s\n' "${POSTED_RAW}" > "${file}"
+    if PC_STDIN_FILE="${file}" pipeline_conductor pipeline posted-reviews --delivery "${mode}" \
+      "--trusted-bots=${TRUSTED_REVIEW_BOTS:-}"; then
+      POSTED="${PC_OUT}"
+    else
+      echo "could not read the reviews of PR #$2: ${PC_ERR:-\`${PC_CMD_TEXT} pipeline posted-reviews\` failed (exit ${PC_RC})}" >&2
+      rc=1
     fi
-    printf '%s\n' "${one}"
-  else
-    _review_delivery_gh api "repos/${repo}/pulls/${pr}/reviews/${id}"
   fi
-}
-
-review_data_jq() {
-  cat <<'JQ'
-def review_data:
-  [(.body // "") | match("<!-- conductor-review-data:v1 ([A-Za-z0-9+/=]+) -->"; "g") | .captures[0].string]
-  | last // empty | @base64d | fromjson;
-JQ
-}
-
-review_payload_jq() {
-  review_data_jq
-  cat <<'JQ'
-review_data
-| select((.blocking_findings | type) == "array" and (.overall_approved | type) == "boolean")
-JQ
+  rm -f "${file}"
+  if [ "${rc}" -eq 0 ] && [ -n "${id}" ] \
+    && jq -e '(.reviews | length) + .ignored_untrusted == 0' >/dev/null <<< "${POSTED}"; then
+    [ "${mode}" = "comment" ] && mode="review comment"
+    echo "no conductor ${mode} ${id} on PR #$2" >&2
+    rc=1
+  fi
+  return "${rc}"
 }
 
 minimize_review_comment() {

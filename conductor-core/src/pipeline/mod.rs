@@ -16,12 +16,14 @@ pub mod hook_context;
 pub mod isolation;
 pub mod models;
 pub mod pin;
+pub mod posted_review;
 pub mod pr_body;
 pub mod queue_config;
 pub mod removed_tests;
 pub mod resolve;
 pub mod resources;
 pub mod review_reviewers;
+pub mod review_scope;
 pub mod review_state;
 pub mod schema_line;
 pub mod script_extensions;
@@ -75,6 +77,10 @@ pub use pin::{
     validate_version, AgentsConfig, CiConfig, PipelineToml, PrBodyConfig, ReleaseConfig,
     ReleaseMergeMethod, ReviewConfig, ReviewDelivery,
 };
+pub use posted_review::{
+    read_posted_reviews, ConductorReview, Delivery, PostedReviews, PostedState, ReviewContent,
+    ReviewData, ReviewScope,
+};
 pub use pr_body::{
     pr_body, pr_body_at, replace_section, replace_smokes_section, replace_verification_section,
     PrBodyError, Section as PrBodySection, REMOVED_TESTS_HEADING, VERIFICATION_HEADING,
@@ -96,6 +102,10 @@ pub use resources::{
 };
 pub(crate) use resources::{clear_agent_step_resources, clear_step_resources};
 pub use review_reviewers::{read_declared_reviewers, DeclaredReviewer};
+pub use review_scope::{
+    decide as decide_review_scope, Acceptance, GitHistory, History, NextReview, ReasonCode,
+    RequestedScope, ScopeAnswer, ScopePaths, ScopeRequest,
+};
 pub use review_state::{
     aggregate_text, review_state_json, sign_off_replies, Aggregate, AggregateError, GitHead,
     HeadFiles, ReviewStateFailure, SignOffReplies,

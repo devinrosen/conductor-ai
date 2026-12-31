@@ -1130,19 +1130,27 @@ With `delivery = "comment"`:
   folded (GraphQL `minimizeComment`, classifier `OUTDATED`), not deleted; a failed fold is a
   warning;
 - the scripts that read the last review back (`fetch-previous-round.sh`, `fetch-pr-replies.sh`,
-  `pushback-disputed.sh`, `review-scope.sh`, `reuse-review.sh`, `check-pr-ready.sh`) get it from
-  `lib-review-delivery.sh`'s `conductor_reviews`, which returns the review comments in the REST
-  review shape: a folded comment counts as dismissed, and its commit comes from the
-  `<!-- conductor-review-commit: SHA -->` marker every review body now carries. An app's login
-  is returned with its `[bot]` suffix, which GraphQL leaves out, so `TRUSTED_REVIEW_BOTS` takes
-  the same names with either delivery (#3779);
-- the scripts that read the data payload get it through `lib-review-delivery.sh` too
-  (`review_data_jq`, `review_payload_jq`). Like the commit marker, it is read from the last match
-  in the body, where `submit-review.sh` puts the real one (#3787). A repo that overrides this
-  library must take these functions into its copy;
+  `pushback-disputed.sh`, `review-scope.sh`, `reuse-review.sh`, `select-reviewers.sh`,
+  `check-pr-ready.sh`) see a folded comment as dismissed, and take its commit from the
+  `<!-- conductor-review-commit: SHA -->` marker every review body carries;
 - `fetch-pr-replies.sh` leaves out only the conductor reviews themselves, with either delivery,
   never every post by the reviewer's login, since that login is often the person whose replies
   the step collects (#4164).
+
+With either delivery those scripts read the reviews with `lib-review-delivery.sh`'s
+`posted_reviews`, which runs `conductor pipeline posted-reviews` (#4125). That command owns the
+format of a posted review: its markers, its data and whose reviews count. A review by anyone but an
+`OWNER`, `MEMBER` or `COLLABORATOR`, or a bot named in `TRUSTED_REVIEW_BOTS`, is ignored. The bots
+are named with their `[bot]` suffix with either delivery, though GraphQL leaves it out (#3779).
+`review-scope.sh` also asks `conductor pipeline review-scope` what the next review covers. For a
+repo that overrides these pieces:
+
+- an override that calls `lib-review-delivery.sh`'s former functions `conductor_reviews`,
+  `conductor_review_by_id`, `review_data_jq` or `review_payload_jq` must call `posted_reviews`
+  instead, and a copy of the library must take it over;
+- a repo's own `iterate-pr.wf` or `quick-fix-pr.wf` must pass `TRUSTED_REVIEW_BOTS` to its
+  `pushback-disputed` step. Without it the reviewer app's reviews are ignored there, and the gate
+  has no link to the review and lists the pushback of every round.
 
 The worktree's `pipeline.toml` wins over the repo's, as for the pin; an invalid value is an
 error naming the file. Switching the setting on an open PR makes the next round a full review,
@@ -1647,8 +1655,8 @@ The Rust tests replay the old scripts' recorded outputs byte for byte, including
 for the same output: a multi-paragraph Summary loses its blank lines in the squash commit.
 
 **How scripts call `conductor pipeline`.** Script calls to the `verify-config`, `verify-plan`,
-`changed`, `review-state`, `hook-context`, `commit-message`, `pr-body`, `review-acceptance`, `removed-tests` and
-`accepted-tests` subcommands go through
+`changed`, `review-state`, `posted-reviews`, `review-scope`, `hook-context`, `commit-message`, `pr-body`,
+`review-acceptance`, `removed-tests` and `accepted-tests` subcommands go through
 `pipeline_conductor` in `lib-pipeline-conductor.sh`. It runs `VERIFY_CONFIG_CONDUCTOR`
 (word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
 `verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the

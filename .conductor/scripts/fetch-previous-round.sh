@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # fetch-previous-round.sh — the previous conductor review's blocking findings, for the reviewers (#3465)
 # Runs in review-pr before the reviewer swarm. Env vars: PR_NUMBER, TRUSTED_REVIEW_BOTS
-# (comma-separated bot logins whose reviews are trusted; see lib-trusted-review.sh).
+# (comma-separated bot logins whose reviews are trusted).
 #
 # Emits a FLOW_OUTPUT block with a `previous_round` string field, which becomes
 # {{previous_round}} in the shared review-diff-scope prompt: the blocking and answered
 # findings from the latest non-dismissed conductor review by a trusted author, read from
-# the data payload submit-review.sh embeds. Without it, each incremental round reviews
+# its data (`conductor pipeline posted-reviews`, #4125). Without it, each incremental round reviews
 # only the new commits and can flag the fix for its own previous finding (#3461), or turn
 # a request it made conditional into a blocking one (#3464).
 #
@@ -61,8 +61,6 @@ set -euo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
-# shellcheck source=lib-trusted-review.sh
-source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-review-delivery.sh
 source "$(lib_path lib-review-delivery.sh)"
 
@@ -106,7 +104,7 @@ if [ -z "${OWNER_REPO}" ]; then
   exit 0
 fi
 # Formal reviews or review comments, whichever the repo's review delivery uses (#3626).
-if ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
+if ! posted_reviews "${OWNER_REPO}" "${PR_NUMBER}"; then
   emit "Could not fetch reviews for PR #${PR_NUMBER}." "Unavailable: could not fetch the PR's reviews."
   exit 0
 fi
@@ -114,20 +112,13 @@ fi
 # Latest conductor review that isn't dismissed and comes from a trusted author: anyone
 # can post a review body with the marker on a public PR, and this text goes into every
 # reviewer's prompt.
-LAST=$(echo "${REVIEWS}" | jq -c --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
-  [.[] | select((.body // "") | contains("<!-- conductor-review -->"))
-       | select((.state // "") != "DISMISSED")
-       | select(trusted_author($bots))]
-  | sort_by(.submitted_at // "") | last // empty')
+LAST=$(jq -c '.standing_id as $id | .reviews[] | select(.id == $id)' <<< "${POSTED}")
 if [ -z "${LAST}" ]; then
   emit "No earlier trusted conductor review on PR #${PR_NUMBER}." "${NONE}"
   exit 0
 fi
 
-PAYLOAD=$(echo "${LAST}" | jq -c "$(review_data_jq)"'
-  review_data
-  | select((.blocking_findings | type) == "array")
-  | select((.answered_findings // []) | type == "array")' 2>/dev/null || true)
+PAYLOAD=$(jq -c '.data | select(.kind == "readable")' <<< "${LAST}")
 if [ -z "${PAYLOAD}" ]; then
   emit "The latest conductor review has no readable review data." "Unavailable: the latest conductor review has no readable review data."
   exit 0
@@ -140,9 +131,9 @@ if ! TEXT=$(jq -rn --argjson review "${LAST}" --argjson p "${PAYLOAD}" \
   def line: if type == "object"
     then "- [\(.severity | str("warning"))] \(.reviewer | str("reviewer")) — \(.file | str("?")):\(.line | str("?")) — \(.message | str("") | gsub("\\s+"; " ") | trim)"
     else "- \(tostring | trim)" end;
-  ($p.blocking_findings // []) as $b
-  | ($p.answered_findings // []) as $a
-  | "Conductor review on \(($review.commit_id // "")[0:8]) (scope \($p.scope // "full")): "
+  $p.blocking_findings as $b
+  | $p.answered_findings as $a
+  | "Conductor review on \(($review.commit // "")[0:8]) (scope \($p.scope.kind)): "
     + (if ($b | length) == 0 then "All Clear, no blocking findings." else "\($b | length) blocking finding(s)." end)
     + (if ($b | length) > 0 then "\n" + ([$b[:$max][] | line] | join("\n")) else "" end)
     + (if ($b | length) > $max then "\n- … \(($b | length) - $max) more not shown" else "" end)
@@ -154,7 +145,7 @@ fi
 COUNT=$(echo "${PAYLOAD}" | jq '.blocking_findings | length' 2>/dev/null || echo "?")
 
 # Structured findings for the reply-check agent and the aggregator (#3587).
-PREV_HEAD=$(echo "${LAST}" | jq -r '.commit_id // ""')
+PREV_HEAD=$(echo "${LAST}" | jq -r '.commit // ""')
 CUR_HEAD=$(git rev-parse HEAD 2>/dev/null || true)
 HAVE_PREV=false
 if [ -n "${PREV_HEAD}" ] && git cat-file -e "${PREV_HEAD}^{commit}" 2>/dev/null; then HAVE_PREV=true; fi

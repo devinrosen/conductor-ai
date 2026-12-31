@@ -385,8 +385,9 @@ workflow iterate-pr {
             script pushback-disputed {
               run = ".conductor/scripts/pushback-disputed"
               env = {
-                PR_NUMBER      = "{{pr_number}}"
-                PRIOR_CONTEXTS = "{{prior_contexts}}"
+                PR_NUMBER           = "{{pr_number}}"
+                PRIOR_CONTEXTS      = "{{prior_contexts}}"
+                TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
               }
             }
 

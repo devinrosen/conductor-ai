@@ -2571,6 +2571,81 @@ pub enum PipelineCommands {
         #[arg(long, value_enum, default_value_t = ReviewStateFormat::Json)]
         format: ReviewStateFormat,
     },
+    /// Read the conductor reviews of a PR from what `gh` returned, and print them as one line of
+    /// JSON (#4125).
+    ///
+    /// Stdin is the PR's reviews as the REST API returns them (`--delivery review`), or its issue
+    /// comments as GraphQL nodes with `databaseId`, `isMinimized`, `createdAt`, `url`, `body`,
+    /// `authorAssociation` and `author { login __typename }` (`--delivery comment`): JSON arrays,
+    /// objects or both. Empty input is a PR without reviews. Calls no GitHub, and reads no
+    /// database and no conductor config.
+    ///
+    /// Prints `newest_id`, `standing_id` (the newest that isn't dismissed), `ignored_untrusted`
+    /// (posts with the review marker by an author who isn't trusted) and `reviews`, newest first:
+    /// `id`, `url`, `commit`, `state` (approved, changes_requested, commented, or dismissed, also
+    /// for a folded comment), `author`, `posted_at` and `data`. `data.kind` is readable (with the
+    /// verdict, scope and findings), missing, or unreadable (with a `message`).
+    ///
+    /// A trusted author is an OWNER, MEMBER or COLLABORATOR, or a bot `--trusted-bots` names.
+    ///
+    /// Exit status: 0 for any answer, 1 when the input can't be read (the reason on stderr), 2
+    /// for a wrong call.
+    PostedReviews {
+        /// What stdin holds: the repo's `[review] delivery`
+        #[arg(long, value_enum)]
+        delivery: ReviewDeliveryArg,
+        /// The logins of the bots whose reviews count, with their `[bot]` suffix, separated by
+        /// commas
+        #[arg(long, value_name = "LOGINS", default_value = "", hide_default_value = true)]
+        trusted_bots: String,
+    },
+    /// Decide what the next review of a PR covers, or that an earlier one can be reused, and
+    /// print it as one line of JSON (#4125).
+    ///
+    /// `full`, and `incremental` with a commit in `--since`, are taken as they are. `resolution`,
+    /// the review after a base conflict was resolved, covers the PR's files that changed since
+    /// `--since`. `auto`, and `incremental` without a usable commit, choose from `--reviews`: the
+    /// commits since the last review, or the whole PR.
+    ///
+    /// Prints `next` (`kind`: full; incremental, with `since` and `paths`; or reuse, with
+    /// `review_id` and that review's `scope`) and `reason` (`code` and `text`). `paths` is null
+    /// for no limit. The codes: requested, first_review, new_commits, history_rewritten,
+    /// head_already_reviewed, forced, review_dismissed, no_review_data, tests_accepted,
+    /// resolution and reviews_unreadable.
+    ///
+    /// Reads the git history of the current directory. Calls no GitHub, and reads no database and
+    /// no conductor config.
+    ///
+    /// Exit status: 0 for any answer, 1 when a file or the git history can't be read (the reason
+    /// on stderr), 2 for a wrong call.
+    ReviewScope {
+        /// The scope the review is asked for with
+        #[arg(long, value_enum)]
+        requested: RequestedScopeArg,
+        /// The commit an incremental or resolution review starts after
+        #[arg(long, value_name = "SHA")]
+        since: Option<String>,
+        /// The files an incremental review is limited to, as a JSON array (`[]`: no limit)
+        #[arg(long, value_name = "JSON")]
+        paths: Option<conductor_core::pipeline::ScopePaths>,
+        /// The PR's base branch, for a resolution review
+        #[arg(long, value_name = "BRANCH")]
+        base: Option<String>,
+        /// The PR's reviews: the output of `pipeline posted-reviews`. Without it they count as
+        /// unreadable
+        #[arg(long, value_name = "FILE")]
+        reviews: Option<std::path::PathBuf>,
+        /// Whether a person accepted the last review's findings: the output of `pipeline
+        /// review-acceptance`
+        #[arg(long, value_name = "FILE")]
+        acceptance: Option<std::path::PathBuf>,
+        /// Review the whole PR again when the last review covers HEAD
+        #[arg(long)]
+        force: bool,
+        /// Allow the last review to be reused when it covers HEAD
+        #[arg(long)]
+        allow_reuse: bool,
+    },
     /// Print the caller values a non-review hook receives as one line of JSON (#3707), as
     /// hook-context.sh's FLOW_OUTPUT.
     ///
@@ -2910,6 +2985,28 @@ pub enum RemovedTestsFormat {
 pub enum ReviewStateFormat {
     /// One line of JSON, the step's FLOW_OUTPUT
     Json,
+}
+
+/// How a repo's reviews reach the PR, for `pipeline posted-reviews`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ReviewDeliveryArg {
+    /// Formal PR reviews (REST)
+    Review,
+    /// Issue comments with the review marker (GraphQL nodes)
+    Comment,
+}
+
+/// The scope `pipeline review-scope` is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum RequestedScopeArg {
+    /// The commits since the last review
+    Auto,
+    /// The whole PR
+    Full,
+    /// The commits since `--since`
+    Incremental,
+    /// The PR's files that changed since `--since`, after a base conflict was resolved
+    Resolution,
 }
 
 /// The output of `pipeline hook-context`.
