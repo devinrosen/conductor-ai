@@ -239,6 +239,10 @@ Options:
 ```text
 Allow or disallow agents to create issues for a repository
 
+Off by default. It applies to both ways an agent of a run creates an issue: the command `conductor agent create-issue` and the MCP tool `conductor_create_gh_issue`. The MCP tool in a person's own session isn't affected.
+
+This isn't a security boundary: an agent can still run `gh issue create`. The setting tells a cooperating agent what the owner wants.
+
 Usage: conductor repo allow-agent-issues [OPTIONS] <SLUG>
 
 Arguments:
@@ -250,5 +254,5 @@ Options:
           Set to true to allow, false to disallow
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```

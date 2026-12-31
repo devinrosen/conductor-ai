@@ -184,6 +184,11 @@ pub enum ConductorError {
     /// repo (#4176). The message names each match. Nothing was posted.
     #[error("{}", .0.message())]
     PrivateNamesInText(Box<crate::private_names::PrivateNamesRefusal>),
+
+    /// An agent of a run asked for an issue in a repo that doesn't allow agent issues (#4735).
+    /// Nothing was posted.
+    #[error("agents may not create issues in {repo}. Don't create it another way: put what you wanted to file in your result. The owner can allow it with `conductor repo allow-agent-issues {repo}`.")]
+    AgentIssuesNotAllowed { repo: String },
 }
 
 impl From<runkon_runtimes::RuntimeError> for ConductorError {
@@ -280,7 +285,7 @@ impl ConductorError {
     ///   70-79  = notifications, refusals and partial outcomes of their own (75 = `queue answer`
     ///            refused, 76 = `queue answer` posted its comment but didn't finish, 77 = a
     ///            long-running process's database is gone, [`crate::db_base::DATABASE_GONE_EXIT_CODE`],
-    ///            which no error returns)
+    ///            which no error returns, 78 = an agent's issue in a repo that doesn't allow them)
     ///
     /// Codes 53 and 55-58 (#3795) and 63-64 (#3805) belonged to errors that were removed.
     /// Don't reuse them.
@@ -328,6 +333,7 @@ impl ConductorError {
             Self::QueueAgentRefused(_) => 74,
             Self::QueueAnswerRefused(_) => 75,
             Self::QueueAnswerUnfinished(_) => 76,
+            Self::AgentIssuesNotAllowed { .. } => 78,
         }
     }
 }
@@ -415,6 +421,7 @@ mod tests {
                     visibility_unknown: false,
                 },
             )),
+            ConductorError::AgentIssuesNotAllowed { repo: "r".into() },
         ]
     }
 
