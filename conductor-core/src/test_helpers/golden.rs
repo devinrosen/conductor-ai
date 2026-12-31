@@ -473,6 +473,7 @@ mod tests {
             "UPDATE_GOLDEN=1 cargo test -p some-crate --test bin"
         );
         std::fs::create_dir_all(krate.join("tests/all")).unwrap();
+        std::fs::write(krate.join("tests/all/main.rs"), "").unwrap();
         std::fs::write(krate.join("tests/all/bin.rs"), "").unwrap();
         assert_eq!(
             command(),
