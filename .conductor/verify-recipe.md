@@ -26,7 +26,7 @@ export CONDUCTOR_HOME=<scratch dir>; unset CONDUCTOR_DB_PATH
 
 or run each command as `env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME=<scratch dir> target/debug/conductor …`. Before the first write, in that same environment, check that `echo "${CONDUCTOR_DB_PATH:-$CONDUCTOR_HOME/conductor.db}"` prints a path under the scratch dir. Don't check with a `conductor` command: opening a database migrates it.
 
-- If the diff adds a migration under `conductor-core/src/db_base/migrations/` (`git diff --name-only` against the base branch lists them), every command runs in a scratch home, as above. Never run the branch's build against `~/.conductor`: it migrates the database and locks out the installed binaries.
+- If the diff adds a migration under `conductor-base/src/db_base/migrations/` (`git diff --name-only` against the base branch lists them), every command runs in a scratch home, as above. Never run the branch's build against `~/.conductor`: it migrates the database and locks out the installed binaries.
 - Use a scratch home for anything that writes, migration or not.
 - A debug build (`target/debug/conductor`) refuses to migrate `~/.conductor/conductor.db` when its schema is older than the build's, with an error that says nothing was changed. That is a backstop, not leave to skip the scratch home: a release build isn't covered, and a write without a migration still reaches the real data. Never set `CONDUCTOR_ALLOW_DEV_MIGRATION`.
 - Never touch real repos' worktrees or tickets, and never run a workflow that makes model calls.

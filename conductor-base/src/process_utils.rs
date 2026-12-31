@@ -29,7 +29,7 @@ fn kill_and_reap(child: &mut Child) {
 
 /// Why [`output_within`] returned no output.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum BoundedError {
+pub enum BoundedError {
     #[error("{0}")]
     Spawn(std::io::Error),
     #[error("{0}")]
@@ -47,7 +47,7 @@ pub(crate) enum BoundedError {
 /// Both pipes are drained on helper threads so a large response can't fill one and look like a
 /// hang. The child gets its own process group, which is killed on any error after the spawn, so
 /// a grandchild (`ssh`, `git-remote-https`) doesn't outlive it or keep the pipes open.
-pub(crate) fn output_within(cmd: &mut Command, timeout: Duration) -> Result<Output, BoundedError> {
+pub fn output_within(cmd: &mut Command, timeout: Duration) -> Result<Output, BoundedError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

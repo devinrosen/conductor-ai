@@ -162,7 +162,7 @@ mod tests {
         conn.pragma_update(None, "journal_mode", "wal").unwrap();
         let later = &LATER_MIGRATIONS[..LATER_MIGRATIONS.len() - 1];
         run_own_with(&conn, &RUNKON_FLOW, later).unwrap();
-        crate::queue::store::prepare(&conn).unwrap();
+        crate::db::prepare_queue(&conn).unwrap();
         assert_eq!(
             migrations::read_schema_version(&conn).unwrap(),
             i64::from(LATEST_SCHEMA_VERSION) - 1

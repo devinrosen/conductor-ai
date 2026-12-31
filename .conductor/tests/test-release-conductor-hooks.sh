@@ -28,10 +28,10 @@ new_repo() {
   ORIGIN="$(scratch_dir)/origin.git"
   git init -q --bare "$ORIGIN" || die "git init --bare failed"
   seed=$(scratch_repo)
-  commit_file "$seed" conductor-core/src/db_base/migrations/098_old.sql "-- old" "init"
+  commit_file "$seed" conductor-base/src/db_base/migrations/098_old.sql "-- old" "init"
   if [ $# -gt 0 ]; then
     commit_file "$seed" Cargo.toml "$(printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.31.0"')" "chore: workspace"
-    commit_file "$seed" conductor-core/src/db_base/migrations.rs "pub const LATEST_SCHEMA_VERSION: u32 = 89;" "feat: migrations"
+    commit_file "$seed" conductor-base/src/db_base/migrations.rs "pub const LATEST_SCHEMA_VERSION: u32 = 89;" "feat: migrations"
     commit_file "$seed" Cargo.lock "$(runkon_lock 0.21.0)" "chore: lock"
     commit_file "$seed" schema-versions.tsv "$(schema_tsv "$1")" "chore: schemas"
   fi
@@ -121,7 +121,7 @@ assert_exit 0
 assert_jq '.release_gate_note == "Migration: no."'
 
 case_begin "release-check-migration: a migration in a patch release refuses"
-commit_file "$WT" conductor-core/src/db_base/migrations/099_new.sql "-- new" "feat: a migration"
+commit_file "$WT" conductor-base/src/db_base/migrations/099_new.sql "-- new" "feat: a migration"
 run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
 assert_exit 1
 assert_stderr_contains "FLOW_STOP: release not ready: 0.32.1 is a patch release but adds a migration (099_new.sql)"
@@ -133,7 +133,7 @@ assert_jq '.release_gate_note | startswith("Migration: yes (099_new.sql)")'
 
 case_begin "release-check-migration: a changed, not added, migration doesn't count"
 new_repo
-commit_file "$WT" conductor-core/src/db_base/migrations/098_old.sql "-- edited" "fix: comment"
+commit_file "$WT" conductor-base/src/db_base/migrations/098_old.sql "-- edited" "fix: comment"
 run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
 assert_exit 0
 assert_jq '.release_gate_note == "Migration: no."'
@@ -141,19 +141,19 @@ assert_jq '.release_gate_note == "Migration: no."'
 case_begin "release-check-migration: moving the migrations folder adds no migration (#4708)"
 new_repo
 git -C "$WT" checkout -q main
-mkdir -p "$WT/conductor-core/src/db"
-git -C "$WT" mv conductor-core/src/db_base/migrations conductor-core/src/db/migrations
+mkdir -p "$WT/conductor-core/src/db_base"
+git -C "$WT" mv conductor-base/src/db_base/migrations conductor-core/src/db_base/migrations
 git -C "$WT" commit -q -m "refactor: the old folder" && git -C "$WT" push -q origin main 2>/dev/null
 git -C "$WT" checkout -q -B release/0.32.0 main
-mkdir -p "$WT/conductor-core/src/db_base"
-git -C "$WT" mv conductor-core/src/db/migrations conductor-core/src/db_base/migrations
+mkdir -p "$WT/conductor-base/src/db_base"
+git -C "$WT" mv conductor-core/src/db_base/migrations conductor-base/src/db_base/migrations
 git -C "$WT" commit -q -m "refactor: move the migrations"
 run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
 assert_exit 0
 assert_jq '.release_gate_note == "Migration: no."'
 
 case_begin "release-check-migration: a migration added with the move is named alone (#4708)"
-commit_file "$WT" conductor-core/src/db_base/migrations/099_new.sql "-- new" "feat: a migration"
+commit_file "$WT" conductor-base/src/db_base/migrations/099_new.sql "-- new" "feat: a migration"
 run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
 assert_exit 1
 assert_stderr_contains "adds a migration (099_new.sql); move the ticket"
@@ -161,21 +161,21 @@ assert_stderr_contains "adds a migration (099_new.sql); move the ticket"
 case_begin "release-check-migration: an empty migrations folder stops the release (#4708)"
 new_repo
 mkdir -p "$WT/elsewhere"
-git -C "$WT" mv conductor-core/src/db_base/migrations elsewhere/migrations
+git -C "$WT" mv conductor-base/src/db_base/migrations elsewhere/migrations
 git -C "$WT" commit -q -m "refactor: move the migrations again"
 run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
 assert_exit 1
-assert_stderr_contains "no migrations in conductor-core/src/db_base/migrations: when they moved, change MIGRATIONS_DIR"
+assert_stderr_contains "no migrations in conductor-base/src/db_base/migrations: when they moved, change MIGRATIONS_DIR"
 
 case_begin "release-check-migration: a fixture alone isn't a migration (#4158)"
 new_repo
-commit_file "$WT" conductor-core/src/db_base/migrations/fixtures/v0_31_0.sql "-- 0.31.0 db" "test: a fixture"
+commit_file "$WT" conductor-base/src/db_base/migrations/fixtures/v0_31_0.sql "-- 0.31.0 db" "test: a fixture"
 run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
 assert_exit 0
 assert_jq '.release_gate_note == "Migration: no."'
 
 case_begin "release-check-migration: a migration and a fixture name only the migration (#4158)"
-commit_file "$WT" conductor-core/src/db_base/migrations/099_new.sql "-- new" "feat: a migration"
+commit_file "$WT" conductor-base/src/db_base/migrations/099_new.sql "-- new" "feat: a migration"
 run_script release-check-migration.sh VERSION=0.32.0 DEFAULT_BRANCH=main
 assert_exit 0
 assert_jq '.release_gate_note == "Migration: yes (099_new.sql); upgrade every installed binary together."'
@@ -187,7 +187,7 @@ assert_stderr_contains "adds a migration (099_new.sql); move the ticket"
 
 case_begin "release-check-migration: a file not named like a migration doesn't count (#4158)"
 new_repo
-commit_file "$WT" conductor-core/src/db_base/migrations/README.md "notes" "docs: migrations readme"
+commit_file "$WT" conductor-base/src/db_base/migrations/README.md "notes" "docs: migrations readme"
 run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
 assert_exit 0
 assert_jq '.release_gate_note == "Migration: no."'
@@ -224,7 +224,7 @@ assert_jq '.release_gate_note | startswith("Migration: unknown (could not read t
 assert_jq '.release_gate_note | contains("exited 2: error: unrecognized subcommand")'
 
 case_begin "release-check-migration: a conductor migration in a patch release refuses with runkon unknown"
-commit_file "$WT" conductor-core/src/db_base/migrations/099_new.sql "-- new" "feat: a migration"
+commit_file "$WT" conductor-base/src/db_base/migrations/099_new.sql "-- new" "feat: a migration"
 check_migration 0.32.1 PREVIOUS_CONDUCTOR="$MIG_STUBS/prev" STUB_PREV_FAIL=1
 assert_exit 1
 assert_stderr_contains "FLOW_STOP: release not ready: 0.32.1 is a patch release but adds a migration (099_new.sql)"
@@ -736,8 +736,8 @@ esac
 EOF
 chmod +x "$d/bin/cargo"
 wt=$(scratch_dir)
-mkdir -p "$wt/conductor-core/src/db_base" "$wt/scripts/release"
-echo 'pub const LATEST_SCHEMA_VERSION: u32 = 89;' > "$wt/conductor-core/src/db_base/migrations.rs"
+mkdir -p "$wt/conductor-base/src/db_base" "$wt/scripts/release"
+echo 'pub const LATEST_SCHEMA_VERSION: u32 = 89;' > "$wt/conductor-base/src/db_base/migrations.rs"
 cat > "$wt/scripts/release/smoke-downstream.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "$CONDUCTOR_HOME|$(sqlite3 -readonly "$CONDUCTOR_HOME/conductor.db" "SELECT v FROM marker")" > "$DOWNSTREAM_STUB/env"

@@ -6,7 +6,7 @@
 # Not in the pipeline base: it knows conductor-ai's migrations directory.
 #
 # Two kinds of migration count (#4120):
-#   - conductor's own: the files directly in conductor-core/src/db_base/migrations/, named
+#   - conductor's own: the files directly in conductor-base/src/db_base/migrations/, named
 #     <number>_<name>.sql, whose name no `migrations` folder had at the fork from
 #     origin/DEFAULT_BRANCH. By name, so moving the folder adds none (#4708). Files under fixtures/
 #     or another subfolder, and files of another form, aren't migrations (#4158). No migration at
@@ -46,7 +46,7 @@ fail() { printf 'release: %s\n' "$*" >&2; exit 1; }
 [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "conductor-ai versions are X.Y.Z, got '${VERSION}'"
 [ -n "${DEFAULT_BRANCH}" ] || fail "no default branch"
 
-MIGRATIONS_DIR="conductor-core/src/db_base/migrations"
+MIGRATIONS_DIR="conductor-base/src/db_base/migrations"
 git fetch --quiet origin "${DEFAULT_BRANCH}" || fail "could not fetch ${DEFAULT_BRANCH} from origin"
 PREV_REF="origin/${DEFAULT_BRANCH}"
 FORK=$(git merge-base "${PREV_REF}" HEAD) || fail "no common commit of HEAD and ${PREV_REF}"

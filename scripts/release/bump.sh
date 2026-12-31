@@ -14,6 +14,8 @@
 #      third-party dependency moving, fails the script.
 #   2. Neither Cargo.toml's [workspace.package], plugin.json nor pipeline/base.toml still has
 #      the old version.
+# There is no list of crates here: a crate with `version.workspace = true` takes the version from
+# [workspace.package], and check 1 finds the workspace's packages in Cargo.lock.
 #
 # When the checks pass it commits exactly those four files (Cargo.toml, Cargo.lock,
 # plugin.json, pipeline/base.toml), and .conductor/verify.toml when it turned a setting on, as

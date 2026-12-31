@@ -23,14 +23,13 @@ impl From<WaitGateSummary> for OpenGate {
     }
 }
 
-impl From<WorkflowRunStep> for OpenGate {
-    fn from(step: WorkflowRunStep) -> Self {
-        Self {
-            gate_type: gate_type_or_name(&step).to_string(),
-            run_id: step.workflow_run_id,
-            step_id: step.id,
-            step_name: step.step_name,
-        }
+/// The open gate that `step` is. A function, because neither type is of this crate.
+pub(crate) fn open_gate_of_step(step: WorkflowRunStep) -> OpenGate {
+    OpenGate {
+        gate_type: gate_type_or_name(&step).to_string(),
+        run_id: step.workflow_run_id,
+        step_id: step.id,
+        step_name: step.step_name,
     }
 }
 

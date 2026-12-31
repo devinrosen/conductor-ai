@@ -10,7 +10,7 @@ cargo build --release          # Release build
 cargo build --bin conductor    # One binary: conductor or conductor-tui
 
 # Progressive testing: only test what you touched (much faster dev loop)
-cargo test -p conductor-core              # or conductor-cli, conductor-tui, conductor-server
+cargo test -p conductor-core              # or conductor-base, conductor-cli, conductor-tui, conductor-server
 cargo test -p conductor-core --lib agent  # one module within a crate
 cargo test -p conductor-core <test_name>  # a single test by name
 
@@ -32,7 +32,8 @@ There is no Makefile or justfile. Each worktree has its own `target/`. Why not t
 
 **Conductor** is a multi-repo orchestration tool: it manages git repos, worktrees, tickets and AI agent runs locally with SQLite. Layers, runkon crates, how a run executes and the database tables are in [docs/architecture.md](docs/architecture.md).
 
-- **conductor-core:** library crate with all domain logic. Everything lives here.
+- **conductor-base:** library crate with the basic modules under core: errors, config, the database connection and migrations, git, `gh`. It uses no other conductor crate.
+- **conductor-core:** library crate with all domain logic. Everything else lives here. It re-exports the basic modules, so the other crates use `conductor_core::` paths.
 - **conductor-cli:** thin binary wrapping core with clap subcommands. The installed `conductor` is also the MCP server and the API server (`conductor server run`).
 - **conductor-tui:** TUI binary using ratatui and crossterm.
 - **conductor-server:** library crate with the axum API server, the `/api` routes and live events behind the iPhone app. It serves no pages.
@@ -53,7 +54,7 @@ The `runkon-*` workflow engine crates come from crates.io and live in [runkon/ru
 
 **External tools.** Git operations and GitHub sync are synchronous `std::process::Command` calls: `git branch` and `git worktree add/remove` for worktrees, `gh issue list` for tickets. `gh` must be installed and authenticated.
 
-**Data.** `~/.conductor/` holds `conductor.db`, `config.toml` and `workspaces/<repo-slug>/<worktree-slug>/`. Versioned migrations are in `conductor-core/src/db_base/migrations/`.
+**Data.** `~/.conductor/` holds `conductor.db`, `config.toml` and `workspaces/<repo-slug>/<worktree-slug>/`. Versioned migrations are in `conductor-base/src/db_base/migrations/`.
 
 ## Rules that cause damage when broken
 
@@ -70,7 +71,7 @@ Do all work there: edits, builds, tests, commits, the push and the PR.
 
 ### Tests never touch the real conductor home
 
-- A **new test binary** (a new `tests/*.rs` file or a new crate) must invoke `conductor_core::isolate_test_home!();` at the top level, which needs conductor-core's `test-helpers` feature, or it fails CI. A new integration test file of conductor-cli or conductor-server isn't one: it is a module of `tests/all/main.rs`, unless its tests need a process of their own.
+- A **new test binary** (a new `tests/*.rs` file or a new crate) must invoke `conductor_core::isolate_test_home!();` at the top level, which needs conductor-core's `test-helpers` feature, or it fails CI. In conductor-base, which can't use core, the macro is `conductor_base::isolate_test_home!();`. A new integration test file of conductor-cli or conductor-server isn't one: it is a module of `tests/all/main.rs`, unless its tests need a process of their own.
 - Code that **spawns a thread** which opens its own connection must pass the caller's database path down (`db::connection_db_path(conn)`, `Conductor::conn_db_path()`), never fall back to `config::db_path()`. Otherwise `cargo test` can migrate the developer's real database.
 - **Test databases** come from `test_helpers::create_test_conn()` (in-memory) or, in a file, `test_helpers::TestDb`, never a `NamedTempFile`. A helper that returns a `TestDb` puts it first in the tuple. Only a test of the migrations themselves calls `migrations::run`.
 - Tests that **spawn the `conductor` binary** use `conductor_cmd()` from `conductor-cli/tests/common/mod.rs`, which clears the environment, and set any variable they need explicitly.

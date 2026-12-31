@@ -2,7 +2,7 @@
 
 ### All reviewers
 
-conductor-ai is a Rust workspace: `conductor-core` (all domain logic, a library), `conductor-cli`, `conductor-tui` and `conductor-server` (thin consumers of core; `conductor-server` is the API server behind the iPhone app, a library that `conductor server run` runs, and has no pages). It is library-first, with SQLite storage, and the tool manages git repos and spawns AI agents.
+conductor-ai is a Rust workspace: `conductor-base` (the basic modules under core: errors, config, database connection and migrations, git, `gh`; it uses no other conductor crate), `conductor-core` (all domain logic, a library that re-exports them), `conductor-cli`, `conductor-tui` and `conductor-server` (thin consumers of core; `conductor-server` is the API server behind the iPhone app, a library that `conductor server run` runs, and has no pages). It is library-first, with SQLite storage, and the tool manages git repos and spawns AI agents.
 
 When the diff touches `.conductor/` or `pipeline/`, the pipeline base's contract (hooks, overrides, `exclude`, `min_conductor`) is in `pipeline/README.md`. Read the section that covers the changed file.
 
@@ -48,8 +48,8 @@ When the diff touches `.conductor/` or `pipeline/`, the pipeline base's contract
 
 ### Database migrations
 
-- Migrations are SQLite (WAL mode) in `conductor-core/src/db_base/migrations/`. SQLite's `ALTER TABLE ... ADD COLUMN` with `NOT NULL` needs a `DEFAULT`; changing or dropping a column in SQLite is a table rebuild
-- Schema changes must match the corresponding Rust struct fields and queries in `conductor-core/src/`
+- Migrations are SQLite (WAL mode) in `conductor-base/src/db_base/migrations/`. SQLite's `ALTER TABLE ... ADD COLUMN` with `NOT NULL` needs a `DEFAULT`; changing or dropping a column in SQLite is a table rebuild
+- Schema changes must match the corresponding Rust struct fields and queries in `conductor-core/src/` and `conductor-base/src/`
 - Never drop the unused tables and columns: `conversations`, `agent_runs.conversation_id`, `agent_run_steps`, `agent_runs.plan`, `push_subscriptions`. Dropping `conversations` makes every insert into `agent_runs` fail
 - A new migration locks every older installed binary out of the database (schema compatibility in `CLAUDE.md`), so migrations are additive only: no modified or dropped existing columns or tables
 - Migration version numbers have no gaps and are in order

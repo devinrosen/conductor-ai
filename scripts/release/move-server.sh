@@ -31,7 +31,7 @@ die() { echo "error: $*" >&2; exit 1; }
 note() { echo "$*" >&2; }
 
 # old_section_line FILE — the line where a [web] section with settings starts; empty when there
-# is none. The same rule as refuse_old_server_section in conductor-core/src/config.rs.
+# is none. The same rule as refuse_old_server_section in conductor-base/src/config.rs.
 old_section_line() {
   awk '
     # What follows the key NAME, bare or quoted, at the start of TEXT; "" for another key.

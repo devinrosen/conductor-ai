@@ -48,6 +48,22 @@ assert_stdout_contains "git push origin HEAD:release/0.2.0"
 assert_eq 'version = "0.2.0"' "$(grep '^version' "$BASE")" "pipeline base version"
 assert_eq "# the base" "$(head -1 "$BASE")" "base.toml comment kept"
 
+case_begin "a workspace crate another one uses by path: both get the new version in Cargo.lock (#4709)"
+new_workspace
+mkdir -p b/src
+printf '[package]\nname = "b"\nversion.workspace = true\nedition.workspace = true\n' > b/Cargo.toml
+: > b/src/lib.rs
+printf '\n[dependencies]\nb = { path = "../b" }\n' >> a/Cargo.toml
+sed 's/members = \["a"\]/members = ["a", "b"]/' Cargo.toml > Cargo.toml.new && mv Cargo.toml.new Cargo.toml
+cargo generate-lockfile --offline >/dev/null 2>&1 || die "cargo generate-lockfile failed"
+git add -A
+git commit -q -m "a second crate"
+assert_eq "a 0.1.0 b 0.1.0" "$(awk -F'"' '/^(name|version) = / { print $2 }' Cargo.lock | xargs)" "versions before"
+run_bump 0.2.0
+assert_exit 0
+assert_eq "a 0.2.0 b 0.2.0" "$(awk -F'"' '/^(name|version) = / { print $2 }' Cargo.lock | xargs)" "versions after"
+assert_eq "$EXPECTED_FILES" "$(git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort)" "files"
+
 case_begin "--no-commit leaves HEAD alone and prints the commit command"
 new_workspace
 head=$(git rev-parse HEAD)

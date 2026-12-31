@@ -137,11 +137,12 @@ For full details on the DSL grammar, constructs, structured output, and design t
 
 ## Architecture
 
-Four crates in a Cargo workspace:
+Five crates in a Cargo workspace:
 
 | Crate | Role |
 |---|---|
-| **conductor-core** | Library with all domain logic (repos, worktrees, tickets, agents, DB) |
+| **conductor-base** | Library with the basic modules under core (errors, config, DB connection and migrations, git, `gh`) |
+| **conductor-core** | Library with all domain logic (repos, worktrees, tickets, agents, workflows) |
 | **conductor-cli** | Thin CLI binary using clap, also the MCP server and the API server |
 | **conductor-tui** | Terminal UI using ratatui + crossterm |
 | **conductor-server** | Library with the API server, using axum |
