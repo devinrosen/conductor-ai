@@ -317,6 +317,21 @@ pub fn place_test_wf_run(conn: &Connection, id: &str, parent: Option<&str>, work
     .unwrap();
 }
 
+/// Put the run `id` in the repo `repo_id`.
+pub fn set_test_wf_run_repo(conn: &Connection, id: &str, repo_id: &str) {
+    conn.execute(
+        "UPDATE workflow_runs SET repo_id = ?2 WHERE id = ?1",
+        rusqlite::params![id, repo_id],
+    )
+    .unwrap();
+}
+
+/// Drop the `workflow_run_steps` table, so a read of the steps fails.
+pub fn drop_test_wf_run_steps(conn: &Connection) {
+    conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE workflow_run_steps;")
+        .unwrap();
+}
+
 /// The IDs of all `workflow_runs` rows, in order.
 pub fn test_wf_run_ids(conn: &Connection) -> Vec<String> {
     let mut stmt = conn

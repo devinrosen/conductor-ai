@@ -9,7 +9,8 @@ use crate::pipeline::posted_review::{review_body, ReviewContent, ReviewScope};
 use crate::test_helpers::{
     git_fixture, git_rev, insert_test_acceptance_record, insert_test_approval_gate,
     insert_test_merge_answer, insert_test_merge_gate_stop, insert_test_pushback_gate,
-    insert_test_repo, insert_test_review_stop, insert_test_wf_run, setup_db,
+    drop_test_wf_run_steps, insert_test_repo, insert_test_review_stop, insert_test_wf_run,
+    set_test_wf_run_repo, setup_db,
     test_review_stop_output, test_withheld_gate_output, write_fixture, TestDb,
 };
 
@@ -970,11 +971,7 @@ fn with_run(conn: Connection) -> Connection {
 
 fn insert_run(conn: &Connection, id: &str, workflow: &str) {
     insert_test_wf_run(conn, id, workflow, "completed", None);
-    conn.execute(
-        "UPDATE workflow_runs SET repo_id = 'r1' WHERE id = ?1",
-        [id],
-    )
-    .unwrap();
+    set_test_wf_run_repo(conn, id, "r1");
 }
 
 /// A person approved the review stop of PR 7 at `head`.
@@ -1163,9 +1160,7 @@ fn a_database_that_cannot_be_read_is_named() {
     let head = repo.head();
     let blocked = content(false, vec![shown_finding()]);
     let broken = with_run(setup_db());
-    broken
-        .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE workflow_run_steps;")
-        .unwrap();
+    drop_test_wf_run_steps(&broken);
     for db in [
         Database::Unreadable("file is not a database".to_string()),
         Database::Open(&broken),
