@@ -205,6 +205,41 @@ run_script() {
   rm -f "$errf"
 }
 
+# conductor_home — set DB_HOME to a new CONDUCTOR_HOME with a migrated database that knows the repo
+# o/r as r1. The first call makes the database with the conductor under test, and later ones copy it.
+_DB_TEMPLATE=""
+conductor_home() {
+  if [ -z "$_DB_TEMPLATE" ]; then
+    command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is not installed"
+    _DB_TEMPLATE=$(scratch_dir)
+    env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME="$_DB_TEMPLATE" "$VERIFY_CONFIG_CONDUCTOR" repo list >/dev/null 2>&1
+    [ -f "$_DB_TEMPLATE/conductor.db" ] || die "no scratch database"
+    DB_HOME="$_DB_TEMPLATE" sql "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at)
+      VALUES ('r1', 'r', '/tmp/r', 'https://github.com/o/r.git', '/tmp/ws', '2026-01-01T00:00:00Z');"
+  fi
+  DB_HOME=$(scratch_dir)
+  cp -R "$_DB_TEMPLATE/." "$DB_HOME/" || die "copying the scratch database failed"
+}
+sql() { sqlite3 "$DB_HOME/conductor.db" "$1" || die "sqlite3 failed"; }
+# quoted TEXT — TEXT as an SQL string.
+quoted() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
+# db_run ID WORKFLOW — a run of repo r1.
+db_run() {
+  sql "INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status, dry_run, trigger, started_at, iteration, repo_id)
+    VALUES ('$1', '$2', 'agent', 'running', 0, 'manual', '2026-01-01T00:00:00Z', 0, 'r1');"
+}
+# db_step ID RUN NAME POSITION MARKERS_JSON OUTPUT_JSON [ROLE]
+db_step() {
+  sql "INSERT INTO workflow_run_steps
+      (id, workflow_run_id, step_name, role, position, status, started_at, markers_out, structured_output)
+    VALUES ('$1', '$2', '$3', '${7:-script}', $4, 'completed', '2026-01-01T00:0$4:00Z', $(quoted "$5"), $(quoted "$6"));"
+}
+# db_answer STEP_ID [AT] — devin answered that gate: approved at AT, or rejected without it.
+db_answer() {
+  sql "UPDATE workflow_run_steps SET gate_type = step_name, gate_approved_by = 'devin',
+    gate_approved_at = $([ -n "${2:-}" ] && quoted "$2" || echo NULL) WHERE id = '$1';"
+}
+
 # flow_output — print the JSON between the FLOW_OUTPUT markers of $STDOUT.
 flow_output() {
   printf '%s\n' "$STDOUT" | awk '

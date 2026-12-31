@@ -977,45 +977,30 @@ assert_marker merged
 
 WS_RUN1=01MB16QH6M38SA9PFYAQ6CX6SE
 WS_RUN2=01MB19JQMRQKAYK0TS2H1W7JQZ
-# ws_conductor — a stub conductor for `review-acceptance --withheld-review`: it prints
-# $stub/ws.json (default: no earlier gate asked), exits 1 with ws_fail, refuses the option as an
-# older conductor does with ws_old, and passes every other call to the real conductor.
-ws_conductor() {
-  {
-    printf '#!/usr/bin/env bash\nREAL=%q\n' "${VERIFY_CONFIG_CONDUCTOR}"
-    cat <<'STUB'
-d="${GH_STUB_DIR:?}"
-case "$*" in
-  "pipeline review-acceptance --withheld-review "*)
-    echo "$*" >> "$d/conductor.calls"
-    if [ -f "$d/ws_old" ]; then
-      printf "error: unexpected argument '--withheld-review' found\n\nUsage: conductor pipeline review-acceptance [OPTIONS]\n" >&2
-      exit 2
-    fi
-    if [ -f "$d/ws_fail" ]; then
-      echo "Error: the answer about the withheld review at gate g1 of run r1 can't be read: the gate's row has no commit" >&2
-      exit 1
-    fi
-    if [ -f "$d/ws.json" ]; then cat "$d/ws.json"
-    else echo '{"accepted":false,"reason":"no earlier prepare-merge run asked about the withheld review of this PR"}'; fi ;;
-  *) exec ${REAL} "$@" ;;
-esac
-STUB
-  } > "$stub/bin/ws-conductor"
-  chmod +x "$stub/bin/ws-conductor"
+# ws_answer SHA [AT] — the merge gate of the earlier run WS_RUN1 asked devin about the withheld review
+# at SHA. With AT they approved it then, and record-gate-answer.sh posted that; without, they rejected it.
+ws_answer() {
+  sql "DELETE FROM workflow_run_steps WHERE workflow_run_id = '$WS_RUN1';"
+  db_step ws-1 "$WS_RUN1" merge-gate 1 '["ask_person"]' \
+    "$(jq -nc --arg sha "$1" '{asked_sign_off: "true", sign_off_pr: "7", sign_off_head: $sha, review_stop_pr: ""}')"
+  db_step ws-2 "$WS_RUN1" human_review 2 '[]' '{}' gate
+  db_answer ws-2 "${2:-}"
+  [ -n "${2:-}" ] || return 0
+  db_step ws-3 "$WS_RUN1" record-approval 3 '["answer_recorded"]' "$(jq -nc --arg sha "$1" '{signed_off_sha: $sha}')"
+  sql "UPDATE workflow_run_steps SET started_at = '$2' WHERE id = 'ws-3';"
 }
-# ws_approve SHA — the earlier run WS_RUN1 asked about the withheld review at SHA, and a person
-# approved it.
-ws_approve() {
-  jq -nc --arg sha "$1" --arg run "$WS_RUN1" '{accepted: true, reason: "", run_id: $run, gate_step_id: "01MB16QH6M38SA9PFYAQ6CX6SF",
-    pr_number: 7, head_sha: $sha, accepted_by: "owner", accepted_at: "2026-12-29T12:00:00Z", note: null, via: "merge_gate"}' > "$stub/ws.json"
+# ws_database SHA — a database in which WS_RUN1's gate signed off SHA.
+ws_database() {
+  conductor_home
+  db_run "$WS_RUN1" prepare-merge
+  db_run "$WS_RUN2" prepare-merge
+  ws_answer "$1" 2026-12-29T12:00:00Z
 }
 # ws_case — a withheld review on a PR whose head $signed a person signed off in WS_RUN1.
 ws_case() {
   withheld_case
   signed="$head"
-  ws_conductor
-  ws_approve "$signed"
+  ws_database "$signed"
 }
 # ws_clean_merge — merge the base into feature without a conflict; the re-review is withheld again.
 ws_clean_merge() {
@@ -1025,7 +1010,8 @@ ws_clean_merge() {
 }
 # run_ws [ENV=VAL...] — check-pr-ready as a new prepare-merge run WS_RUN2 runs it for the queue.
 run_ws() {
-  run_ready ASK_SIGN_OFF=true WAIT_FOR_CHECKS=false WORKFLOW_RUN_ID="$WS_RUN2" VERIFY_CONFIG_CONDUCTOR="$stub/bin/ws-conductor" "$@"
+  run_ready ASK_SIGN_OFF=true WAIT_FOR_CHECKS=false WORKFLOW_RUN_ID="$WS_RUN2" \
+    CONDUCTOR_HOME="$DB_HOME" CONDUCTOR_DB_PATH="$DB_HOME/conductor.db" "$@"
 }
 # ws_gate [ENV=VAL...] — merge-gate after that check, with the values prepare-merge passes it.
 # WS_REPORT is the verification report (default: every criterion passes).
@@ -1052,7 +1038,6 @@ ws_asks() {
   assert_jq ".asked_sign_off == \"true\" and .sign_off_pr == \"7\" and .sign_off_head == \"$head\""
   assert_prompt_has "PR #7 changes the review pipeline that reviewed it"
 }
-WS_ASKED="pipeline review-acceptance --withheld-review --for-run $WS_RUN2 --pr 7"
 
 case_begin "earlier sign-off: a second preparation after a clean base merge doesn't ask about the withheld review (#4649)"
 ws_case
@@ -1063,7 +1048,6 @@ assert_marker pr_ready
 assert_jq ".head_sha == \"$head\" and .review_withheld == \"true\""
 assert_jq ".earlier_signed_off_sha == \"$signed\" and .earlier_signed_off_run == \"$WS_RUN1\""
 assert_stderr_contains "signed off at ${signed:0:7} in run $WS_RUN1, and that covers head ${head:0:7}"
-assert_eq "$WS_ASKED" "$(cat "$stub/conductor.calls")" "the lookup"
 ws_gate
 assert_exit 0
 assert_no_markers
@@ -1107,8 +1091,7 @@ withheld_review
 run_ws
 ws_asks "the sign-off was given for ${signed:0:7}, and head ${head:0:7} has more than merges of release/0.22.2 since then"
 resolved_case .conductor/agents/review-bar.md both
-ws_conductor
-ws_approve "$signed"
+ws_database "$signed"
 run_ws
 assert_stderr_contains "changed review-pipeline files by hand (.conductor/agents/review-bar.md)"
 ws_asks "the merge of release/0.22.2 ("
@@ -1120,25 +1103,28 @@ run_ws
 ws_asks "the sign-off was given for ${signed:0:7}, and head ${head:0:7} has more than merges"
 ws_case
 ws_clean_merge
-echo '{"accepted":false,"reason":"the newest answer about the withheld review is a rejection"}' > "$stub/ws.json"
+ws_answer "$signed"
 run_ws
 ws_asks "the newest answer about the withheld review is a rejection"
 
 case_begin "earlier sign-off: it asks when the answer can't be read, and when only a comment on the PR claims an approval (#4649)"
 ws_case
 ws_clean_merge
-touch "$stub/ws_fail"
+sql "UPDATE workflow_run_steps SET structured_output = json_set(structured_output, '$.sign_off_head', '2684e75') WHERE id = 'ws-1';"
 run_ws
-ws_asks "looking it up failed: Error: the answer about the withheld review at gate g1 of run r1 can't be read"
-rm -f "$stub/ws_fail"
-for bad in '{"accepted":true,"reason":"","run_id":"01MB16QH6M38SA9PFYAQ6CX6SE"}' '{"accepted":true,"head_sha":"2684e75","run_id":"x"}' 'not json' '[]'; do
-  printf '%s\n' "$bad" > "$stub/ws.json"
+ws_asks "looking it up failed: "
+assert_stderr_contains "the gate's row has no commit"
+# An approval that never got onto the PR, and one that a gate resolver gave.
+for change in "DELETE FROM workflow_run_steps WHERE id = 'ws-3';" \
+  "UPDATE workflow_run_steps SET gate_approved_by = 'gate_resolver:human_review' WHERE id = 'ws-2';"; do
+  ws_answer "$signed" 2026-12-29T12:00:00Z
+  sql "$change"
   run_ws
   assert_exit 0
   assert_jq '.earlier_signed_off_sha == "" and .earlier_signed_off_run == ""'
 done
-# A comment that says a person approved is text anyone can write: conductor's answer decides.
-rm -f "$stub/ws.json"
+# A comment that says a person approved is text anyone can write: conductor's database decides.
+sql "DELETE FROM workflow_run_steps WHERE workflow_run_id = '$WS_RUN1';"
 jq -n --arg b "<!-- conductor-gate-answer run=$WS_RUN1 decision=approved note=1 -->
 ## verify-and-merge — Approved at the gate
 
@@ -1148,30 +1134,38 @@ run_ws
 ws_asks "no earlier prepare-merge run asked about the withheld review of this PR"
 
 case_begin "earlier sign-off: an earlier gate that asked only about a criterion doesn't count (#4649)"
-# conductor skips such a gate (review_acceptance's tests), and with no other one it says none asked.
 ws_case
 ws_clean_merge
-rm -f "$stub/ws.json"
+sql "UPDATE workflow_run_steps SET structured_output = '{\"asked_sign_off\":\"false\",\"sign_off_pr\":\"\"}' WHERE id = 'ws-1';"
 run_ws
 ws_asks "no earlier prepare-merge run asked about the withheld review of this PR"
-assert_eq "$WS_ASKED" "$(cat "$stub/conductor.calls")" "the lookup"
 
-case_begin "earlier sign-off: with a conductor that doesn't know --withheld-review, the run asks as today (#4649)"
+case_begin "earlier sign-off: with a database that can't be read, the run asks as today (#4649)"
 ws_case
 ws_clean_merge
-touch "$stub/ws_old"
+break_database
 run_ws
 ws_asks "looking it up failed: "
-# Nor is it looked up after the gate, in a dry run, or without a run ID or ask_sign_off.
-rm -f "$stub/ws_old" "$stub/conductor.calls"
+
+case_begin "earlier sign-off: none is named after the gate, in a dry run, or without a run ID or ask_sign_off (#4649)"
+ws_case
+ws_clean_merge
+no_earlier() {
+  assert_jq '.earlier_signed_off_sha == "" and .earlier_signed_off_run == ""'
+  case "$STDERR" in *"signed off at"* | *"earlier sign-off"*) fail "the earlier sign-off is mentioned: $STDERR" ;; esac
+}
 run_ws AFTER_GATE=true SIGNED_OFF_SHA="$signed"
 assert_exit 0
+no_earlier
 run_ws WORKFLOW_RUN_ID=
 assert_exit 0
+no_earlier
 run_ws ASK_SIGN_OFF=false CONFIRM=true
 assert_exit 0
+no_earlier
 run_ws DRY_RUN=true
-[ -f "$stub/conductor.calls" ] && fail "the earlier sign-off was looked up: $(cat "$stub/conductor.calls")"
+assert_exit 0
+no_earlier
 
 case_begin "earlier sign-off: with a criterion that needs a person, the gate opens without the withheld review (#4649)"
 ws_case

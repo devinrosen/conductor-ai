@@ -536,7 +536,7 @@ assert_comment_has "1 removed or flipped test finding(s) accepted"
 
 case_begin "removed tests end to end: asked, approved, prepared; merge-prepared takes a plain base merge and no other commit (#4301)"
 sync_case
-so_conductor
+case_database
 echo "[$(blocked_review "$head" "[$BF_SO]")]" > "$stub/reviews.json"
 run_so AUTO_REREVIEW=true
 assert_asks 1

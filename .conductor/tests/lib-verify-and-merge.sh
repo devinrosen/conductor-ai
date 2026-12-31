@@ -69,8 +69,6 @@
 # They are read-only, so a case that writes through its link fails instead of changing the stub of
 # the cases after it.
 SHARED_STUBS=$(scratch_dir)
-# The conductor the stub conductors pass the reading of the posted reviews to.
-export REAL_CONDUCTOR="${VERIFY_CONFIG_CONDUCTOR:-}"
 write_shared_stubs() {
   cat > "$SHARED_STUBS/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -234,25 +232,7 @@ if [ -n "${FAKE_CLOCK:-}" ] && [ "$#" -eq 1 ] && [ "$1" = "+%s" ]; then
 fi
 exec /bin/date "$@"
 STUB
-  # so_conductor and answer_conductor, below, say what these two answer.
-  cat > "$SHARED_STUBS/so-conductor" <<'STUB'
-#!/usr/bin/env bash
-d="${GH_STUB_DIR:?}"
-# The posted reviews are read by the real conductor (#4125).
-case "$1 $2" in "pipeline posted-reviews" | "pipeline review-scope" | "pipeline pr-facts") exec ${REAL_CONDUCTOR:?} "$@" ;; esac
-echo "$*" >> "$d/conductor.calls"
-case "$1 $2" in
-  "pipeline review-acceptance")
-    [ -f "$d/conductor_fail" ] && { cat "$d/conductor_fail" >&2; exit 1; }
-    for sha in "$@"; do :; done
-    if [ -f "$d/accept/$sha.json" ]; then cat "$d/accept/$sha.json"
-    else echo '{"accepted":false,"reason":"no review stop was approved"}'; fi ;;
-  "pipeline removed-tests")
-    [ -f "$d/removed.json" ] || { echo "removed-tests: no merge base" >&2; exit 1; }
-    cat "$d/removed.json" ;;
-  *) echo "conductor stub: unexpected call: $*" >&2; exit 1 ;;
-esac
-STUB
+  # answer_conductor, below, says what this one answers.
   cat > "$SHARED_STUBS/answer-conductor" <<'STUB'
 #!/usr/bin/env bash
 d="${GH_STUB_DIR:?}"
@@ -492,33 +472,37 @@ assert_last_stderr() { # LINE
   assert_eq "$1" "$(printf '%s\n' "$STDERR" | awk 'NF { l = $0 } END { print l }')" "last stderr line"
 }
 
-# acceptance FINDINGS_JSON [JQ] — what the stub conductor answers for $head: an acceptance of
-# these findings, edited by JQ. A question about any other PR or commit gets "not accepted".
-acceptance() {
-  jq -nc --argjson f "$1" --arg head "$head" '
-    def key: {reviewer, file, line, severity, message};
-    {accepted: true, reason: "", run_id: "01ITER", gate_step_id: "01GATE", pr_number: 7, head_sha: $head, review_id: "1",
-     accepted_by: "devin", accepted_at: "2026-01-02T01:00:00Z", note: "fine by me", findings: ($f | map(key)), recorded: true}' \
-    | jq -c "${2:-.}" > "$stub/acceptance.json"
-}
+# --- conductor's database: who approved what at which gate (#4126) ---
 
-# so_conductor — a stub conductor: review-acceptance answers from $stub/accept/SHA.json, and
-# removed-tests from $stub/removed.json (it fails without one).
-so_conductor() {
-  mkdir -p "$stub/accept"
-  ln -sf "$SHARED_STUBS/so-conductor" "$stub/bin/so-conductor" || die "linking so-conductor failed"
-}
+ACCEPTED_AT=2026-01-02T01:00:00Z
+# case_database — a database of the case's own (conductor_home, in lib.sh) with run 01VM, which asks.
+case_database() { conductor_home; db_run 01VM prepare-merge; }
 
-# so_accept SHA FINDINGS_JSON [JQ] — a person accepted these findings at SHA.
+# so_accept SHA FINDINGS_JSON [REVIEW_ID] — devin approved these findings at an iterate-pr review stop
+# at SHA, and that was posted on the PR. A second call for SHA replaces the first.
 so_accept() {
-  jq -nc --argjson f "$2" --arg sha "$1" '
-    {accepted: true, reason: "", pr_number: 7, head_sha: $sha, review_id: "1", accepted_by: "devin",
-     accepted_at: "2026-01-02T01:00:00Z", recorded: true,
-     findings: ($f | map({reviewer, file, line, severity, message}))}' | jq -c "${3:-.}" > "$stub/accept/$1.json"
+  local run="stop-${1:0:12}"
+  sql "DELETE FROM workflow_run_steps WHERE workflow_run_id = '$run'; DELETE FROM workflow_runs WHERE id = '$run';"
+  db_run "$run" iterate-pr
+  db_step "$run-1" "$run" review-stop 1 '["stop_for_review"]' "$(jq -nc --argjson f "$2" --arg sha "$1" --arg id "${3:-1}" '
+    ($f | map({reviewer, file, line, severity, message})) as $all
+    | {markers: ["stop_for_review"], context: "c", review_stop_pr: "7", review_stop_head: $sha, review_stop_review_id: $id,
+       review_stop_incomplete: "false", review_stop_findings: $all, review_stop_sign_offs: []}')"
+  db_step "$run-2" "$run" human_approval 2 '[]' '{}' gate
+  db_answer "$run-2" "$ACCEPTED_AT"
+  db_step "$run-3" "$run" record-review-acceptance 3 '["acceptance_recorded"]' '{}'
+  sql "UPDATE workflow_run_steps SET started_at = '$ACCEPTED_AT' WHERE id = '$run-3';"
 }
+# so_not_posted SHA — that approval never got onto the PR.
+so_not_posted() { sql "DELETE FROM workflow_run_steps WHERE id = 'stop-${1:0:12}-3';"; }
+# so_not_approved SHA — nobody approved that review stop.
+so_not_approved() { db_answer "stop-${1:0:12}-2"; }
+# break_database — make the case's database unreadable.
+break_database() { echo "not a database" > "$DB_HOME/conductor.db"; }
 
-# The same values for a recheck (run_recheck) and a plain run.
-so_env() { SO_ENV=(ASK_SIGN_OFF=true WORKFLOW_RUN_ID=01VM VERIFY_CONFIG_CONDUCTOR="$stub/bin/so-conductor"); }
+# The values that let a recheck (run_recheck) or a plain run read the case's database.
+db_env() { DB_ENV=(CONDUCTOR_HOME="$DB_HOME" CONDUCTOR_DB_PATH="$DB_HOME/conductor.db" WORKFLOW_RUN_ID=01VM); }
+so_env() { db_env; SO_ENV=(ASK_SIGN_OFF=true "${DB_ENV[@]}"); }
 
 run_so() { so_env; run_ready "${SO_ENV[@]}" "$@"; }
 

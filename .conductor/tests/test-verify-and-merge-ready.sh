@@ -1050,7 +1050,7 @@ assert_stderr_contains "could not read the inline comments on PR #7"
 rm "$stub/comments_fail"
 # fetch-pr-replies.sh itself failing, or giving no reply list.
 so_scripts=$(mktemp -d "$TEST_TMP/so-scripts.XXXXXX")
-cp "$SCRIPTS"/*.sh "$so_scripts/"
+cp "$SCRIPTS"/*.sh "$SCRIPTS"/*.py "$so_scripts/"
 real_scripts=$SCRIPTS
 SCRIPTS=$so_scripts
 printf 'echo "boom from replies" >&2\nexit 3\n' > "$so_scripts/fetch-pr-replies.sh"
