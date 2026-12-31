@@ -568,8 +568,10 @@ assert_exit 0
 assert_jq '.previous_blocking[0].gate_feedback | length == 4012 and endswith("x [truncated]")'
 
 case_begin "gate feedback with a first finding that has no file, or isn't an object, is still listed (#4689)"
+second='{"file":"src/b.rs","line":20,"severity":"warning","reviewer":"Security","message":"m"}'
 for first in '{"file":"","line":0,"severity":"warning","reviewer":"Security","message":"no output"}' '"odd"'; do
-  new_case "$(review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "[$first, {\"file\":\"src/b.rs\",\"line\":20,\"severity\":\"warning\",\"reviewer\":\"Security\",\"message\":\"m\"}]")")")"
+  list="[$first, $second]"
+  new_case "$(review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$list")")")"
   run_prev GATE_FEEDBACK="keep it"
   assert_exit 0
   assert_jq '.previous_round | contains("review gate: keep it") and contains("(same as the first finding above)")'
