@@ -881,7 +881,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            general.message.contains("an entry an agent says needs a person"),
+            general
+                .message
+                .contains("an entry an agent says needs a person"),
             "{}",
             general.message
         );

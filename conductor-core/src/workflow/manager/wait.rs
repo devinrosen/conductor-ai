@@ -2979,8 +2979,14 @@ mod tests {
                 r#"{"asked_sign_off":"false","asked_needs_person":[{"what":"a"},{"what":"b"}]}"#,
                 Some(2),
             ),
-            (r#"{"asked_sign_off":"false","asked_needs_person":"[]"}"#, Some(0)),
-            (r#"{"asked_sign_off":"false","asked_needs_person":"x"}"#, None),
+            (
+                r#"{"asked_sign_off":"false","asked_needs_person":"[]"}"#,
+                Some(0),
+            ),
+            (
+                r#"{"asked_sign_off":"false","asked_needs_person":"x"}"#,
+                None,
+            ),
             (r#"{"asked_sign_off":"false"}"#, None),
         ] {
             let conn = setup();
