@@ -364,6 +364,7 @@ pub(super) fn run_acceptance_with(
         near: None,
         passed: Default::default(),
         ran_early: Vec::new(),
+        ran_near: false,
         scripts_store: None,
         script_memo: None,
     };
