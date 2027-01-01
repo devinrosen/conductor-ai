@@ -5,9 +5,14 @@
 //! conductor can't lower, taken off the count as `RUNKON_POOL_READS`, so the limits cover
 //! conductor's own statements (#4498).
 //!
+//! `GET /api/milestones` and the run list `GET /api/workflows/runs` run the same number with 2 as
+//! with 20 milestones, started queue items or release runs (#4716): `worked_here` and
+//! `releases_milestone` are read in a fixed number of statements.
+//!
 //! The last test checks that the run detail is what the single-run functions give, for every run
 //! of the queue fixture.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,13 +23,17 @@ use axum::Router;
 use chrono::{DateTime, Utc};
 use conductor_core::config::Config;
 use conductor_core::db::{open_database, open_database_read_only, with_statement_sink};
+use conductor_core::milestones::test_support::{
+    set_github, store_synced, SeedMilestone, SeedTicket,
+};
+use conductor_core::milestones::MilestoneIssueState;
 use conductor_core::queue::pools::open_pools;
 use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{self, QueueState};
 use conductor_core::test_helpers::queue_fixture as fx;
 use conductor_core::test_helpers::{
-    insert_test_wf_run, insert_test_wf_step, insert_test_worktree, open_test_db_file,
-    place_test_wf_run, test_wf_run_ids,
+    insert_test_repo, insert_test_wf_run, insert_test_wf_step, insert_test_worktree,
+    open_test_db_file, place_test_wf_run, set_test_wf_run_repo, test_wf_run_ids,
 };
 use conductor_server::auth::KeyCheck;
 use conductor_server::checks::with_checks;
@@ -42,12 +51,17 @@ const RUN_DETAIL: &str = "/api/workflows/runs/{id}";
 const POOLS: &str = "/api/pools";
 const ASSIGNMENTS: &str = "/api/pool-assignments";
 const STEPS: &str = "/api/workflows/runs/{id}/steps";
+const MILESTONES: &str = "/api/milestones";
+const RUN_LIST: &str = "/api/workflows/runs";
 
 /// The most statements each route may run.
 const RUN_DETAIL_LIMIT: u64 = 25;
 const POOLS_LIMIT: u64 = 20;
 const ASSIGNMENTS_LIMIT: u64 = 20;
 const STEPS_LIMIT: u64 = 15;
+/// With the statements of reading the queue's items through runkon's store, for `worked_here`.
+const MILESTONES_LIMIT: u64 = 60;
+const RUN_LIST_LIMIT: u64 = 60;
 
 /// The statements runkon-pool runs when a route reads the pools: opening its store checks the
 /// schema (4), and `PoolOps::list` reads the places and waiters (6) and then the specs twice (8
@@ -329,6 +343,46 @@ fn run_with_answered_gates(conn: &Connection, n: usize, now: DateTime<Utc>) {
 // The counts
 // ---------------------------------------------------------------------------------------
 
+/// `n` open milestones of the GitHub repo `r1` (`acme/app`), each with one ticket that this
+/// server's queue merged or whose run started.
+fn worked_milestones(conn: &Connection, n: u64, now: DateTime<Utc>) {
+    insert_test_repo(conn, "r1", "app", "/nonexistent/app");
+    set_github(conn, "r1", "acme/app");
+    let milestones: Vec<SeedMilestone> = (1..=n)
+        .map(|i| SeedMilestone::new("acme/app", i, &format!("0.{i}.0"), None))
+        .collect();
+    let tickets: Vec<SeedTicket> = (1..=n)
+        .map(|i| SeedTicket::new(i, i, MilestoneIssueState::Open))
+        .collect();
+    store_synced(conn, "r1", "acme/app", &milestones, &tickets, now);
+    for i in 1..=n {
+        let item = queue::insert_item(conn, "r1", &i.to_string());
+        if i % 2 == 0 {
+            queue::set_state(conn, &item, QueueState::Merged, None).unwrap();
+        } else {
+            queue::set_run(conn, &item, &format!("run-{i}")).unwrap();
+            queue::set_state(conn, &item, QueueState::Running, None).unwrap();
+        }
+    }
+}
+
+/// `n` running `release` runs of the repo `r1`, of the versions `0.1.0` to `0.n.0`, and each
+/// version's open milestone.
+fn release_runs(conn: &Connection, n: u64, now: DateTime<Utc>) {
+    insert_test_repo(conn, "r1", "app", "/nonexistent/app");
+    let milestones: Vec<SeedMilestone> = (1..=n)
+        .map(|i| SeedMilestone::new("acme/app", i, &format!("0.{i}.0"), None))
+        .collect();
+    store_synced(conn, "r1", "acme/app", &milestones, &[], now);
+    for i in 1..=n {
+        let id = format!("release-{i}");
+        insert_test_wf_run(conn, &id, "release", "running", None);
+        set_test_wf_run_repo(conn, &id, "r1");
+        let inputs = HashMap::from([("version".to_string(), format!("0.{i}.0"))]);
+        conductor_core::workflow::set_workflow_run_inputs(conn, &id, &inputs).unwrap();
+    }
+}
+
 /// Assert that `counts`, one per size, are at most `limit` and all equal.
 fn assert_bounded(route: &str, limit: u64, counts: &[(usize, u64)]) {
     for (size, count) in counts {
@@ -411,6 +465,43 @@ async fn the_pool_assignments_run_a_bounded_number_of_statements() {
         counts.push((n, db.statements(ASSIGNMENTS, opens)));
     }
     assert_bounded(ASSIGNMENTS, ASSIGNMENTS_LIMIT, &counts);
+}
+
+#[tokio::test]
+async fn the_milestone_list_runs_a_bounded_number_of_statements() {
+    let mut counts = Vec::new();
+    for n in [2, 20] {
+        let db = Db::new(|conn, now| worked_milestones(conn, n, now));
+        let list = db.get(MILESTONES).await;
+        let milestones = list["repos"][0]["milestones"].as_array().unwrap();
+        assert_eq!(milestones.len(), n as usize, "{list}");
+        assert!(
+            milestones.iter().all(|m| m["worked_here"] == true),
+            "{list}"
+        );
+        let opens = db.opens(|path| open_database(path).unwrap());
+        counts.push((n as usize, db.statements(MILESTONES, opens)));
+    }
+    assert_bounded(MILESTONES, MILESTONES_LIMIT, &counts);
+}
+
+#[tokio::test]
+async fn the_run_list_runs_a_bounded_number_of_statements_for_release_runs() {
+    let mut counts = Vec::new();
+    for n in [2, 20] {
+        let db = Db::new(|conn, now| release_runs(conn, n, now));
+        let list = db.get(RUN_LIST).await;
+        let runs = list.as_array().unwrap();
+        assert_eq!(runs.len(), n as usize, "{list}");
+        for run in runs {
+            let version = run["inputs"]["version"].as_str().unwrap();
+            assert_eq!(run["releases_milestone"]["title"], version, "{run}");
+            assert_eq!(run["releases_milestone"]["repo"], "app", "{run}");
+        }
+        // The run list uses the server's own connection: it opens none.
+        counts.push((n as usize, db.statements(RUN_LIST, 0)));
+    }
+    assert_bounded(RUN_LIST, RUN_LIST_LIMIT, &counts);
 }
 
 // ---------------------------------------------------------------------------------------

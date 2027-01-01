@@ -29,6 +29,8 @@ pub(crate) mod usage_resume;
 pub(crate) mod wait;
 
 #[cfg(test)]
+mod releases_milestone_tests;
+#[cfg(test)]
 mod tests;
 
 #[allow(unused_imports)]

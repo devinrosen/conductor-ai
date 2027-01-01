@@ -11,6 +11,7 @@ mod pools;
 mod queue_contract;
 mod recap_statements;
 mod recorded_changes;
+mod releases_milestone;
 mod statement_counts;
 
 conductor_core::isolate_test_home!();

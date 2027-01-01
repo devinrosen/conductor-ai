@@ -145,6 +145,24 @@ impl<'c> Stores<'c> {
         Ok(())
     }
 
+    /// The items of the tickets `ticket_ids`, in queue order, finished ones included. Every stored
+    /// item is listed and its payload decoded, but only these are read in full: no ticket names
+    /// or answers are read for the others. An item whose payload can't be decoded stays in, so
+    /// that `read_rows` logs it and leaves it out, as for the other reads.
+    pub(crate) fn rows_of_tickets(
+        &self,
+        conn: &Connection,
+        ticket_ids: &std::collections::HashSet<String>,
+    ) -> Result<Vec<Row>> {
+        let stored: Vec<_> = self
+            .queue
+            .list()?
+            .into_iter()
+            .filter(|s| decode(s).map_or(true, |i| ticket_ids.contains(&i.payload.ticket_id)))
+            .collect();
+        read_rows(conn, &*self.queue, stored)
+    }
+
     /// Every item, in queue order.
     pub(crate) fn rows(&self, conn: &Connection) -> Result<Vec<Row>> {
         read_rows(conn, &*self.queue, self.queue.list()?)
@@ -595,6 +613,29 @@ pub(crate) fn unfinished_ticket_numbers(
         .into_iter()
         .filter(|item| !item.state.is_finished())
         .map(|item| (item.repo_id, item.ticket_source_id))
+        .collect())
+}
+
+/// `(repo ID, ticket number)` of each ticket with a queue item that has started
+/// ([`QueueItem::has_started`]), finished items included, for a milestone's `worked_here`
+/// (#4716). A ticket whose source ID isn't a number is left out. Only the items of the tickets
+/// `ticket_ids` (ticket row IDs) are read in full, and none when there are none. Every stored
+/// item is still read and decoded, so the cost follows the queue's history; only the ticket
+/// names and answers are limited to the milestones' tickets.
+pub(crate) fn started_tickets(
+    conn: &Connection,
+    ticket_ids: &std::collections::HashSet<String>,
+) -> Result<std::collections::HashSet<(String, u64)>> {
+    if ticket_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    Ok(views(Stores::on(conn)?.rows_of_tickets(conn, ticket_ids)?)
+        .into_iter()
+        .filter(QueueItem::has_started)
+        .filter_map(|item| {
+            let number = item.ticket_source_id.parse::<u64>().ok()?;
+            Some((item.repo_id, number))
+        })
         .collect())
 }
 

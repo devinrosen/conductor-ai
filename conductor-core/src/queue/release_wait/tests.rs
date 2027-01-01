@@ -398,3 +398,70 @@ fn the_shipped_releases_are_stored_and_read_back_and_a_corrupt_value_reads_as_no
     .unwrap();
     assert!(read_shipped_releases(&conn).unwrap().is_empty());
 }
+
+/// A top-level `workflow` run with `inputs`, not a dry run.
+fn run_of(workflow: &str, inputs: &[(&str, &str)]) -> runkon_flow::types::WorkflowRun {
+    use runkon_flow::status::WorkflowRunStatus;
+    runkon_flow::types::WorkflowRun {
+        id: "run-1".into(),
+        workflow_name: workflow.into(),
+        parent_run_id: String::new(),
+        status: WorkflowRunStatus::Running,
+        dry_run: false,
+        trigger: "manual".into(),
+        started_at: "2026-01-01T00:00:00Z".into(),
+        ended_at: None,
+        result_summary: None,
+        error: None,
+        definition_snapshot: None,
+        inputs: inputs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+        parent_workflow_run_id: None,
+        iteration: 0,
+        waiting_on: None,
+        workflow_title: None,
+        total_duration_ms: None,
+        dismissed: false,
+        pause: None,
+        extensions: Default::default(),
+        owner_token: None,
+        lease_until: None,
+        generation: 0,
+    }
+}
+
+#[test]
+fn a_release_run_releases_its_version_input_or_else_its_base_branchs() {
+    let both = [
+        ("version", "1.19.1"),
+        ("feature_base_branch", "release/2.0.0"),
+    ];
+    assert_eq!(
+        run_release_version(&run_of("release", &both)),
+        Some("1.19.1")
+    );
+    let base = [("version", " "), ("feature_base_branch", "release/1.19.1")];
+    assert_eq!(
+        run_release_version(&run_of("release", &base)),
+        Some("1.19.1")
+    );
+    let main = [("feature_base_branch", "main")];
+    assert_eq!(run_release_version(&run_of("release", &main)), None);
+}
+
+#[test]
+fn only_a_top_level_release_run_that_isnt_a_dry_run_releases_a_version() {
+    let inputs = [
+        ("version", "1.19.1"),
+        ("feature_base_branch", "release/1.19.1"),
+    ];
+    assert_eq!(run_release_version(&run_of("ticket-to-pr", &inputs)), None);
+    let mut dry = run_of("release", &inputs);
+    dry.dry_run = true;
+    assert_eq!(run_release_version(&dry), None);
+    let mut child = run_of("release", &inputs);
+    child.parent_workflow_run_id = Some("parent".into());
+    assert_eq!(run_release_version(&child), None);
+}

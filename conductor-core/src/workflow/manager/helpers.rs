@@ -191,6 +191,7 @@ pub(in crate::workflow) fn row_to_conductor_run(
     Ok(ConductorWorkflowRun {
         run,
         figures,
+        releases_milestone: None,
         waits_so_far: Default::default(),
         usage_limit,
         stop_reason: None,

@@ -35,6 +35,11 @@ use crate::state::AppState;
 /// server or in another process. It has no details, and isn't sent when only the reason changes
 /// inside a spell.
 ///
+/// `workflow_run_status_changed` carries `run_id`, `worktree_id`, `status` and
+/// `releases_milestone`, the milestone the run releases as the run's own field has it (`{repo,
+/// number, title}`): `null` for every run but a top-level, non-dry `release` run whose repo has an
+/// open milestone of its version.
+///
 /// `workflow_step_progress` says that a running script step reported other progress: `run_id`,
 /// `step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.
 /// A step sends at most one every 2 seconds, with the newest progress, so the last one before it

@@ -384,6 +384,7 @@ fn snap_workflow_run_detail_with_steps() {
         stop_reason: None,
         refused: None,
         figures: Default::default(),
+        releases_milestone: None,
         waits_so_far: Default::default(),
     };
 
@@ -578,6 +579,7 @@ fn snap_workflow_run_detail_ticket_targeted() {
         stop_reason: None,
         refused: None,
         figures: Default::default(),
+        releases_milestone: None,
         waits_so_far: Default::default(),
     };
 

@@ -165,6 +165,8 @@ empty is an `anyOf` with `null`; one that is left out when empty is not in `requ
         RunRefusal,
         RunFigures,
         RunWaitsSoFar,
+        // `releases_milestone` of a run and of `workflow_run_status_changed` (#4716).
+        conductor_core::milestones::ReleasedMilestone,
         WorkflowRunStep,
         WorkflowStepStatus,
         Worktree,

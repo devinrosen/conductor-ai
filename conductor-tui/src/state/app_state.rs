@@ -1412,6 +1412,7 @@ mod tests {
             stop_reason: None,
             refused: None,
             figures: Default::default(),
+            releases_milestone: None,
             waits_so_far: Default::default(),
         }
     }
