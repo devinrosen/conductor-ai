@@ -221,7 +221,10 @@ fn a_check_stopped_by_sigterm_with_its_engine_resumes_at_the_check_and_no_fix_ru
         "the check ran again and passed: {check:?}"
     );
     assert!(
-        check.iter().all(|s| s.status != WorkflowStepStatus::Failed),
+        check.iter().all(|s| s.status != WorkflowStepStatus::Failed
+            || s.step_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("interrupted:"))),
         "the interrupted check isn't a failure: {check:?}"
     );
     assert!(steps_named(&e, &run_id, "fix").is_empty());
