@@ -5,7 +5,7 @@
 # test.log and jobs.json from the run of the ticket (51228874522), compile-error.log and
 # nextest-failure.log from two failed ones.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 FIX="$TESTS_DIR/fixtures/ci-rerun"
 

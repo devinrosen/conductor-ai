@@ -2,7 +2,7 @@
 # fetch-pipeline-base.sh (#3595): checksum, version pin, unsafe entries, replacement.
 # Uses a file:// release directory, so no network is needed.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 FETCH="$REPO_ROOT/.github/actions/fetch-pipeline-base/fetch-pipeline-base.sh"
 [ -f "$FETCH" ] || die "missing $FETCH"

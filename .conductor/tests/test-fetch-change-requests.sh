@@ -4,7 +4,7 @@
 # PRIOR_CONTEXTS already triaged it. The history may arrive as PRIOR_CONTEXTS_FILE when it is too
 # large for the environment, and goes to jq on stdin, never as an argument (#4413).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The stub gh serves files from $GH_STUB_DIR: reviews.json, issue_comments.json and
 # inline_comments.json (each one JSON array). Unknown calls fail loudly.

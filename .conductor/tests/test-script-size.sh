@@ -5,7 +5,7 @@
 # it off the list; other files are ignored; a malformed list exits 2. Then the real repo, which
 # must pass in under 5 seconds.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 CHECK="$REPO_ROOT/scripts/check-script-size.sh"
 
@@ -40,6 +40,7 @@ write_script() {
 new_case() {
   local base
   base=$(scratch_dir)
+  need_path "$base" "new_case: base"
   mkdir -p "$base/scripts"
   DIR="$base/scripts"
   LIST="$base/limits.txt"

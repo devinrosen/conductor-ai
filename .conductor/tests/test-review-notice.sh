@@ -2,7 +2,7 @@
 # review-notice.sh, review-pr's pipeline-notice step, with lib-review-notice.sh (#3641): the
 # self-review notice and pin-change section, and that a repo's own submit-review.sh gets them.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The stub gh and conductor: `gh pr view` prints $GH_STUB_DIR/base (or fails without it), the
 # releases list is $GH_STUB_DIR/releases, and `conductor pipeline fetch V --json` serves the
@@ -38,6 +38,7 @@ STUB
 # base also has .conductor/verify.toml with that content.
 new_case() {
   repo=$(scratch_repo)
+  need_path "$repo" "new_case: repo"
   cd "$repo" || die "cd failed"
   commit_file "$repo" README.md base init
   commit_file "$repo" .conductor/pipeline.toml 'base = "0.25.0"' "pin"

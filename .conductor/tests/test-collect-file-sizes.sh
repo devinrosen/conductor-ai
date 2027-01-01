@@ -3,7 +3,7 @@
 # reader that reads the sorted list to the end, so a repo with many files never ends sort with
 # SIGPIPE and the step with exit 141 (#4543).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 run_sizes() {
   run_script collect-file-sizes.sh "$@"

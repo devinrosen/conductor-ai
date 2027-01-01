@@ -3,7 +3,7 @@
 # writer, `conductor pipeline review-body` (#4729): no script may name its markers, and the reader
 # trusts the same authors as lib-trusted-review.sh, which the scripts that read other comments use.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
@@ -33,7 +33,7 @@ assert_eq "./data.py:1 ./marker.sh:2 ./sub/commit.sh:1 ./submit-review.sh:1" \
   "$(format_uses "$d" | cut -d: -f1,2 | sort | tr '\n' ' ' | sed 's/ $//')" "the four planted lines"
 
 case_begin "posted-reviews trusts the authors lib-trusted-review.sh trusts (#4125)"
-source "$SCRIPTS/lib-trusted-review.sh"
+source "$SCRIPTS/lib-trusted-review.sh" || exit 1
 BOTS=" other[bot] ,conductor-ai-reviewer[bot],"
 n=0
 while IFS='|' read -r login type assoc want; do

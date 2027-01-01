@@ -2,12 +2,12 @@
 # fix-round.sh (#4655): after the review of a head that changed, does prepare-merge's one iterate-pr
 # call run? End to end against the stub gh of lib-verify-and-merge.sh and the real merge check.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.29.0 or later"
 
-source "$(dirname "$0")/lib-verify-and-merge.sh"
+source "$(dirname "$0")/lib-verify-and-merge.sh" || exit 1
 
 # after MARKER... — the step history once check-pr-ready emitted these markers.
 after() {

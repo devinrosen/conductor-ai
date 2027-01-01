@@ -5,7 +5,7 @@
 # on an unchanged head: a forced / pushback re-review (the full swarm runs, and every reviewer
 # may skip the earlier finding), and the reuse path (the earlier review is handed on).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
@@ -347,7 +347,7 @@ ef_round "Test Coverage" warning fixed "${approve}"
 assert_marker approved
 assert_jq '(.blocking_findings | length) == 0 and (.fixed_elsewhere_findings | length) == 1'
 assert_jq '.fixed_elsewhere_findings[0] | .file == "scripts/build.sh" and .carried_from == "'"${a4:0:8}"'"'
-source "$SCRIPTS/lib-review-sections.sh"
+source "$SCRIPTS/lib-review-sections.sh" || exit 1
 assert_eq "- **Fixed:** \`scripts/build.sh:2\` (Test Coverage) — in another file: tests/test-build.sh covers the UI test build failure" \
   "$(since_review_entry '{"file":"scripts/build.sh","line":2,"reviewer":"Test Coverage"}' "$(flow_output)" "$a4")" "listed as fixed"
 

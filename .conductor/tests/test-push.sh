@@ -2,13 +2,14 @@
 # push.sh and push-rebased.sh with real git against a local bare origin (#3630): the
 # branch guard (base branch, detached HEAD, unexpected branch) and the explicit lease.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # new_case — a bare origin with main, a second clone `other` for pushing to origin, and a
 # work clone on branch `feature` with one commit (not yet on origin); cd into the work clone.
 new_case() {
   local root
   root=$(scratch_dir)
+  need_path "$root" "new_case: root"
   origin="$root/origin.git"
   git init -q --bare "$origin" || die "init bare failed"
   git -C "$origin" symbolic-ref HEAD refs/heads/main

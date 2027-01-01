@@ -6,7 +6,7 @@
 # on the head the step hands on. The workflow around it runs in Rust
 # (workflow::tests::ci_at_approval).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.44.0 or later"
@@ -58,6 +58,7 @@ S
 new_case() {
   local root
   root=$(scratch_dir)
+  need_path "$root" "new_case: root"
   origin="$root/origin.git"
   git init -q --bare "$origin" || die "init bare failed"
   git -C "$origin" symbolic-ref HEAD refs/heads/main

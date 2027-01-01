@@ -13,7 +13,7 @@
 # #4368) and release-after-merge.sh (the finish.sh step). release-ci-checks.sh is in
 # test-release-ci-checks.sh. Not in the pipeline base, like the scripts.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 command -v cargo >/dev/null 2>&1 || die "cargo is required"
 

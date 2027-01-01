@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/release/finish.sh's pull-and-re-exec (#3381), against a scratch origin and clone.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 command -v jq >/dev/null 2>&1 || die "jq is required"
 command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is required"

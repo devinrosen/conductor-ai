@@ -3,7 +3,7 @@
 # database, gets a copy, or must not run. Uses sqlite3 on scratch databases, and a stub
 # conductor for the versions the build supports (#4110).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 command -v sqlite3 > /dev/null 2>&1 || die "sqlite3 is required"
 

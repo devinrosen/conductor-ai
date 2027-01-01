@@ -3,7 +3,7 @@
 # took before the push, and ticket-to-pr's one more try for a missing one. The PR body's
 # `## Measurements` section is in test-push-and-pr.sh and test-pr-body.sh.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 WF="$REPO_ROOT/.conductor/workflows/ticket-to-pr.wf"
 BRIEF="$REPO_ROOT/.conductor/agents/take-measurements.md"

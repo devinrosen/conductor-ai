@@ -5,7 +5,7 @@
 # real repo first, then copies of it with one of the three broken. It checks the names, not the
 # wording. Excluded from the pipeline base (pipeline/base.toml), whose prompts are neutral.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 RULE="One function for each action"
 RULE_DOC="docs/interfaces.md"

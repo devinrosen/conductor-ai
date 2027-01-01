@@ -7,7 +7,7 @@
 # this way. Read one variable with a here-string (`grep -q pat <<< "$v"`), or let grep read
 # all its input (`... | grep pat >/dev/null`).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # lint_targets DIR... — print the *.sh files in each DIR that the rule covers: those with a
 # `set ... pipefail` line, and every lib*.sh, since a sourced library runs under its caller's

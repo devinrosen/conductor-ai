@@ -5,9 +5,9 @@
 # label that a later nextest renames fails here, and scripts/passed-tests.py against the ci
 # profile's JUnit file (#4364). Skipped without `cargo nextest`; CI has it.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 # shellcheck source=../scripts/lib-test-when.sh
-source "$SCRIPTS/lib-test-when.sh"
+source "$SCRIPTS/lib-test-when.sh" || exit 1
 
 CONFIG="$REPO_ROOT/.config/nextest.toml"
 

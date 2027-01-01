@@ -5,8 +5,8 @@
 # set by run.sh) in a command-mode scratch repo: a registered checkout holding
 # [queue.branch_suites], the base branch release/x in a worktree of its own, and the PR's worktree.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
-source "$SCRIPTS/lib-criteria-proof.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
+source "$SCRIPTS/lib-criteria-proof.sh" || exit 1
 
 STUB=$(scratch_dir)
 export STUB

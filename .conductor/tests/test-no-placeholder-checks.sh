@@ -8,7 +8,7 @@
 # A comparison with `{{` stays only where such text really arrives from somewhere else, with a
 # comment `# {{ arrives: <from where>` on the line itself or in the comment lines just above it.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The forms of a comparison with `{{`, as one extended regex: a glob (`*"{{"*`, `'{{'*`), an
 # equality or a bash regex (`= "{{`, `=~ "{{`), an escaped `\{\{` (a regex or a prefix strip such

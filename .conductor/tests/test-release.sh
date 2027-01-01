@@ -8,7 +8,7 @@
 # the hooks and the [release] settings, and the workflow's order puts the head check before a
 # replaceable merge.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 FIXTURES="$TESTS_DIR/fixtures/release"
 WORKFLOWS="$REPO_ROOT/.conductor/workflows"

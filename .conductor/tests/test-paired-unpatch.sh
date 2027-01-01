@@ -4,7 +4,7 @@
 # however often it is resumed). `cargo`, `gh` and `conductor` are stubs; git is real. Not in the
 # pipeline base, like the scripts.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is required"
 export GH_RETRY_DELAYS=0 GIT_PUSH_RETRY_DELAYS=""

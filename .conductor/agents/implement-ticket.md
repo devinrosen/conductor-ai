@@ -34,6 +34,7 @@ Return `proof` in your FLOW_OUTPUT: the acceptance criteria of the issue, each w
 
 - **Criteria.** They are in the ticket you read in step 1. One entry per criterion, all of them, each copied word for word: don't shorten, merge or reword one. Without a checklist, take the requirements the issue states.
 - **Test first.** For each criterion a test can show, write that test before the code that makes it pass. Run that one test and see it fail only when *Commands not to run* allows it; otherwise write it first and go on.
+- **Pipeline tests.** Run pipeline tests only through `.conductor/tests/run.sh`, with `--case TEXT` for a single case; never a copy or an excerpt of a test file.
 - **`tests`.** List the tests that would fail if the criterion didn't hold, whether you wrote them or they were there before. `file` is the path from the repo root. `name` is, for Rust, the test with its module path as nextest prints it (`parser::tests::skips_done_steps`; for a file under `tests/`, the path inside that file); for Swift the function; for a shell fixture test the text of its `case_begin`; otherwise the name as the file has it.
 - **Never claim a test that doesn't show the criterion.** One that asserts something else, replaces the behaviour with a stub or sets up another case is not proof, and the acceptance check reads each one to find that out.
 - **`no_test`.** When no test can show a criterion (a person has to look at it, a real run has to be made, it is a text), give an empty `tests` and the reason, with what does show it. That is a normal answer, not a fault.

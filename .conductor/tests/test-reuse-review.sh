@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # reuse-review.sh and review-scope.sh against a stub gh: who counts as a trusted reviewer (#3421).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
@@ -51,6 +51,7 @@ review() {
 # new_case LOGIN TYPE ASSOC — a scratch repo whose HEAD the stubbed review covers.
 new_case() {
   repo=$(scratch_dir)
+  need_path "$repo" "new_case: repo"
   git -C "$repo" init -q >/dev/null 2>&1 || die "git init failed"
   git -C "$repo" symbolic-ref HEAD refs/heads/main
   git -C "$repo" config commit.gpgsign false

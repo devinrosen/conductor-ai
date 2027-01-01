@@ -5,7 +5,7 @@
 # verify.sh, and its result, normalized by normalize.jq (which removes only the wanted
 # differences that pipeline/README.md lists), must equal the recorded <case>.json.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 REC_FIXTURES="$TESTS_DIR/fixtures/verify/recorded"
 # shellcheck source=fixtures/verify/recorded/cases.sh
 source "$REC_FIXTURES/cases.sh"

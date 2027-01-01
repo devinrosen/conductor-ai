@@ -2,8 +2,8 @@
 # lib-review-sections.sh unit cases: the review heading, the scope line, the skipped-reviewer
 # roster, the in-PR off-diff split and the line tracing behind "Since the last review" (#3665).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
-source "$SCRIPTS/lib-review-sections.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
+source "$SCRIPTS/lib-review-sections.sh" || exit 1
 
 case_begin "review_heading: changes requested outranks incomplete, incomplete outranks partial"
 assert_eq "## Conductor Review Swarm — Changes Requested" "$(review_heading false true 2 6)" "blocking"

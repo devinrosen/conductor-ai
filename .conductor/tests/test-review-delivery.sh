@@ -2,11 +2,11 @@
 # lib-review-delivery.sh unit cases: the `[review] delivery` setting, and posted_reviews, which
 # reads the reviews or review comments back through `conductor pipeline posted-reviews` (#3626, #4125).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
-source "$SCRIPTS/lib-review-delivery.sh"
+source "$SCRIPTS/lib-review-delivery.sh" || exit 1
 
 unset REVIEW_DELIVERY CONDUCTOR_PIPELINE_REPO REVIEW_SKIPPED_REVIEWERS REVIEW_SINCE_LAST_REVIEW REVIEW_COVERAGE \
   REVIEW_REREVIEW_AFTER_CONFLICT

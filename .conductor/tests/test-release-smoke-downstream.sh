@@ -2,7 +2,7 @@
 # scripts/release/smoke-downstream.sh against a scratch repo, with a stub conductor that
 # records its arguments and checks the unpacked base it is handed (#3594).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 SMOKE="$REPO_ROOT/scripts/release/smoke-downstream.sh"
 

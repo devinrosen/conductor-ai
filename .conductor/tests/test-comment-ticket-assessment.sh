@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # comment-ticket-assessment.sh against a stub gh: bad input fails the step (#3537).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   comment.fail  `gh issue comment` fails

@@ -20,7 +20,7 @@
 # The plan brief asks for existing code first and for the lists Reuse, Placement and Tests removed or
 # reversed, and the implement brief uses the Reuse list (#4724).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 AGENTS="$(cd "$SCRIPTS/.." && pwd)/agents"
 
@@ -363,5 +363,12 @@ check_phrases "$AGENTS/review-test-coverage.md" 'a ruling never settles one'
 grep -l 're-raise of your' "$AGENTS"/review-*.md "$AGENTS/../prompts/review-diff-scope.md" \
   && fail "the briefs above still ask for a re-raise instead of a ruling"
 grep -E '^  previous\?:' "$AGENTS/../schemas/review-findings.yaml" >/dev/null || fail "review-findings.yaml has no optional previous list"
+
+# An excerpt of a test file, run without lib.sh, pushed to GitHub (#4784).
+case_begin "the implementing briefs run pipeline tests only through run.sh, with --case for one case (#4784)"
+for brief in implement.md implement-ticket.md; do
+  check_phrases "$AGENTS/$brief" 'Run pipeline tests only through `.conductor/tests/run.sh`' '`--case TEXT` for a single case' \
+    'never a copy or an excerpt of a test file'
+done
 
 finish

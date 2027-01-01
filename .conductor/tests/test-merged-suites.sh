@@ -6,7 +6,7 @@
 # Which entries match is `conductor pipeline verify-plan`'s decision (VERIFY_CONFIG_CONDUCTOR,
 # set by run.sh), tested in Rust; these cases check what is passed to it and what comes out.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 STUB_DIR=$(scratch_dir)
 export STUB_DIR

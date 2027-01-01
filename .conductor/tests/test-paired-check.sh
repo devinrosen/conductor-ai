@@ -3,7 +3,7 @@
 # each reason that refuses it. `gh` is a stub that answers from files; conductor's database is a
 # fixture. Not in the pipeline base, like the script.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is required"
 export GH_RETRY_DELAYS=0
