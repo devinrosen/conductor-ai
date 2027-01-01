@@ -1097,7 +1097,7 @@ pub(super) fn retry_plan_or_none(conn: &Connection, item: &QueueItem) -> Option<
 
 /// Where a resume of an item's run goes on from (#4561).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ResumePoint {
+pub(crate) enum ResumePoint {
     /// From this step of the item's own run, which runs again.
     Step(String),
     /// Where the run tree paused at a step boundary (the cost cap, or any pause), with no step:
@@ -1108,7 +1108,7 @@ pub(super) enum ResumePoint {
 
 impl ResumePoint {
     /// The step a resume names: `None` for a paused run, which goes on where it paused.
-    pub(super) fn into_step(self) -> Option<String> {
+    pub(crate) fn into_step(self) -> Option<String> {
         match self {
             ResumePoint::Step(step) => Some(step),
             ResumePoint::Paused { .. } => None,
@@ -1160,21 +1160,36 @@ fn resume_steps_with(
         }
     };
     // The run of each item that a resume can take, as [`resumable_run`] checks it.
-    let resumable: Vec<(&QueueItem, &str)> = items
+    let resumable: Vec<(&QueueItem, &crate::workflow::ConductorWorkflowRun)> = items
         .iter()
         .filter_map(|item| {
-            let run_id = item.workflow_run_id.as_deref()?;
-            let run = runs.get(run_id)?;
+            let run = runs.get(item.workflow_run_id.as_deref()?)?;
             let resumes =
                 crate::workflow::validate_resume_preconditions(&run.status, false, None).is_ok();
             let worktree = item
                 .worktree_id
                 .as_deref()
                 .is_some_and(|id| worktrees.contains(id));
-            (resumes && worktree).then_some((*item, run_id))
+            (resumes && worktree).then_some((*item, run))
         })
         .collect();
-    let mut ids: Vec<String> = resumable.iter().map(|(_, run)| run.to_string()).collect();
+    let of_runs: Vec<_> = resumable.iter().map(|(_, run)| *run).collect();
+    let points = resume_points(conn, &of_runs)?;
+    for (item, run) in resumable {
+        out.insert(item.id.clone(), points.get(&run.id).cloned());
+    }
+    Ok(out)
+}
+
+/// Where a resume of each of `runs` goes on from, by run ID, in a fixed number of queries: the
+/// one rule for a queue item's run and for a run outside the queue (#4637). It doesn't ask
+/// whether the run can be resumed. A run with no step to name isn't in the map.
+pub(crate) fn resume_points(
+    conn: &Connection,
+    runs: &[&crate::workflow::ConductorWorkflowRun],
+) -> Result<HashMap<String, ResumePoint>> {
+    let mut out = HashMap::new();
+    let mut ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
     ids.sort_unstable();
     ids.dedup();
     let failed = crate::workflow::get_last_failed_steps(conn, &ids)?;
@@ -1182,26 +1197,26 @@ fn resume_steps_with(
     // step (#4561): the step it paused before has no row yet, may be no step at all (an `if`),
     // or is in a child run, which a resume from the root's `workflow:<name>` step would end.
     // Asked first, so that a failed row of an earlier attempt doesn't win.
-    let mut paused: Vec<(&QueueItem, &str)> = Vec::new();
-    let mut rest = Vec::new();
-    for (item, run_id) in resumable {
-        if let Some(at) = runs.get(run_id).and_then(paused_at) {
-            paused.push((item, at));
-            continue;
+    let mut paused: Vec<(&str, &str)> = Vec::new();
+    let mut rest: Vec<&str> = Vec::new();
+    for run in runs {
+        if let Some(at) = paused_at(run) {
+            paused.push((run.id.as_str(), at));
+        } else if let Some(step) = failed.get(&run.id) {
+            let point = ResumePoint::Step(step.step_name.clone());
+            out.insert(run.id.clone(), point);
+        } else {
+            rest.push(run.id.as_str());
         }
-        if let Some(step) = failed.get(run_id) {
-            out.insert(
-                item.id.clone(),
-                Some(ResumePoint::Step(step.step_name.clone())),
-            );
-            continue;
-        }
-        rest.push((item, run_id));
     }
     // The steps of the unfinished runs and of the runs that paused, in one read.
-    let step_runs: Vec<&str> = rest.iter().chain(&paused).map(|(_, run)| *run).collect();
+    let step_runs: Vec<&str> = rest
+        .iter()
+        .copied()
+        .chain(paused.iter().map(|(_, at)| *at))
+        .collect();
     let steps = crate::workflow::get_steps_for_runs(conn, &step_runs)?;
-    for (item, at) in paused {
+    for (run_id, at) in paused {
         // The last step the run that paused finished: the child's, for a pause in a child.
         let after = last_step_name(
             &steps,
@@ -1209,9 +1224,9 @@ fn resume_steps_with(
             |s| s.status == WorkflowStepStatus::Completed,
             |s| &s.ended_at,
         );
-        out.insert(item.id.clone(), Some(ResumePoint::Paused { after }));
+        out.insert(run_id.to_string(), ResumePoint::Paused { after });
     }
-    for (item, run_id) in rest {
+    for run_id in rest {
         let step = last_step_name(
             &steps,
             run_id,
@@ -1222,9 +1237,10 @@ fn resume_steps_with(
                 )
             },
             |s| &s.started_at,
-        )
-        .map(ResumePoint::Step);
-        out.insert(item.id.clone(), step);
+        );
+        if let Some(step) = step {
+            out.insert(run_id.to_string(), ResumePoint::Step(step));
+        }
     }
     Ok(out)
 }

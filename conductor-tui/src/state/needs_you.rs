@@ -392,4 +392,35 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+
+    /// A failed run outside the queue (#4637) shows the command that answers it.
+    #[test]
+    fn load_finds_the_command_for_a_failed_run() {
+        use conductor_core::test_helpers::{
+            insert_test_wf_run, make_test_wf_run_resumable, set_test_wf_run_repo,
+            set_test_wf_run_times, setup_db,
+        };
+        let conn = setup_db();
+        insert_test_wf_run(&conn, "f1", "release", "failed", Some("boom"));
+        set_test_wf_run_repo(&conn, "f1", "r1");
+        let ended = Utc::now().to_rfc3339();
+        set_test_wf_run_times(&conn, "f1", &ended, Some(&ended));
+        let command = |conn: &Connection| {
+            let view = load_needs_you(conn, &Config::default());
+            assert_eq!(view.rows.len(), 1);
+            match &view.rows[0].target {
+                NeedsYouTarget::Answer(AnswerTarget::Queue { command }) => command.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            command(&conn).as_deref(),
+            Some("conductor workflow dismiss f1")
+        );
+        make_test_wf_run_resumable(&conn, "f1");
+        assert_eq!(
+            command(&conn).as_deref(),
+            Some("conductor workflow resume f1")
+        );
+    }
 }

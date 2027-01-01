@@ -22,7 +22,17 @@ use crate::state::AppState;
 ///
 /// The same requests the wait model collects: gates on runs outside the queue that wait for a
 /// person, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or
-/// already fixed) and agent questions. Requests with the same `since` keep that order.
+/// already fixed), agent questions, and runs outside the queue that failed. Requests with the
+/// same `since` keep that order.
+///
+/// A failed run outside the queue has the kind `failed` and a `run` subject. It is a top-level run
+/// that failed, stopped or needs a resume and ended in the last 2 days. It isn't listed when a
+/// newer top-level run exists in its worktree (whatever that run's status), when it was dismissed,
+/// when a person rejected its gate, when it refused on purpose or waits for a usage reset, or when
+/// it belongs to an open queue item or a base branch's device suites. Its action `dismiss` is
+/// `POST /api/workflows/runs/{id}/dismiss`. `about.run_error` says why the run in `about.run_id`
+/// failed, for every request.
+///
 /// Claimed requests are included, with `request.claim` set. Each `about` field is `null` when
 /// the server doesn't know it. `handling` says whether an agent is handling the request, and
 /// until when (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. A request in an
