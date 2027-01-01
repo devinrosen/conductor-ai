@@ -23,7 +23,12 @@ use common::scripted::{json_answer, redirect_to, Scripted};
 use common::server::{start_server, start_server_with, Running};
 use common::{apply_fixed_env, conductor_cmd};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version a server here says it is: the release runs what reads it after the version bump
+/// (docs/development.md, "Tests that depend on the version").
+mod release_version {
+    pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+}
+use release_version::VERSION;
 
 /// Every key the tests of this process made, for [`assert_no_key`].
 static KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
