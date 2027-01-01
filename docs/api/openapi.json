@@ -5828,7 +5828,7 @@
             "type": "integer"
           },
           "last_change_at": {
-            "description": "When the step last made progress: an agent's event or a line in its log, or the last output\nof a script that reported progress. `null` for any other script.",
+            "description": "When the step last made progress: an agent's event or a line in its log, or the last\nprogress of a script that reported progress, not before the `until` of a quiet wait that\npassed. `null` for any other script.",
             "type": [
               "string",
               "null"
@@ -5844,7 +5844,7 @@
           },
           "level": {
             "$ref": "#/components/schemas/DelayLevel",
-            "description": "`slow` is past its limit. `stalled` is a step that has also made no progress for\n`[queue] stall_floor_minutes`: an agent without an event or a line in its log, or a script\nthat reported progress and printed nothing since. A script that never reported progress is\nonly ever `slow`."
+            "description": "`slow` is past its limit. `stalled` is a step that has also made no progress for\n`[queue] stall_floor_minutes`: an agent without an event or a line in its log, or a script\nthat reported progress and no new progress since, whatever it printed. A script that never\nreported progress is only ever `slow`, and so is one that waits quietly before its `until`.\nOne that waits for a person is not delayed while it waits (#4616)."
           },
           "limit_secs": {
             "description": "The time from which it counts as slow.",

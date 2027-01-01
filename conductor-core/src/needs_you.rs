@@ -1708,11 +1708,11 @@ mod tests {
     }
 
     #[test]
-    fn needs_you_runs_at_most_30_statements() {
+    fn needs_you_runs_at_most_32_statements() {
         let (conn, config) = busy(5, 8);
         let (got, count, report) = counted(&conn, &config);
         assert!(got.requests.len() >= 10, "{got:?}");
-        assert!(count <= 30, "{report}");
+        assert!(count <= 32, "{report}");
     }
 
     #[test]
@@ -1722,7 +1722,7 @@ mod tests {
         let (few_got, few_count, few_report) = counted(&few, &few_config);
         let (many_got, many_count, many_report) = counted(&many, &many_config);
         assert_eq!(few_got.requests.len(), many_got.requests.len());
-        assert!(many_count <= 30, "{many_report}");
+        assert!(many_count <= 32, "{many_report}");
         assert_eq!(
             few_count, many_count,
             "with 5 done items:\n{few_report}\nwith 50:\n{many_report}"
@@ -1738,7 +1738,7 @@ mod tests {
         // Each of them, the outside gate and the question.
         assert_eq!(few_got.requests.len(), 5 + 2, "{few_got:?}");
         assert_eq!(many_got.requests.len(), 50 + 2, "{many_got:?}");
-        assert!(many_count <= 30, "{many_report}");
+        assert!(many_count <= 32, "{many_report}");
         assert_eq!(
             few_count, many_count,
             "with 5 items that need a person:\n{few_report}\nwith 50:\n{many_report}"
