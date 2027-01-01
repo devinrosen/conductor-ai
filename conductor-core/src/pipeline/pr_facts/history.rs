@@ -56,27 +56,8 @@ pub(super) fn local_ahead(repo: &Path, pr_head: &str) -> Option<super::LocalAhea
     let (Some(Ok(behind)), Some(Ok(ahead))) = (counts.next(), counts.next()) else {
         return None;
     };
-    let log = git(
-        repo,
-        &[
-            "log",
-            "--reverse",
-            "--format=%H%x1f%s",
-            &format!("{pr_head}..HEAD"),
-        ],
-    )
-    .ok()?;
-    let commits = log
-        .lines()
-        .filter_map(|line| {
-            let (sha, subject) = line.split_once('\u{1f}')?;
-            Some(super::LocalCommit {
-                sha: sha.to_string(),
-                subject: subject.to_string(),
-            })
-        })
-        .take(super::MAX_LOCAL_COMMITS)
-        .collect();
+    let mut commits = super::commits_between(repo, &format!("{pr_head}..HEAD"))?;
+    commits.truncate(super::MAX_LOCAL_COMMITS);
     Some(super::LocalAhead {
         commits,
         ahead,

@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 
 use super::check;
 use super::interrupted_fix::{
-    fix_state, named_commits, short, FixState, InterruptedFix, LocalCommit, HEAD_NOT_PUSHED,
+    fix_state, named_commits, FixState, InterruptedFix, LocalCommit, HEAD_NOT_PUSHED,
 };
 use super::ops::RetryMade;
 use super::parking::{park_kind, ParkKind};
@@ -60,6 +60,7 @@ use super::runkon::mapping::runkon_option;
 use super::{clear_park, get_item, list_live_items, ParkedFrom, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
 use crate::github::parse_github_remote;
+use crate::pipeline::accepted_tests::short;
 pub use crate::refusals::{RetryRefusal, RetryRefusalReason};
 use crate::workflow::{WaitingOn, WorkflowRunStatus, WorkflowStepStatus, ROOTS_TREE_CTE};
 
@@ -765,7 +766,7 @@ fn merge_again_of(found: Option<&MergeFix>) -> (String, Option<HandStep>) {
             };
             let to_drop = match fix {
                 Some((fix, _)) => format!(
-                    "`git -C {} reset --hard {}`",
+                    "`git -C {} {RESET_ARGS} {}`",
                     worktree.path,
                     short(&fix.head_sha)
                 ),
@@ -778,10 +779,7 @@ fn merge_again_of(found: Option<&MergeFix>) -> (String, Option<HandStep>) {
                      if the checks pass."
                 ),
                 Some(HandStep {
-                    command: format!(
-                        "git -C {} push origin HEAD:{}",
-                        worktree.path, worktree.branch
-                    ),
+                    command: format!("git -C {} {PUSH_ARGS}{}", worktree.path, worktree.branch),
                     does: format!(
                         "Pushes the local commits the PR lacks, so the merge checks can pass; \
                          then retry. To drop them instead: {to_drop}."
@@ -791,6 +789,12 @@ fn merge_again_of(found: Option<&MergeFix>) -> (String, Option<HandStep>) {
         }
     }
 }
+
+/// The arguments of the push and the reset this module advises for a branch that isn't the PR
+/// head. `pr-ready-rules.py` advises the same in its refusal; `advice_agrees_with_the_refusal`
+/// keeps the two alike.
+const PUSH_ARGS: &str = "push origin HEAD:";
+const RESET_ARGS: &str = "reset --hard";
 
 /// [`MergeFix`] of each of `items` the merge lane parked that has one, by item ID. Git runs only
 /// for an item whose last merge run recorded a fix it didn't push, or whose park reason is the
@@ -1698,4 +1702,23 @@ pub(super) fn close_issue(
             ))
         })?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod advice_tests {
+    use super::{PUSH_ARGS, RESET_ARGS};
+
+    /// The refusal of `pr-ready-rules.py` and `queue show` give the same push and reset (#4766).
+    #[test]
+    fn advice_agrees_with_the_refusal() {
+        let rules = include_str!("../../../.conductor/scripts/pr-ready-rules.py");
+        assert!(
+            rules.contains(&format!("git {PUSH_ARGS}")),
+            "push advice differs"
+        );
+        assert!(
+            rules.contains(&format!("git {RESET_ARGS}")),
+            "reset advice differs"
+        );
+    }
 }

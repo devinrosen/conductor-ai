@@ -243,6 +243,27 @@ pub struct LocalCommit {
 /// The most commits [`LocalAhead::commits`] lists.
 pub const MAX_LOCAL_COMMITS: usize = 10;
 
+/// The commits in `range` (`a..b`) of `repo`, oldest first; `None` when git can't list them.
+/// The one place that lists commits for a person: the merge check and the queue both call it.
+pub fn commits_between(repo: &Path, range: &str) -> Option<Vec<LocalCommit>> {
+    let (code, out, _) =
+        super::device_on_base::git_run(repo, &["log", "--reverse", "--format=%H%x1f%s", range]);
+    if code != Some(0) {
+        return None;
+    }
+    Some(
+        out.lines()
+            .filter_map(|line| {
+                let (sha, subject) = line.split_once('\u{1f}')?;
+                Some(LocalCommit {
+                    sha: sha.to_string(),
+                    subject: subject.to_string(),
+                })
+            })
+            .collect(),
+    )
+}
+
 /// A fact that is null because it couldn't be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Unreadable {

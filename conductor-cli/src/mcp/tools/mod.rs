@@ -39,8 +39,6 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
     "conductor_queue_pool_list",
     "conductor_queue_milestone_report",
     "conductor_queue_recap",
-    // Reads the queue from the database alone, never asking GitHub.
-    "conductor_queue_show",
     "conductor_get_review",
     "conductor_list_worktrees",
     "conductor_list_tickets",
@@ -54,6 +52,9 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
 /// these out would report failure for work that is still in progress.
 #[cfg(test)]
 const OTHER_TOOLS: &[&str] = &[
+    // Never asks GitHub, but for a parked merge item it runs git in the item's worktree (#4766):
+    // no database-only timeout fits it.
+    "conductor_queue_show",
     "conductor_create_worktree",
     "conductor_delete_worktree",
     "conductor_sync_tickets",

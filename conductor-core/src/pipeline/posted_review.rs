@@ -56,7 +56,7 @@ pub(super) fn is_sha(text: &str) -> bool {
 
 /// Whether `text` is a full commit ID: [`is_sha`] with all 40 digits. For a recorded commit,
 /// which is never shortened.
-pub(super) fn is_full_sha(text: &str) -> bool {
+pub(crate) fn is_full_sha(text: &str) -> bool {
     text.len() == 40 && is_sha(text)
 }
 

@@ -4,8 +4,7 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::test_helpers::{
-    git_fixture, git_rev, insert_test_step_output, insert_test_wf_run, insert_test_wf_step,
-    setup_db, write_fixture,
+    git_fixture, git_rev, insert_test_wf_run, insert_test_wf_step, setup_db, write_fixture,
 };
 
 /// A worktree whose PR head (`head`) has the fix agent's one commit on top (`fix`).
@@ -51,50 +50,7 @@ impl Worktree {
 /// before the push: the interruption between the fix commit and the push.
 fn interrupted(conn: &Connection, root: &str, fix: &str, head_sha: &str, fix_head: &str) {
     insert_test_wf_run(conn, root, "prepare-merge", "failed", Some("Step failed"));
-    insert_test_wf_run(conn, fix, FIX_WORKFLOW, "failed", Some("Step failed"));
-    conn.execute(
-        "UPDATE workflow_runs SET parent_workflow_run_id = ?2, inputs = ?3 WHERE id = ?1",
-        rusqlite::params![
-            fix,
-            root,
-            serde_json::json!({
-                "head_sha": head_sha, "pr_number": "7", "base_branch": "main",
-                "first_verification": "{\"failed_criteria\":[]}", "linked_issues": "3",
-                "person_note": "", "sent_back": "",
-            })
-            .to_string()
-        ],
-    )
-    .unwrap();
-    let output = serde_json::json!({
-        "markers": [], "context": "safe",
-        "fix_report": "{\"fixes\":[],\"test_changes\":[],\"summary\":\"s\"}",
-        "fix_head": fix_head,
-        "fix_commits": serde_json::json!([{"sha": fix_head, "subject": "fix: the failed criterion"}]).to_string(),
-    });
-    insert_test_step_output(
-        conn,
-        &format!("{fix}-check"),
-        fix,
-        CHECK_STEP,
-        "script",
-        1,
-        "2026-01-01T00:00:01Z",
-        "[]",
-        &output.to_string(),
-    );
-    insert_test_wf_step(
-        conn,
-        &format!("{fix}-verify"),
-        fix,
-        "workflow:verify",
-        "workflow",
-        "failed",
-        2,
-        "2026-01-01T00:00:02Z",
-        None,
-        Some("interrupted"),
-    );
+    crate::test_helpers::insert_interrupted_fix_run(conn, root, fix, head_sha, fix_head);
 }
 
 fn step(conn: &Connection, run: &str, name: &str, status: &str, output: &str) {

@@ -59,6 +59,10 @@ workflow prepare-merge {
     env = { CONTINUE_FIX = "{{continue_fix}}" DRY_RUN = "{{dry_run}}" }
   }
 
+  // This is one of three `call workflow fix-failed-verification` here (this one, the note-fix
+  // one and the try_fix one). The same name is safe: each sits in an `if` on a marker that resume
+  // restores, and a branch not taken uses no occurrence slot, so the n-th saved row of the call
+  // is the n-th branch the run took, in the same order (docs/workflow/language.md, Resume).
   if continue-fix.continue_fix {
     call workflow fix-failed-verification {
       inputs {

@@ -946,7 +946,7 @@ mod continue_fix {
     use super::*;
     use crate::queue::runner::{CONTINUE_FIX_INPUT, PREPARE_WORKFLOW};
     use crate::queue::{retry_item, retry_plan, IssueCloser, RetryAction, RetryRequest};
-    use crate::test_helpers::{git_fixture, git_rev, insert_test_step_output, write_fixture};
+    use crate::test_helpers::{git_fixture, git_rev, write_fixture};
 
     struct NoClose;
 
@@ -1016,51 +1016,8 @@ mod continue_fix {
                 .unwrap();
 
             let fix_run = format!("{prepare}-fix");
-            crate::test_helpers::insert_test_wf_run(
-                &self.conn,
-                &fix_run,
-                "fix-failed-verification",
-                "failed",
-                Some("Step failed"),
-            );
-            let inputs = serde_json::json!({
-                "head_sha": head, "pr_number": "7", "base_branch": "main", "linked_issues": "",
-                "first_verification": "{\"failed_criteria\":[]}", "person_note": "", "sent_back": "",
-            });
-            self.conn
-                .execute(
-                    "UPDATE workflow_runs SET parent_workflow_run_id = ?2, inputs = ?3 WHERE id = ?1",
-                    [fix_run.as_str(), prepare.as_str(), inputs.to_string().as_str()],
-                )
-                .unwrap();
-            let commits = serde_json::json!([{"sha": fix, "subject": "fix: the failed criterion"}]);
-            let recorded = serde_json::json!({
-                "markers": [], "context": "The fix is safe to build and test.",
-                "fix_report": "{\"fixes\":[],\"test_changes\":[],\"summary\":\"s\"}",
-                "fix_head": fix, "fix_commits": commits.to_string(),
-            });
-            insert_test_step_output(
-                &self.conn,
-                &format!("{fix_run}-check"),
-                &fix_run,
-                "check-acceptance-fix",
-                "script",
-                1,
-                "2026-01-01T00:00:01Z",
-                "[]",
-                &recorded.to_string(),
-            );
-            insert_test_wf_step(
-                &self.conn,
-                &format!("{fix_run}-verify"),
-                &fix_run,
-                "workflow:verify",
-                "workflow",
-                "failed",
-                2,
-                "2026-01-01T00:00:02Z",
-                None,
-                Some("the run ended"),
+            crate::test_helpers::insert_interrupted_fix_run(
+                &self.conn, &prepare, &fix_run, &head, &fix,
             );
             self.fail_step(
                 &prepare,

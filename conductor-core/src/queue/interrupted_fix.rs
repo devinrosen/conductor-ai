@@ -21,6 +21,9 @@ use std::path::Path;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use crate::error::Result;
+use crate::pipeline::accepted_tests::short;
+use crate::pipeline::posted_review::is_full_sha;
+use crate::pipeline::pr_facts::commits_between;
 pub use crate::pipeline::pr_facts::LocalCommit;
 use crate::workflow::ROOTS_TREE_CTE;
 
@@ -209,10 +212,6 @@ fn unpushed_fix(run: FixRun) -> Option<InterruptedFix> {
     })
 }
 
-fn is_full_sha(text: &str) -> bool {
-    text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// The root of the tree a launch of `workflow` for `item` looks for an interrupted fix in: its
 /// last merge run, which [`super::retry`] reads as `prepare_run_id`, else `merge_run_id`. A merge
 /// again forgets `merge_run_id` (a repo without `merge-prepared`), so then it is the newest
@@ -332,39 +331,14 @@ pub fn named_commits(commits: &[LocalCommit]) -> String {
     text
 }
 
-/// The first 7 characters of a commit ID.
-pub fn short(sha: &str) -> &str {
-    sha.get(..7).unwrap_or(sha)
-}
-
 /// The commits of `HEAD` that `base` lacks, oldest first; none when git can't list them.
 fn commits_since(worktree: &Path, base: &str) -> Vec<LocalCommit> {
-    git(
-        worktree,
-        &[
-            "log",
-            "--reverse",
-            "--format=%H%x1f%s",
-            &format!("{base}..HEAD"),
-        ],
-    )
-    .unwrap_or_default()
-    .lines()
-    .filter_map(|line| {
-        let (sha, subject) = line.split_once('\u{1f}')?;
-        Some(LocalCommit {
-            sha: sha.to_string(),
-            subject: subject.to_string(),
-        })
-    })
-    .collect()
+    commits_between(worktree, &format!("{base}..HEAD")).unwrap_or_default()
 }
 
+/// Whether `ancestor` is on `of`; a git failure counts as no.
 fn is_ancestor(worktree: &Path, ancestor: &str, of: &str) -> bool {
-    crate::git::git_in(worktree)
-        .args(["merge-base", "--is-ancestor", ancestor, of])
-        .output()
-        .is_ok_and(|out| out.status.success())
+    super::release_wait::is_ancestor(worktree, ancestor, of).unwrap_or(false)
 }
 
 /// What `git args` prints in `worktree`, trimmed; `None` when it fails.

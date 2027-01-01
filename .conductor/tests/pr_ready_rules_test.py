@@ -235,6 +235,20 @@ class ThePr(RulesTest):
         document["local_ahead"]["ahead"] = 12
         self.refuses(document, "head_pushed", "12 commits", "fix: the failed criterion and 11 more")
 
+    def test_a_branch_name_with_shell_characters_is_quoted_in_the_push_advice_4766(self) -> None:
+        document = facts(local_head=OLD)
+        document["pr"]["head_branch"] = "feat/x;touch$IFS/tmp/y"
+        document["local_ahead"] = {
+            "commits": [{"sha": OLD, "subject": "fix: the failed criterion"}],
+            "ahead": 1,
+            "behind": 0,
+        }
+        self.refuses(
+            document,
+            "head_pushed",
+            "(`git push origin HEAD:'feat/x;touch$IFS/tmp/y'`)",
+        )
+
     def test_a_diverged_branch_names_both_sides_4766(self) -> None:
         document = facts(local_head=OLD)
         document["local_ahead"] = {

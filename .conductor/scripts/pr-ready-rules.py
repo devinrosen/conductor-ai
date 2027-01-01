@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
@@ -188,7 +189,7 @@ def head_not_pushed(facts: PrFacts, pr: Pr, local: str) -> str:
         )
     return (
         f"{text}: it has {commits} that PR #{pr['number']} lacks ({listed}); push them "
-        f"(`git push origin HEAD:{pr['head_branch']}`) or drop them (`git reset --hard {head}`) "
+        f"(`git push origin HEAD:{shlex.quote(pr['head_branch'])}`) or drop them (`git reset --hard {head}`) "
         "in the worktree, then retry"
     )
 
