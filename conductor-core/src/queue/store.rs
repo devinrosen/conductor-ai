@@ -154,11 +154,22 @@ impl<'c> Stores<'c> {
         conn: &Connection,
         ticket_ids: &std::collections::HashSet<String>,
     ) -> Result<Vec<Row>> {
+        self.rows_where(conn, |payload| ticket_ids.contains(&payload.ticket_id))
+    }
+
+    /// The items whose payload `keep` holds for, in queue order, finished ones included, as
+    /// [`rows_of_tickets`](Self::rows_of_tickets) reads them: every stored item is listed and its
+    /// payload decoded, and only those kept are read in full.
+    pub(crate) fn rows_where(
+        &self,
+        conn: &Connection,
+        keep: impl Fn(&ConductorItem) -> bool,
+    ) -> Result<Vec<Row>> {
         let stored: Vec<_> = self
             .queue
             .list()?
             .into_iter()
-            .filter(|s| decode(s).map_or(true, |i| ticket_ids.contains(&i.payload.ticket_id)))
+            .filter(|s| decode(s).map_or(true, |i| keep(&i.payload)))
             .collect();
         read_rows(conn, &*self.queue, stored)
     }

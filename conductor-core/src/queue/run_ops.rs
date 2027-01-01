@@ -516,6 +516,8 @@ pub enum ResumeRefusal {
     /// The run, or the root of its tree, was refused on purpose (#4077): a resume would refuse
     /// again.
     Refused,
+    /// The queue replaced the run with a newer run of its item (#4799): its `replaced_by`.
+    Replaced,
 }
 
 /// A resume that didn't start. The run is as it was.
@@ -725,6 +727,17 @@ impl Resumer {
         let Some(run) = get_workflow_run(&conn, &run.id)? else {
             return Err(not_found(&run.id));
         };
+        // Read again here rather than taken from the run's `replaced_by`, whose read failing
+        // leaves `null`: a failed read is an error, not a yes (#4799).
+        if let Some(replacement) = super::replaced::replacement_of(&conn, &run)? {
+            return Err(refuse(
+                ResumeRefusal::Replaced,
+                format!(
+                    "Cannot resume workflow run {}: run {} of queue item {} replaced it.",
+                    run.id, replacement.run_id, replacement.item_label
+                ),
+            ));
+        }
         if run.worktree_id.is_none() && run.repo_id.is_none() && run.ticket_id.is_none() {
             return Err(refuse(
                 ResumeRefusal::NoTarget,

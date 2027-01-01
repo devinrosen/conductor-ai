@@ -47,6 +47,15 @@ pub struct ConductorWorkflowRun {
     /// another run started, and when the repo has no open milestone of that title. The run's own
     /// `status` and gate say how the release goes.
     pub releases_milestone: Option<crate::milestones::ReleasedMilestone>,
+    /// The run that replaced this one (#4799): a newer run of the same role of the queue item of
+    /// the run's ticket or worktree, which took over from this failed or stopped run. Such a run
+    /// can't be resumed. The roles are the ticket's work (the item's workflow) and its merge
+    /// (`prepare-merge`, `merge-prepared` and `verify-and-merge`). `null` when nothing replaced
+    /// the run: it isn't a failed or stopped top-level run, it is one of its item's current runs,
+    /// the newest item of its ticket or worktree has no newer run of its role, it is a run such
+    /// as `review-pr` that has neither role, it has no queue item (or its item was removed), or
+    /// the queue couldn't be read.
+    pub replaced_by: Option<RunReplacement>,
     #[serde(flatten)]
     pub figures: RunFigures,
     #[serde(flatten)]
@@ -327,6 +336,15 @@ pub struct ListedConductorWorkflowRun {
     /// another run started, and when the repo has no open milestone of that title. The run's own
     /// `status` and gate say how the release goes.
     pub releases_milestone: Option<crate::milestones::ReleasedMilestone>,
+    /// The run that replaced this one (#4799): a newer run of the same role of the queue item of
+    /// the run's ticket or worktree, which took over from this failed or stopped run. Such a run
+    /// can't be resumed. The roles are the ticket's work (the item's workflow) and its merge
+    /// (`prepare-merge`, `merge-prepared` and `verify-and-merge`). `null` when nothing replaced
+    /// the run: it isn't a failed or stopped top-level run, it is one of its item's current runs,
+    /// the newest item of its ticket or worktree has no newer run of its role, it is a run such
+    /// as `review-pr` that has neither role, it has no queue item (or its item was removed), or
+    /// the queue couldn't be read.
+    pub replaced_by: Option<RunReplacement>,
     #[serde(flatten)]
     pub figures: RunFigures,
     #[serde(flatten)]
@@ -346,6 +364,7 @@ impl From<&ConductorWorkflowRun> for ListedConductorWorkflowRun {
             stop_reason: run.stop_reason.clone(),
             refused: run.refused.clone(),
             releases_milestone: run.releases_milestone.clone(),
+            replaced_by: run.replaced_by.clone(),
             figures: run.figures.clone(),
             waits_so_far: run.waits_so_far.clone(),
         }
@@ -387,6 +406,14 @@ impl FailedOrStopped for runkon_flow::status::WorkflowStepStatus {
 pub struct RunRefusal {
     /// The refusal's reason: the run's stop reason without its `refused: ` prefix.
     pub reason: String,
+}
+
+/// The run that replaced a failed or stopped run (#4799).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunReplacement {
+    /// The ID of the newer run of the queue item that took over.
+    pub run_id: String,
 }
 
 /// A usage-limit failure waiting for its window to reset.
@@ -919,6 +946,9 @@ mod tests {
             }),
             figures: RunFigures::default(),
             releases_milestone: None,
+            replaced_by: Some(RunReplacement {
+                run_id: "new".into(),
+            }),
             waits_so_far: RunWaitsSoFar::default(),
         };
         let full = serde_json::to_value(&run).unwrap();
@@ -930,7 +960,13 @@ mod tests {
         assert!(expected.remove("definition_snapshot"));
         expected.insert("inputs_left_out".into());
         assert_eq!(keys(&listed), expected);
-        for key in ["usage_limit", "stop_reason", "refused", "worktree_id"] {
+        for key in [
+            "usage_limit",
+            "stop_reason",
+            "refused",
+            "worktree_id",
+            "replaced_by",
+        ] {
             assert_eq!(listed[key], full[key], "{key}");
         }
     }

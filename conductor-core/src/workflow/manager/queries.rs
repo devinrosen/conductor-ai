@@ -222,6 +222,32 @@ fn enrich_runs(conn: &Connection, runs: &mut [ConductorWorkflowRun]) {
     }
     fill_waits_so_far(conn, runs);
     fill_releases_milestone(conn, runs);
+    fill_replaced_by(conn, runs);
+}
+
+/// Set `replaced_by` of each failed or stopped root run that a newer run of its queue item
+/// replaced (#4799), by [`crate::queue::replaced::replacements`]: no query when no run can be
+/// replaced, and a fixed number for any number that can. On an error the runs keep `null`, with a
+/// warning.
+fn fill_replaced_by(conn: &Connection, runs: &mut [ConductorWorkflowRun]) {
+    let listed: Vec<&ConductorWorkflowRun> = runs.iter().collect();
+    let found = match crate::queue::replaced::replacements(conn, &listed) {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!("could not read which queue runs replaced failed or stopped runs: {e}");
+            return;
+        }
+    };
+    if found.is_empty() {
+        return;
+    }
+    for run in runs.iter_mut() {
+        if let Some(replacement) = found.get(&run.id) {
+            run.replaced_by = Some(crate::workflow::RunReplacement {
+                run_id: replacement.run_id.clone(),
+            });
+        }
+    }
 }
 
 /// Set `releases_milestone` of each `release` run that releases a version of its repo's open

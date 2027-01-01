@@ -7,7 +7,9 @@
 //!
 //! `GET /api/milestones` and the run list `GET /api/workflows/runs` run the same number with 2 as
 //! with 20 milestones, started queue items or release runs (#4716): `worked_here` and
-//! `releases_milestone` are read in a fixed number of statements.
+//! `releases_milestone` are read in a fixed number of statements. The run list runs the same number
+//! with 1 as with 20 runs that the queue replaced (#4799): `replaced_by` is read in a fixed number
+//! too.
 //!
 //! The last test checks that the run detail is what the single-run functions give, for every run
 //! of the queue fixture.
@@ -383,6 +385,46 @@ fn release_runs(conn: &Connection, n: u64, now: DateTime<Utc>) {
     }
 }
 
+/// `n` stopped `prepare-merge` runs, each in a worktree of its own whose queue item prepares with a
+/// newer `prepare-merge` (#4799). The newer runs are dry runs, so the run list shows only the `n`
+/// replaced ones.
+fn replaced_runs(conn: &Connection, n: u64) {
+    insert_test_repo(conn, "r1", "app", "/nonexistent/app");
+    for i in 1..=n {
+        let worktree = format!("w{i}");
+        insert_test_worktree(
+            conn,
+            &worktree,
+            "r1",
+            &format!("feat-{i}"),
+            &format!("/nonexistent/{worktree}"),
+        );
+        let (old, new) = (format!("old-{i}"), format!("new-{i}"));
+        for (id, status, started) in [
+            (&old, "stopped", "2026-12-21T10:00:00Z"),
+            (&new, "running", "2026-12-21T11:00:00Z"),
+        ] {
+            insert_test_wf_run(conn, id, "prepare-merge", status, None);
+            place_test_wf_run(conn, id, None, &worktree);
+            set_test_wf_run_repo(conn, id, "r1");
+            conn.execute(
+                "UPDATE workflow_runs SET started_at = ?2 WHERE id = ?1",
+                [id.as_str(), started],
+            )
+            .unwrap();
+        }
+        conn.execute("UPDATE workflow_runs SET dry_run = 1 WHERE id = ?1", [&new])
+            .unwrap();
+        let item = queue::insert_item(conn, "r1", &i.to_string());
+        queue::edit_item(conn, &item, |item| {
+            item.state = QueueState::Preparing;
+            item.worktree_id = Some(worktree.clone());
+            item.prepare_run_id = Some(new.clone());
+        })
+        .unwrap();
+    }
+}
+
 /// Assert that `counts`, one per size, are at most `limit` and all equal.
 fn assert_bounded(route: &str, limit: u64, counts: &[(usize, u64)]) {
     for (size, count) in counts {
@@ -497,6 +539,25 @@ async fn the_run_list_runs_a_bounded_number_of_statements_for_release_runs() {
             let version = run["inputs"]["version"].as_str().unwrap();
             assert_eq!(run["releases_milestone"]["title"], version, "{run}");
             assert_eq!(run["releases_milestone"]["repo"], "app", "{run}");
+        }
+        // The run list uses the server's own connection: it opens none.
+        counts.push((n as usize, db.statements(RUN_LIST, 0)));
+    }
+    assert_bounded(RUN_LIST, RUN_LIST_LIMIT, &counts);
+}
+
+#[tokio::test]
+async fn the_run_list_runs_the_same_number_of_statements_for_replaced_runs() {
+    let mut counts = Vec::new();
+    for n in [1, 20] {
+        let db = Db::new(|conn, _| replaced_runs(conn, n));
+        let list = db.get(RUN_LIST).await;
+        let runs = list.as_array().unwrap();
+        assert_eq!(runs.len(), n as usize, "{list}");
+        for run in runs {
+            let old = run["id"].as_str().unwrap();
+            let new = old.replace("old-", "new-");
+            assert_eq!(run["replaced_by"], json!({ "run_id": new }), "{run}");
         }
         // The run list uses the server's own connection: it opens none.
         counts.push((n as usize, db.statements(RUN_LIST, 0)));

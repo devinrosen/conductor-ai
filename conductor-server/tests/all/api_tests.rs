@@ -575,6 +575,7 @@ const WORKFLOW_RUN_KEYS: &[&str] = &[
     "waited_ms",
     "waiting_since",
     "releases_milestone",
+    "replaced_by",
 ];
 
 /// The keys of a run in `GET /api/workflows/runs`: those of [`WORKFLOW_RUN_KEYS`] without
