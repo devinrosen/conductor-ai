@@ -8,9 +8,10 @@
 #      registered with conductor, with a GitHub remote. Without these nothing else is read.
 #   2. Both milestones exist and are open, and the host's description says
 #      `Pairs with <library> <library version>` (paired_pairs_re, as paired-check reads it).
-#   3. Every issue of the library milestone blocks an issue of the host milestone, or is labelled
-#      no-host-use (paired_library_links, shared with paired-check). Otherwise a host ticket that
-#      needs the library's branch would start without it.
+#   3. Every issue of the library milestone blocks an issue of the host milestone, or needs no
+#      host: it is labelled no-host-use or umbrella, or closed as not planned (paired_library_links,
+#      shared with paired-check). Otherwise a host ticket that needs the library's branch would
+#      start without it.
 #   4. The host's main has no [patch] section in its Cargo.toml.
 # When release/<host version> exists and its Cargo.toml already takes the library from
 # release/<library version> (paired_takes_branch), it adds the marker already_switched: steps 3
@@ -113,15 +114,18 @@ for side in host library; do
   fi
 done
 
-# 3. Every library issue is used by a host issue, or labelled no-host-use.
+# 3. Every library issue is used by a host issue, or needs no host (labelled no-host-use or
+# umbrella, or closed as not planned).
 used=""
 unused=""
+no_host=""
 links=$(paired_library_links "${LIBRARY}" "${LIBRARY_REPO}" "${LIBRARY_VERSION}" "${HOST_REPO}" \
   "${HOST_VERSION}" "")
 while IFS=$'\t' read -r kind n rest; do
   case "${kind}" in
     used) used+="${LIBRARY}#${n} by #${rest}"$'\n' ;;
     unused) unused+="${LIBRARY}#${n} ${rest}"$'\n' ;;
+    no_host) no_host+="#${n} ${rest}"$'\n' ;;
     reason) reasons+=("${n}") ;;
   esac
 done <<< "${links}"
@@ -159,6 +163,7 @@ refuse_if_reasons
 
 CONTEXT="${LIBRARY} ${LIBRARY_VERSION} pairs with ${HOST_VERSION}: both milestones are open."
 [ -z "${used}" ] || CONTEXT+=" Used: $(paired_join ', ' "${used}")."
+[ -z "${no_host}" ] || CONTEXT+=" No host use: $(paired_join ', ' "${no_host}")."
 MARKERS='[]'
 if [ "${SWITCHED}" = true ]; then
   CONTEXT+=" ${HOST_BRANCH} already takes ${LIBRARY} from its ${LIBRARY_BRANCH} branch, so only the queue command is left."
