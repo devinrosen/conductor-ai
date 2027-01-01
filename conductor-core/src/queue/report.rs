@@ -161,7 +161,11 @@ pub(super) fn sum_pool_waits<'a>(
 }
 
 fn sort_pool_waits(waits: &mut [PoolWaitTimes]) {
-    waits.sort_by(|a, b| b.waited_ms.cmp(&a.waited_ms).then_with(|| a.pool.cmp(&b.pool)));
+    waits.sort_by(|a, b| {
+        b.waited_ms
+            .cmp(&a.waited_ms)
+            .then_with(|| a.pool.cmp(&b.pool))
+    });
 }
 
 /// A stretch of time in which none of the milestone's runs was going.
@@ -347,13 +351,8 @@ pub(super) fn report_of(
     let blocks = TicketSyncer::new(conn).get_blocks_edges_within_set(&ids)?;
 
     let recorded = pool_waits_recorded(since, &found.run_starts);
-    let pool_waits = (recorded == PoolWaitsRecorded::All).then(|| {
-        sum_pool_waits(
-            tickets
-                .iter()
-                .filter_map(|t| t.pool_waits.as_deref()),
-        )
-    });
+    let pool_waits = (recorded == PoolWaitsRecorded::All)
+        .then(|| sum_pool_waits(tickets.iter().filter_map(|t| t.pool_waits.as_deref())));
     let waited = |kind: WaitKind| set.wait_ms.get(&kind).copied().unwrap_or(0);
     Ok(Some(QueueReport {
         milestone: milestone.to_string(),

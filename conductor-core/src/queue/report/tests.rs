@@ -374,12 +374,7 @@ fn pool_waits_from_before_they_were_recorded_are_never_zero() {
     let (null, none) = (json!(null), json!([]));
     // The milestone's `pool_waits`, and those of tickets #1 to #4.
     for (since, recorded, text, pools) in [
-        (
-            at(5),
-            "all",
-            "3m00s",
-            [&agent, &agent, &none, &none, &none],
-        ),
+        (at(5), "all", "3m00s", [&agent, &agent, &none, &none, &none]),
         // #1's first run started at 5; those of the other tickets were recorded.
         (
             at(6),
@@ -491,7 +486,16 @@ fn two_tickets_that_wait_for_a_pool_at_once_both_count_in_the_milestone() {
     for label in ["1", "2"] {
         let (_, ticket) = insert_item_on_base(&conn, "r1", label, BASE, at(0));
         let id = format!("run-{label}");
-        run(&conn, &id, label, &ticket, "ticket-to-pr", "completed", 0, 30);
+        run(
+            &conn,
+            &id,
+            label,
+            &ticket,
+            "ticket-to-pr",
+            "completed",
+            0,
+            30,
+        );
         works(&conn, &id, "implement", 0, 10);
         wait(&conn, &id, "pool", "compute", 10, 20);
         works(&conn, &id, "push", 20, 30);
@@ -529,10 +533,16 @@ fn no_pool_wait_is_an_empty_list() {
 #[test]
 fn the_pools_of_the_tickets_add_up_with_the_longest_wait_of_any() {
     let tickets = [
-        vec![pool_wait_times("agent", 3, 2), pool_wait_times("compute", 2, 2)],
+        vec![
+            pool_wait_times("agent", 3, 2),
+            pool_wait_times("compute", 2, 2),
+        ],
         vec![pool_wait_times("compute", 4, 3)],
         Vec::new(),
-        vec![pool_wait_times("build", 3, 1), pool_wait_times("agent", 1, 1)],
+        vec![
+            pool_wait_times("build", 3, 1),
+            pool_wait_times("agent", 1, 1),
+        ],
     ];
     assert_eq!(
         sum_pool_waits(tickets.iter().map(Vec::as_slice)),
@@ -542,7 +552,10 @@ fn the_pools_of_the_tickets_add_up_with_the_longest_wait_of_any() {
             pool_wait_times("build", 3, 1),
         ]
     );
-    assert_eq!(sum_pool_waits(std::iter::empty::<&[PoolWaitTimes]>()), Vec::new());
+    assert_eq!(
+        sum_pool_waits(std::iter::empty::<&[PoolWaitTimes]>()),
+        Vec::new()
+    );
 }
 
 #[test]
