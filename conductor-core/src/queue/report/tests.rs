@@ -318,6 +318,9 @@ fn a_milestone_with_a_known_answer() {
                 "stopped": minutes(5),
             },
             "pool_waits_recorded": "all",
+            "pool_waits": [
+                {"pool": "agent", "waited_ms": minutes(5), "longest_ms": minutes(5)},
+            ],
             "active_ms": minutes(77),
             "idle": [
                 {"from": time(0), "to": time(5),
@@ -329,13 +332,17 @@ fn a_milestone_with_a_known_answer() {
             ],
             "tickets": [
                 {"ticket": "1", "queued_at": time(0), "started_at": time(5),
-                 "merged_at": time(70), "working_ms": minutes(33)},
+                 "merged_at": time(70), "working_ms": minutes(33),
+                 // No step of #1 works while its child run waits, though one of #2 does.
+                 "pool_waits": [
+                     {"pool": "agent", "waited_ms": minutes(5), "longest_ms": minutes(5)},
+                 ]},
                 {"ticket": "2", "queued_at": time(0), "started_at": time(20),
-                 "merged_at": time(100), "working_ms": minutes(37)},
+                 "merged_at": time(100), "working_ms": minutes(37), "pool_waits": []},
                 {"ticket": "3", "queued_at": time(2), "started_at": time(110),
-                 "merged_at": time(130), "working_ms": minutes(20)},
+                 "merged_at": time(130), "working_ms": minutes(20), "pool_waits": []},
                 {"ticket": "4", "queued_at": null, "started_at": time(40),
-                 "merged_at": null, "working_ms": minutes(5)},
+                 "merged_at": null, "working_ms": minutes(5), "pool_waits": []},
             ],
             "chain": ["2", "3"],
         })
@@ -352,6 +359,7 @@ fn the_text_starts_with_a_one_line_summary() {
     );
     for part in [
         "  pool place             3m00s\n",
+        "\nPools (each ticket's own waits, added up):\n  agent                  5m00s, longest 5m00s\n",
         "  after #1 failed at resolve\n",
         "Set the end: #2 -> #3",
     ] {
@@ -362,11 +370,36 @@ fn the_text_starts_with_a_one_line_summary() {
 
 #[test]
 fn pool_waits_from_before_they_were_recorded_are_never_zero() {
-    for (since, recorded, text) in [
-        (at(5), "all", "3m00s"),
-        (at(6), "some", "not recorded for some runs"),
-        (at(120), "some", "not recorded for some runs"),
-        (at(121), "none", "not recorded"),
+    let agent = json!([{"pool": "agent", "waited_ms": minutes(5), "longest_ms": minutes(5)}]);
+    let (null, none) = (json!(null), json!([]));
+    // The milestone's `pool_waits`, and those of tickets #1 to #4.
+    for (since, recorded, text, pools) in [
+        (
+            at(5),
+            "all",
+            "3m00s",
+            [&agent, &agent, &none, &none, &none],
+        ),
+        // #1's first run started at 5; those of the other tickets were recorded.
+        (
+            at(6),
+            "some",
+            "not recorded for some runs",
+            [&null, &null, &none, &none, &none],
+        ),
+        // Only #3's second run was recorded, so no ticket has all of its runs.
+        (
+            at(120),
+            "some",
+            "not recorded for some runs",
+            [&null, &null, &null, &null, &null],
+        ),
+        (
+            at(121),
+            "none",
+            "not recorded",
+            [&null, &null, &null, &null, &null],
+        ),
     ] {
         let conn = milestone();
         conn.execute(
@@ -383,8 +416,15 @@ fn pool_waits_from_before_they_were_recorded_are_never_zero() {
             json!(null)
         };
         assert_eq!(json["waits_ms"]["pool"], pool, "{since}");
+        assert_eq!(&json["pool_waits"], pools[0], "{since}");
+        for (at, ticket) in json["tickets"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(&ticket["pool_waits"], pools[at + 1], "{since} #{}", at + 1);
+        }
+        let shown = format_report(&report);
         let line = format!("  pool place             {text}\n");
-        assert!(format_report(&report).contains(&line), "{since}");
+        assert!(shown.contains(&line), "{since}");
+        let block = recorded == "all";
+        assert_eq!(shown.contains("\nPools ("), block, "{since}:\n{shown}");
     }
     assert_eq!(pool_waits_recorded(None, &[at(0)]), PoolWaitsRecorded::None);
     assert_eq!(pool_waits_recorded(None, &[]), PoolWaitsRecorded::All);
@@ -396,6 +436,137 @@ fn a_usage_hold_during_a_pool_wait_counts_as_usage() {
     insert_hold_log(&conn, at(23), at(24));
     let waits = report_at(&conn, at(500)).unwrap().waits_ms;
     assert_eq!((waits.pool, waits.usage), (Some(minutes(3)), minutes(6)));
+}
+
+#[test]
+fn the_time_a_pool_was_held_for_a_usage_limit_is_no_pool_wait() {
+    let conn = milestone();
+    // In the middle of #1's wait for `agent` from 20 to 25.
+    insert_hold_log(&conn, at(23), at(24));
+    let report = report_at(&conn, at(500)).unwrap();
+    let agent = vec![PoolWaitTimes {
+        pool: "agent".to_string(),
+        waited_ms: minutes(4),
+        longest_ms: minutes(4),
+    }];
+    assert_eq!(report.tickets[0].pool_waits, Some(agent.clone()));
+    assert_eq!(report.pool_waits, Some(agent));
+}
+
+fn pool_wait_times(pool: &str, waited: i64, longest: i64) -> PoolWaitTimes {
+    PoolWaitTimes {
+        pool: pool.to_string(),
+        waited_ms: minutes(waited),
+        longest_ms: minutes(longest),
+    }
+}
+
+#[test]
+fn a_ticket_that_waits_for_pools_has_an_entry_for_each_the_longest_first() {
+    let conn = db(at(-60));
+    let (_, t1) = insert_item_on_base(&conn, "r1", "1", BASE, at(0));
+    run(&conn, "run-1", "1", &t1, "ticket-to-pr", "completed", 0, 70);
+    works(&conn, "run-1", "implement", 0, 10);
+    // Two waits for `compute` that overlap count once.
+    wait(&conn, "run-1", "pool", "compute", 10, 30);
+    wait(&conn, "run-1", "pool", "compute", 20, 40);
+    // As long each: by name.
+    wait(&conn, "run-1", "pool", "build", 50, 60);
+    wait(&conn, "run-1", "pool", "agent", 40, 50);
+    works(&conn, "run-1", "push", 60, 70);
+
+    let report = report_at(&conn, at(100)).unwrap();
+    let expected = vec![
+        pool_wait_times("compute", 30, 20),
+        pool_wait_times("agent", 10, 10),
+        pool_wait_times("build", 10, 10),
+    ];
+    assert_eq!(report.tickets[0].pool_waits, Some(expected.clone()));
+    assert_eq!(report.pool_waits, Some(expected));
+}
+
+#[test]
+fn two_tickets_that_wait_for_a_pool_at_once_both_count_in_the_milestone() {
+    let conn = db(at(-60));
+    for label in ["1", "2"] {
+        let (_, ticket) = insert_item_on_base(&conn, "r1", label, BASE, at(0));
+        let id = format!("run-{label}");
+        run(&conn, &id, label, &ticket, "ticket-to-pr", "completed", 0, 30);
+        works(&conn, &id, "implement", 0, 10);
+        wait(&conn, &id, "pool", "compute", 10, 20);
+        works(&conn, &id, "push", 20, 30);
+    }
+    let report = report_at(&conn, at(100)).unwrap();
+    let own = Some(vec![pool_wait_times("compute", 10, 10)]);
+    assert_eq!(report.tickets[0].pool_waits, own);
+    assert_eq!(report.tickets[1].pool_waits, own);
+    assert_eq!(
+        report.pool_waits,
+        Some(vec![pool_wait_times("compute", 20, 10)])
+    );
+    // The waits overlap, so the milestone's own wait counts them once, as before.
+    assert_eq!(report.waits_ms.pool, Some(minutes(10)));
+}
+
+#[test]
+fn no_pool_wait_is_an_empty_list() {
+    let conn = db(at(-60));
+    let (_, t1) = insert_item_on_base(&conn, "r1", "1", BASE, at(0));
+    run(&conn, "run-1", "1", &t1, "ticket-to-pr", "completed", 0, 10);
+    works(&conn, "run-1", "implement", 0, 10);
+    // A ticket without a run.
+    insert_item_on_base(&conn, "r1", "2", BASE, at(0));
+    let report = report_at(&conn, at(30)).unwrap();
+    assert_eq!(report.pool_waits, Some(Vec::new()));
+    for ticket in &report.tickets {
+        assert_eq!(ticket.pool_waits, Some(Vec::new()), "#{}", ticket.ticket);
+    }
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["pool_waits"], json!([]));
+    assert!(!format_report(&report).contains("Pools ("));
+}
+
+#[test]
+fn the_pools_of_the_tickets_add_up_with_the_longest_wait_of_any() {
+    let tickets = [
+        vec![pool_wait_times("agent", 3, 2), pool_wait_times("compute", 2, 2)],
+        vec![pool_wait_times("compute", 4, 3)],
+        Vec::new(),
+        vec![pool_wait_times("build", 3, 1), pool_wait_times("agent", 1, 1)],
+    ];
+    assert_eq!(
+        sum_pool_waits(tickets.iter().map(Vec::as_slice)),
+        vec![
+            pool_wait_times("compute", 6, 3),
+            pool_wait_times("agent", 4, 2),
+            pool_wait_times("build", 3, 1),
+        ]
+    );
+    assert_eq!(sum_pool_waits(std::iter::empty::<&[PoolWaitTimes]>()), Vec::new());
+}
+
+#[test]
+fn the_text_lists_the_pools_of_the_milestone() {
+    let mut report = report_at(&milestone(), at(500)).unwrap();
+    report.pool_waits = Some(vec![
+        PoolWaitTimes {
+            pool: "compute".to_string(),
+            waited_ms: minutes(240),
+            longest_ms: minutes(58),
+        },
+        pool_wait_times("agent", 13, 5),
+    ]);
+    let text = format_report(&report);
+    let block = "  stopped until resumed  5m00s\n\n\
+                 Pools (each ticket's own waits, added up):\n  \
+                 compute                4h00m, longest 58m00s\n  \
+                 agent                  13m00s, longest 5m00s\n\n";
+    assert!(text.contains(block), "{text}");
+    for nothing in [Some(Vec::new()), None] {
+        report.pool_waits = nothing;
+        let text = format_report(&report);
+        assert!(!text.contains("Pools ("), "{text}");
+    }
 }
 
 fn iv(from: i64, to: i64) -> Interval {

@@ -12,7 +12,8 @@ use chrono::{DateTime, Duration, Utc};
 use runkon_pool::PoolKey;
 use runkon_queue::{AttemptEnd, QueueError, RunnerStore, SqliteQueueStore};
 use runkon_stats::{
-    interval, run_set_times, HistorySource, Interval, StatsError, StatsOptions, WaitKind,
+    interval, run_set_times, HistorySource, Interval, RunSetTimes, StatsError, StatsOptions,
+    WaitKind,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,11 @@ pub struct QueueReport {
     pub waits_ms: ReportWaits,
     /// Which of the milestone's runs had their pool waits recorded.
     pub pool_waits_recorded: PoolWaitsRecorded,
+    /// How long the tickets waited for each pool: each ticket's own `pool_waits` added up, and the
+    /// longest wait of any of them. Two tickets that wait at once both count, so this can be more
+    /// than `waits_ms.pool` and than `wall_ms`. The longest `waited_ms` first, then by name;
+    /// `null` unless `pool_waits_recorded` is `all`.
+    pub pool_waits: Option<Vec<PoolWaitTimes>>,
     /// `running_ms` less the time in which the runs only waited.
     pub active_ms: i64,
     /// The stretches with nothing running, oldest first.
@@ -101,6 +107,63 @@ pub enum PoolWaitsRecorded {
     None,
 }
 
+/// How long runs waited for one pool, less the time the pool was held for a usage limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PoolWaitTimes {
+    /// The pool's key, as in `/api/pools`.
+    pub pool: String,
+    /// How long they waited for it. For a ticket, overlapping waits count once, and not while a
+    /// step of the ticket worked; for a milestone, the sum over its tickets.
+    pub waited_ms: i64,
+    /// The longest single wait of one run.
+    pub longest_ms: i64,
+}
+
+/// The pool waits of a ticket's runs, the longest `waited_ms` first, then by name. A pool whose
+/// waits a working step covered in full took no time, so it has no entry.
+fn ticket_pool_waits(set: &RunSetTimes) -> Vec<PoolWaitTimes> {
+    let mut waits: Vec<PoolWaitTimes> = set
+        .pool_waits
+        .iter()
+        .filter(|(_, wait)| wait.wait_ms > 0)
+        .map(|(pool, wait)| PoolWaitTimes {
+            pool: pool.clone(),
+            waited_ms: wait.wait_ms,
+            longest_ms: wait.longest_ms,
+        })
+        .collect();
+    sort_pool_waits(&mut waits);
+    waits
+}
+
+/// The pool waits of `tickets` added up: for each pool the sum of `waited_ms` and the longest
+/// `longest_ms`, in the order of [`ticket_pool_waits`].
+pub(super) fn sum_pool_waits<'a>(
+    tickets: impl IntoIterator<Item = &'a [PoolWaitTimes]>,
+) -> Vec<PoolWaitTimes> {
+    let mut sums: std::collections::BTreeMap<&str, (i64, i64)> = Default::default();
+    for wait in tickets.into_iter().flatten() {
+        let sum = sums.entry(wait.pool.as_str()).or_default();
+        sum.0 += wait.waited_ms;
+        sum.1 = sum.1.max(wait.longest_ms);
+    }
+    let mut waits: Vec<PoolWaitTimes> = sums
+        .into_iter()
+        .map(|(pool, (waited_ms, longest_ms))| PoolWaitTimes {
+            pool: pool.to_string(),
+            waited_ms,
+            longest_ms,
+        })
+        .collect();
+    sort_pool_waits(&mut waits);
+    waits
+}
+
+fn sort_pool_waits(waits: &mut [PoolWaitTimes]) {
+    waits.sort_by(|a, b| b.waited_ms.cmp(&a.waited_ms).then_with(|| a.pool.cmp(&b.pool)));
+}
+
 /// A stretch of time in which none of the milestone's runs was going.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -134,6 +197,11 @@ pub struct TicketTimes {
     pub merged_at: Option<String>,
     /// The time its runs were going, less the time in which they only waited.
     pub working_ms: i64,
+    /// How long its runs, their child runs included, waited for each pool. Overlapping waits
+    /// count once, and not while a step of the ticket worked; `longest_ms` is the longest single
+    /// wait. The longest `waited_ms` first, then by name; `null` unless its pool waits were
+    /// recorded for all of its runs.
+    pub pool_waits: Option<Vec<PoolWaitTimes>>,
 }
 
 /// A ticket of the milestone, with the times the report is worked out from.
@@ -146,6 +214,8 @@ pub(super) struct Ticket {
     pub(super) merged: Option<DateTime<Utc>>,
     /// Its top-level runs.
     pub(super) runs: Vec<String>,
+    /// When each of its top-level runs started.
+    pub(super) run_starts: Vec<DateTime<Utc>>,
 }
 
 /// A top-level run that ended `failed`, `cancelled` or `stopped`.
@@ -256,23 +326,34 @@ pub(super) fn report_of(
         }
         None => Vec::new(),
     };
+    let since = pool_waits_recorded_since(conn)?;
     let tickets = found
         .tickets
         .iter()
         .map(|t| {
+            let own = times(&t.runs)?;
+            let recorded = pool_waits_recorded(since, &t.run_starts) == PoolWaitsRecorded::All;
             Ok(TicketTimes {
                 ticket: t.source_id.clone(),
                 queued_at: t.queued.map(|at| at.to_rfc3339()),
                 started_at: t.started.map(|at| at.to_rfc3339()),
                 merged_at: t.merged.map(|at| at.to_rfc3339()),
-                working_ms: times(&t.runs)?.working_ms,
+                working_ms: own.working_ms,
+                pool_waits: recorded.then(|| ticket_pool_waits(&own)),
             })
         })
         .collect::<Result<Vec<_>>>()?;
     let ids: Vec<String> = found.tickets.iter().map(|t| t.id.clone()).collect();
     let blocks = TicketSyncer::new(conn).get_blocks_edges_within_set(&ids)?;
 
-    let recorded = pool_waits_recorded(pool_waits_recorded_since(conn)?, &found.run_starts);
+    let recorded = pool_waits_recorded(since, &found.run_starts);
+    let pool_waits = (recorded == PoolWaitsRecorded::All).then(|| {
+        sum_pool_waits(
+            tickets
+                .iter()
+                .filter_map(|t| t.pool_waits.as_deref()),
+        )
+    });
     let waited = |kind: WaitKind| set.wait_ms.get(&kind).copied().unwrap_or(0);
     Ok(Some(QueueReport {
         milestone: milestone.to_string(),
@@ -287,6 +368,7 @@ pub(super) fn report_of(
             stopped: waited(WaitKind::Stopped),
         },
         pool_waits_recorded: recorded,
+        pool_waits,
         active_ms: set.working_ms,
         idle,
         tickets,
@@ -373,6 +455,7 @@ pub(super) fn read_milestone_from(
             ticket.merged = ticket.merged.max(ended);
         }
         ticket.runs.push(run.id.clone());
+        ticket.run_starts.extend(started);
         found
             .root_runs
             .push((run.id.clone(), run.status.to_string(), run.ended_at.clone()));
@@ -701,6 +784,18 @@ pub fn format_report(report: &QueueReport) -> String {
         ("stopped until resumed", length(waits.stopped)),
     ] {
         lines.push(format!("  {what:<22} {waited}"));
+    }
+    if let Some(pools) = report.pool_waits.as_ref().filter(|p| !p.is_empty()) {
+        lines.push(String::new());
+        lines.push("Pools (each ticket's own waits, added up):".to_string());
+        for wait in pools {
+            lines.push(format!(
+                "  {:<22} {}, longest {}",
+                wait.pool,
+                length(wait.waited_ms),
+                length(wait.longest_ms)
+            ));
+        }
     }
 
     if !report.idle.is_empty() {

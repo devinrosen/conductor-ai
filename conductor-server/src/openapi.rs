@@ -1503,7 +1503,7 @@ mod tests {
             }
         }
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 4] = [
+        let expected: [(&str, &[&str]); 5] = [
             (
                 "QueueReport",
                 &[
@@ -1513,6 +1513,7 @@ mod tests {
                     "running_ms",
                     "waits_ms",
                     "pool_waits_recorded",
+                    "pool_waits",
                     "active_ms",
                     "idle",
                     "tickets",
@@ -1532,8 +1533,10 @@ mod tests {
                     "started_at",
                     "merged_at",
                     "working_ms",
+                    "pool_waits",
                 ],
             ),
+            ("PoolWaitTimes", &["pool", "waited_ms", "longest_ms"]),
         ];
         for (schema, fields) in expected {
             let properties = &schemas[schema]["properties"];
@@ -1580,10 +1583,21 @@ mod tests {
                     "tickets",
                 ],
             ),
-            ("MilestoneTotals", &["cost_usd", "parts_ms", "steps_ms"]),
+            (
+                "MilestoneTotals",
+                &["cost_usd", "parts_ms", "steps_ms", "pool_waits"],
+            ),
             (
                 "TicketTrends",
-                &["ticket", "title", "url", "cost_usd", "run_ids", "parts_ms"],
+                &[
+                    "ticket",
+                    "title",
+                    "url",
+                    "cost_usd",
+                    "run_ids",
+                    "parts_ms",
+                    "pool_waits",
+                ],
             ),
             (
                 "TimeParts",
