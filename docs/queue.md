@@ -78,7 +78,7 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   slot), `step`, `answered_gate` (`null` when no gate is involved), `step_name` (the answered gate,
   else the step) and `answered_at` (the time of that answer, else when the wait began). A ticket
   run's item is `running` (no person is needed); a merge stays `merging`. For a `ready` item held by a merge into its
-  base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
+  base (see [Merging](#merging); one that continues its run isn't), WAITS ON says `waiting for #298 to merge`, and the JSON has a
   `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
   otherwise; a repo with `start_during_merges` on has no such hold, see
   [Starting while a merge is pending](#starting-while-a-merge-is-pending)). A `merging` item whose
@@ -2370,8 +2370,16 @@ throughout; the rules below are the same for it, with `approved` in place of `pr
   person at a gate, and returns with the answer. A merge waiting for a usage-limit resume keeps
   holding. The short wait after another item's ticket run ends (`alpha#5's run just ended`)
   lasts until the runner records that end, one poll, and never holds a start while that item's
-  merge is being prepared or waits at a gate (#4593). A `queue retry --from-step` resume
-  waits like any start. Items already running are left alone. A repo with
+  merge is being prepared or waits at a gate (#4593). The hold is for an item that starts from
+  the beginning: one that never ran, or one retried with `--start-over`. Items already running
+  are left alone, and so is a retry that continues its run, a plain `queue retry` that goes on
+  where the run paused or a `--from-step` resume (#4792): it has its worktree already, and it
+  waits neither for the merge nor for that short wait. Like an item that never stopped, it gets
+  the new base when its own merge is prepared, and once `approved`, it doesn't prepare while its
+  PR conflicts with that of an item ahead of it (see
+  [Preparing off the merge lane](#preparing-off-the-merge-lane), #4587). Its other waits stay:
+  a free slot, usage, disk, the queue's pause, `--after` and a broken base. While it waits,
+  its label is `Ready to continue` instead of `Ready to start`. A repo with
   `start_during_merges = true` has no such hold: see
   [Starting while a merge is pending](#starting-while-a-merge-is-pending).
 - **Admission.** The `prepare-merge` launch (or a one-run `verify-and-merge`) goes through the

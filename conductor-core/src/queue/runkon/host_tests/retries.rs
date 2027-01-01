@@ -97,8 +97,79 @@ fn a_resume_is_held_by_usage_and_keeps_its_retry() {
     assert_eq!(f.fake().resumes.len(), 1);
 }
 
+/// The states in which another item on the base holds a new start for its merge (#3806, #4217).
+pub(super) const MERGE_STATES: [QueueState; 4] = [
+    QueueState::Approved,
+    QueueState::Preparing,
+    QueueState::Prepared,
+    QueueState::Merging,
+];
+
+/// While alpha#`other` is `state`, the new item `new` on its base waits for its merge, in the
+/// runner and in `queue status`, and item `n`, which continues its run, doesn't (#4792).
+#[track_caller]
+pub(super) fn only_the_new_start_waits_for(
+    f: &Fixture,
+    other: usize,
+    n: usize,
+    new: usize,
+    state: QueueState,
+) {
+    crate::queue::set_state(&f.conn, &f.item(other).id, state, None).unwrap();
+    assert!(f.item(n).continues_run(), "{state}: {:?}", f.item(n));
+    let held = super::prepares::start_hold(f, new);
+    let reason = format!("alpha#{other} merges into main first");
+    assert_eq!(held.as_deref(), Some(reason.as_str()), "{state}");
+    assert_eq!(super::prepares::start_hold(f, n), None, "{state}");
+
+    let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
+    let entry = |m: usize| {
+        let id = f.item(m).id;
+        entries.iter().find(|e| e.item.id == id).unwrap().clone()
+    };
+    let (held, goes_on) = (entry(new), entry(n));
+    let ahead = held.waiting_for_merge.as_ref().map(|w| w.item_id.clone());
+    assert_eq!(ahead, Some(f.item(other).id), "{state}: {held:?}");
+    let text = crate::queue::display::waits_on(&held).unwrap_or_default();
+    assert!(text.contains(&format!("#{other} to merge")), "{state}: {text}");
+    assert_eq!(goes_on.waiting_for_merge, None, "{state}: {goes_on:?}");
+    let text = crate::queue::display::waits_on(&goes_on).unwrap_or_default();
+    assert!(!text.contains("to merge"), "{state}: {text}");
+    assert_eq!(
+        crate::queue::display::display(&goes_on).label,
+        "Ready to continue",
+        "{state}"
+    );
+}
+
+/// A `--from-step` resume continues its run while another item on its base is on its way to
+/// merge (#4792): it has its worktree, and gets the new base when its own merge is prepared. A
+/// new item on the same base waits, and the runner and `queue status` say the same.
 #[test]
-fn a_resume_waits_for_the_merge_into_its_base() {
+fn a_resume_from_a_step_starts_while_another_item_on_its_base_is_approved_preparing_prepared_or_merging(
+) {
+    for state in MERGE_STATES {
+        let f = Fixture::with_slots(3, 2);
+        f.settle();
+        f.run_fails(2, "checks failed");
+        f.retry(2, f.resume_from(2, "verify"));
+        f.add("alpha", "3", "main", None);
+        only_the_new_start_waits_for(&f, 1, 2, 3, state);
+    }
+
+    // As the runner goes: alpha#1 prepares, then merges, and alpha#2 goes on meanwhile.
+    let f = Fixture::split(2, 2);
+    f.settle();
+    let run = f.run_of(2);
+    f.run_fails(2, "checks failed");
+    f.to_preparing(1);
+    f.retry(2, f.resume_from(2, "verify"));
+    f.settle();
+    assert_eq!(f.fake().resumes, [(run.clone(), Some("verify".into()))]);
+    assert_eq!(f.state(2), QueueState::Running);
+    assert_eq!(f.run_of(2), run, "the same run goes on");
+    assert_eq!(f.state(1), QueueState::Preparing);
+
     let f = Fixture::with_slots(2, 2);
     f.settle();
     let run = f.run_of(2);
@@ -106,11 +177,132 @@ fn a_resume_waits_for_the_merge_into_its_base() {
     f.to_merging(1);
     f.retry(2, f.resume_from(2, "verify"));
     f.settle();
+    assert_eq!(f.fake().resumes, [(run, Some("verify".into()))]);
+    assert_eq!(f.state(2), QueueState::Running);
+    assert_eq!(f.state(1), QueueState::Merging);
+}
+
+/// An item that never ran and one retried with `--start-over` cut a new worktree, so both wait
+/// for the merge into their base (#3806).
+#[test]
+fn a_new_start_and_a_start_over_still_wait_for_the_merge_into_their_base() {
+    let f = Fixture::with_slots(3, 2);
+    f.settle();
+    let old = f.run_of(2);
+    f.run_fails(2, "checks failed");
+    f.to_merging(1);
+    f.retry(2, RetryOption::RunPhaseAgain);
+    f.add("alpha", "3", "main", None);
+    f.settle();
+    let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
+    for n in [2, 3] {
+        let item = f.item(n);
+        assert_eq!(item.state, QueueState::Ready, "{n}");
+        assert!(!item.continues_run(), "{n}: {item:?}");
+        let entry = entries.iter().find(|e| e.item.id == item.id).unwrap();
+        let ahead = entry.waiting_for_merge.as_ref().map(|w| w.item_id.clone());
+        assert_eq!(ahead, Some(f.item(1).id), "{n}: {entry:?}");
+        assert_eq!(
+            crate::queue::display::display(entry).label,
+            "Ready to start",
+            "{n}"
+        );
+    }
     assert!(f.fake().resumes.is_empty());
-    assert_eq!(f.state(2), QueueState::Ready);
 
     f.finish_merge(1);
+    assert_eq!(f.state(2), QueueState::Running);
+    assert_ne!(f.run_of(2), old, "a new run");
+    assert_eq!(f.state(3), QueueState::Running);
+    assert!(f.fake().resumes.is_empty());
+}
+
+/// A continued item still waits for a free place, for the queue's pause and for the item it
+/// was retried `--after` (#4792 leaves only the merge out).
+#[test]
+fn a_continued_item_still_waits_for_a_slot_a_pause_and_its_after_item() {
+    use runkon_queue::{Pause, RunnerStore as _};
+
+    // A free place: alpha#2 took the only one.
+    let f = Fixture::with_slots(1, 2);
+    f.settle();
+    let run = f.run_of(1);
+    f.run_fails(1, "checks failed");
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Running);
+    f.retry(1, f.resume_from(1, "verify"));
+    f.settle();
+    assert!(f.fake().resumes.is_empty());
+    assert_eq!(f.state(1), QueueState::Ready);
+    let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
+    let entry = entries.iter().find(|e| e.item.id == f.item(1).id).unwrap();
+    let shown = crate::queue::display::display(entry);
+    assert_eq!(shown.label, "Ready to continue");
+    assert_eq!(shown.detail.as_deref(), Some("waiting for a free slot"));
+    f.run_fails(2, "checks failed");
     assert_eq!(f.fake().resumes, [(run, Some("verify".into()))]);
+
+    // The queue's pause.
+    let f = Fixture::new(1);
+    f.settle();
+    let run = f.run_of(1);
+    f.run_fails(1, "checks failed");
+    f.store
+        .set_paused(Some(Pause::new("test", f.now.get())), f.now.get())
+        .unwrap();
+    f.retry(1, f.resume_from(1, "verify"));
+    f.settle();
+    assert!(f.fake().resumes.is_empty());
+    assert_eq!(f.state(1), QueueState::Ready);
+    f.store.set_paused(None, f.now.get()).unwrap();
+    f.settle();
+    assert_eq!(f.fake().resumes, [(run, Some("verify".into()))]);
+
+    // `--after` another item: not during its merge, only after it.
+    let f = first_run_failed();
+    let run = f.run_of(1);
+    f.retry_after(1, f.resume_from(1, "verify"), 2);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Pending);
+    f.to_merging(2);
+    assert_eq!(f.state(1), QueueState::Pending);
+    assert!(f.fake().resumes.is_empty());
+    f.finish_merge(2);
+    assert_eq!(f.fake().resumes, [(run, Some("verify".into()))]);
+}
+
+/// A continued item that goes on during another item's merge and is approved after that PR
+/// merged brings the new base in before its own merge: its `prepare-merge` runs first, as for an
+/// item that never stopped (#4217).
+#[test]
+fn a_continued_item_that_is_approved_after_the_other_merged_gets_the_new_base_before_its_merge()
+{
+    use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
+
+    let f = Fixture::split(2, 2);
+    f.settle();
+    let run = f.run_of(2);
+    f.run_fails(2, "checks failed");
+    f.to_preparing(1);
+    f.retry(2, f.resume_from(2, "verify"));
+    f.settle();
+    assert_eq!(f.fake().resumes, [(run, Some("verify".into()))]);
+    f.finish_prepare(1);
+    f.finish_merge(1);
+
+    let two = f.item(2).id;
+    let launched = |workflow: &str| f.launches_of(workflow).iter().any(|l| l.item == two);
+    assert!(!launched(PREPARE_WORKFLOW));
+    f.finish_approved(2);
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Preparing, "{:?}", f.item(2));
+    assert!(launched(PREPARE_WORKFLOW), "its prepare brings the new base in");
+    assert!(!launched(MERGE_PREPARED_WORKFLOW), "before its merge");
+
+    f.finish_prepare(2);
+    assert_eq!(f.state(2), QueueState::Merging);
+    assert!(launched(MERGE_PREPARED_WORKFLOW));
+    f.finish_merge(2);
 }
 
 #[test]

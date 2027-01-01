@@ -279,6 +279,10 @@ fn label_at(e: &StatusEntry, now: DateTime<Utc>) -> &'static str {
         return "Checking the ticket";
     }
     if e.shown_state_at(now) == QueueState::Ready.as_str() {
+        // One that goes on with its run says so, whatever it waits for (#4792).
+        if i.continues_run() {
+            return "Ready to continue";
+        }
         return state_default(QueueState::Ready).1;
     }
     state_default(i.state).1
@@ -1134,5 +1138,67 @@ mod tests {
         ready.waiting_for_merge = Some(waiting_for);
         let text = waits_on_at(&ready, t0());
         assert_eq!(text.as_deref(), Some("waiting for #51 to merge"));
+    }
+
+    /// A `ready` item that continues its run says so while it waits, whatever for, and its stage,
+    /// tone, icon and detail follow the wait as for one that never ran. One that starts over
+    /// starts from the beginning (#4792).
+    #[test]
+    fn a_ready_item_that_continues_its_run_is_ready_to_continue() {
+        use crate::queue::retry::apply_action;
+        use crate::queue::RetryAction;
+
+        let mut stopped = item(QueueState::Parked);
+        stopped.workflow_run_id = Some("RUN".into());
+        stopped.worktree_id = Some("W".into());
+        let retried = |action: RetryAction, step: Option<&str>| {
+            let mut i = stopped.clone();
+            apply_action(&mut i, action, step);
+            // The runner makes a `pending` item `ready` once nothing holds it.
+            i.state = QueueState::Ready;
+            i
+        };
+        let resumed = retried(RetryAction::Resume, None);
+        let from_step = retried(RetryAction::Resume, Some("verify"));
+        let started_over = retried(RetryAction::StartOver, None);
+        assert!(resumed.continues_run() && from_step.continues_run());
+        assert!(!started_over.continues_run());
+        assert!(!item(QueueState::Ready).continues_run());
+
+        let waits = [
+            None,
+            Some(Wait::Resource(ResourceWait::Slot {
+                after_step: "plan".into(),
+                pool: "agent".into(),
+                step: "plan".into(),
+                answered_gate: None,
+            })),
+            Some(Wait::Resource(ResourceWait::Usage {
+                resets_at: "2026-12-16T15:00:00Z".into(),
+            })),
+        ];
+        for wait in waits {
+            let with_wait = |i: &QueueItem| {
+                let mut e = entry(i.clone());
+                e.wait = wait.clone();
+                e
+            };
+            let never_ran = with_wait(&item(QueueState::Ready));
+            let start = display_at(&never_ran, t0());
+            assert_eq!(start.label, "Ready to start", "{wait:?}");
+            let over = with_wait(&started_over);
+            assert_eq!(display_at(&over, t0()), start, "{wait:?}");
+            for i in [&resumed, &from_step] {
+                let e = with_wait(i);
+                let shown = display_at(&e, t0());
+                let want = QueueDisplay {
+                    label: "Ready to continue".into(),
+                    ..start.clone()
+                };
+                assert_eq!(shown, want, "{wait:?}");
+                assert_eq!(stage_at(&e, t0()), stage_at(&never_ran, t0()), "{wait:?}");
+                assert_eq!(stage_at(&e, t0()), QueueStage::Queued, "{wait:?}");
+            }
+        }
     }
 }
