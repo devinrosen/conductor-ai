@@ -1193,7 +1193,7 @@ pub(super) fn entry_person_request(
     now: DateTime<Utc>,
 ) -> Option<PersonRequest> {
     let kind = waiting_gate.map(|g| gate_kind(conn, g));
-    let script_wait = oldest_script_wait(&items_script_waits(conn, &[item]), item);
+    let script_wait = script_wait_of_item(conn, item);
     person_request_with_script_wait(item, waiting_gate, kind, retry, script_wait.as_ref(), now)
 }
 
@@ -1256,10 +1256,8 @@ pub(super) fn item_facts_one_by_one(
     let retry = super::retry::retry_plan_or_none(conn, item);
     let person_request =
         entry_person_request(conn, item, waiting_gate.as_ref(), retry.as_ref(), now);
-    let script_wait = script_wait_of_request(
-        person_request.as_ref(),
-        oldest_script_wait(&items_script_waits(conn, &[item]), item),
-    );
+    let script_wait =
+        script_wait_of_request(person_request.as_ref(), script_wait_of_item(conn, item));
     Ok(ItemFacts {
         waiting_gate,
         waiting_for_slot: waiting_for_slot(conn, item),
@@ -1510,6 +1508,14 @@ fn oldest_script_wait(
     item: &QueueItem,
 ) -> Option<crate::workflow::PersonScriptWait> {
     waits.get(own_run_id(item)?)?.first().cloned()
+}
+
+/// The oldest script wait of the one `item`, looked up alone.
+fn script_wait_of_item(
+    conn: &Connection,
+    item: &QueueItem,
+) -> Option<crate::workflow::PersonScriptWait> {
+    oldest_script_wait(&items_script_waits(conn, &[item]), item)
 }
 
 /// `wait`, when `request` is of it.

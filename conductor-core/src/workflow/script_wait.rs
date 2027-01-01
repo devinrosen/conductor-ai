@@ -51,8 +51,7 @@ impl PersonScriptWait {
 
     /// `since_at` as the requests write a time, RFC 3339 in whole seconds.
     pub fn since(&self) -> String {
-        self.since_at
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        whole_seconds(&self.since_at)
     }
 }
 
@@ -61,7 +60,17 @@ fn in_seconds<S: serde::Serializer>(
     at: &DateTime<Utc>,
     s: S,
 ) -> std::result::Result<S::Ok, S::Error> {
-    s.serialize_str(&at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    s.serialize_str(&whole_seconds(at))
+}
+
+/// `at` as RFC 3339 in whole seconds.
+fn whole_seconds(at: &DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Orders `waits`, the oldest first.
+fn sort_oldest_first(waits: &mut [PersonScriptWait]) {
+    waits.sort_by(|a, b| (a.since_at, &a.step_id).cmp(&(b.since_at, &b.step_id)));
 }
 
 /// The person waits of the running steps `steps_by_root`, as [`running_steps_in_trees`] reads
@@ -74,7 +83,7 @@ pub(crate) fn person_script_waits_of(
         .filter_map(|(root, steps)| {
             let mut waits: Vec<PersonScriptWait> =
                 steps.iter().filter_map(PersonScriptWait::of_step).collect();
-            waits.sort_by(|a, b| (a.since_at, &a.step_id).cmp(&(b.since_at, &b.step_id)));
+            sort_oldest_first(&mut waits);
             (!waits.is_empty()).then(|| (root.clone(), waits))
         })
         .collect()
@@ -109,7 +118,7 @@ pub(crate) fn person_script_waits(conn: &Connection) -> Result<Vec<PersonScriptW
         .iter()
         .filter_map(PersonScriptWait::of_step)
         .collect();
-    waits.sort_by(|a, b| (a.since_at, &a.step_id).cmp(&(b.since_at, &b.step_id)));
+    sort_oldest_first(&mut waits);
     Ok(waits)
 }
 

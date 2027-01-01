@@ -415,6 +415,15 @@ pub enum QueueWaitCause {
 }
 
 impl QueueWaitCause {
+    /// Whether this cause needs a person: an open gate, a parked or not-ready item, or a script
+    /// that waits for one.
+    pub fn needs_person(self) -> bool {
+        matches!(
+            self,
+            Self::Gate | Self::Parked | Self::NotReady | Self::ScriptWait
+        )
+    }
+
     /// Why `item` belongs in a summary at `now`, from its person `request` (#3924), or `None`
     /// when it doesn't. A request that needs a person gives [`Self::Gate`] (from an open gate,
     /// `from_gate`), [`Self::NotReady`] or [`Self::Parked`]. Otherwise an item left to run, or
@@ -725,15 +734,7 @@ fn evaluate(
             continue;
         }
         let cause = QueueWaitCause::of(request.as_ref(), waiting_gate.is_some(), &item, now);
-        let needs_person = matches!(
-            cause,
-            Some(
-                QueueWaitCause::Gate
-                    | QueueWaitCause::Parked
-                    | QueueWaitCause::NotReady
-                    | QueueWaitCause::ScriptWait
-            )
-        );
+        let needs_person = cause.is_some_and(QueueWaitCause::needs_person);
         let ignored = set_aside(
             ignores.check(conn, &item, waiting_gate.as_ref(), now)?,
             needs_person,
@@ -778,18 +779,10 @@ fn evaluate(
             QueueWaitCause::Parked | QueueWaitCause::NotReady if !on(QueueWaitEvent::Parked) => {
                 continue
             }
-            QueueWaitCause::Gate
-            | QueueWaitCause::Parked
-            | QueueWaitCause::NotReady
-            | QueueWaitCause::ScriptWait => &mut need_person,
-            // `QueueWaitCause::of` gives none of the last three: see `claim_delays`.
-            QueueWaitCause::Dependency
-            | QueueWaitCause::LeftToRun
-            | QueueWaitCause::Paused
-            | QueueWaitCause::RunPaused
-            | QueueWaitCause::Delayed(_)
-            | QueueWaitCause::Stuck
-            | QueueWaitCause::OverCost => &mut others,
+            c if c.needs_person() => &mut need_person,
+            // The rest: `QueueWaitCause::of` gives none of `Paused`, `RunPaused` and `Delayed`;
+            // see `claim_delays`.
+            _ => &mut others,
         };
         let waiting_after = waiting_after(conn, &item);
         // Its script wait, for an item listed for it.
@@ -1256,10 +1249,7 @@ fn wait_with(
                 .chain(&evaluation.ignored)
             {
                 match w.cause {
-                    QueueWaitCause::Gate
-                    | QueueWaitCause::Parked
-                    | QueueWaitCause::NotReady
-                    | QueueWaitCause::ScriptWait => cursor.note_item(conn, &seen, w, now)?,
+                    c if c.needs_person() => cursor.note_item(conn, &seen, w, now)?,
                     QueueWaitCause::OverCost => {
                         if let Some(cap) = opts.cost_cap {
                             cursor.note_cost(&w.item, cap);
@@ -1717,6 +1707,23 @@ fn release_line(ready: &ReadyRelease) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn needs_person_is_the_gate_parked_not_ready_and_script_wait_causes() {
+        use super::QueueWaitCause as C;
+        for c in [C::Gate, C::Parked, C::NotReady, C::ScriptWait] {
+            assert!(c.needs_person(), "{c:?}");
+        }
+        for c in [
+            C::Dependency,
+            C::LeftToRun,
+            C::Paused,
+            C::Stuck,
+            C::OverCost,
+        ] {
+            assert!(!c.needs_person(), "{c:?}");
+        }
+    }
+
     use crate::queue::list_items;
     use crate::test_helpers::queue_fixture::check;
     use runkon_pool::PoolKey;
