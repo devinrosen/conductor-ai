@@ -495,6 +495,36 @@ assert_stderr_contains "then resume the run, which runs the checks again"
 assert_ran '^test --workspace --no-run'
 assert_not_ran '^nextest run'
 
+# sig_conductor — a conductor that SIGTERM stops (a shutdown, #4767), where SIG_AT says: `run`
+# the acceptance-checks command, `probe` its --help probe, `old-probe` the --help probe of
+# `pipeline verify` after the conductor said it has no acceptance-checks.
+sig_conductor() {
+  { echo '#!/usr/bin/env bash'
+    cat <<'S'
+case "$SIG_AT $2 $3" in
+  "run acceptance-checks --help") ;;
+  "run acceptance-checks "* | "probe acceptance-checks --help" | "old-probe verify --help") kill -TERM $$ ;;
+  "old-probe acceptance-checks "*) echo "error: unrecognized subcommand" >&2; exit 2 ;;
+esac
+S
+    printf 'exec %s "$@"\n' "${VERIFY_CONFIG_CONDUCTOR:-conductor}"
+  } > "$STUB/bin/sig-conductor"
+  chmod +x "$STUB/bin/sig-conductor"
+}
+
+case_begin "a check or probe stopped by SIGTERM exits 143 with no suites_failed or has_failures (#4767)"
+for at in run probe old-probe; do
+  new_repo
+  sig_conductor
+  checks checks VERIFY_CONFIG_CONDUCTOR=sig-conductor SIG_AT="$at"
+  assert_exit 143
+  assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
+  assert_stdout_not_contains "suites_failed"
+  assert_stdout_not_contains "has_failures"
+  case "$STDERR" in *FLOW_STOP*) fail "$at: a stop marker: $STDERR" ;; esac
+  assert_not_ran '^nextest run'
+done
+
 # old_conductor — a conductor with `pipeline verify` but without `pipeline acceptance-checks`.
 old_conductor() {
   printf '#!/usr/bin/env bash\n[ "$2" != acceptance-checks ] || { echo "error: unrecognized subcommand" >&2; exit 2; }\nexec %s "$@"\n' \

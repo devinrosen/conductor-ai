@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# lib-test-when.sh — the runner of verify.toml's [[test_when]] suites (#3785), shared by
-# verify.sh and merged-suites.sh (#3980). Source it; it defines functions and runs nothing.
+# lib-test-when.sh — the runner of verify.toml's [[test_when]] suites (#3785), used by
+# merged-suites.sh (#3980); verify's own suites run in `conductor pipeline verify`. Source it;
+# it defines functions and runs nothing.
 #
 #   cmd_errors LOG          the first error-like lines of a command's log, else its tail
 #   nextest_failing LOG     every test nextest counts as failed in LOG, one per line, sorted,
@@ -27,7 +28,10 @@
 #                           FEATURE_BASE_BRANCH exported (from FEATURE_BASE_BRANCH, else
 #                           main), up to REPEAT times, stopping at the first failure. Each run
 #                           logs to LOGDIR/test-when-N-<run>.log. Sets
-#                             TW_STATUS   pass or fail
+#                             TW_STATUS   pass, fail, or signal when a run exited 143, 130
+#                                         or 129 (stopped by SIGTERM, SIGINT or SIGHUP, #4767):
+#                                         no repeat, no failing tests, and the caller passes
+#                                         the stop on as exit 143 instead of a failure
 #                             TW_SUMMARY  ok / passed R of R runs / exited S /
 #                                         failed run I of R (exited S)
 #                             TW_DETAIL   empty on a pass; on a failure `Command: CMD`, then
@@ -96,6 +100,13 @@ tw_run() {
     log="${logdir}/test-when-${n}-${i}.log"
     status=0
     FEATURE_BASE_BRANCH="${FEATURE_BASE_BRANCH:-main}" bash -c "${cmd}" > "${log}" 2>&1 < /dev/null || status=$?
+    case "${status}" in
+      129 | 130 | 143)
+        TW_STATUS=signal
+        TW_SUMMARY="stopped by a signal (exited ${status})"
+        return 0
+        ;;
+    esac
     if [ "${status}" -ne 0 ]; then
       TW_STATUS=fail
       TW_SUMMARY="exited ${status}"

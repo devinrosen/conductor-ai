@@ -203,6 +203,28 @@ assert_no_markers
 assert_jq '.mode == "quick" and .passed == false and (.failures | length) > 0'
 assert_not_ran '^nextest '
 
+case_begin "a quick check or its probe stopped by SIGTERM exits 143 with no result, not the full verify (#4767)"
+for at in run probe; do
+  new_repo
+  fix core/src/m.rs
+  # A conductor that SIGTERM stops (a shutdown), in `pipeline quick-check` or its --help probe.
+  cat > "$STUB/bin/sig" <<S
+#!/usr/bin/env bash
+if [ "\$1 \$2" = "pipeline quick-check" ]; then
+  case "$at \$3" in "run --help") ;; "run "* | "probe --help") kill -TERM \$\$ ;; esac
+fi
+exec $REAL "\$@"
+S
+  chmod +x "$STUB/bin/sig"
+  quick VERIFY_CONFIG_CONDUCTOR="$STUB/bin/sig"
+  assert_exit 143
+  assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
+  assert_stdout_not_contains "has_failures"
+  assert_stdout_not_contains "suites_failed"
+  case "$STDERR" in *"running the full verify"*) fail "$at: the full verify follows: $STDERR" ;; esac
+  assert_not_ran '^nextest '
+done
+
 # --- what it can't check -----------------------------------------------------------------------
 
 case_begin "a file that names no tests, or can change every test: the full verify"
