@@ -339,6 +339,80 @@ fn another_stopped_run_still_resumes() {
     assert_eq!(allowed(&conn, "run1", &plain()).run_id, "run1");
 }
 
+/// [`with_run`] with `run1` as a stopped `prepare-merge`, and the item of ticket 1 of `alpha`
+/// preparing in its worktree with the newer `prepare-merge` `run2` (#4799). Returns the item.
+fn replaced() -> (Connection, String) {
+    let conn = with_run("stopped");
+    set(&conn, "workflow_name = 'prepare-merge', error = 'stopped'");
+    add_run(&conn, "run2", "running");
+    conn.execute(
+        "UPDATE workflow_runs SET workflow_name = 'prepare-merge', \
+         started_at = '2026-01-01T01:00:00Z' WHERE id = 'run2'",
+        [],
+    )
+    .unwrap();
+    let id = insert_item(&conn, "r1", "1");
+    edit_item(&conn, &id, |item| {
+        item.state = QueueState::Preparing;
+        item.worktree_id = Some("w1".into());
+        item.prepare_run_id = Some("run2".into());
+    })
+    .unwrap();
+    (conn, id)
+}
+
+/// `run1`'s status, error and end.
+fn run_as_it_is(conn: &Connection) -> (WorkflowRunStatus, Option<String>, Option<String>) {
+    let run = get_workflow_run(conn, "run1").unwrap().unwrap();
+    (run.status.clone(), run.error.clone(), run.ended_at.clone())
+}
+
+const REPLACED: &str =
+    "Cannot resume workflow run run1: run run2 of queue item alpha#1 replaced it.";
+
+#[test]
+fn a_replaced_run_is_refused_plain_from_a_step_on_restart_and_forced() {
+    let (conn, id) = replaced();
+    let restart = ResumeOptions {
+        restart: true,
+        ..plain()
+    };
+    let force = ResumeOptions {
+        force: true,
+        ..plain()
+    };
+    let run_before = run_as_it_is(&conn);
+    let item_before = get_item(&conn, &id).unwrap();
+    for options in [plain(), from_step("verify"), restart, force] {
+        let (reason, message) = refused(&conn, "run1", &options);
+        assert_eq!(reason, ResumeRefusal::Replaced, "{options:?}");
+        assert_eq!(message, REPLACED, "{options:?}");
+        assert_eq!(run_as_it_is(&conn), run_before, "{options:?}");
+        assert_eq!(get_item(&conn, &id).unwrap(), item_before, "{options:?}");
+    }
+}
+
+#[test]
+fn a_child_of_a_replaced_run_is_refused() {
+    let (conn, _) = replaced();
+    add_run(&conn, "child", "failed");
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = 'run1' WHERE id = 'child'",
+        [],
+    )
+    .unwrap();
+    let (reason, message) = refused(&conn, "child", &plain());
+    assert_eq!(reason, ResumeRefusal::Replaced);
+    assert_eq!(message, REPLACED);
+}
+
+#[test]
+fn a_stopped_review_pr_in_a_queue_items_worktree_still_resumes() {
+    let (conn, _) = replaced();
+    set(&conn, "workflow_name = 'review-pr'");
+    assert_eq!(allowed(&conn, "run1", &plain()).run_id, "run1");
+}
+
 /// [`with_run`], as the failed run of a queue item that failed too. Returns the item.
 fn queued() -> (Connection, String) {
     let conn = with_run("failed");
@@ -375,6 +449,33 @@ fn the_queue_runner_resumes_the_run_of_a_failed_item() {
     let message = resumed_by_runner("alpha#1", false);
     assert!(message.contains("conductor queue run"), "{message}");
     assert!(!resumed_by_runner("alpha#1", true).contains("conductor queue run"));
+}
+
+#[test]
+fn the_queue_runner_resumes_the_run_of_a_failed_item_that_replaced_an_older_one() {
+    let (conn, id) = queued();
+    let workflow = get_item(&conn, &id).unwrap().workflow;
+    add_run(&conn, "run0", "failed");
+    conn.execute(
+        "UPDATE workflow_runs SET workflow_name = ?1, started_at = '2025-12-31T23:00:00Z' \
+         WHERE id = 'run0'",
+        [&workflow],
+    )
+    .unwrap();
+    set(&conn, &format!("workflow_name = '{workflow}'"));
+    let replaced_by = get_workflow_run(&conn, "run0")
+        .unwrap()
+        .unwrap()
+        .replaced_by;
+    assert_eq!(replaced_by.map(|r| r.run_id).as_deref(), Some("run1"));
+
+    match resume(&conn, "run1", &plain()).unwrap() {
+        ResumedRun::Runner { item, .. } => assert_eq!(item, "alpha#1"),
+        other => panic!("not the runner's to resume: {other:?}"),
+    }
+    let item = get_item(&conn, &id).unwrap();
+    assert_ne!(item.state, QueueState::Parked);
+    assert_eq!(item.workflow_run_id.as_deref(), Some("run1"));
 }
 
 #[test]
