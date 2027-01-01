@@ -195,6 +195,7 @@ conductor-core/src/workflow/tests/replaceable_verify.rs
 conductor-core/src/workflow/tests/resumption.rs
 conductor-core/src/workflow/tests/smoke.rs
 conductor-core/src/workflow/tests/staged_verify.rs
+conductor-core/src/workflow/tests/signal_end.rs
 conductor-core/src/workflow/tests/step_env.rs
 conductor-core/src/workflow/tests/stop.rs
 conductor-core/src/workflow/tests/turn_limit.rs

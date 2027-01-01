@@ -49,6 +49,10 @@
 # Arguments are passed on to the command.
 #
 # Output: the command's FLOW_OUTPUT block on stdout, exit 0 whether or not the checks passed.
+# Exits 143, with no result, when a signal stopped the command or its probe (exit 143, 130 or
+# 129: SIGTERM, SIGINT or SIGHUP, #4767): the exec hands back the command's own 143, and a
+# probe a signal stopped exits 143 instead of failing the `verify runner` check. So a shutdown
+# never reads as has_failures, and the engine leaves the step to a resume.
 #
 # The command is VERIFY_CONFIG_CONDUCTOR (word-split), else CONDUCTOR_BRANCH_BUILD when it is
 # executable and has `pipeline verify` (the queue's build of the base branch, #4752), else
@@ -134,7 +138,8 @@ runner_fail() {
 
 # has_verify CMD... — 0 when CMD has `pipeline verify`; 1 when its clap says the subcommand is
 # unknown (conductor older than 0.38.0); 2 for any other failure (a missing binary, a schema
-# refusal, a crash), with the captured output in PROBE_ERR.
+# refusal, a crash), with the captured output in PROBE_ERR. A probe that a signal stopped (exit
+# 143, 130 or 129) exits the script 143 with no result (#4767).
 PROBE_ERR=""
 PROBE_OUT=""
 has_verify() {
@@ -146,6 +151,12 @@ has_verify() {
   out=$("$@" pipeline verify --help 2>&1) || rc=$?
   PROBE_OUT="${out}"
   [ "${rc}" -ne 0 ] || return 0
+  case "${rc}" in
+    129 | 130 | 143)
+      echo "verify: \`$*\` was stopped by a signal probing for \`pipeline verify\` (exit ${rc}); exiting 143 with no result" >&2
+      exit 143
+      ;;
+  esac
   case "${out}" in
     *"unrecognized subcommand"*) return 1 ;;
   esac

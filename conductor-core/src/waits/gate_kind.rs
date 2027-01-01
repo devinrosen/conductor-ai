@@ -33,7 +33,7 @@ const PREPARE_MERGE: &str = "prepare-merge";
 /// The script step before ticket workflows' plan gate (`.conductor/scripts/show-plan-decisions.sh`).
 const SHOW_PLAN_DECISIONS_STEP: &str = "show-plan-decisions";
 /// The script step before verify-and-merge's gate (`.conductor/scripts/merge-gate.sh`), which
-/// writes `asked_sign_off`, `shown_criteria` and `asked_findings`.
+/// writes `asked_sign_off`, `shown_criteria`, `asked_findings` and `asked_needs_person`.
 const MERGE_GATE_STEP: &str = "merge-gate";
 
 /// What the mapping reads about a waiting gate. Plain values, so tests can build them.
@@ -54,6 +54,8 @@ pub struct GateFacts<'a> {
     pub asked_findings: Option<usize>,
     /// How many findings it lists that a person accepted before their code changed (#4520).
     pub asked_accepted: Option<usize>,
+    /// How many entries an agent says need a person merge-gate's prompt lists (#4785).
+    pub asked_needs_person: Option<usize>,
 }
 
 /// What a waiting gate waits on.
@@ -91,8 +93,9 @@ pub fn classify_gate(f: &GateFacts) -> GateWait {
 }
 
 /// verify-and-merge's gate (in prepare-merge since 2.0.0), from merge-gate's output. Unclear facts
-/// give `Gate`, and so does a gate that asks only about findings (#4301, #4520):
-/// `MergeConfirm` would say that the run was started to ask first.
+/// give `Gate`, and so does a gate that asks only about findings (#4301, #4520) or about entries
+/// an agent says need a person (#4785): `MergeConfirm` would say that the run was started to ask
+/// first.
 fn merge_kind(f: &GateFacts) -> PersonRequestKind {
     if f.preceding_step != Some(MERGE_GATE_STEP) {
         return PersonRequestKind::Gate;
@@ -103,7 +106,9 @@ fn merge_kind(f: &GateFacts) -> PersonRequestKind {
             criteria_count: count(n.unwrap_or(0)),
         },
         (Some(false), Some(0))
-            if f.asked_findings.unwrap_or(0) > 0 || f.asked_accepted.unwrap_or(0) > 0 =>
+            if f.asked_findings.unwrap_or(0) > 0
+                || f.asked_accepted.unwrap_or(0) > 0
+                || f.asked_needs_person.unwrap_or(0) > 0 =>
         {
             PersonRequestKind::Gate
         }
@@ -160,6 +165,7 @@ pub(crate) fn classify_with_preceding(
         shown_criteria: preceding.shown_criteria,
         asked_findings: preceding.asked_findings,
         asked_accepted: preceding.asked_accepted,
+        asked_needs_person: preceding.asked_needs_person,
     })
 }
 
@@ -168,6 +174,8 @@ pub(crate) fn classify_with_preceding(
 pub enum PersonGate {
     /// It has this many criteria only a person can check.
     Criteria(usize),
+    /// It has this many entries an agent says need a person (#4785).
+    NeedsPerson(usize),
     /// It only asks for a confirmation.
     ConfirmationOnly,
     /// It is a release's gate.
@@ -184,6 +192,8 @@ impl PersonGate {
         match self {
             PersonGate::Criteria(1) => "it has 1 criterion only a person can check".to_string(),
             PersonGate::Criteria(n) => format!("it has {n} criteria only a person can check"),
+            PersonGate::NeedsPerson(1) => "it has 1 entry an agent says needs a person".to_string(),
+            PersonGate::NeedsPerson(n) => format!("it has {n} entries an agent says need a person"),
             PersonGate::ConfirmationOnly => "it only asks for a confirmation".to_string(),
             PersonGate::Release => "it is a release's gate".to_string(),
             PersonGate::OtherKind => {
@@ -256,6 +266,7 @@ pub(crate) fn ask_with_preceding(
         shown_criteria: preceding.shown_criteria,
         asked_findings: preceding.asked_findings,
         asked_accepted: preceding.asked_accepted,
+        asked_needs_person: preceding.asked_needs_person,
     };
     ask_of(&facts, preceding.review_stop_reason.as_deref())
 }
@@ -305,8 +316,10 @@ pub fn ask_of(f: &GateFacts, review_stop_reason: Option<&str>) -> GateAsk {
             if f.asked_accepted.unwrap_or(0) > 0 {
                 kinds.insert(GateKind::ReviewStop);
             }
+            let entries = f.asked_needs_person.unwrap_or(0);
             let persons = match (f.shown_criteria.unwrap_or(0), f.asked_sign_off) {
                 (n, _) if n > 0 => Some(PersonGate::Criteria(n)),
+                _ if entries > 0 => Some(PersonGate::NeedsPerson(entries)),
                 (_, None) => Some(PersonGate::Unreadable),
                 _ if kinds.is_empty() => Some(PersonGate::ConfirmationOnly),
                 _ => None,
@@ -432,6 +445,55 @@ mod tests {
         assert!(PersonGate::Criteria(1)
             .phrase()
             .contains("1 criterion only a person can check"));
+    }
+
+    /// An entry an agent says needs a person makes the gate a person's, also beside kinds an
+    /// agent may answer, and a criterion for a person is named first (#4785).
+    #[test]
+    fn an_entry_an_agent_says_needs_a_person_makes_the_gate_a_persons() {
+        use GateKind::*;
+        let entry = GateFacts {
+            asked_needs_person: Some(1),
+            ..merge(Some(false), Some(0))
+        };
+        let ask = ask_of(&entry, None);
+        assert_eq!(ask.persons, Some(PersonGate::NeedsPerson(1)));
+        assert!(ask.kinds.is_empty());
+        assert_eq!(reasons(&entry, None), None);
+        assert_eq!(merge_kind(&entry), PersonRequestKind::Gate);
+        assert_eq!(classify_gate(&entry), person(PersonRequestKind::Gate));
+        let with_sign_off = GateFacts {
+            asked_needs_person: Some(2),
+            asked_findings: Some(1),
+            ..merge(Some(true), Some(0))
+        };
+        let ask = ask_of(&with_sign_off, None);
+        assert_eq!(ask.persons, Some(PersonGate::NeedsPerson(2)));
+        assert_eq!(
+            ask.kinds.into_iter().collect::<Vec<_>>(),
+            vec![Pipeline, RemovedTests]
+        );
+        let with_criterion = GateFacts {
+            asked_needs_person: Some(1),
+            ..merge(Some(false), Some(2))
+        };
+        assert_eq!(
+            ask_of(&with_criterion, None).persons,
+            Some(PersonGate::Criteria(2))
+        );
+        let none = GateFacts {
+            asked_needs_person: Some(0),
+            ..merge(Some(false), Some(0))
+        };
+        assert_eq!(merge_kind(&none), PersonRequestKind::MergeConfirm);
+        assert_eq!(
+            PersonGate::NeedsPerson(1).phrase(),
+            "it has 1 entry an agent says needs a person"
+        );
+        assert_eq!(
+            PersonGate::NeedsPerson(3).phrase(),
+            "it has 3 entries an agent says need a person"
+        );
     }
 
     fn facts<'a>(workflow_name: &'a str, gate_type: &'a str) -> GateFacts<'a> {
@@ -682,6 +744,15 @@ mod tests {
             ),
             (
                 r#"{"asked_sign_off":"false","shown_criteria":"[]","asked_findings":"[]"}"#,
+                PersonRequestKind::MergeConfirm,
+            ),
+            // Only entries an agent says need a person (#4785).
+            (
+                r#"{"asked_sign_off":"false","shown_criteria":"[]","asked_needs_person":"[{\"what\":\"a\"}]"}"#,
+                PersonRequestKind::Gate,
+            ),
+            (
+                r#"{"asked_sign_off":"false","shown_criteria":"[]","asked_needs_person":"[]"}"#,
                 PersonRequestKind::MergeConfirm,
             ),
             (

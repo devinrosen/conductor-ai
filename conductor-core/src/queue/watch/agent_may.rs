@@ -241,6 +241,13 @@ mod tests {
                 &[Pipeline],
                 false,
             ),
+            // A pipeline sign-off and an entry an agent says needs a person (#4785).
+            merge(
+                "8",
+                r#"{"asked_sign_off":"true","shown_criteria":"[]","asked_needs_person":"[{\"what\":\"Delete the branch release/0.22.2 on GitHub.\"}]"}"#,
+                &[Pipeline],
+                false,
+            ),
             // A release's gate.
             GateCase {
                 label: "7",
@@ -382,6 +389,30 @@ mod tests {
             "{reason}"
         );
         assert!(reason.contains("it also asks for pipeline"), "{reason}");
+        assert!(reason.contains("`night`"), "{reason}");
+        assert_eq!(agent_answers(&conn, &config, &run, &step), Some(reason));
+    }
+
+    /// A merge gate with an entry an agent says needs a person is a person's in `night`, also
+    /// when its other reason is one an agent may answer, and `agent_may` says why (#4785).
+    #[test]
+    fn a_gate_with_an_entry_an_agent_says_needs_a_person_is_refused_in_night_and_names_it() {
+        let config = Config::default();
+        let conn = setup_db();
+        let checkout = tempfile::tempdir().unwrap();
+        let_agents_act(&conn, "r1", checkout.path());
+        set_watch_mode(&conn, "night");
+        let cases = gate_cases();
+        let case = cases.iter().find(|c| c.label == "8").unwrap();
+        let (item, run, step) = gated(&conn, case);
+        let may = may_of(&status_items(&conn, &config)[&item]);
+        assert!(!may.allowed, "{may:?}");
+        assert_eq!(may.kinds, vec![GateKind::Pipeline]);
+        let reason = may.reason.clone().unwrap();
+        assert!(
+            reason.contains("it has 1 entry an agent says needs a person"),
+            "{reason}"
+        );
         assert!(reason.contains("`night`"), "{reason}");
         assert_eq!(agent_answers(&conn, &config, &run, &step), Some(reason));
     }

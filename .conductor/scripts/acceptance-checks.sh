@@ -55,6 +55,9 @@
 # fails with a line that says so, without a report, so no fix agent starts. Free disk space, then
 # resume the run, which runs the checks again.
 #
+# A command or probe that a signal stopped (exit 143, 130 or 129: SIGTERM, SIGINT or SIGHUP,
+# #4767) makes the script exit 143 with no result, never a failure, so a resume runs it again.
+#
 # A conductor without the command (older than 0.44.0) that has `pipeline verify` (0.38.0) runs
 # that instead, in part checks: every stage, the device stage too, and nothing is skipped. It
 # doesn't widen the change by MERGED_FROM. This keeps merges going between the merge of a change
@@ -121,6 +124,7 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 disk_full() {
   fail "the disk is full (No space left on device) while the checks ran; nothing was recorded and no fix was tried: free disk space, then resume the run, which runs the checks again"
 }
+sig_exit() { case "$1" in 129 | 130 | 143) exit 143 ;; esac; } # RC: a signal stopped it (#4767)
 
 PART="${PART:-}"
 case "${PART}" in checks | device) ;; *) fail "PART must be checks or device, got '${PART}'" ;; esac
@@ -194,11 +198,14 @@ cmd=()
 [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] || read -ra cmd <<< "${VERIFY_CONFIG_CONDUCTOR}"
 [ "${#cmd[@]}" -gt 0 ] || cmd=(conductor)
 OLD=0
-if ! probe=$("${cmd[@]}" pipeline acceptance-checks --help 2>&1); then
+prc=0
+probe=$("${cmd[@]}" pipeline acceptance-checks --help 2>&1) || prc=$?
+sig_exit "${prc}"
+if [ "${prc}" -ne 0 ]; then
   case "${probe}" in
     *"unrecognized subcommand"*)
       "${cmd[@]}" pipeline verify --help > /dev/null 2>&1 \
-        || fail "\`${cmd[*]}\` has no \`pipeline acceptance-checks\`: install conductor 0.44.0 or later (./install-cli.sh)"
+        || { sig_exit $?; fail "\`${cmd[*]}\` has no \`pipeline acceptance-checks\`: install conductor 0.44.0 or later (./install-cli.sh)"; }
       OLD=1
       echo "WARNING: \`${cmd[*]}\` has no \`pipeline acceptance-checks\` (conductor older than 0.44.0); running the whole \`pipeline verify\` instead, with nothing skipped" >&2 ;;
     *) fail "\`${cmd[*]}\` failed probing for \`pipeline acceptance-checks\`: ${probe:0:500}" ;;
@@ -212,7 +219,7 @@ run_checks() {
   local a=(--part "${PART}" --base "${BASE}" --evidence "${work}/evidence.json")
   [ -z "${FROM}" ] || a+=(--since "${FROM}")
   "${cmd[@]}" pipeline acceptance-checks "${a[@]}" "$@" > "${out}" || rc=$?
-  [ "${rc}" -ne 143 ] || exit 143
+  sig_exit "${rc}"
   [ "${rc}" -ne "${DISK_FULL_EXIT}" ] || disk_full
   [ "${rc}" -eq 0 ] || fail "the checks could not run (conductor pipeline acceptance-checks exited ${rc}; see the step's log)"
   jq -e '(.checks | type == "array") and (.passed | type == "boolean")' "${out}" > /dev/null 2>&1 \
@@ -227,7 +234,7 @@ run_verify() {
   (unset VERIFY_STAGE VERIFY_SUMMARY VERIFY_DEFER
     export FEATURE_BASE_BRANCH="${BASE}"
     lib_run "${script}") > "${work}/verify.out" || rc=$?
-  [ "${rc}" -ne 143 ] || exit 143
+  sig_exit "${rc}"
   [ "${rc}" -ne "${DISK_FULL_EXIT}" ] || disk_full
   [ "${rc}" -eq 0 ] || fail "the checks could not run (conductor pipeline verify exited ${rc}; see the step's log)"
   sed -n '/^<<<FLOW_OUTPUT>>>$/,/^<<<END_FLOW_OUTPUT>>>$/p' "${work}/verify.out" | sed '1d;$d' \

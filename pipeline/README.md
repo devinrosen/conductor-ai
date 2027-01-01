@@ -2956,6 +2956,67 @@ doesn't reach the merge without it (#4522).
   section only if it prints it: `PR_BODY_SECTION=measurements` asks for it alone, and
   `lib-measurements.sh` has the functions.
 
+#### What an agent says needs a person
+
+An agent that changes code can say that something needs a person: something outside its worktree
+that it changed and couldn't undo (a branch it pushed by mistake that a repository rule won't let
+it delete), or that only the owner can do. The PR shows it, and a person is asked about it at the
+merge gate (#4785).
+
+1. **The list.** The change report (`schemas/change-report.yaml`) has an optional `needs_person`:
+   `[{"what": "Delete the branch release/0.22.2 on GitHub. I pushed it by mistake, and a repository
+   rule refuses my delete.", "command": "git push origin --delete release/0.22.2"}]`. `what` says
+   what to do and why; `command` is optional. A report without the list, or with an empty one,
+   works as before. Each brief that returns the report (implement, implement-ticket, complete-plan,
+   take-measurements, address-reviews, fix-verify) says when to use it: not for doubts about the
+   code, open questions or what the agent didn't test, which have their own places.
+2. **The section.** `pr-body.sh` writes `## Needs a person`, above `## Measurements`, from the
+   entries of every change report of the run: each `what` on one line, its command as inline code
+   on the next. The same entry (the same `what`, with case, spacing and a trailing full stop
+   ignored) is listed once, the first time it came. A hidden `<!-- conductor:needs-person … -->`
+   line carries the entries as base64 JSON. A later fix round (`update-pr-smokes.sh`, after the
+   push of iterate-pr and quick-fix-pr) adds its new entries to those in the body and leaves the
+   section as it is when there is none. The section is left out without an entry. It goes through
+   the private-name check with the rest of the description. A line break in the text becomes a
+   space, and `<`, `<!--` and `-->` are defused, so an entry can't start a heading, a code block,
+   an HTML comment or a section of its own.
+3. **The step.** prepare-merge's `needs-person` step (`needs-person.sh`, just before `merge-gate`)
+   reads the section and the PR's comments, and emits the entries that no trusted comment
+   (`lib-trusted-review.sh`: a member's, or a bot's of `TRUSTED_REVIEW_BOTS`) has approved. It
+   fails the run when the PR or its comments can't be read, and reads nothing in a dry run.
+4. **The gate.** `merge-gate.sh` asks a person when there is such an entry, in the one gate that
+   covers its other reasons, and lists them after the criteria:
+   ```markdown
+   **An agent says these need a person:**
+   - Delete the branch release/0.22.2 on GitHub. I pushed it by mistake, and a repository rule refuses my delete.
+     `git push origin --delete release/0.22.2`
+
+   Approve when they are dealt with, or can wait.
+   ```
+   It emits the shown entries as `asked_needs_person`. The gate is a merge gate like any other: it
+   shows in Needs You, the apps and the notifications, and there is no new kind of request. Only a
+   person may answer it, in every watch mode, as for a criterion only a person can check;
+   `agent_may` says "it has 1 entry an agent says needs a person".
+5. **The approval.** `record-gate-answer.sh` (`ASKED_NEEDS_PERSON`) lists the entries in the
+   approval comment and records their keys in a hidden
+   `<!-- conductor:needs-person-approved … -->` line. An entry is matched by its `what`, not by a
+   commit, so a later commit or a second merge preparation doesn't ask about it again; a new entry
+   is asked about. A rejection records no approval.
+
+- **Never run.** No script runs a `command`. It is only shown, as text.
+- **Overrides.** A repo's own `pr-body.sh` that doesn't print the section (`PR_BODY_SECTION=needs_person`
+  asks for it alone) has none at the first push; `update-pr-smokes.sh` adds a later round's
+  entries. A repo's own briefs that never return the list keep working, with no section and no
+  question. `lib-needs-person.sh` has the functions.
+- **Why shell and jq.** The entry model and the approval match are jq in `lib-needs-person.sh`, as
+  `lib-measurements.sh` does it, and not a `conductor pipeline` command or a Python module: the
+  scripts then work with the conductor a repo already has (a new subcommand would need a
+  `min_conductor` raise), and the logic is a few small functions over JSON that the scripts
+  already handle. The Rust side only reads the approval's effect (`asked_needs_person`).
+- **An older conductor** (before 0.54.0) doesn't read `asked_needs_person`: it still lets only a
+  person answer a gate that also has a criterion for a person or only asks for a confirmation, but
+  not one whose other reason is a withheld review or a test finding.
+
 #### Skipping a repeated suite at merge: the verified SHA
 
 `acceptance-checks` skips a check that verify ran on the very commit being merged. This is the
@@ -3513,7 +3574,11 @@ MiB (then `[output truncated after 64 MiB]`), read line by line with ANSI escape
 invalid UTF-8 replaced. A SIGTERM, SIGINT or SIGHUP to verify ends the running command's
 process group and exits 143 without a result. On Linux a command also dies when verify is
 killed outright (SIGKILL); macOS has no such link, so there a SIGKILL of verify leaves its
-command running.
+command running. `verify.sh`, `acceptance-checks.sh`, `quick-check.sh` and `merged-suites.sh` pass
+that on (#4767): when a signal stopped the command they run, its `--help` probe or a
+`[[test_when]]` suite (exit 143, 130 or 129), they exit 143 with no result too. So after a machine
+restart the queue resumes the check ([After a restart](../docs/queue.md#after-a-restart)) and no
+fix agent starts for it.
 
 ### The verify script's contract
 
@@ -3544,6 +3609,12 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
   with a line that says so. `post-verification.sh` starts no `fix-failed-verification` for a
   report whose failure shows a full disk (`lib-disk-full.sh`). An override that wraps the command
   must pass exit 75 on.
+- **A signal** (#4767). A replacement that catches SIGTERM (or SIGINT or SIGHUP), or whose command
+  a signal stopped, must exit 143 with no result: never a FLOW_OUTPUT with `has_failures`, and no
+  `FLOW_STOP`. The engine then waits before it records the step (runkon#527), so a shutdown that
+  stops the engine too leaves the step for a resume. A result with `has_failures` instead starts a
+  fix agent for a test that never failed, and the restart fails the queue item. The same holds for
+  any script step that prints an output.
   The object fits [`pipeline/verify-result.schema.json`](verify-result.schema.json): `markers`,
   `context`, `passed`, `checks` (`{name, status: pass|fail|skipped, summary, seconds}`),
   `failures`, `failure_count` and `stage` are required; `smokes`, `leaky`, `fix_checks`,

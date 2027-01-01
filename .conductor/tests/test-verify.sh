@@ -449,6 +449,36 @@ assert_stderr_contains "older than 0.38.0"
 assert_stderr_contains "install conductor 0.38.0 or later"
 assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
 
+# A conductor that SIGTERM stops (a shutdown, #4767): on `pipeline verify`, or with SIG_PROBE on
+# its `--help` probe too. It kills itself, as a process the signal reached does.
+SIG_CONDUCTOR=$(scratch_dir)
+cat > "$SIG_CONDUCTOR/conductor" <<'SHIM'
+#!/usr/bin/env bash
+if [ "$3" = "--help" ]; then
+  [ -z "${SIG_PROBE:-}" ] || kill -TERM $$
+  echo "Usage: conductor pipeline verify [--stage <STAGE>]"
+  exit 0
+fi
+echo "verify: stopped by signal 15" >&2
+kill -TERM $$
+SHIM
+chmod +x "$SIG_CONDUCTOR/conductor"
+
+case_begin "a pipeline verify stopped by SIGTERM exits 143 with no has_failures (#4767)"
+new_repo "$PASSING"
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$SIG_CONDUCTOR/conductor" VERIFY_STAGE=test
+assert_exit 143
+assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
+assert_stdout_not_contains "has_failures"
+
+case_begin "a pipeline verify probe stopped by SIGTERM exits 143 with no has_failures (#4767)"
+new_repo "$PASSING"
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$SIG_CONDUCTOR/conductor" SIG_PROBE=1 VERIFY_STAGE=test
+assert_exit 143
+assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
+assert_stdout_not_contains "has_failures"
+assert_stderr_contains "stopped by a signal"
+
 # A shim that logs the arguments verify.sh passes and answers with a passing device result;
 # NO_DEFER_HELP drops `--defer` from its help, as a conductor older than 0.39.0 (#4117), and
 # NO_PASSED_HELP drops `--passed-suites`, as a conductor older than 0.45.0 (#4410), and

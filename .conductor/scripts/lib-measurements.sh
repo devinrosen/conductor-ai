@@ -25,11 +25,14 @@
 # measurements_section PLANNED TAKEN   the section: each taken entry, then a "No measurement
 #                                for:" line for each planned criterion that has none. Nothing
 #                                when both lists are empty.
-# measurements_splice BODY SECTION     BODY with SECTION in place of the one it has, or else before
-#                                ## Proof of the criteria (or ## Verification and the sections
-#                                after it, or a closing `Closes #N`), or at the end. It has to
-#                                stay above ## Verification: `conductor pipeline pr-body
+# measurements_splice BODY SECTION [HEADING]  BODY with SECTION in place of the one it has, or
+#                                else before ## Proof of the criteria (or ## Verification and the
+#                                sections after it, or a closing `Closes #N`), or at the end. It
+#                                has to stay above ## Verification: `conductor pipeline pr-body
 #                                --replace-in` replaces a section up to the next `## ` heading.
+#                                HEADING (default ## Measurements) names the section; another one,
+#                                such as lib-needs-person.sh's ## Needs a person (#4785), goes
+#                                before ## Measurements when the body has it.
 # The history comes on stdin, not the environment: it may be too large for one environment
 # string (#4413). Bash 3.2 compatible.
 
@@ -106,7 +109,8 @@ measurements_section() {
 }
 
 measurements_splice() {
-  printf '%s\n' "$1" | MEASUREMENTS_SECTION="$2" awk -v heading="${MEASUREMENTS_HEADING}" '
+  printf '%s\n' "$1" | MEASUREMENTS_SECTION="$2" awk -v heading="${3:-${MEASUREMENTS_HEADING}}" \
+    -v measurements="${MEASUREMENTS_HEADING}" '
     function closes(s) { return s ~ /^(Closes|Fixes|Resolves) #[0-9]/ }
     function head_note(s) { return s ~ /^<!-- conductor-summary-head/ }
     { text[NR] = $0; line = $0; sub(/[[:space:]]+$/, "", line); bare[NR] = line }
@@ -122,7 +126,7 @@ measurements_splice() {
         i = j - 1
       }
       if (!at) {
-        count = split("## Proof of the criteria|## Verification|## Smokes|## Removed or changed tests|## Workflow diagrams|## Risks and open questions", before, "|")
+        count = split((heading == measurements ? "" : measurements "|") "## Proof of the criteria|## Verification|## Smokes|## Removed or changed tests|## Workflow diagrams|## Risks and open questions", before, "|")
         for (b = 1; b <= count && !at; b++)
           for (i = 1; i <= n && !at; i++) if (bare[i] == before[b]) at = i
       }
