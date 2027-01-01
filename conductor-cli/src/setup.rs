@@ -508,7 +508,9 @@ mod tests {
 
     #[test]
     fn absent_message_accepts_both_wordings() {
-        assert!(is_absent_message("No MCP server found with name: conductor"));
+        assert!(is_absent_message(
+            "No MCP server found with name: conductor"
+        ));
         assert!(is_absent_message(
             "No MCP server named \"conductor\". Run `claude mcp add` to add one."
         ));
@@ -516,7 +518,9 @@ mod tests {
             "No MCP server named \"conductor\". Configured servers: other, foo"
         ));
         assert!(is_absent_message("\nNO MCP Server Named \"conductor\"\n"));
-        assert!(is_absent_message("no mcp server FOUND with name: conductor"));
+        assert!(is_absent_message(
+            "no mcp server FOUND with name: conductor"
+        ));
     }
 
     #[test]

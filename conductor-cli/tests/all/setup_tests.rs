@@ -383,7 +383,8 @@ const WORDINGS: [&str; 3] = ["found", "named", "named-list"];
 const STREAMS: [&str; 2] = ["stdout", "stderr"];
 
 fn with_absent(cmd: &mut Command, wording: &str, stream: &str) {
-    cmd.env("STUB_ABSENT", wording).env("STUB_ABSENT_STREAM", stream);
+    cmd.env("STUB_ABSENT", wording)
+        .env("STUB_ABSENT_STREAM", stream);
 }
 
 #[test]
@@ -413,7 +414,10 @@ fn install_registers_with_each_absent_wording() {
                 "{case}"
             );
             let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(stdout.contains("registered in Claude Code"), "{case}: {stdout}");
+            assert!(
+                stdout.contains("registered in Claude Code"),
+                "{case}: {stdout}"
+            );
         }
     }
 }
