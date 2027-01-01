@@ -183,6 +183,14 @@ pub trait QueueLauncher: Send + Sync {
         Ok(ReleasePr::None)
     }
 
+    /// Whether `repo`'s origin has the branch `release/<version>` or the release's tag (#4742).
+    /// The release watch asks it, on its own thread, of a release that has no PR, to tell one
+    /// that nothing goes into any more. `true` by default, so that a launcher without it never
+    /// calls a release unknown.
+    fn release_known(&self, _repo: &Repo, _version: &str) -> Result<bool> {
+        Ok(true)
+    }
+
     /// The commit of tag `tag` when it is on a commit of `repo`'s default branch on origin.
     fn tag_on_default(&self, _repo: &Repo, _tag: &str) -> Result<Option<String>> {
         Ok(None)

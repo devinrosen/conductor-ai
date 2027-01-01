@@ -106,6 +106,10 @@ impl QueueLauncher for CliQueueLauncher {
         release_wait::live_release_pr(repo, version)
     }
 
+    fn release_known(&self, repo: &Repo, version: &str) -> CoreResult<bool> {
+        release_wait::live_release_known(repo, version)
+    }
+
     fn tag_on_default(&self, repo: &Repo, tag: &str) -> CoreResult<Option<String>> {
         release_wait::live_tag_on_default(repo, tag)
     }
