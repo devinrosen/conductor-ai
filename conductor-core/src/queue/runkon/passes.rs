@@ -83,8 +83,8 @@ use crate::queue::retry::{close_issue, parked_in_own_run, unavailable};
 use crate::queue::run_ops::{clear_pause_of, pause_run_at, tree_is_held};
 use crate::queue::runner::{
     approved_ending, closed_unmerged, empty_summary, outside_end, read_notes,
-    unreadable_merge_holds, write_notes, ApprovedEnding, Outside, PrepareAgain, RunnerNotes,
-    SendBackKind, READINESS_EVERY,
+    unreadable_merge_holds, write_notes, ApprovedEnding, Outside, PrepareAgain, ReadyKey,
+    RunnerNotes, SendBackKind, READINESS_EVERY,
 };
 use crate::queue::transient_retry;
 use crate::queue::watch::cost_cap::{self, CapPause, COST_CAP_BY};
@@ -354,10 +354,13 @@ pub struct QueueDriver {
     release_lookups: ReleaseLookups,
     /// The releases the last batch didn't reach: they go first in the next.
     unchecked_releases: Vec<(String, String)>,
-    /// What the release watch last found of each watched release.
-    release_found: HashMap<(String, String), QueueRelease>,
+    /// What the release watch last found of each watched release, with the key
+    /// `queue.release_ready` is deduped on when it is ready (#4748).
+    release_found: HashMap<(String, String), (QueueRelease, Option<String>)>,
     /// What the release watch found, in queue order, for the notes.
     releases: Vec<QueueRelease>,
+    /// The ready keys of the ready releases among them, for the queue wait (#4748).
+    ready_keys: Vec<ReadyKey>,
     needs_conductor: Vec<NeedsConductor>,
     /// What the pipeline base of each (repo id, base branch) needs, and when it was read. Reading
     /// resolves the base and may download it, so a result, a failure too, is reused for
@@ -390,6 +393,7 @@ impl QueueDriver {
             unchecked_releases: Vec::new(),
             release_found: HashMap::new(),
             releases: Vec::new(),
+            ready_keys: Vec::new(),
             needs_conductor: Vec::new(),
             min_conductor_read: HashMap::new(),
         }
@@ -559,6 +563,7 @@ impl QueueDriver {
             last_error,
             disk_hold: self.host.disk_hold(),
             releases: self.releases.clone(),
+            ready_keys: self.ready_keys.clone(),
             needs_conductor: self.needs_conductor.clone(),
             conflict_waits: self.host.conflict_waits(),
         };
@@ -1522,14 +1527,26 @@ impl QueueDriver {
         self.release_found.retain(|key, _| watched.contains(key));
         self.releases = watched
             .iter()
-            .filter_map(|key| self.release_found.get(key).cloned())
+            .filter_map(|key| self.release_found.get(key).map(|(found, _)| found.clone()))
+            .collect();
+        self.ready_keys = watched
+            .iter()
+            .filter_map(|key| {
+                let (found, ready) = self.release_found.get(key)?;
+                Some(ReadyKey {
+                    repo_id: key.0.clone(),
+                    repo: found.repo.clone(),
+                    version: key.1.clone(),
+                    key: ready.clone()?,
+                })
+            })
             .collect();
         self.host.state().release_states = watched
             .iter()
             .filter_map(|key| {
                 self.release_found
                     .get(key)
-                    .map(|found| (key.clone(), found.state.clone()))
+                    .map(|(found, _)| (key.clone(), found.state.clone()))
             })
             .collect();
     }
@@ -1566,12 +1583,13 @@ impl QueueDriver {
             };
             let watch = applied.unwrap_or_else(|e| {
                 report.note(format!("watching release {version} of {}: {e}", repo.slug));
-                QueueRelease {
+                let watch = QueueRelease {
                     repo: repo.slug.clone(),
                     version: version.to_string(),
                     state: format!("couldn't check it: {e}"),
                     ..QueueRelease::default()
-                }
+                };
+                (watch, None)
             });
             self.release_found.insert(key, watch);
         }
@@ -1594,7 +1612,8 @@ impl QueueDriver {
     /// Apply what was `found` of release `version` of `repo`. Shipped: the items waiting for it
     /// get their branch, or park when it lacks the release, and a release that shipped with open
     /// issues warns. Not shipped: announce it once it is ready, unless it is in the past, and flag
-    /// the items whose ticket left its milestone.
+    /// the items whose ticket left its milestone. Beside the release it gives the key
+    /// `queue.release_ready` is deduped on when the release is ready, announced or not (#4748).
     fn apply_release(
         &mut self,
         conn: &Connection,
@@ -1603,7 +1622,7 @@ impl QueueDriver {
         version: &str,
         found: Found,
         report: &mut DriverReport,
-    ) -> HostResult<QueueRelease> {
+    ) -> HostResult<(QueueRelease, Option<String>)> {
         let host = self.host.clone();
         let key = (repo.id.clone(), version.to_string());
         let state = found.state;
@@ -1660,7 +1679,7 @@ impl QueueDriver {
             self.shipped_releases.insert(key);
             self.store_shipped(conn, snapshot, report);
             self.start_after_release(conn, repo, version, &state, &waiting, &open_issues, report);
-            return Ok(watch);
+            return Ok((watch, None));
         }
         let base = format!("{RELEASE_PREFIX}{version}");
         let for_base: Vec<(&RunkonItem, &QueueItem)> = snapshot
@@ -1668,7 +1687,7 @@ impl QueueDriver {
             .filter(|(_, view)| view.repo_id == repo.id && view.base_branch == base)
             .collect();
         let Ok(issues) = issues else {
-            return Ok(watch);
+            return Ok((watch, None));
         };
         let states: Vec<QueueState> = for_base.iter().map(|(_, view)| view.state).collect();
         watch.ready = is_ready(issues.as_deref(), &states);
@@ -1677,12 +1696,15 @@ impl QueueDriver {
         let fresh = Targeted::by_release(snapshot)
             .get(&key)
             .is_some_and(|t| t.fresh(self.started(host.now())));
-        if watch.ready && fresh {
-            self.settled_releases.insert(key.clone());
+        let ready = watch.ready.then(|| {
             let members: Vec<String> = match &issues {
                 Some(issues) => issues.iter().map(|i| i.number.clone()).collect(),
                 None => for_base.iter().map(|(_, view)| view.id.clone()).collect(),
             };
+            ready_key(&repo.id, version, &members)
+        });
+        if let Some(ready) = ready.as_deref().filter(|_| fresh) {
+            self.settled_releases.insert(key.clone());
             let milestone_url = match (
                 &issues,
                 crate::github::parse_github_remote(&repo.remote_url),
@@ -1695,7 +1717,7 @@ impl QueueDriver {
             let merged = states.iter().filter(|s| **s == QueueState::Merged).count();
             host.announce_event(
                 conn,
-                &ready_key(&repo.id, version, &members),
+                ready,
                 &release_ready_event(&ReleaseReadyArgs {
                     repo_slug: &repo.slug,
                     version,
@@ -1719,7 +1741,7 @@ impl QueueDriver {
                 }
             }
         }
-        Ok(watch)
+        Ok((watch, ready))
     }
 
     /// Release `version` of `repo` shipped, with its tag at `state.tag_sha`: give the `waiting` items

@@ -67,6 +67,7 @@ A row applies only when the item's `agent_may.allowed` is true. Otherwise the it
 | Over cost (`over_cost`) | nothing | Nothing: the runner stops it when a cap applies. An item parked for its cost is this row, not a failed run. | At once |
 | Usage hold, disk hold (`usage_hold`, `disk_hold`) | nothing | Nothing. Report it and wait again. | |
 | Runner gone (`runner_gone`) | nothing | Start it with `conductor_queue_run` (`queue run`). | It ends again within ten minutes: report it and don't restart it |
+| Release ready (`release_ready`) | nothing | Tell the owner the release is ready, with `releases[].waiting`, the tickets that wait for it. Never start it without their yes. Wait again. | At once |
 | Nothing to run (`nothing_to_run`) | nothing | Report. Start no release, `queue add` nothing and start no new milestone. | At once |
 
 **Every gate answer's note** (`feedback`) says that an agent answered for the owner, in which watch mode, and why. Without the MCP server, approve with a note through `conductor workflow gate-feedback <run_id> <note> --step-id <step_id>`, not `gate-approve`, which takes none; a rejection takes `--feedback`. `queue approve` takes no note: say why in your message to the owner.
@@ -104,14 +105,14 @@ When the owner is back, start from `conductor queue recap --since <start> --json
 In a session that can run a background command (Claude Code can), run this as **one background command**:
 
 ```bash
-conductor queue wait --exit-on gate,parked,stalled,done,runner-gone --json
+conductor queue wait --exit-on gate,parked,stalled,done,runner-gone,release-ready --json
 ```
 
 When `watch_mode.limits.cost_cap_usd` is set, add `--cost-cap <cost_cap_usd>` and `over-cost` to `--exit-on`; without a cap, leave out both. Add `--repo <slug>` (once per repo) when watching only some repos' milestones, and `--ignore <repo>#<n>` (once per item) for each item that waits for the owner (see [What stays with the owner](#what-stays-with-the-owner)). The session is told when the command ends and stays free meanwhile.
 
 **Pass the cursor on.** Every result has a `cursor`. On every wait after the first, add `--since <cursor>` with the `cursor` of the result before it (`since` over MCP), passed back unread. What that result reported (the same gate, failure, held ticket, item over the cap or held base branch) then doesn't end the new wait, while anything new does, also something that happened while you were reporting: such a wait returns at once. So you don't keep a list of what you already reported. Keep `--ignore` only for the items that stay with the owner.
 
-Without a background shell, call `conductor_queue_wait` with `exit_on: ["gate","parked","stalled","done","runner-gone"]` (and `since`, and `repo` and `ignore` when needed; with a cap, `cost_cap` and `"over-cost"` in `exit_on`). It blocks the turn, and it is capped like `conductor_wait_run`: when the cap runs out it returns `timeout` with a `note` that says so. A `timeout` only means: wait again.
+Without a background shell, call `conductor_queue_wait` with `exit_on: ["gate","parked","stalled","done","runner-gone","release-ready"]` (and `since`, and `repo` and `ignore` when needed; with a cap, `cost_cap` and `"over-cost"` in `exit_on`). It blocks the turn, and it is capped like `conductor_wait_run`: when the cap runs out it returns `timeout` with a `note` that says so. A `timeout` only means: wait again.
 
 - **`slow` is left out on purpose.** A slow step goes on running, and nothing needs doing; leaving it out doesn't use up its report. Add `slow` when the owner wants to hear about slow steps.
 - **An unhandled item makes the next wait return at once, unless the cursor has seen it.** A failed or unsigned item, a held ticket and an unanswered gate each end a wait without `--since` again until someone answers it. With the cursor of the result that reported it, it doesn't, but it stays in your hands: `--since` doesn't tell the owner. So before waiting again, answer each gate, and retry, approve, remove or (a failed item only) mark with `queue fixing` each parked item. Retrying with `after` also stops it ending the wait. When only the owner can answer, pass `--ignore` for the item, as under [What stays with the owner](#what-stays-with-the-owner). `queue fixing` is only for an item someone is fixing.
@@ -122,9 +123,10 @@ Without a background shell, call `conductor_queue_wait` with `exit_on: ["gate","
 
 The exit code and `outcome` say what ended the wait; `items` lists every item behind it. Read:
 
-- `outcome`: `gate_waiting` (4), `parked` (5), `stalled` (3), `slow` (7), `over_cost` (8, only with `--cost-cap`: an item in flight cost more than the cap; its `cost_usd` and the `cost_cap` are in the JSON), `usage_hold` (9: the runner holds new starts until `usage_hold.resets_at`; nothing to do, report it and wait again), `disk_hold` (10: the runner starts nothing new because `disk_hold.path` has only `disk_hold.free_gb` GB free; runs in flight go on, so report it, with the path and the free space, and wait again; a person frees space), `nothing_to_run` (0), `runner_gone` (6) or `timeout` (2). Any other exit code is an error (an unknown repo, say): report it and stop, don't loop on it.
+- `outcome`: `gate_waiting` (4), `parked` (5), `stalled` (3), `slow` (7), `over_cost` (8, only with `--cost-cap`: an item in flight cost more than the cap; its `cost_usd` and the `cost_cap` are in the JSON), `usage_hold` (9: the runner holds new starts until `usage_hold.resets_at`; nothing to do, report it and wait again), `disk_hold` (10: the runner starts nothing new because `disk_hold.path` has only `disk_hold.free_gb` GB free; runs in flight go on, so report it, with the path and the free space, and wait again; a person frees space), `nothing_to_run` (0), `runner_gone` (6), `release_ready` (13: every issue of a release is closed and it hasn't shipped, while the next release's tickets may wait for it; see [`release_ready`](#release_ready)) or `timeout` (2). Any other exit code is an error (an unknown repo, say): report it and stop, don't loop on it.
 - `remaining`: how many items are left to run. `runner`: as in `queue status`.
 - `items[]`, each with `cause`: act on `gate`, `parked`, `not_ready`, `stalled` and `slow`. `dependency`, `left_to_run`, `paused` and `run_paused` are context only (see [A paused run](#a-paused-run-run_paused)). Each item also has `state`, `parked_reason`, `parked_from` (`run` or `merge`), `sign_off`, `waiting_gate` (`run_id`, `step_id`, `step_name`, `prompt`), `retry` (`options`, the recommended one first), `check` (with `questions`, for `not_ready`), `delayed_step`, `run_id`, `run_status`, `being_fixed` and `waiting_after`. One with `ignored: true` didn't end the wait: it still waits for the owner. One with `seen: true` didn't end it either: an earlier result reported it, and it still waits for the same thing. The seen items come after the new ones and before the ignored ones; act only on the new ones.
+- `releases`: the releases of the wait's repos that are ready to ship and haven't shipped, each as in `runner.releases` of `queue status` (`repo`, `version`, `state`, `open_issues`, `not_queued`, `waiting`). It is set on every outcome, `nothing_to_run` too, and empty when there is none.
 - `nothing_to_ignore`: the items passed to `--ignore` that needed nobody when the wait started.
 - `cursor`: pass it as `--since` (`since`) to the next wait. When a wait refuses the cursor as unreadable, start that one wait without `--since`: it returns at once for everything that waits for a person, so report only what you hadn't reported, and pass its cursor on.
 
@@ -215,9 +217,13 @@ A step takes longer than usual for its repo. Note it to the owner with `delayed_
 
 Items are left to run, but no runner is running. Call `conductor_queue_status` with `brief: true` and read `runner.last_error`, then start it with `conductor_queue_run`. If it fails again with the same error, report it instead of restarting it in a loop.
 
+### `release_ready`
+
+Every issue of a release in `releases` is closed and the release hasn't shipped. Its next release's tickets (`waiting`) can't start before it ships, so nothing in the queue may move until a person starts it. Tell the owner that the release is ready, with its `repo`, `version` and the tickets that wait, and the command the text names to start it. Never start the release without their yes, in any mode. Then wait again: each release is returned once per set of issues, whoever waits, so the next wait doesn't return for it again.
+
 ### `nothing_to_run`
 
-Nothing is left to run, and nothing needs a person but the items with `ignored: true` or `seen: true`. Give the final report: what merged, each ignored item and what it still waits for from the owner, what is still parked or held for a person to merge, what is being fixed, and items left with cause `dependency`, `paused` or `run_paused` (with who paused the run). Take one more usage reading (`conductor usage --json`) and end the loop.
+Nothing is left to run, and nothing needs a person but the items with `ignored: true` or `seen: true`. Give the final report: what merged, each release in `releases` that is ready to ship (the owner starts it), each ignored item and what it still waits for from the owner, what is still parked or held for a person to merge, what is being fixed, and items left with cause `dependency`, `paused` or `run_paused` (with who paused the run). Take one more usage reading (`conductor usage --json`) and end the loop.
 
 ### `timeout`
 

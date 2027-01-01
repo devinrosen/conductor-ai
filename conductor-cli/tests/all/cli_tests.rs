@@ -8483,6 +8483,80 @@ fn a_persons_queue_commands_are_never_refused() {
     person(&["queue", "watch-mode", "night", "--for", "1h"]).success();
 }
 
+/// `queue wait` exits 13 with `release_ready` when a release the runner found ready hasn't
+/// shipped, while the next release's tickets wait for it (#4748): once per release and set of
+/// issues, and a wait whose `--exit-on` leaves the event out doesn't use up the report.
+#[test]
+fn queue_wait_release_ready() {
+    use conductor_core::{queue, test_helpers as th};
+    let home = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-wait-alpha");
+    queue::insert_item(&conn, "r1", "51");
+    queue::insert_item(&conn, "r1", "52");
+    queue::seed_runner(&conn, std::process::id(), "test", chrono::Duration::hours(1));
+    let ready = |members: &[&str]| {
+        queue::seed_ready_release(
+            &conn,
+            queue::release_wait::QueueRelease {
+                repo: "alpha".into(),
+                version: "1.4.0".into(),
+                state: "no release PR from release/1.4.0 into main yet".into(),
+                shipped: false,
+                ready: true,
+                open_issues: Vec::new(),
+                not_queued: Vec::new(),
+                waiting: vec!["alpha#51".into(), "alpha#52".into()],
+            },
+            "r1",
+            members,
+        )
+    };
+    ready(&["40", "41"]);
+    let wait = |extra: &[&str], code: i32| -> serde_json::Value {
+        let out = conductor_cmd(home.path())
+            .args(["queue", "wait", "--json", "--timeout", "0"])
+            .args(extra)
+            .assert()
+            .code(code)
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+
+    let json = wait(&[], 13);
+    assert_eq!(json["outcome"], "release_ready");
+    assert_eq!(json["remaining"], 2);
+    let release = &json["releases"][0];
+    assert_eq!(release["repo"], "alpha");
+    assert_eq!(release["version"], "1.4.0");
+    assert_eq!(release["ready"], true);
+    assert_eq!(release["shipped"], false);
+    assert_eq!(release["waiting"], serde_json::json!(["alpha#51", "alpha#52"]));
+
+    // Reported once: the next wait times out, and still lists it.
+    let json = wait(&[], 2);
+    assert_eq!(json["outcome"], "timeout");
+    assert_eq!(json["releases"][0]["version"], "1.4.0");
+
+    // An issue added and closed: the release is reported again, but not to a wait that leaves
+    // the event out, which uses up nothing.
+    ready(&["40", "41", "42"]);
+    assert_eq!(wait(&["--exit-on", "gate"], 2)["outcome"], "timeout");
+    assert_eq!(wait(&[], 13)["outcome"], "release_ready");
+
+    // The text says so, and how many tickets wait.
+    ready(&["40", "41", "42", "43"]);
+    conductor_cmd(home.path())
+        .args(["queue", "wait", "--timeout", "0"])
+        .assert()
+        .code(13)
+        .stdout(predicate::str::contains(
+            "alpha 1.4.0 is ready to release: all its issues are closed. 2 tickets wait for it.",
+        ));
+}
+
 /// `queue wait` exits with the documented code for each outcome, and `--json` names the items
 /// behind it (#3794).
 #[test]

@@ -53,6 +53,7 @@
   ],
   "outcome": "timeout",
   "remaining": 2,
+  "releases": [],
   "repos": [
     "beta",
     "gamma"

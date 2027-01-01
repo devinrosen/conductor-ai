@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::queue::readiness::{snapshot, StatusEntry};
-use crate::queue::release_wait::{Milestone, MilestoneIssue, QueueRelease};
+use crate::queue::release_wait::{ready_key, Milestone, MilestoneIssue, QueueRelease};
 use crate::queue::runkon::item::AfterRelease;
 use crate::queue::runkon::release_watch::RELEASE_WATCH_AFTER_DONE_SECS;
 use crate::queue::runner::runner_status_with;
@@ -700,4 +700,70 @@ fn a_release_whose_milestone_is_closed_is_checked_once_after_its_items_finished(
     f.watch_again();
     assert_eq!(f.release_calls(), ["release_pr 0.30.0", "milestone 0.30.0"]);
     assert_eq!(f.notices(RELEASE_READY), 0);
+}
+
+impl Fixture {
+    /// The ready keys the runner last noted (#4748).
+    fn ready_keys(&self) -> Vec<crate::queue::runner::ReadyKey> {
+        crate::queue::runner::read_notes(&self.conn)
+            .unwrap()
+            .ready_keys
+    }
+}
+
+#[test]
+fn the_notes_keep_the_ready_key_of_a_ready_release_and_a_new_set_of_issues_changes_it() {
+    let f = Fixture::new(0);
+    f.add("alpha", "1", "release/0.30.0", None);
+    f.add_after_release(2, "release/0.30.1", "0.30.0");
+    f.set_milestone("0.30.0", vec![issue("1", "ticket 1", true)]);
+    f.settle();
+    assert!(f.ready_keys().is_empty(), "not ready yet");
+
+    f.set_milestone("0.30.0", vec![issue("1", "ticket 1", false)]);
+    f.watch_again();
+    let keys = f.ready_keys();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(
+        (keys[0].repo.as_str(), keys[0].version.as_str()),
+        ("alpha", "0.30.0")
+    );
+    let first = keys[0].key.clone();
+    assert_eq!(
+        first,
+        ready_key(&keys[0].repo_id, "0.30.0", &["1".to_string()])
+    );
+
+    // An issue added and closed again: another set of issues, another key.
+    f.set_milestone(
+        "0.30.0",
+        vec![issue("1", "ticket 1", false), issue("3", "late", true)],
+    );
+    f.watch_again();
+    assert!(f.ready_keys().is_empty(), "no longer ready");
+    f.set_milestone(
+        "0.30.0",
+        vec![issue("1", "ticket 1", false), issue("3", "late", false)],
+    );
+    f.watch_again();
+    let second = f.ready_keys()[0].key.clone();
+    assert_ne!(second, first);
+}
+
+#[test]
+fn a_ready_release_in_the_past_has_its_ready_key_though_it_isnt_announced() {
+    let mut f = Fixture::new(0);
+    f.add("alpha", "1", "release/0.29.0", None);
+    f.merged_now(1);
+    f.set_milestone("0.29.0", vec![issue("1", "ticket 1", false)]);
+    f.set_release_pr("0.29.0", ReleasePr::Open(12));
+    f.add_after_release(2, "release/0.29.1", "0.29.0");
+    f.advance(60);
+    f.restart();
+    f.settle();
+    assert!(f.release("0.29.0").ready);
+    assert_eq!(f.notices(RELEASE_READY), 0);
+    let keys = f.ready_keys();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].version, "0.29.0");
 }
