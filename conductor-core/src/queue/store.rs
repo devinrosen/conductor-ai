@@ -598,6 +598,22 @@ pub(crate) fn unfinished_ticket_numbers(
         .collect())
 }
 
+/// `(repo ID, ticket number)` of each ticket with a queue item that has started
+/// ([`QueueItem::has_started`]), finished items included, for a milestone's `worked_here`
+/// (#4716). A ticket whose source ID isn't a number is left out.
+pub(crate) fn started_tickets(
+    conn: &Connection,
+) -> Result<std::collections::HashSet<(String, u64)>> {
+    Ok(list_items(conn)?
+        .into_iter()
+        .filter(QueueItem::has_started)
+        .filter_map(|item| {
+            let number = item.ticket_source_id.parse::<u64>().ok()?;
+            Some((item.repo_id, number))
+        })
+        .collect())
+}
+
 /// [`list_live_items`] through `stores`, for a caller that reads the pools through them too.
 pub(crate) fn live_items_on(stores: &Stores<'_>, conn: &Connection) -> Result<Vec<QueueItem>> {
     Ok(views(stores.open_rows(conn)?))

@@ -57,6 +57,21 @@ pub fn release_version(base: &str) -> Option<&str> {
         .filter(|v| version_is_safe(v))
 }
 
+/// The name of the workflow that releases a version.
+pub const RELEASE_WORKFLOW: &str = "release";
+
+/// The version that `run` releases (#4716): `None` unless it is a `release` run that isn't a dry
+/// run and that no other run started. Then its `version` input when it isn't empty, or else the
+/// version of its base branch `release/<version>` ([`release_version`]).
+pub fn run_release_version(run: &runkon_flow::types::WorkflowRun) -> Option<&str> {
+    if run.workflow_name != RELEASE_WORKFLOW || run.dry_run || run.parent_workflow_run_id.is_some()
+    {
+        return None;
+    }
+    let input = |name: &str| run.inputs.get(name).map(|v| v.trim()).filter(|v| !v.is_empty());
+    input("version").or_else(|| release_version(input("feature_base_branch")?))
+}
+
 /// The tag a release ships with when `[release] tag` doesn't name it.
 pub const DEFAULT_TAG_TEMPLATE: &str = "v{version}";
 

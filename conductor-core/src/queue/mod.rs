@@ -681,6 +681,14 @@ impl QueueItem {
         ids
     }
 
+    /// True when the item has started (#4716): it is `merged`, or it has a run recorded in
+    /// [`Self::run_ids`], whatever its state. So a failed or cancelled item counts once its run
+    /// began, and not when it was held or removed before that. The ready check's run isn't in
+    /// `run_ids`, and a start-over forgets the run it replaced.
+    pub fn has_started(&self) -> bool {
+        self.state == QueueState::Merged || !self.run_ids().is_empty()
+    }
+
     /// [`Self::transient_retry_at`] in local time (`HH:MM`), for text; `None` unless it is set.
     pub fn transient_retry_local(&self) -> Option<String> {
         let at = self.transient_retry_at.as_deref()?;

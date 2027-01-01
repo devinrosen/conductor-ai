@@ -176,6 +176,7 @@ pub fn create_workflow_run_with_targets_at(
         stop_reason: None,
         refused: None,
         figures: Default::default(),
+        releases_milestone: None,
         waits_so_far: Default::default(),
     })
 }

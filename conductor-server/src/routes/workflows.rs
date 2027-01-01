@@ -1066,6 +1066,7 @@ pub async fn cancel_workflow(
             run_id,
             worktree_id: run.worktree_id.clone(),
             status,
+            releases_milestone: run.releases_milestone.clone(),
         });
         Ok(())
     })
@@ -1127,14 +1128,17 @@ pub async fn pause_workflow_run(
         let record = run_record(&run_id, None).with_note(reason.as_deref());
         crate::recorded::record_on(&conn, &caller, QueueActionKind::RunPause, record);
         if paused.in_effect {
-            let worktree_id = conductor_core::workflow::get_workflow_run(&conn, &paused.run_id)
+            let run = conductor_core::workflow::get_workflow_run(&conn, &paused.run_id)
                 .ok()
-                .flatten()
-                .and_then(|run| run.worktree_id);
+                .flatten();
+            let (worktree_id, releases_milestone) = run
+                .map(|run| (run.worktree_id, run.releases_milestone))
+                .unwrap_or_default();
             state.events.emit(ConductorEvent::WorkflowRunStatusChanged {
                 run_id: paused.run_id.clone(),
                 worktree_id,
                 status: "waiting".to_string(),
+                releases_milestone,
             });
         }
         Ok::<_, conductor_core::queue::PauseError>(paused)
@@ -1212,6 +1216,7 @@ pub async fn dismiss_workflow_run(
         run_id: id.clone(),
         worktree_id: run.worktree_id.clone(),
         status: run.status.to_string(),
+        releases_milestone: run.releases_milestone.clone(),
     });
 
     Ok(Json(RunActionResponse {
@@ -1343,6 +1348,8 @@ pub async fn resume_workflow_endpoint(
                     run_id: emit_run_id,
                     worktree_id: emit_wt_id_opt,
                     status: emit_status.to_string(),
+                    // The resumed run is the same run.
+                    releases_milestone: run.releases_milestone.clone(),
                 });
         }
     });
