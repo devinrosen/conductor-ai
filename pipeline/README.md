@@ -2740,6 +2740,14 @@ brought in.
   passed (next point), or one that CI reports. A new commit or a base merge makes the first two
   worthless. When a base merge widened what a check covers, a pass with the narrower scope doesn't
   count either.
+- **A `ran:` step CI failed** on this commit fails its check (conductor 0.53.3+, #4780), also when
+  verify or an earlier step passed it on the machine, and also when its job isn't a required check:
+  a job with a `ran:` step says that CI's result for that check counts. The check is reported as
+  failed with CI's job and link, and the run goes on as for any failed check: the CI fix round in
+  `ci-at-approval`, a failed verification in `prepare-merge`, a new prepare in `merge-prepared`. A
+  job that was cancelled, or is still running, fails nothing: the pass on the machine then counts.
+  A failing job without a `ran:` step that isn't required stays a note of `wait-for-pr-checks`. An
+  older conductor lets verify's record go before CI's failure.
 - **What an earlier step passed** (conductor 0.52.2+, #4706). Each of these steps keeps the checks it
   ran and passed, so `acceptance-checks` doesn't repeat what `approval-checks` ran on the same commit.
   - They are in the worktree's git directory, in `<git dir>/conductor-verify/<sha>/checks.json`, so
@@ -2788,8 +2796,9 @@ them, whatever neither verify nor an earlier step passed on this commit runs on 
    `ran:` steps may follow one check. A `ran:` step that succeeded is a pass. When it didn't run
    because the check before it failed, the check failed. When it is skipped, renamed or missing, the
    check runs on the machine. Only name a check the job really runs: nothing in the base can tell.
-   A name verify doesn't have is ignored. conductor-ai's CI has two of those, which only its own
-   release reads: `cargo build --workspace` and `pipeline base tests` (#4368). A suite that a matrix
+   A name verify doesn't have is never run or skipped by it, but its failure in CI fails the checks
+   too (#4780). conductor-ai's CI has two of those, which its own release also reads:
+   `cargo build --workspace` and `pipeline base tests` (#4368). A suite that a matrix
    job runs in parts (`run.sh --part ${{ matrix.part }}/N`) has its `ran:` step in the job that
    waits for the parts (`if: ${{ !cancelled() }}`), after a step that fails unless every part
    passed or was skipped, and with the parts' `if:`; conductor-ai's Pipeline Scripts and Pipeline
@@ -2806,8 +2815,9 @@ them, whatever neither verify nor an earlier step passed on this commit runs on 
 **The wait.** When a check left to run has a `ran:` step or a test list in the checkout's workflows,
 the wait step waits until CI has its result, at most 30 minutes (5 when the commit has no run at
 all), and leaves the rest to the checks step, which runs it without waiting again. When nothing is
-left the wait step ends the checks itself, with the same report and outputs. It waits for nothing
-else, and `merged-suites` never waits. CI's lists of tests are kept for the checks step in the
+left the wait step ends the checks itself, with the same report and outputs. It still reads CI once
+then, without waiting, for a `ran:` step that failed (#4780); the checkout's workflows have to
+declare at least one. It waits for nothing else, and `merged-suites` never waits. CI's lists of tests are kept for the checks step in the
 worktree's git dir (`conductor-acceptance-ci/`), which the next wait step clears. A checks step
 that finds no usable evidence (a hand run, or the lists gone) reads verify's record and CI once,
 without waiting. A step that runs the script without `SPLIT`, as the `approval-checks` and

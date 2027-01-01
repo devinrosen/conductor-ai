@@ -575,17 +575,21 @@ pub enum QueueCommands {
     /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
     /// gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are
     /// hidden without `--all`. `--repo` and `--base` show only some items, and `--brief` one
-    /// line per unfinished item
+    /// line per unfinished item. The device suites list only the current base branches, those
+    /// with an unfinished item, a run of their suites going on or starting again later, or their
+    /// merges held, unless `--all` or the plain `--json` asks for every base on record
     Status {
         /// Output JSON, never with color: every item, unless `--repo`, `--base`, `--open` or
         /// `--brief` leaves some out. An item with a request has `agent_handling`: whether an
         /// agent is handling it, why, and until when; and one whose request is a gate, a
         /// sign-off, a held check or a failure has `agent_may`: whether an agent may answer it
-        /// now, and why not. The `runner` object and `watch_mode` are in every form
+        /// now, and why not. The `runner` object and `watch_mode` are in every form.
+        /// `branch_suites` has every base on record, and only the current ones with `--open` or
+        /// `--brief` (left out when there is none)
         #[arg(long)]
         json: bool,
-        /// Show finished (merged, closed and cancelled) items too; `--json` has them unless
-        /// `--open` or `--brief` is given
+        /// Show finished (merged, closed and cancelled) items too, and every base on record in
+        /// the device suites; `--json` has them unless `--open` or `--brief` is given
         #[arg(long)]
         all: bool,
         /// Only the items of this repo; repeat for more repos. `in_flight` and the branch suites
@@ -597,13 +601,14 @@ pub enum QueueCommands {
         #[arg(long, value_name = "BRANCH")]
         base: Option<String>,
         /// With `--json`, leave out the finished (merged, closed, handed_off and cancelled)
-        /// items; the text form already does
+        /// items, and the bases that aren't current; the text form already does
         #[arg(long, conflicts_with = "all")]
         open: bool,
         /// One line per unfinished item: place, ticket, state, the current step and its time,
         /// and the reason or question cut to 120 characters. With `--json`, the runner,
         /// `watch_mode`, `in_flight` and per item `ticket`, `state`, `base_branch`, `pr`,
-        /// `run_id`, `step`, `step_secs`, `needs_person`, `reason` and `cost_usd`
+        /// `run_id`, `step`, `step_secs`, `needs_person`, `reason` and `cost_usd`. Only the
+        /// current bases in the device suites
         #[arg(long, conflicts_with = "all")]
         brief: bool,
         /// When to color the state. `auto` colors only a terminal and honors `NO_COLOR`;

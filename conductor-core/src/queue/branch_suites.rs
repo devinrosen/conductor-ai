@@ -21,6 +21,7 @@
 //!
 //! All SQL on both tables is here.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
@@ -168,6 +169,16 @@ impl SuitesState {
     pub fn is_held(&self) -> bool {
         self.held_at.is_some()
     }
+
+    /// Whether the base is current (#4782): an unfinished queue item has it as its base (its
+    /// `(repo ID, base)` is in `unfinished`), a run of its suites is going on or starts again
+    /// later, or its merges are held. `queue status` without `--all` lists only these.
+    pub fn is_current(&self, unfinished: &HashSet<(String, String)>) -> bool {
+        self.run_id.is_some()
+            || self.retry_after.is_some()
+            || self.is_held()
+            || unfinished.contains(&(self.repo_id.clone(), self.base_branch.clone()))
+    }
 }
 
 /// One of the queue's merges into a base since its last good commit.
@@ -271,7 +282,7 @@ pub fn all_states(conn: &Connection) -> Result<Vec<SuitesState>> {
     )
 }
 
-fn write_state(conn: &Connection, state: &SuitesState) -> Result<()> {
+pub(crate) fn write_state(conn: &Connection, state: &SuitesState) -> Result<()> {
     conn.execute(
         &format!(
             "INSERT INTO queue_branch_suites ({COLUMNS}) VALUES (:repo, :base, :good, :good_at, \
@@ -949,16 +960,73 @@ fn setting_at(path: &str) -> std::result::Result<Option<BranchSuitesConfig>, Str
     read_setting(path).map_err(|e| e.to_string())
 }
 
-/// Every base on record, as shown: `queue status`'s block and its `branch_suites` key.
-pub fn status_rows(conn: &Connection) -> Result<Vec<BranchSuitesStatus>> {
-    let mut rows = Vec::new();
+/// Which bases on record a status form lists (#4782).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SuitesShown {
+    /// Every base on record: `queue status --all`, the plain `--json`, and
+    /// `conductor_queue_status` with `all: true`.
+    #[default]
+    All,
+    /// Only the current bases ([`SuitesState::is_current`]): the text, `--open`, `--brief`, and
+    /// `conductor_queue_status` without `all`.
+    Current,
+}
+
+impl SuitesShown {
+    /// The one place that picks what a status form lists: only the current bases when the form
+    /// trims (the text without `--all`, `--open`, `--brief`), else every one.
+    pub fn trimmed(trim: bool) -> Self {
+        if trim {
+            Self::Current
+        } else {
+            Self::All
+        }
+    }
+}
+
+/// The bases a status form lists, and how many bases in scope it left out because they aren't
+/// current.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SuitesRows {
+    pub rows: Vec<BranchSuitesStatus>,
+    pub left_out: usize,
+}
+
+/// The bases on record that `keep` keeps (by repo slug and base: `queue status --repo` and
+/// `--base`), as shown; with [`SuitesShown::Current`] only the current ones, and the others in
+/// scope counted in `left_out`. Worked out from the database at each call; every status form
+/// reads its bases through it.
+pub fn status_rows_shown(
+    conn: &Connection,
+    shown: SuitesShown,
+    keep: impl Fn(&str, &str) -> bool,
+) -> Result<SuitesRows> {
+    let unfinished = match shown {
+        SuitesShown::All => HashSet::new(),
+        SuitesShown::Current => super::store::unfinished_bases(conn)?,
+    };
+    let mut out = SuitesRows::default();
     for state in all_states(conn)? {
         let Some((slug, path)) = repo_of(conn, &state.repo_id)? else {
             continue;
         };
-        rows.push(status_of(conn, &slug, &state, setting_at(&path))?);
+        if !keep(&slug, &state.base_branch) {
+            continue;
+        }
+        if shown == SuitesShown::Current && !state.is_current(&unfinished) {
+            out.left_out += 1;
+            continue;
+        }
+        out.rows
+            .push(status_of(conn, &slug, &state, setting_at(&path))?);
     }
-    Ok(rows)
+    Ok(out)
+}
+
+/// Every base on record, as shown: `queue status --all`'s block and the plain `--json`'s
+/// `branch_suites` key.
+pub fn status_rows(conn: &Connection) -> Result<Vec<BranchSuitesStatus>> {
+    Ok(status_rows_shown(conn, SuitesShown::All, |_, _| true)?.rows)
 }
 
 /// The bases whose merges are held, as `queue wait` and `needs-you` list them.
@@ -973,17 +1041,18 @@ pub fn held_rows(conn: &Connection) -> Result<Vec<BranchSuitesStatus>> {
 /// `branch_suites`, when there are some: what each counts, its last run and its hold, with the
 /// PRs merged since the last good commit.
 pub fn add_to_status_json(conn: &Connection, json: &mut serde_json::Value) -> Result<()> {
-    add_to_status_json_where(conn, json, |_| true)
+    add_to_status_json_where(conn, json, SuitesShown::All, |_, _| true)
 }
 
-/// [`add_to_status_json`] with only the bases that `keep` keeps (`queue status --repo` and
-/// `--base`, #4516).
+/// [`add_to_status_json`] with only the bases that `shown` lists (#4782) and that `keep` keeps,
+/// by repo slug and base (`queue status --repo` and `--base`, #4516).
 pub fn add_to_status_json_where(
     conn: &Connection,
     json: &mut serde_json::Value,
-    keep: impl Fn(&BranchSuitesStatus) -> bool,
+    shown: SuitesShown,
+    keep: impl Fn(&str, &str) -> bool,
 ) -> Result<()> {
-    let rows: Vec<BranchSuitesStatus> = status_rows(conn)?.into_iter().filter(keep).collect();
+    let rows = status_rows_shown(conn, shown, keep)?.rows;
     if !rows.is_empty() {
         json["branch_suites"] = serde_json::to_value(rows)
             .map_err(|e| ConductorError::InvalidInput(format!("branch suites as JSON: {e}")))?;
