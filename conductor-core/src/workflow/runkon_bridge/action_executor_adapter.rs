@@ -76,25 +76,20 @@ pub(super) fn derive_runtime_from_model(
 /// Whether agent step `agent` may push to GitHub (#4786). A `pipeline.toml` that can't be read
 /// refuses, with a warning.
 fn agent_push(agent: &str, repo_path: &str) -> crate::pipeline::AgentPush {
-    crate::pipeline::resolve_agent_push(Some(agent), std::path::Path::new(repo_path))
-        .unwrap_or_else(|e| {
-            tracing::warn!("step '{agent}': {e}; refusing the agent's pushes to GitHub");
-            crate::pipeline::AgentPush::Refused
-        })
+    let repo_path = (!repo_path.is_empty()).then(|| std::path::Path::new(repo_path));
+    let (push, warning) = crate::pipeline::resolve_agent_push_or_refuse(Some(agent), repo_path);
+    if let Some(warning) = warning {
+        tracing::warn!("step '{agent}': {warning}");
+    }
+    push
 }
 
 /// Log whether agent step `agent` may push, and the remotes of `working_dir` that the refusal
 /// doesn't cover.
 fn log_agent_push(agent: &str, push: crate::pipeline::AgentPush, working_dir: &std::path::Path) {
     tracing::info!("step '{agent}': push to GitHub: {}", push.describe());
-    if push == crate::pipeline::AgentPush::Refused {
-        let env = crate::pipeline::process_push_env(push);
-        for remote in crate::pipeline::unrefused_remotes(working_dir, &env) {
-            tracing::warn!(
-                "step '{agent}': remote '{remote}' has a push address of its own that points to a \
-                 server; a push to it isn't refused"
-            );
-        }
+    for warning in crate::pipeline::push_warnings(push, working_dir) {
+        tracing::warn!("step '{agent}': {warning}");
     }
 }
 

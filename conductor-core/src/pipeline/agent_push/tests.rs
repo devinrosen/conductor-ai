@@ -53,7 +53,7 @@ const OURS: [&str; 3] = [
 #[test]
 fn only_the_agents_in_can_push_may_push() {
     let repo = repo_with("[agents]\ncan_push = [\"sync-docs\"]\n");
-    let push = |agent| resolve_agent_push(agent, repo.path()).unwrap();
+    let push = |agent| resolve_agent_push(agent, Some(repo.path())).unwrap();
     assert_eq!(push(Some("sync-docs")), AgentPush::Allowed);
     assert_eq!(
         push(Some(".conductor/agents/sync-docs.md")),
@@ -68,20 +68,57 @@ fn only_the_agents_in_can_push_may_push() {
 fn without_the_key_or_a_file_no_agent_may_push() {
     for text in ["base = \"0.27.5\"\n", "[agents]\nisolate = false\n"] {
         let repo = repo_with(text);
-        let got = resolve_agent_push(Some("sync-docs"), repo.path()).unwrap();
+        let got = resolve_agent_push(Some("sync-docs"), Some(repo.path())).unwrap();
         assert_eq!(got, AgentPush::Refused, "{text}");
     }
     let empty = tempfile::tempdir().unwrap();
-    for path in [empty.path(), Path::new("")] {
-        let got = resolve_agent_push(Some("sync-docs"), path).unwrap();
-        assert_eq!(got, AgentPush::Refused);
-    }
+    let got = resolve_agent_push(Some("sync-docs"), Some(empty.path())).unwrap();
+    assert_eq!(got, AgentPush::Refused);
+    // No registered checkout: nothing to read, so nothing is allowed.
+    assert_eq!(
+        resolve_agent_push(Some("sync-docs"), None).unwrap(),
+        AgentPush::Refused
+    );
+}
+
+#[test]
+fn an_invalid_file_refuses_with_a_warning_and_a_valid_one_has_none() {
+    let bad = repo_with("[agents]\ncan_push = \"sync-docs\"\n");
+    let (push, warning) = resolve_agent_push_or_refuse(Some("sync-docs"), Some(bad.path()));
+    assert_eq!(push, AgentPush::Refused);
+    let warning = warning.expect("a warning");
+    assert!(warning.contains("pipeline.toml"), "{warning}");
+    assert!(warning.contains("refusing the agent's pushes"), "{warning}");
+
+    let good = repo_with("[agents]\ncan_push = [\"sync-docs\"]\n");
+    let got = resolve_agent_push_or_refuse(Some("sync-docs"), Some(good.path()));
+    assert_eq!(got, (AgentPush::Allowed, None));
+    let got = resolve_agent_push_or_refuse(Some("implement"), None);
+    assert_eq!(got, (AgentPush::Refused, None));
+}
+
+#[test]
+fn push_warnings_name_the_open_remotes_of_a_refused_agent_only() {
+    let s = Scratch::new();
+    s.ok(&["remote", "add", "token", "https://example.com/o/r.git"]);
+    s.ok(&[
+        "remote",
+        "set-url",
+        "--push",
+        "token",
+        "https://user:secret@example.com/o/r.git",
+    ]);
+    let warnings = push_warnings(AgentPush::Refused, &s.repo);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("remote 'token'"), "{warnings:?}");
+    assert!(!warnings[0].contains("secret"), "{warnings:?}");
+    assert!(push_warnings(AgentPush::Allowed, &s.repo).is_empty());
 }
 
 #[test]
 fn an_invalid_file_is_an_error_and_the_default_refuses() {
     let repo = repo_with("[agents]\ncan_push = \"sync-docs\"\n");
-    let msg = resolve_agent_push(Some("sync-docs"), repo.path())
+    let msg = resolve_agent_push(Some("sync-docs"), Some(repo.path()))
         .unwrap_err()
         .to_string();
     assert!(msg.contains("pipeline.toml"), "{msg}");
@@ -91,11 +128,11 @@ fn an_invalid_file_is_an_error_and_the_default_refuses() {
 #[test]
 fn an_allowed_agent_gets_neither_the_git_settings_nor_the_reduced_token() {
     let repo = repo_with("[agents]\ncan_push = [\"sync-docs\"]\n");
-    let allowed = resolve_agent_push(Some("sync-docs"), repo.path()).unwrap();
+    let allowed = resolve_agent_push(Some("sync-docs"), Some(repo.path())).unwrap();
     assert!(push_env(allowed, none).is_empty());
     assert_eq!(allowed.token_access(), TokenAccess::Full);
 
-    let refused = resolve_agent_push(Some("implement"), repo.path()).unwrap();
+    let refused = resolve_agent_push(Some("implement"), Some(repo.path())).unwrap();
     assert_eq!(settings(&push_env(refused, none)), OURS);
     assert_eq!(refused.token_access(), TokenAccess::ReadContents);
 }

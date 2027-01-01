@@ -6,9 +6,7 @@
 //! `no-commit`, the agent commits nothing. What `ci-status.sh` itself decides is in
 //! `.conductor/tests/test-ci-status.sh`.
 
-use std::os::unix::fs::PermissionsExt;
-
-use super::ci_at_approval::{real_workflow, PRELUDE};
+use super::ci_at_approval::{point_at_workspace, real_workflow, run_workflow, stub_agent, PRELUDE};
 use super::replaceable_verify::{env, real, OK_SCRIPT};
 use super::*;
 use crate::pipeline::base_cache_root;
@@ -64,56 +62,13 @@ fn fix_ci(version: &str, state: &[&str], status: WorkflowRunStatus) -> (Vec<Stri
         .collect();
     install_fixture_base(&base_cache_root(), version, &refs);
 
-    let agent = dir.path().join("agent.sh");
-    let init = r#"{"type":"system","subtype":"init","session_id":"s1","model":"stub"}"#;
-    let result = r#"{"type":"result","result":"<<<FLOW_OUTPUT>>>\n{\"markers\":[],\"context\":\"fixed\"}\n<<<END_FLOW_OUTPUT>>>","session_id":"s1"}"#;
-    std::fs::write(
-        &agent,
-        format!(
-            "#!/bin/sh\n\
-             echo agent >> '{s}/log'\n\
-             while [ $# -gt 0 ]; do\n\
-             \x20 [ \"$1\" != --prompt-file ] || cat \"$2\" >> '{s}/prompts'\n\
-             \x20 shift\n\
-             done\n\
-             [ -e '{s}/no-commit' ] || : > '{s}/commit'\n\
-             printf '%s\\n' '{init}'\n\
-             printf '%s\\n' '{result}'\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-
+    let agent = stub_agent(dir.path(), &[], "fixed");
     let e = env(version);
-    let ws = e.ws.path().to_str().unwrap().to_string();
-    let conn = crate::db::open_database(&e.db_path).unwrap();
-    conn.execute("UPDATE repos SET local_path = ?1 WHERE id = 'r1'", [&ws])
-        .unwrap();
-    conn.execute("UPDATE worktrees SET path = ?1 WHERE id = 'w1'", [&ws])
-        .unwrap();
-    let def = crate::workflow::load_def_by_name(&ws, &ws, "fix-ci").expect("loads");
-    let params = WorkflowExecStandalone {
-        worktree_id: Some("w1".to_string()),
-        repo_id: Some("r1".to_string()),
-        db_path: Some(e.db_path.clone()),
-        agent_bin: Some(agent),
-        ..WorkflowExecStandalone::new(
-            Config::default(),
-            def,
-            ws.clone(),
-            ws,
-            WorkflowExecConfig::default(),
-        )
-    };
-    let _ = crate::workflow::execute_workflow_standalone(&params);
+    point_at_workspace(&e);
+    let run = run_workflow(&e, "fix-ci", &agent, None, &[]);
 
     let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap_or_default();
     let log: Vec<String> = read("log").lines().map(str::to_string).collect();
-    let run = crate::workflow::list_workflow_runs(&conn, "w1")
-        .unwrap()
-        .into_iter()
-        .find(|r| r.workflow_name == "fix-ci")
-        .unwrap();
     let (got, error) = (run.status.to_string(), run.result_summary.clone());
     assert_eq!(got, status.to_string(), "{error:?}\nlog: {log:?}");
     (log, read("prompts"))

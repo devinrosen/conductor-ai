@@ -203,27 +203,23 @@ fn agent_isolation(
 /// workflow has no step and may not. A `pipeline.toml` that can't be read refuses, with a warning.
 fn agent_push(repo: Option<&conductor_core::repo::Repo>) -> conductor_core::pipeline::AgentPush {
     let step = std::env::var(conductor_core::workflow::step_env::STEP_ENV).ok();
-    let repo_path = repo.map(|r| r.local_path.as_str()).unwrap_or("");
-    conductor_core::pipeline::resolve_agent_push(step.as_deref(), std::path::Path::new(repo_path))
-        .unwrap_or_else(|e| {
-            eprintln!("[conductor] Warning: {e}; refusing the agent's pushes to GitHub");
-            conductor_core::pipeline::AgentPush::Refused
-        })
+    let repo_path = repo.map(|r| std::path::Path::new(r.local_path.as_str()));
+    let (push, warning) =
+        conductor_core::pipeline::resolve_agent_push_or_refuse(step.as_deref(), repo_path);
+    if let Some(warning) = warning {
+        eprintln!("[conductor] Warning: {warning}");
+    }
+    push
 }
 
 /// Log whether the agent may push, with a warning for each remote a refused one could still push
-/// to: git's own settings can beat the ones conductor adds.
+/// to.
 fn log_agent_push(push: conductor_core::pipeline::AgentPush, worktree_path: &str) {
-    use conductor_core::pipeline::{process_push_env, unrefused_remotes, AgentPush};
     eprintln!("[conductor] Push to GitHub: {}", push.describe());
-    if push == AgentPush::Refused {
-        let worktree = std::path::Path::new(worktree_path);
-        for remote in unrefused_remotes(worktree, &process_push_env(push)) {
-            eprintln!(
-                "[conductor] Warning: remote '{remote}' has a push address of its own that points \
-                 to a server; a push to it isn't refused"
-            );
-        }
+    for warning in
+        conductor_core::pipeline::push_warnings(push, std::path::Path::new(worktree_path))
+    {
+        eprintln!("[conductor] Warning: {warning}");
     }
 }
 

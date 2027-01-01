@@ -20,7 +20,7 @@
 //! `test-ci-at-approval.sh` and `test-merge-base-at-approval.sh`.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::replaceable_verify::{env, real, wf, Env, OK_SCRIPT};
 use super::*;
@@ -234,29 +234,10 @@ fn iterate(version: &str, state: &[&str]) -> Iterate {
 
     // The agent: logs, commits and says there is something to address, which only the condition
     // on triage-reviews reads.
-    let agent = dir.path().join("agent.sh");
-    let init = r#"{"type":"system","subtype":"init","session_id":"s1","model":"stub"}"#;
-    let result = r#"{"type":"result","result":"<<<FLOW_OUTPUT>>>\n{\"markers\":[\"has_to_address\"],\"context\":\"done\"}\n<<<END_FLOW_OUTPUT>>>","session_id":"s1"}"#;
-    std::fs::write(
-        &agent,
-        format!(
-            "#!/bin/sh\n\
-             echo agent >> '{s}/log'\n\
-             [ -e '{s}/no-commit' ] || : > '{s}/commit'\n\
-             printf '%s\\n' '{init}'\n\
-             printf '%s\\n' '{result}'\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let agent = stub_agent(dir.path(), &["has_to_address"], "done");
 
     let e = env(version);
-    let ws = e.ws.path().to_str().unwrap().to_string();
-    let conn = crate::db::open_database(&e.db_path).unwrap();
-    conn.execute("UPDATE repos SET local_path = ?1 WHERE id = 'r1'", [&ws])
-        .unwrap();
-    conn.execute("UPDATE worktrees SET path = ?1 WHERE id = 'w1'", [&ws])
-        .unwrap();
+    point_at_workspace(&e);
     Iterate {
         e,
         state: dir,
@@ -264,37 +245,99 @@ fn iterate(version: &str, state: &[&str]) -> Iterate {
     }
 }
 
+/// A stub agent in the state directory `dir`: it logs `agent`, appends the prompt it was given to
+/// `prompts`, commits (makes the file `commit`) unless `no-commit` is there, and ends with
+/// `markers` and the context `context`.
+pub(super) fn stub_agent(dir: &Path, markers: &[&str], context: &str) -> PathBuf {
+    let s = dir.display();
+    let agent = dir.join("agent.sh");
+    let init = r#"{"type":"system","subtype":"init","session_id":"s1","model":"stub"}"#;
+    let output = serde_json::json!({ "markers": markers, "context": context });
+    let text = format!("<<<FLOW_OUTPUT>>>\n{output}\n<<<END_FLOW_OUTPUT>>>");
+    let result = serde_json::json!({ "type": "result", "result": text, "session_id": "s1" });
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\n\
+             echo agent >> '{s}/log'\n\
+             while [ $# -gt 0 ]; do\n\
+             \x20 [ \"$1\" != --prompt-file ] || cat \"$2\" >> '{s}/prompts'\n\
+             \x20 shift\n\
+             done\n\
+             [ -e '{s}/no-commit' ] || : > '{s}/commit'\n\
+             printf '%s\\n' '{init}'\n\
+             printf '%s\\n' '{result}'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    agent
+}
+
+/// Point repo `r1` and worktree `w1` of the fixture at its workspace folder.
+pub(super) fn point_at_workspace(e: &Env) {
+    let ws = e.ws.path().to_str().unwrap();
+    let conn = crate::db::open_database(&e.db_path).unwrap();
+    conn.execute("UPDATE repos SET local_path = ?1 WHERE id = 'r1'", [ws])
+        .unwrap();
+    conn.execute("UPDATE worktrees SET path = ?1 WHERE id = 'w1'", [ws])
+        .unwrap();
+}
+
+/// Run workflow `name` of the fixture `e` with the stub agent `agent` and `inputs`, and return its
+/// latest run.
+pub(super) fn run_workflow(
+    e: &Env,
+    name: &str,
+    agent: &Path,
+    def: Option<runkon_flow::dsl::WorkflowDef>,
+    inputs: &[(&str, &str)],
+) -> ConductorWorkflowRun {
+    let ws = e.ws.path().to_str().unwrap().to_string();
+    let def =
+        def.unwrap_or_else(|| crate::workflow::load_def_by_name(&ws, &ws, name).expect("loads"));
+    let params = WorkflowExecStandalone {
+        worktree_id: Some("w1".to_string()),
+        repo_id: Some("r1".to_string()),
+        db_path: Some(e.db_path.clone()),
+        agent_bin: Some(agent.to_path_buf()),
+        inputs: inputs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        ..WorkflowExecStandalone::new(
+            Config::default(),
+            def,
+            ws.clone(),
+            ws,
+            WorkflowExecConfig::default(),
+        )
+    };
+    let _ = crate::workflow::execute_workflow_standalone(&params);
+    let conn = crate::db::open_database(&e.db_path).unwrap();
+    let id: String = conn
+        .query_row(
+            "SELECT id FROM workflow_runs WHERE workflow_name = ?1 ORDER BY id DESC LIMIT 1",
+            [name],
+            |r| r.get(0),
+        )
+        .unwrap();
+    crate::workflow::get_workflow_run(&conn, &id)
+        .unwrap()
+        .expect("run row")
+}
+
 impl Iterate {
     /// Run iterate-pr; its status, with the failed steps' errors of every run.
     fn run(&self) -> (WorkflowRunStatus, String) {
-        let ws = self.e.ws.path().to_str().unwrap().to_string();
-        let def = crate::workflow::load_def_by_name(&ws, &ws, "iterate-pr").expect("loads");
-        let params = WorkflowExecStandalone {
-            worktree_id: Some("w1".to_string()),
-            repo_id: Some("r1".to_string()),
-            db_path: Some(self.e.db_path.clone()),
-            agent_bin: Some(self.agent.clone()),
-            inputs: [("skip_start_hook".to_string(), "true".to_string())].into(),
-            ..WorkflowExecStandalone::new(
-                Config::default(),
-                def,
-                ws.clone(),
-                ws,
-                WorkflowExecConfig::default(),
-            )
-        };
-        let _ = crate::workflow::execute_workflow_standalone(&params);
+        let run = run_workflow(
+            &self.e,
+            "iterate-pr",
+            &self.agent,
+            None,
+            &[("skip_start_hook", "true")],
+        );
         let conn = crate::db::open_database(&self.e.db_path).unwrap();
-        let id: String = conn
-            .query_row(
-                "SELECT id FROM workflow_runs WHERE workflow_name = 'iterate-pr'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let run = crate::workflow::get_workflow_run(&conn, &id)
-            .unwrap()
-            .expect("run row");
         let mut stmt = conn
             .prepare(
                 "SELECT step_name || ': ' || COALESCE(result_text, '') FROM workflow_run_steps \
@@ -696,36 +739,7 @@ impl Iterate {
         &self,
         def: Option<runkon_flow::dsl::WorkflowDef>,
     ) -> ConductorWorkflowRun {
-        let ws = self.e.ws.path().to_str().unwrap().to_string();
-        let def = def.unwrap_or_else(|| {
-            crate::workflow::load_def_by_name(&ws, &ws, "ci-at-approval").expect("loads")
-        });
-        let params = WorkflowExecStandalone {
-            worktree_id: Some("w1".to_string()),
-            repo_id: Some("r1".to_string()),
-            db_path: Some(self.e.db_path.clone()),
-            agent_bin: Some(self.agent.clone()),
-            ..WorkflowExecStandalone::new(
-                Config::default(),
-                def,
-                ws.clone(),
-                ws,
-                WorkflowExecConfig::default(),
-            )
-        };
-        let _ = crate::workflow::execute_workflow_standalone(&params);
-        let conn = crate::db::open_database(&self.e.db_path).unwrap();
-        let id: String = conn
-            .query_row(
-                "SELECT id FROM workflow_runs WHERE workflow_name = 'ci-at-approval' \
-                 ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        crate::workflow::get_workflow_run(&conn, &id)
-            .unwrap()
-            .expect("run row")
+        run_workflow(&self.e, "ci-at-approval", &self.agent, def, &[])
     }
 
     /// Resume run `run_id` as `conductor workflow resume` does; the run as it is then.

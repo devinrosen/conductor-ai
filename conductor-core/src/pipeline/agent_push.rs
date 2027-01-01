@@ -64,10 +64,11 @@ impl AgentPush {
 }
 
 /// Whether `agent` may push: `Allowed` when `[agents] can_push` in the `pipeline.toml` of the
-/// registered checkout `repo_path` names it. Without an agent name, a file or the key it is
-/// `Refused`. An invalid file is an error; the caller should warn and refuse.
-pub fn resolve_agent_push(agent: Option<&str>, repo_path: &Path) -> Result<AgentPush> {
-    let Some(agent) = agent.filter(|a| !a.is_empty()) else {
+/// registered checkout `repo_path` names it. Without an agent name, a checkout, a file or the key
+/// it is `Refused`. An invalid file is an error; [`resolve_agent_push_or_refuse`] turns that into
+/// a refusal with a warning.
+pub fn resolve_agent_push(agent: Option<&str>, repo_path: Option<&Path>) -> Result<AgentPush> {
+    let (Some(agent), Some(repo_path)) = (agent.filter(|a| !a.is_empty()), repo_path) else {
         return Ok(AgentPush::Refused);
     };
     let can_push = can_push(repo_path)?;
@@ -76,6 +77,40 @@ pub fn resolve_agent_push(agent: Option<&str>, repo_path: &Path) -> Result<Agent
     } else {
         AgentPush::Refused
     })
+}
+
+/// [`resolve_agent_push`] for a caller that can't fail: a `pipeline.toml` that can't be read
+/// refuses, and the second value is the warning to log then. The one place of that rule, for the
+/// CLI and the workflow engine alike.
+pub fn resolve_agent_push_or_refuse(
+    agent: Option<&str>,
+    repo_path: Option<&Path>,
+) -> (AgentPush, Option<String>) {
+    match resolve_agent_push(agent, repo_path) {
+        Ok(push) => (push, None),
+        Err(e) => (
+            AgentPush::Refused,
+            Some(format!("{e}; refusing the agent's pushes to GitHub")),
+        ),
+    }
+}
+
+/// The warnings to log for an agent with `push` working in `worktree`: one for each remote a
+/// refused agent could still push to, since git's own settings can beat the ones conductor adds.
+/// Empty for an allowed agent.
+pub fn push_warnings(push: AgentPush, worktree: &Path) -> Vec<String> {
+    if push != AgentPush::Refused {
+        return Vec::new();
+    }
+    unrefused_remotes(worktree, &process_push_env(push))
+        .into_iter()
+        .map(|remote| {
+            format!(
+                "remote '{remote}' has a push address of its own that points to a server; a push \
+                 to it isn't refused"
+            )
+        })
+        .collect()
 }
 
 /// The names in `[agents] can_push` of the checkout `repo_path`. The empty worktree path skips
