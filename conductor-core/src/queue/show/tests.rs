@@ -490,7 +490,7 @@ fn a_branch_the_merge_checks_refused_recommends_the_push_before_the_retry() {
     let next = json["next"].as_array().unwrap();
     assert_eq!(
         next[0]["command"],
-        format!("git -C {path} push origin HEAD:feat/test")
+        format!("git -C '{path}' push origin HEAD:'feat/test'")
     );
     assert_eq!(next[0]["recommended"], true);
     assert!(next[0]["does"]
