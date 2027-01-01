@@ -973,7 +973,14 @@ mod tests {
         let old = policy_of(&text).unwrap();
         let new = policy_of(&renamed).unwrap();
         assert_eq!(old, new);
-        assert_eq!(old.over_off(), Limits::night());
+        // Night's limits, except the cost cap, which the file raises to $30.
+        assert_eq!(
+            old.over_off(),
+            Limits {
+                cost_cap_usd: Some(30.0),
+                ..Limits::night()
+            }
+        );
         assert_eq!(Limits::night().fixes, Some(fixes(1, 3600)));
         // In each built-in mode, the limits in force are the mode's (with the policy's cap).
         for mode in ["off", "day", "night"] {
@@ -981,7 +988,11 @@ mod tests {
             assert_eq!(
                 mode_limits.stricter(&new.over_off()),
                 Limits {
-                    cost_cap_usd: Some(20.0),
+                    cost_cap_usd: if mode != "off" {
+                        Some(20.0)
+                    } else {
+                        Some(30.0)
+                    },
                     ..mode_limits
                 },
                 "{mode}"
