@@ -4,7 +4,7 @@
 # The base is every tracked file under .conductor/{workflows,scripts,agents,prompts,
 # schemas,tests} except the paths in `exclude`. scripts/release/bump.sh keeps `version`
 # equal to the workspace version in Cargo.toml.
-version = "0.53.3"
+version = "0.54.0"
 # Optional: the oldest conductor that can run this base, when its scripts call a `conductor`
 # subcommand older binaries lack. package-base.sh copies it into the packaged manifest and
 # fails when it is above `version`; conductor refuses a base that needs a newer conductor
@@ -53,8 +53,8 @@ version = "0.53.3"
 # Set to "0.53.0" since the 0.53.0 release: check-pr-ready.sh calls conductor pipeline pr-ready-check through lib-pr-ready.sh, and reads new facts from pr-facts (#4126; with an older conductor check-pr-ready.sh fails).
 # Set to "0.53.0" since the 0.53.0 release: accepted-tests.sh, aggregate-reviews.sh and check-pr-ready.sh rely on accepted_findings and ended_acceptances from conductor pipeline accepted-tests, review-state and pr-facts (#4520; with an older conductor an accepted finding blocks again after any commit, and the merge refuses instead of asking).
 # Set to "0.53.0" since the 0.53.0 release: check-pr-ready.sh and fix-round.sh rely on conductor pipeline pr-facts counting an acceptance after a resolved conflict (#4655).
-# Raise it to "0.54.0" with the 0.54.0 release: merge-gate.sh emits asked_needs_person, which conductor reads as a reason only a person may answer the gate (#4785; an older conductor lets an agent answer such a gate when its other reason is a withheld review or a test finding).
-min_conductor = "0.53.0"
+# Set to "0.54.0" since the 0.54.0 release: merge-gate.sh emits asked_needs_person, which conductor reads as a reason only a person may answer the gate (#4785; an older conductor lets an agent answer such a gate when its other reason is a withheld review or a test finding).
+min_conductor = "0.54.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
 # scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
