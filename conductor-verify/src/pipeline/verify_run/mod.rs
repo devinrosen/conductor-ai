@@ -46,6 +46,12 @@
 //! command's output shows how far it is ([`progress`]). Skipped, replayed and deferred checks
 //! and `--summary` print none.
 //!
+//! Events (#4760): in a script step, each command verify runs gets an events file of its own in
+//! `RUNKON_EVENTS_FILE` ([`events`]), and `RUNKON_EVENT` as the step has it. A `progress` event
+//! is the command's own progress, as a progress line of its own is; `wait person`, `wait quiet`
+//! and `wait clear` are passed on to the step's events file at once, and a wait the command
+//! leaves open is cleared when it ends. Outside a script step the commands get no events file.
+//!
 //! Live output (#4472): each command's output is also copied to stderr as it comes, after a
 //! header line, every line prefixed with `| ` ([`echo`]), and verify's warnings are printed again
 //! after it. The spool files, the result and stdout don't change.
@@ -133,6 +139,7 @@
 
 pub mod acceptance;
 mod echo;
+mod events;
 pub mod evidence;
 pub mod exec;
 pub mod flaky;
