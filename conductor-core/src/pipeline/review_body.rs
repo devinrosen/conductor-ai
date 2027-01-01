@@ -137,7 +137,7 @@ impl ReviewBodyInput {
             ("pr_head", &input.pr_head),
         ] {
             if let Some(commit) = commit {
-                if commit.len() != 40 || !posted_review::is_sha(commit) {
+                if !posted_review::is_full_sha(commit) {
                     return Err(format!(
                         "the input can't be read: `{name}` is not a 40-character lowercase commit: {}",
                         json!(commit)
