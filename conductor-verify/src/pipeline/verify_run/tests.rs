@@ -2810,7 +2810,7 @@ fn run_quiet(toml: &str, judge: bool) -> EventsRun {
     let d = tempfile::tempdir().unwrap();
     let (mut progress, lines, copy) = echoing();
     progress = progress.with_relay(runkon_events::Channel::new(
-        &d.path().join("step.jsonl"),
+        d.path().join("step.jsonl"),
         runkon_events::JSONL_1,
     ));
     if judge {

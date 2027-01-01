@@ -482,7 +482,7 @@ fn quiet_after_events(events: Vec<ScriptEvent>) -> Option<Quiet> {
     let _feed = r.command();
     let log = d.path().join("1.log");
     let mut command_events = r.command_events(&log).unwrap();
-    let writer = runkon_events::JsonlWriter::new(&d.path().join("1.log.events"));
+    let writer = runkon_events::JsonlWriter::new(d.path().join("1.log.events"));
     for e in events {
         writer.write(&StampedEvent::now(e)).unwrap();
     }
