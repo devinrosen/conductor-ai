@@ -192,6 +192,7 @@ pub(in crate::workflow) fn row_to_conductor_run(
         run,
         figures,
         releases_milestone: None,
+        replaced_by: None,
         waits_so_far: Default::default(),
         usage_limit,
         stop_reason: None,
