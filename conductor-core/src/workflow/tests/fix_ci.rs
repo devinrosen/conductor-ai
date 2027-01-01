@@ -109,13 +109,12 @@ fn fix_ci(version: &str, state: &[&str], status: WorkflowRunStatus) -> (Vec<Stri
 
     let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap_or_default();
     let log: Vec<String> = read("log").lines().map(str::to_string).collect();
-    let (got, error): (String, Option<String>) = conn
-        .query_row(
-            "SELECT status, result_summary FROM workflow_runs WHERE workflow_name = 'fix-ci'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+    let run = crate::workflow::list_workflow_runs(&conn, "w1")
+        .unwrap()
+        .into_iter()
+        .find(|r| r.workflow_name == "fix-ci")
         .unwrap();
+    let (got, error) = (run.status.to_string(), run.result_summary.clone());
     assert_eq!(got, status.to_string(), "{error:?}\nlog: {log:?}");
     (log, read("prompts"))
 }

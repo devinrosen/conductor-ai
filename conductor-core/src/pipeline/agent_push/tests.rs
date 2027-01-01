@@ -322,9 +322,11 @@ const AGENT: &str = "---\nrole: actor\n---\n\nAn agent.\n";
 
 #[test]
 fn a_name_without_an_agent_file_is_found() {
-    let repo = repo_with(
-        "[agents]\ncan_push = [\"sync-docs\", \"gone\", \"local\", \".conductor/agents/sync-docs.md\", \"agents/gone.md\"]\n",
-    );
+    let version = "7.8.93";
+    install_fixture_base(&base_cache_root(), version, &[]);
+    let repo = repo_with(&format!(
+        "base = \"{version}\"\n\n[agents]\ncan_push = [\"sync-docs\", \"gone\", \"local\", \".conductor/agents/sync-docs.md\", \"agents/gone.md\"]\n"
+    ));
     write(repo.path(), ".conductor/agents/sync-docs.md", AGENT);
     write(
         repo.path(),
@@ -335,7 +337,8 @@ fn a_name_without_an_agent_file_is_found() {
         unknown_can_push(repo.path()).unwrap(),
         ["gone", "agents/gone.md"]
     );
-    assert!(unknown_can_push(repo_with("").path()).unwrap().is_empty());
+    let none = repo_with(&format!("base = \"{version}\"\n"));
+    assert!(unknown_can_push(none.path()).unwrap().is_empty());
 }
 
 #[test]
