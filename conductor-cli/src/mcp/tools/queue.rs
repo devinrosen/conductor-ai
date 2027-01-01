@@ -2813,50 +2813,13 @@ mod tests {
         assert_eq!(tickets(&both), ["alpha#1", "alpha#2", "beta#3"]);
     }
 
-    /// Store a device-suites state of `repo_id`'s `base` whose last run passed, changed by
-    /// `change`.
-    fn seed_base(
-        c: &Conductor,
-        repo_id: &str,
-        base: &str,
-        change: impl Fn(&mut queue::branch_suites::SuitesState),
-    ) {
-        let mut state = queue::branch_suites::SuitesState {
-            repo_id: repo_id.into(),
-            base_branch: base.into(),
-            last_good_sha: Some("abc1234".into()),
-            last_good_kind: Some("passed".into()),
-            last_result: Some("passed".into()),
-            ..Default::default()
-        };
-        change(&mut state);
-        queue::seed_suites_state(&c.conn, &state);
-    }
-
-    /// `repo base` of each entry of `branch_suites`; `None` when the key is left out.
-    fn suite_bases(json: &Value) -> Option<Vec<String>> {
-        json.get("branch_suites").map(|rows| {
-            rows.as_array()
-                .unwrap()
-                .iter()
-                .map(|row| {
-                    format!(
-                        "{} {}",
-                        row["repo"].as_str().unwrap(),
-                        row["base_branch"].as_str().unwrap()
-                    )
-                })
-                .collect()
-        })
-    }
-
     /// [`two_repos_queued`] with alpha's main (it has items), alpha's release/0.9 (nothing to do)
     /// and beta's release/2.0 (held, with no item) on record.
     fn two_repos_with_bases() -> (TestDb, Conductor) {
         let (file, c) = two_repos_queued();
-        seed_base(&c, "r1", "main", |_| {});
-        seed_base(&c, "r1", "release/0.9", |_| {});
-        seed_base(&c, "r2", "release/2.0", |s| {
+        queue::seed_passed_base(&c.conn, "r1", "main", |_| {});
+        queue::seed_passed_base(&c.conn, "r1", "release/0.9", |_| {});
+        queue::seed_passed_base(&c.conn, "r2", "release/2.0", |s| {
             s.held_at = Some("2026-06-01T12:00:00Z".into())
         });
         (file, c)
@@ -2872,7 +2835,7 @@ mod tests {
             };
             let json = status_json_for(&c, &options);
             assert_eq!(
-                suite_bases(&json).unwrap(),
+                queue::suite_bases(&json).unwrap(),
                 ["alpha main", "beta release/2.0"],
                 "brief {brief}"
             );
@@ -2887,11 +2850,11 @@ mod tests {
     #[test]
     fn the_status_without_all_has_no_branch_suites_key_when_no_base_is_current() {
         let (_f, c) = seeded();
-        seed_base(&c, "r1", "release/0.9", |_| {});
+        queue::seed_passed_base(&c.conn, "r1", "release/0.9", |_| {});
         let json = status_json(&c, false);
         assert!(json.get("branch_suites").is_none(), "{json}");
         assert_eq!(
-            suite_bases(&status_json(&c, true)).unwrap(),
+            queue::suite_bases(&status_json(&c, true)).unwrap(),
             ["alpha release/0.9"]
         );
     }
@@ -2901,7 +2864,7 @@ mod tests {
         let (_f, c) = two_repos_with_bases();
         let json = status_json(&c, true);
         assert_eq!(
-            suite_bases(&json).unwrap(),
+            queue::suite_bases(&json).unwrap(),
             ["alpha main", "alpha release/0.9", "beta release/2.0"]
         );
         assert_eq!(
@@ -2920,7 +2883,7 @@ mod tests {
                 base: base.map(str::to_string),
                 ..Default::default()
             };
-            suite_bases(&status_json_for(&c, &options))
+            queue::suite_bases(&status_json_for(&c, &options))
         };
         assert_eq!(bases(false, Some("alpha"), None).unwrap(), ["alpha main"]);
         assert_eq!(

@@ -956,6 +956,18 @@ pub enum SuitesShown {
     Current,
 }
 
+impl SuitesShown {
+    /// The one place that picks what a status form lists: only the current bases when the form
+    /// trims (the text without `--all`, `--open`, `--brief`), else every one.
+    pub fn trimmed(trim: bool) -> Self {
+        if trim {
+            Self::Current
+        } else {
+            Self::All
+        }
+    }
+}
+
 /// The bases a status form lists, and how many bases in scope it left out because they aren't
 /// current.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

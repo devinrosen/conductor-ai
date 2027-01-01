@@ -5,7 +5,6 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use super::*;
-use crate::queue::branch_suites::SuitesState;
 use crate::queue::{self, QueueItem};
 use crate::test_helpers::{create_test_conn, insert_test_repo, t0};
 use crate::workflow::{RunningStep, WaitGateSummary};
@@ -460,46 +459,14 @@ fn keep_drops_finished_items_in_brief_and_counts_them() {
     assert_eq!(entries.len(), all.len());
 }
 
-/// Store a device-suites state of `repo_id`'s `base`, changed by `change` from one whose last run
-/// passed.
-fn seed_base(conn: &Connection, repo_id: &str, base: &str, change: impl Fn(&mut SuitesState)) {
-    let mut state = SuitesState {
-        repo_id: repo_id.into(),
-        base_branch: base.into(),
-        last_good_sha: Some("abc1234".into()),
-        last_good_kind: Some("passed".into()),
-        last_result: Some("passed".into()),
-        ..SuitesState::default()
-    };
-    change(&mut state);
-    queue::seed_suites_state(conn, &state);
-}
-
 /// alpha's main held and beta's release/1.0 with a run going on, both current, and alpha's
 /// release/1.0 with nothing to do.
 fn bases_on_record(conn: &Connection) {
-    seed_base(conn, "r1", "main", |s| {
+    queue::seed_passed_base(conn, "r1", "main", |s| {
         s.held_at = Some("2026-06-01T12:00:00Z".into())
     });
-    seed_base(conn, "r1", "release/1.0", |_| {});
-    seed_base(conn, "r2", "release/1.0", |s| s.run_id = Some("run".into()));
-}
-
-/// `repo base` of each entry of `branch_suites`; `None` when the key is left out.
-fn suite_bases(json: &Value) -> Option<Vec<String>> {
-    json.get("branch_suites").map(|rows| {
-        rows.as_array()
-            .unwrap()
-            .iter()
-            .map(|row| {
-                format!(
-                    "{} {}",
-                    row["repo"].as_str().unwrap(),
-                    row["base_branch"].as_str().unwrap()
-                )
-            })
-            .collect()
-    })
+    queue::seed_passed_base(conn, "r1", "release/1.0", |_| {});
+    queue::seed_passed_base(conn, "r2", "release/1.0", |s| s.run_id = Some("run".into()));
 }
 
 fn view_of(conn: &Connection, config: &Config, f: StatusFilter, brief: bool) -> StatusView {
@@ -520,7 +487,7 @@ fn brief_and_open_json_list_only_the_current_bases() {
         assert_eq!(view.suites_shown(), SuitesShown::Current);
         let json = parts_json(&conn, &view, mixed(), &runner);
         assert_eq!(
-            suite_bases(&json).unwrap(),
+            queue::suite_bases(&json).unwrap(),
             ["alpha main", "beta release/1.0"],
             "open {open}, brief {brief}"
         );
@@ -530,8 +497,8 @@ fn brief_and_open_json_list_only_the_current_bases() {
 #[test]
 fn brief_and_open_json_have_no_branch_suites_key_when_no_base_is_current() {
     let (conn, config) = repos();
-    seed_base(&conn, "r1", "release/1.0", |_| {});
-    seed_base(&conn, "r2", "release/0.9", |_| {});
+    queue::seed_passed_base(&conn, "r1", "release/1.0", |_| {});
+    queue::seed_passed_base(&conn, "r2", "release/0.9", |_| {});
     let runner = RunnerStatus::default();
     for (open, brief) in [(false, true), (true, false)] {
         let view = view_of(&conn, &config, filter(&[], None, open), brief);
@@ -541,7 +508,7 @@ fn brief_and_open_json_have_no_branch_suites_key_when_no_base_is_current() {
     // The full JSON still lists both.
     let json = parts_json(&conn, &StatusView::default(), mixed(), &runner);
     assert_eq!(
-        suite_bases(&json).unwrap(),
+        queue::suite_bases(&json).unwrap(),
         ["alpha release/1.0", "beta release/0.9"]
     );
 }
@@ -568,7 +535,7 @@ fn the_full_json_lists_every_base_with_the_same_fields_as_before() {
         serde_json::to_value(branch_suites::status_rows(&conn).unwrap()).unwrap()
     );
     assert_eq!(
-        suite_bases(&json).unwrap(),
+        queue::suite_bases(&json).unwrap(),
         ["alpha main", "alpha release/1.0", "beta release/1.0"]
     );
 }
@@ -580,7 +547,7 @@ fn repo_and_base_narrow_the_bases_in_each_form() {
     let runner = RunnerStatus::default();
     let bases = |f: StatusFilter, brief: bool| {
         let view = view_of(&conn, &config, f, brief);
-        suite_bases(&parts_json(&conn, &view, mixed(), &runner))
+        queue::suite_bases(&parts_json(&conn, &view, mixed(), &runner))
     };
     // Every base: the full JSON.
     assert_eq!(

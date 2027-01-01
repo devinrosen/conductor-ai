@@ -693,11 +693,7 @@ pub(crate) fn render_status(
     }
     out.push('\n');
     // Without `--all`, only the current bases (#4782), and how many others are on record.
-    let shown = if request.all {
-        queue::branch_suites::SuitesShown::All
-    } else {
-        queue::branch_suites::SuitesShown::Current
-    };
+    let shown = queue::StatusView::suites_shown_text(request.all);
     let suites = request.filter.suite_rows(conn, shown)?;
     if !suites.rows.is_empty() || suites.left_out > 0 {
         out.push_str("\nDevice suites on base branches:\n");
@@ -2874,35 +2870,15 @@ mod tests {
         assert!(json.get("watch_mode").is_some(), "{json}");
     }
 
-    /// Store a device-suites state of `repo_id`'s `base` whose last run passed, changed by
-    /// `change`.
-    fn seed_base(
-        conn: &Connection,
-        repo_id: &str,
-        base: &str,
-        change: impl Fn(&mut queue::branch_suites::SuitesState),
-    ) {
-        let mut state = queue::branch_suites::SuitesState {
-            repo_id: repo_id.into(),
-            base_branch: base.into(),
-            last_good_sha: Some("abc1234".into()),
-            last_good_kind: Some("passed".into()),
-            last_result: Some("passed".into()),
-            ..Default::default()
-        };
-        change(&mut state);
-        queue::seed_suites_state(conn, &state);
-    }
-
     /// [`two_repos`] with alpha's main held (current), and alpha's release/0.9 and beta's
     /// release/0.8 with nothing to do, on record.
     fn two_repos_with_bases() -> (Connection, Config, Vec<StatusEntry>) {
         let (conn, config, entries) = two_repos();
-        seed_base(&conn, "r1", "main", |s| {
+        queue::seed_passed_base(&conn, "r1", "main", |s| {
             s.held_at = Some("2026-06-01T12:00:00Z".into())
         });
-        seed_base(&conn, "r1", "release/0.9", |_| {});
-        seed_base(&conn, "r2", "release/0.8", |_| {});
+        queue::seed_passed_base(&conn, "r1", "release/0.9", |_| {});
+        queue::seed_passed_base(&conn, "r2", "release/0.8", |_| {});
         (conn, config, entries)
     }
 
@@ -2916,19 +2892,7 @@ mod tests {
     ) -> Option<Vec<String>> {
         let json: serde_json::Value =
             serde_json::from_str(&status_of(conn, config, request, entries)).unwrap();
-        json.get("branch_suites").map(|rows| {
-            rows.as_array()
-                .unwrap()
-                .iter()
-                .map(|row| {
-                    format!(
-                        "{} {}",
-                        row["repo"].as_str().unwrap(),
-                        row["base_branch"].as_str().unwrap()
-                    )
-                })
-                .collect()
-        })
+        queue::suite_bases(&json)
     }
 
     #[test]
@@ -2980,7 +2944,7 @@ mod tests {
             assert!(!text.contains("Device suites"), "{text}");
         }
         // With a base on record that has nothing to do, only the heading and the count.
-        seed_base(&conn, "r2", "release/0.8", |_| {});
+        queue::seed_passed_base(&conn, "r2", "release/0.8", |_| {});
         let text = status_of(&conn, &config, &StatusRequest::default(), &entries);
         assert!(
             text.ends_with(
@@ -3021,7 +2985,7 @@ mod tests {
         }
         // No current base: no key.
         let (conn, config, entries) = two_repos();
-        seed_base(&conn, "r1", "release/0.9", |_| {});
+        queue::seed_passed_base(&conn, "r1", "release/0.9", |_| {});
         let open = request(&conn, &config, true, status_filter(&[], None, true));
         for request in [&brief, &open] {
             assert_eq!(json_suite_bases(&conn, &config, request, &entries), None);

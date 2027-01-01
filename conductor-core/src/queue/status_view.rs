@@ -130,11 +130,12 @@ impl StatusView {
     /// Which bases on record the JSON lists (#4782): only the current ones when the filter is
     /// `open` or the view is brief (`conductor_queue_status` without `all` too), else every one.
     pub fn suites_shown(&self) -> SuitesShown {
-        if self.filter.open || self.brief {
-            SuitesShown::Current
-        } else {
-            SuitesShown::All
-        }
+        SuitesShown::trimmed(self.filter.open || self.brief)
+    }
+
+    /// Which bases the text form lists: only the current ones, unless `--all` (#4782).
+    pub fn suites_shown_text(all: bool) -> SuitesShown {
+        SuitesShown::trimmed(!all)
     }
 
     /// Keep in `entries` what the view shows: the items in scope, without the finished ones when
