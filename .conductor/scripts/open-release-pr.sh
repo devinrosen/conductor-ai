@@ -16,7 +16,8 @@
 #      HEAD_POLL_INTERVAL (seconds, default 5) and HEAD_POLL_LIMIT (default 12): how long to wait
 #      for GitHub to show HEAD on the PR.
 # Emits release_pr_number, release_pr_url and release_head_sha, and the marker
-# release_pr_created when this step opened the PR.
+# release_pr_created when this step opened the PR. It also emits the PR as pr_number and pr_url,
+# as every script step that opens a PR does, so the run's pull_request names it (#4794).
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -63,7 +64,8 @@ HEAD_SHA=$(git rev-parse HEAD)
 
 emit() { # MARKERS CONTEXT NUMBER URL
   jq -n --argjson m "$1" --arg c "$2" --arg n "$3" --arg u "$4" --arg h "${HEAD_SHA}" \
-    '{markers: $m, context: $c, release_pr_number: $n, release_pr_url: $u, release_head_sha: $h}' \
+    '{markers: $m, context: $c, release_pr_number: $n, release_pr_url: $u, release_head_sha: $h,
+      pr_number: $n, pr_url: $u}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 

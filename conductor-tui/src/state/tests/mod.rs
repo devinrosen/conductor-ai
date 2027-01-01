@@ -120,6 +120,7 @@ pub(crate) fn make_wf_run_full(
         refused: None,
         figures: Default::default(),
         releases_milestone: None,
+        pull_request: None,
         replaced_by: None,
         waits_so_far: Default::default(),
     }

@@ -164,5 +164,6 @@ exclude = [
   "tests/test-paired-start-switch.sh",
   "tests/test-paired-start-database.sh",
   "tests/test-paired-start-merge.sh",
+  "tests/test-paired-start-pr.sh",
   "tests/test-paired-start-workflow.sh",
 ]

@@ -47,6 +47,12 @@ pub struct ConductorWorkflowRun {
     /// another run started, and when the repo has no open milestone of that title. The run's own
     /// `status` and gate say how the release goes.
     pub releases_milestone: Option<crate::milestones::ReleasedMilestone>,
+    /// The pull request the run is about (#4794): the first whole number above 0 of the run's
+    /// `pr_number` input, then of `pr_number` in the output of its newest completed script step,
+    /// then the same in its child runs in the same repo, nearest level first. Agent steps are
+    /// not read. The URL is built from the repo's remote. `null` when the run isn't about a PR,
+    /// hasn't opened it yet, or its repo isn't on github.com.
+    pub pull_request: Option<RunPullRequest>,
     /// The run that replaced this one (#4799): a newer run of the same role of the queue item of
     /// the run's ticket or worktree, which took over from this failed or stopped run. Such a run
     /// can't be resumed. The roles are the ticket's work (the item's workflow) and its merge
@@ -336,6 +342,12 @@ pub struct ListedConductorWorkflowRun {
     /// another run started, and when the repo has no open milestone of that title. The run's own
     /// `status` and gate say how the release goes.
     pub releases_milestone: Option<crate::milestones::ReleasedMilestone>,
+    /// The pull request the run is about (#4794): the first whole number above 0 of the run's
+    /// `pr_number` input, then of `pr_number` in the output of its newest completed script step,
+    /// then the same in its child runs in the same repo, nearest level first. Agent steps are
+    /// not read. The URL is built from the repo's remote. `null` when the run isn't about a PR,
+    /// hasn't opened it yet, or its repo isn't on github.com.
+    pub pull_request: Option<RunPullRequest>,
     /// The run that replaced this one (#4799): a newer run of the same role of the queue item of
     /// the run's ticket or worktree, which took over from this failed or stopped run. Such a run
     /// can't be resumed. The roles are the ticket's work (the item's workflow) and its merge
@@ -364,6 +376,7 @@ impl From<&ConductorWorkflowRun> for ListedConductorWorkflowRun {
             stop_reason: run.stop_reason.clone(),
             refused: run.refused.clone(),
             releases_milestone: run.releases_milestone.clone(),
+            pull_request: run.pull_request.clone(),
             replaced_by: run.replaced_by.clone(),
             figures: run.figures.clone(),
             waits_so_far: run.waits_so_far.clone(),
@@ -397,6 +410,15 @@ impl FailedOrStopped for runkon_flow::status::WorkflowStepStatus {
     fn is_failed_or_stopped(&self) -> bool {
         matches!(self, Self::Failed | Self::Stopped)
     }
+}
+
+/// The pull request a run is about (#4794).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunPullRequest {
+    pub number: u64,
+    /// The PR's page on github.com.
+    pub url: String,
 }
 
 /// Why a run was refused on purpose (#4077), such as a verify recipe's rule that
@@ -946,6 +968,10 @@ mod tests {
             }),
             figures: RunFigures::default(),
             releases_milestone: None,
+            pull_request: Some(RunPullRequest {
+                number: 7,
+                url: "https://github.com/o/r/pull/7".into(),
+            }),
             replaced_by: Some(RunReplacement {
                 run_id: "new".into(),
             }),
@@ -965,6 +991,7 @@ mod tests {
             "stop_reason",
             "refused",
             "worktree_id",
+            "pull_request",
             "replaced_by",
         ] {
             assert_eq!(listed[key], full[key], "{key}");
