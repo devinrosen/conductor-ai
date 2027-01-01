@@ -102,7 +102,11 @@ fn a_key_is_checked_before_it_is_sent_and_is_never_shown() {
     assert!(!shown.contains(&text), "{shown}");
 
     assert!(message(RemoteKey::parse(" \n")).contains("no key was given"));
-    for wrong in ["hunter2", &text[..text.len() - 1], &text[KEY_PREFIX.len()..]] {
+    for wrong in [
+        "hunter2",
+        &text[..text.len() - 1],
+        &text[KEY_PREFIX.len()..],
+    ] {
         let said = message(RemoteKey::parse(wrong));
         assert!(!said.contains(wrong), "{said}");
     }

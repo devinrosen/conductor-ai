@@ -75,9 +75,9 @@ impl CallError {
             }
             CallError::NotConductor(what) => not_conductor(&what),
             CallError::KeyRefused => not_conductor("status 401"),
-            CallError::Status { code, .. } if (300..400).contains(&code) => not_conductor(
-                &format!("status {code}, a redirect, which isn't followed"),
-            ),
+            CallError::Status { code, .. } if (300..400).contains(&code) => {
+                not_conductor(&format!("status {code}, a redirect, which isn't followed"))
+            }
             CallError::Status { code, .. } => not_conductor(&format!("status {code}")),
         })
     }
@@ -119,12 +119,7 @@ impl Client {
     }
 }
 
-fn ask_now(
-    url: &str,
-    key: &RemoteKey,
-    path: &str,
-    deadline: Instant,
-) -> Result<Answer, CallError> {
+fn ask_now(url: &str, key: &RemoteKey, path: &str, deadline: Instant) -> Result<Answer, CallError> {
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .user_agent(concat!("conductor/", env!("CARGO_PKG_VERSION")))

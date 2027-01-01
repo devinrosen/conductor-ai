@@ -331,7 +331,8 @@ fn add_and_remove_exit_74_in_an_agents_shell_and_change_nothing() {
     let key = format!("{}\n", there.machine_key);
 
     let add = ["server", "remote", "add", "other", &there.url];
-    here.run_with(&add, &agent, &key).assert_refused(74, message);
+    here.run_with(&add, &agent, &key)
+        .assert_refused(74, message);
     let replace = ["server", "remote", "add", "studio", &there.url, "--replace"];
     here.run_with(&replace, &agent, &key)
         .assert_refused(74, message);
@@ -546,9 +547,9 @@ fn a_redirect_to_another_host_isnt_followed_and_that_host_gets_no_request() {
     // It answers as conductor for `add`, and redirects what is read.
     let studio = Scripted::start(move |path| match path {
         "/health" => json_answer(r#"{"status": "ok", "release": "0.55.0"}"#),
-        "/api/caller" => json_answer(
-            r#"{"kind": "key", "id": "1", "name": "laptop", "role": "machine"}"#,
-        ),
+        "/api/caller" => {
+            json_answer(r#"{"kind": "key", "id": "1", "name": "laptop", "role": "machine"}"#)
+        }
         _ => redirect_to(&location),
     });
     let here = Here::new();

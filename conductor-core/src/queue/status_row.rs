@@ -180,14 +180,16 @@ impl StatusRow {
         let (at_gate, for_slot) = (set("waiting_gate"), set("waiting_for_slot"));
         let start_held = !listed("start_holds").is_empty();
         let checking = check["state"] == CheckState::Checking.as_str();
-        let being_fixed = detail["being_fixed"]["until"].as_str().is_some_and(|until| {
-            let mark = BeingFixed {
-                note: String::new(),
-                since: String::new(),
-                until: until.to_string(),
-            };
-            mark.counts_at(now)
-        });
+        let being_fixed = detail["being_fixed"]["until"]
+            .as_str()
+            .is_some_and(|until| {
+                let mark = BeingFixed {
+                    note: String::new(),
+                    since: String::new(),
+                    until: until.to_string(),
+                };
+                mark.counts_at(now)
+            });
         let park = state.and_then(|state| {
             ParkFacts {
                 state,
@@ -210,8 +212,7 @@ impl StatusRow {
             // A request this build can't read: the other server says whether a person has to act.
             Err(_) => needs_person.then_some(NeedsPerson::Gate),
         };
-        let run_status: Option<WorkflowRunStatus> =
-            text("run_status").and_then(|s| s.parse().ok());
+        let run_status: Option<WorkflowRunStatus> = text("run_status").and_then(|s| s.parse().ok());
         let lags = state
             .and_then(|state| run_lag(state, run_status.as_ref(), at_gate || for_slot))
             .is_some();
@@ -300,7 +301,11 @@ impl Facts<'_> {
             questions: self.questions.filter(|_| not_ready).map(str::to_string),
             brief: self.brief(shown, now),
             blocker_warnings: self.blocker_warnings,
-            stuck_signs: if finished { Vec::new() } else { self.stuck_signs },
+            stuck_signs: if finished {
+                Vec::new()
+            } else {
+                self.stuck_signs
+            },
             sent_back: self.sent_back.filter(|_| !finished),
         }
     }

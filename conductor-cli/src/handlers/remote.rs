@@ -140,9 +140,8 @@ fn remote_table(remotes: &[RemoteInfo]) -> String {
         widths.chain([title.len()]).max().unwrap_or_default()
     };
     let (w_name, w_url) = (width("NAME", |r| &r.name), width("ADDRESS", |r| &r.url));
-    let line = |name: &str, url: &str, key: &str| {
-        format!("{name:<w_name$}  {url:<w_url$}   {key}\n")
-    };
+    let line =
+        |name: &str, url: &str, key: &str| format!("{name:<w_name$}  {url:<w_url$}   {key}\n");
     let mut out = line("NAME", "ADDRESS", "KEY");
     for r in remotes {
         out.push_str(&line(&r.name, &r.url, &r.key_name));
