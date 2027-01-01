@@ -870,7 +870,7 @@ mod worked_here {
         queue_ticket_1(&conn, |item| item.state = QueueState::Merged);
         let bad = insert_item(&conn, "r1", "2");
         conn.execute(
-            "UPDATE runkon_queue_items SET payload = '{' WHERE id = ?1",
+            "UPDATE runkon_queue_items SET payload = '{}' WHERE id = ?1",
             [&bad],
         )
         .unwrap();
