@@ -154,24 +154,33 @@ impl<'c> Stores<'c> {
         conn: &Connection,
         ticket_ids: &std::collections::HashSet<String>,
     ) -> Result<Vec<Row>> {
-        self.rows_where(conn, |payload| ticket_ids.contains(&payload.ticket_id))
-    }
-
-    /// The items whose payload `keep` holds for, in queue order, finished ones included, as
-    /// [`rows_of_tickets`](Self::rows_of_tickets) reads them: every stored item is listed and its
-    /// payload decoded, and only those kept are read in full.
-    pub(crate) fn rows_where(
-        &self,
-        conn: &Connection,
-        keep: impl Fn(&ConductorItem) -> bool,
-    ) -> Result<Vec<Row>> {
         let stored: Vec<_> = self
             .queue
             .list()?
             .into_iter()
-            .filter(|s| decode(s).map_or(true, |i| keep(&i.payload)))
+            .filter(|s| decode(s).map_or(true, |i| ticket_ids.contains(&i.payload.ticket_id)))
             .collect();
         read_rows(conn, &*self.queue, stored)
+    }
+
+    /// The stored items whose payload `keep` holds for, in queue order, finished ones included,
+    /// as they are stored: nothing beyond the queue's own table is read. An item whose data
+    /// can't be read is logged and left out.
+    pub(crate) fn items_where(
+        &self,
+        keep: impl Fn(&ConductorItem) -> bool,
+    ) -> Result<Vec<RunkonItem>> {
+        let mut items = Vec::new();
+        for stored in self.queue.list()? {
+            match decode(&stored) {
+                Ok(item) if keep(&item.payload) => items.push(item),
+                Ok(_) => {}
+                Err(ReadError::Unreadable(e)) | Err(ReadError::Failed(e)) => {
+                    tracing::warn!("queue: leaving out item {}: {e}", stored.id);
+                }
+            }
+        }
+        Ok(items)
     }
 
     /// Every item, in queue order.

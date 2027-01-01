@@ -47,6 +47,8 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+use super::replaced_by::replaced_item;
+
 const PORT: u16 = 3000;
 const HOST: &str = "localhost:3000";
 const RUN_DETAIL: &str = "/api/workflows/runs/{id}";
@@ -401,28 +403,18 @@ fn replaced_runs(conn: &Connection, n: u64) {
             &format!("feat-{i}"),
             &format!("/nonexistent/{worktree}"),
         );
-        let (old, new) = (format!("old-{i}"), format!("new-{i}"));
-        for (id, status, started) in [
-            (&old, "stopped", "2026-12-21T10:00:00Z"),
-            (&new, "running", "2026-12-21T11:00:00Z"),
-        ] {
-            insert_test_wf_run(conn, id, "prepare-merge", status, None);
-            place_test_wf_run(conn, id, None, &worktree);
-            set_test_wf_run_repo(conn, id, "r1");
-            conn.execute(
-                "UPDATE workflow_runs SET started_at = ?2 WHERE id = ?1",
-                [id.as_str(), started],
-            )
-            .unwrap();
-        }
-        conn.execute("UPDATE workflow_runs SET dry_run = 1 WHERE id = ?1", [&new])
-            .unwrap();
-        let item = queue::insert_item(conn, "r1", &i.to_string());
-        queue::edit_item(conn, &item, |item| {
-            item.state = QueueState::Preparing;
-            item.worktree_id = Some(worktree.clone());
-            item.prepare_run_id = Some(new.clone());
-        })
+        replaced_item(
+            conn,
+            &i.to_string(),
+            &worktree,
+            &format!("old-{i}"),
+            &format!("new-{i}"),
+        );
+        // The newer runs are dry runs, so the run list shows only the replaced ones.
+        conn.execute(
+            "UPDATE workflow_runs SET dry_run = 1 WHERE id = ?1",
+            [format!("new-{i}")],
+        )
         .unwrap();
     }
 }

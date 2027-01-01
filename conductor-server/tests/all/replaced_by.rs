@@ -12,6 +12,7 @@ use conductor_core::test_helpers::{
 };
 use conductor_server::routes::api_router;
 use conductor_server::state::AppState;
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -38,16 +39,30 @@ async fn call(state: &AppState, method: &str, uri: &str, body: Option<Value>) ->
     (status, value)
 }
 
-/// A root `prepare-merge` run `id` in the worktree `w1` of the repo `r1`, as `status`, started at
-/// `started`.
-fn prepare_merge(conn: &rusqlite::Connection, id: &str, status: &str, started: &str) {
+/// A root `prepare-merge` run `id` in the worktree `worktree` of the repo `r1`, as `status`,
+/// started at `started`.
+fn prepare_merge(conn: &Connection, id: &str, worktree: &str, status: &str, started: &str) {
     insert_test_wf_run(conn, id, "prepare-merge", status, None);
-    place_test_wf_run(conn, id, None, "w1");
+    place_test_wf_run(conn, id, None, worktree);
     set_test_wf_run_repo(conn, id, "r1");
     conn.execute(
         "UPDATE workflow_runs SET started_at = ?2 WHERE id = ?1",
         [id, started],
     )
+    .unwrap();
+}
+
+/// The queue item of ticket `ticket` of the repo `r1`, preparing in `worktree` with the
+/// `prepare-merge` run `new`, and the stopped `prepare-merge` run `old` that `new` replaced.
+pub(super) fn replaced_item(conn: &Connection, ticket: &str, worktree: &str, old: &str, new: &str) {
+    prepare_merge(conn, old, worktree, "stopped", "2026-12-21T10:00:00Z");
+    prepare_merge(conn, new, worktree, "running", "2026-12-21T11:00:00Z");
+    let item = queue::insert_item(conn, "r1", ticket);
+    queue::edit_item(conn, &item, |item| {
+        item.state = QueueState::Preparing;
+        item.worktree_id = Some(worktree.to_string());
+        item.prepare_run_id = Some(new.to_string());
+    })
     .unwrap();
 }
 
@@ -58,15 +73,7 @@ async fn a_replaced_run_names_its_replacement_on_both_routes_and_is_not_resumed(
     let conn = open_test_db_file(&path);
     insert_test_repo(&conn, "r1", "app", "/nonexistent/app");
     insert_test_worktree(&conn, "w1", "r1", "feat-41", "/nonexistent/w1");
-    prepare_merge(&conn, "old", "stopped", "2026-12-21T10:00:00Z");
-    prepare_merge(&conn, "new", "running", "2026-12-21T11:00:00Z");
-    let item = queue::insert_item(&conn, "r1", "41");
-    queue::edit_item(&conn, &item, |item| {
-        item.state = QueueState::Preparing;
-        item.worktree_id = Some("w1".into());
-        item.prepare_run_id = Some("new".into());
-    })
-    .unwrap();
+    replaced_item(&conn, "41", "w1", "old", "new");
     let state = AppState::new(conn, Config::default(), path, 64);
 
     let expected = [("old", json!({"run_id": "new"})), ("new", Value::Null)];

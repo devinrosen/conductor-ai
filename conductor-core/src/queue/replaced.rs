@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
+use super::runkon::mapping::{to_view, RowFacts, RunkonItem, TicketNames};
 use super::runner::{MERGE_PREPARED_WORKFLOW, MERGE_WORKFLOW, PREPARE_WORKFLOW};
 use super::store::Stores;
 use super::QueueItem;
@@ -62,8 +63,10 @@ pub(crate) fn replacements(
         .iter()
         .filter_map(|r| r.worktree_id.as_deref())
         .collect();
-    let items: Vec<QueueItem> = Stores::on(conn)?
-        .rows_where(conn, |payload| {
+    // Only what the rule reads: the stored items, shown without their names or facts. The names
+    // are read below, for the items that replaced a run.
+    let items: Vec<(RunkonItem, QueueItem)> = Stores::on(conn)?
+        .items_where(|payload| {
             tickets.contains(payload.ticket_id.as_str())
                 || payload
                     .worktree_id
@@ -71,15 +74,21 @@ pub(crate) fn replacements(
                     .is_some_and(|wt| worktrees.contains(wt))
         })?
         .into_iter()
-        .map(|row| row.view)
+        .filter_map(|item| match to_view(&item, no_facts()) {
+            Ok(view) => Some((item, view)),
+            Err(e) => {
+                tracing::warn!("queue: leaving out item {}: {e}", item.id);
+                None
+            }
+        })
         .collect();
 
     // The newer run each wanted run may be replaced by, with its item.
-    let candidates: Vec<(&ConductorWorkflowRun, &QueueItem, &str)> = wanted
+    let candidates: Vec<(&ConductorWorkflowRun, &(RunkonItem, QueueItem), &str)> = wanted
         .iter()
         .filter_map(|run| {
             let item = newest_item(run, &items)?;
-            let role_run = role_run(run, item)?;
+            let role_run = role_run(run, &item.1)?;
             Some((*run, item, role_run))
         })
         .collect();
@@ -88,17 +97,46 @@ pub(crate) fn replacements(
     }
     let ids: Vec<&str> = candidates.iter().map(|(_, _, id)| *id).collect();
     let newer = get_workflow_runs_unenriched(conn, &ids)?;
-    Ok(candidates
+    let replaced: Vec<_> = candidates
         .into_iter()
         .filter(|(run, _, id)| newer.get(*id).is_some_and(|new| started_later(new, run)))
-        .map(|(run, item, id)| {
+        .collect();
+    if replaced.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let names =
+        TicketNames::read_all(conn, replaced.iter().map(|(_, (item, _), _)| &item.payload))?;
+    Ok(replaced
+        .into_iter()
+        .map(|(run, (item, view), id)| {
+            let key = (item.payload.ticket_id.clone(), item.payload.repo_id.clone());
+            // A ticket or repo row that is gone leaves the queue's own ID for the label.
+            let item_label = names.get(&key).map_or_else(
+                || view.ticket_id.clone(),
+                |n| format!("{}#{}", n.repo_slug, n.ticket_source_id),
+            );
             let found = Replacement {
                 run_id: id.to_string(),
-                item_label: item.label(),
+                item_label,
             };
             (run.id.clone(), found)
         })
         .collect())
+}
+
+/// The facts of a view that isn't shown to anyone: the rule reads none of them.
+fn no_facts() -> RowFacts {
+    RowFacts {
+        names: TicketNames {
+            repo_slug: String::new(),
+            ticket_source_id: String::new(),
+            ticket_title: String::new(),
+            ticket_url: String::new(),
+        },
+        blocked: false,
+        after_label: None,
+        answer: None,
+    }
 }
 
 /// [`replacements`] for one run.
@@ -118,16 +156,19 @@ fn may_be_replaced(run: &ConductorWorkflowRun) -> bool {
 
 /// Rule 2: the newest item of `run`'s ticket or worktree that doesn't record `run` as one of its
 /// current runs. The item ID, a ULID, breaks a tie of `created_at`.
-fn newest_item<'i>(run: &ConductorWorkflowRun, items: &'i [QueueItem]) -> Option<&'i QueueItem> {
+fn newest_item<'i>(
+    run: &ConductorWorkflowRun,
+    items: &'i [(RunkonItem, QueueItem)],
+) -> Option<&'i (RunkonItem, QueueItem)> {
     items
         .iter()
-        .filter(|item| {
+        .filter(|(_, item)| {
             let same_ticket = run.ticket_id.as_deref() == Some(item.ticket_id.as_str());
             let same_worktree = run.worktree_id.is_some() && run.worktree_id == item.worktree_id;
             same_ticket || same_worktree
         })
-        .filter(|item| !item.run_ids().contains(&run.id))
-        .max_by(|a, b| {
+        .filter(|(_, item)| !item.run_ids().contains(&run.id))
+        .max_by(|(_, a), (_, b)| {
             a.created_at
                 .cmp(&b.created_at)
                 .then_with(|| a.id.cmp(&b.id))
