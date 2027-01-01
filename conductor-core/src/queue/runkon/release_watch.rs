@@ -8,6 +8,7 @@
 //! ([`QueueDriver`](super::passes::QueueDriver)), against the queue as it is then. The thread
 //! opens no database connection.
 
+use std::collections::HashSet;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,9 @@ pub(super) struct Found {
     pub(super) state: ReleaseState,
     /// Its milestone, or why it couldn't be read.
     pub(super) milestone: Result<Option<Milestone>, String>,
+    /// Whether origin has its branch or tag, asked only of a release with no PR (#4742); `None`
+    /// when it wasn't asked or the lookup failed.
+    pub(super) on_origin: Option<bool>,
 }
 
 /// One release looked up.
@@ -79,13 +83,14 @@ impl ReleaseLookups {
         &mut self,
         launcher: Arc<dyn QueueLauncher>,
         releases: Vec<(Repo, String)>,
+        queued: HashSet<(String, String)>,
         budget: Duration,
     ) -> std::io::Result<()> {
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("queue-release-watch".to_string())
             .spawn(move || {
-                let batch = look_up(launcher.as_ref(), releases, budget);
+                let batch = look_up(launcher.as_ref(), releases, &queued, budget);
                 // The runner may have stopped meanwhile.
                 let _ = tx.send(batch);
             })?;
@@ -144,7 +149,12 @@ impl ReleaseLookups {
 }
 
 /// Look up each of `releases` in turn, starting none once `budget` has passed.
-fn look_up(launcher: &dyn QueueLauncher, releases: Vec<(Repo, String)>, budget: Duration) -> Batch {
+fn look_up(
+    launcher: &dyn QueueLauncher,
+    releases: Vec<(Repo, String)>,
+    queued: &HashSet<(String, String)>,
+    budget: Duration,
+) -> Batch {
     let began = Instant::now();
     let mut batch = Batch::default();
     for (repo, version) in releases {
@@ -152,7 +162,12 @@ fn look_up(launcher: &dyn QueueLauncher, releases: Vec<(Repo, String)>, budget: 
             batch.unchecked.push((repo.id.clone(), version));
             continue;
         }
-        let found = look_up_one(launcher, &repo, &version);
+        let found = look_up_one(
+            launcher,
+            &repo,
+            &version,
+            queued.contains(&(repo.id.clone(), version.clone())),
+        );
         batch.looked_up.push(ReleaseLookup {
             repo,
             version,
@@ -163,10 +178,16 @@ fn look_up(launcher: &dyn QueueLauncher, releases: Vec<(Repo, String)>, budget: 
     batch
 }
 
-/// The release PR of `version`, its tag once the PR merged, and its milestone. The tag's name is
+/// The release PR of `version`, its tag once the PR merged, its milestone, and, with no PR,
+/// whether origin has its branch or tag. The tag's name is
 /// read from the registered checkout's `[release] tag` (#4476); a `pipeline.toml` that can't be
 /// read makes the release one that couldn't be checked, as a failed GitHub lookup does.
-fn look_up_one(launcher: &dyn QueueLauncher, repo: &Repo, version: &str) -> Result<Found, String> {
+fn look_up_one(
+    launcher: &dyn QueueLauncher,
+    repo: &Repo,
+    version: &str,
+    queue_goes_into: bool,
+) -> Result<Found, String> {
     let tag = repo_release_tag(repo, version).map_err(|e| e.to_string())?;
     let pr = launcher
         .release_pr(repo, version)
@@ -180,8 +201,24 @@ fn look_up_one(launcher: &dyn QueueLauncher, repo: &Repo, version: &str) -> Resu
     let milestone = launcher
         .milestone_issues(repo, version)
         .map_err(|e| e.to_string());
+    // A failed probe only leaves it unknown: the release was still checked.
+    let on_origin = match pr {
+        // The queue goes into the release: origin's answer is never read, so it isn't asked.
+        ReleasePr::None if !queue_goes_into => match launcher.release_known(repo, version) {
+            Ok(known) => Some(known),
+            Err(e) => {
+                tracing::warn!(
+                    "queue: couldn't ask origin of {} about release {version}: {e}",
+                    repo.slug
+                );
+                None
+            }
+        },
+        _ => None,
+    };
     Ok(Found {
         state: ReleaseState { pr, tag, tag_sha },
         milestone,
+        on_origin,
     })
 }
