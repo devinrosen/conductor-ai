@@ -176,10 +176,10 @@ fn unpushed_fix(run: FixRun) -> Option<InterruptedFix> {
     if status == "completed" {
         return None;
     }
-    let completed = |name: &str| {
+    let completed = |name: &'static str| {
         steps
             .iter()
-            .filter(|(step, status, _)| step == name && status == "completed")
+            .filter(move |(step, status, _)| step == name && status == "completed")
     };
     if completed(PUSH_STEP).next().is_some() {
         return None;
