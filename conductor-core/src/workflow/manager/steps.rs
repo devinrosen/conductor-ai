@@ -132,7 +132,8 @@ pub fn mark_step_terminal(
              ended_at = :ended_at, result_text = :result_text, context_out = :context_out, \
              markers_out = :markers_out, \
              retry_count = COALESCE(:retry_count, retry_count), \
-             structured_output = :structured_output, step_error = :step_error \
+             structured_output = :structured_output, step_error = :step_error, \
+             script_wait = NULL \
              WHERE id = :id",
         named_params![
             ":status": status,

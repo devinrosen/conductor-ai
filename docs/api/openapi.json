@@ -8549,6 +8549,84 @@
         ],
         "type": "string"
       },
+      "ScriptWait": {
+        "description": "What a running script says it waits for.\n\nStored as JSON on the running step row ([`WorkflowRunStep::script_wait`]), for example\n`{\"kind\":\"person\",\"message\":\"Allow access in the dialog on this Mac\",\"since_at\":\"2026-12-31T18:02:11Z\"}`.\n`since_at` is the time the script stamped on the first event of the wait: the same\nwait sent again keeps it. New kinds may be added, so match with a wildcard arm.\n\nA client must accept a `kind` it doesn't know.",
+        "discriminator": {
+          "mapping": {
+            "person": "#/components/schemas/ScriptWaitPerson",
+            "quiet": "#/components/schemas/ScriptWaitQuiet"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ScriptWaitPerson"
+          },
+          {
+            "$ref": "#/components/schemas/ScriptWaitQuiet"
+          }
+        ]
+      },
+      "ScriptWaitPerson": {
+        "description": "A person has to do something before it can go on.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "person"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "description": "What the person has to do.",
+            "type": "string"
+          },
+          "since_at": {
+            "description": "When the wait started.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "since_at",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "ScriptWaitQuiet": {
+        "description": "It expects to be quiet. `until` is the latest end it expects; `None` when it\ndoesn't know.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "quiet"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "description": "What it waits for.",
+            "type": "string"
+          },
+          "since_at": {
+            "description": "When the wait started.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "until": {
+            "description": "The latest time it expects the wait to end, if it knows. Written as `null`\nwhen it doesn't.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message",
+          "since_at",
+          "kind"
+        ],
+        "type": "object"
+      },
       "SendBack": {
         "description": "One send-back of an item to an earlier phase, as the item keeps it\n([`QueueItem::send_backs`]).",
         "properties": {
@@ -8749,6 +8827,7 @@
         "description": "Why a step attempt failed, when the failure has a cause of its own.\n\nStored as JSON on the failed step row ([`WorkflowRunStep::failure_cause`]), for example\n`{\"kind\":\"turn_limit\",\"turns\":40,\"limit\":40}`, and carried on the run's failure\n([`RunFailureCause::cause`](crate::extensions::RunFailureCause::cause)). New causes may\nbe added, so match with a wildcard arm.\n\nA client must accept a `kind` it doesn't know.",
         "discriminator": {
           "mapping": {
+            "signal": "#/components/schemas/StepFailureCauseSignal",
             "turn_limit": "#/components/schemas/StepFailureCauseTurnLimit"
           },
           "propertyName": "kind"
@@ -8756,8 +8835,32 @@
         "oneOf": [
           {
             "$ref": "#/components/schemas/StepFailureCauseTurnLimit"
+          },
+          {
+            "$ref": "#/components/schemas/StepFailureCauseSignal"
           }
         ]
+      },
+      "StepFailureCauseSignal": {
+        "description": "The agent's process was ended by SIGTERM, SIGINT or SIGHUP without a result, as\nfar as its runtime can tell, for example `{\"kind\":\"signal\",\"signal\":15}`.\n\nSuch an end may come from a shutdown that stops the engine too, so the engine\nwaits 10 seconds before it records the step. An engine stopped in that time\nleaves the step `running`, and the run is resumed from it; an engine still\nthere records the step as failed with this cause. A cancel of the run is not\nwaited for.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "signal"
+            ],
+            "type": "string"
+          },
+          "signal": {
+            "description": "The signal number, as the operating system gives it (15 for SIGTERM).",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "signal",
+          "kind"
+        ],
+        "type": "object"
       },
       "StepFailureCauseTurnLimit": {
         "description": "The agent was stopped at its turn limit (the call's `max_turns`).\n\nThe engine retries such a stop once in a row at most: when the next attempt of the\nstep stops at the limit too, the step fails with this cause whatever retries are\nleft. An attempt that fails for another reason in between starts the count again.",
@@ -10418,6 +10521,13 @@
             ],
             "description": "The newest progress a script step reported with a\n[`PROGRESS_MARKER`](crate::constants::PROGRESS_MARKER) line, written at most once per\n[`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the step runs.\nDisplay only: no condition, marker, output or retry reads it. A retry's row, and a\nrow reopened on resume, start without one; a step that ended keeps its last value."
           },
+          "progress_at": {
+            "description": "When `progress` last changed, RFC 3339. `None` for a script that reported none.\nThe engine's time when it took in a progress that differs from the one before in\n`doing`, `done` or `total`, from a progress line or a progress event; the same\nprogress again leaves it, and an event's own `at` is never read. Written with\n`progress` and cleared like it: a retry's row, and a row reopened on resume, start\nwithout one; a step that ended keeps its last value.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "result_text": {
             "type": [
               "string",
@@ -10444,6 +10554,17 @@
               "string",
               "null"
             ]
+          },
+          "script_wait": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScriptWait"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What a running script step says it waits for, from the events it writes to its\nevents file (`RUNKON_EVENTS_FILE`). Written with `progress` while the step runs.\nA notice only: the step stays `running`, and no condition, output or retry reads\nit. `None` for every step that isn't a running script step: a starting update\n(a retry's row, a row reopened on resume) and a terminal update clear it."
           },
           "started_at": {
             "type": [

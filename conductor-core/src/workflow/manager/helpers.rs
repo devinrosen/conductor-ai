@@ -256,11 +256,16 @@ pub(in crate::workflow) fn row_to_workflow_step(
             row.get::<_, Option<String>>("progress")?.as_deref(),
             &row.get::<_, String>("id")?,
         ),
+        progress_at: row.get("progress_at")?,
         last_output_at: row.get("last_output_at")?,
         script_file: row.get("script_file")?,
         script_layer: row.get("script_layer")?,
         failure_cause: parse_failure_cause(
             row.get::<_, Option<String>>("failure_cause")?.as_deref(),
+            &row.get::<_, String>("id")?,
+        ),
+        script_wait: parse_script_wait(
+            row.get::<_, Option<String>>("script_wait")?.as_deref(),
             &row.get::<_, String>("id")?,
         ),
     })
@@ -278,6 +283,17 @@ fn parse_failure_cause(
         tracing::warn!("Unreadable failure_cause JSON in step {step_id}: {json}");
     }
     cause
+}
+
+/// The stored `script_wait` of step `step_id`, as runkon's store reads it: a value that doesn't
+/// parse, or a kind this build doesn't know, is logged and reads as none.
+fn parse_script_wait(json: Option<&str>, step_id: &str) -> Option<runkon_flow::types::ScriptWait> {
+    let json = json?;
+    let wait = runkon_flow::types::ScriptWait::from_json(json);
+    if wait.is_none() {
+        tracing::warn!("Unreadable script_wait JSON in step {step_id}: {json}");
+    }
+    wait
 }
 
 /// The stored `progress` of step `step_id`, as runkon's store reads it: a value that doesn't parse is

@@ -57,4 +57,4 @@ http-body-util = "0.1"
 flate2 = "1"
 # The OpenAPI lint and the wire checks of the description's schemas (`openapi_shapes`, #4279).
 # Not on crates.io, so it comes from git, as conductor-core's dev-dependency does.
-runkon-test-support = { git = "https://github.com/runkon/runkon", tag = "runkon-flow-v0.29.0-alpha" }
+runkon-test-support = { git = "https://github.com/runkon/runkon", branch = "release/0.30.0-alpha" }

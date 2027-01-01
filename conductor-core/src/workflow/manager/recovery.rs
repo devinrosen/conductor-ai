@@ -867,7 +867,7 @@ pub fn mark_interrupted_steps_failed(conn: &Connection, workflow_run_id: &str) -
     let count = conn.execute(
         "UPDATE workflow_run_steps \
          SET status = 'failed', step_error = COALESCE(step_error, :msg), \
-             ended_at = COALESCE(ended_at, :now), subprocess_pid = NULL \
+             ended_at = COALESCE(ended_at, :now), subprocess_pid = NULL, script_wait = NULL \
          WHERE workflow_run_id = :run_id AND +status = 'running'",
         named_params![
             ":run_id": workflow_run_id,
