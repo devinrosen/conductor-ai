@@ -37,7 +37,7 @@ mod usage_hold;
 mod who;
 
 pub(crate) use agent_question::first_questions_in_trees;
-pub use agent_question::AgentQuestionSource;
+pub use agent_question::{feedback_request_kind, AgentQuestionSource};
 pub use gate_kind::{
     classify_gate, classify_waiting_gate, person_kind_of_gate, GateFacts, GateWait,
 };

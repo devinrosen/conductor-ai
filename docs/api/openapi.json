@@ -1772,7 +1772,7 @@
             "description": "The usage check that refused the run. Only on the 409 of a refused resume."
           },
           "code": {
-            "description": "What went wrong, for a program to decide by. A release may add codes.\n\nBy status, for an error that isn't one of the refusals below: 400, 413, 415 and 422\n`invalid_request`, 403 `forbidden`, 404 `not_found` (`no_such_route` for a path that\ndoesn't exist), 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501\n`not_configured` and 502 `upstream_failed`.\n\nA refused gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled or\nrefused) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being\ncancelled). A dismiss: `run_not_dismissable`. A `machine` key on a route that changes\nsomething: `role_not_allowed`.",
+            "description": "What went wrong, for a program to decide by. A release may add codes.\n\nBy status, for an error that isn't one of the refusals below: 400, 413, 415 and 422\n`invalid_request`, 403 `forbidden`, 404 `not_found` (`no_such_route` for a path that\ndoesn't exist), 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501\n`not_configured` and 502 `upstream_failed`.\n\nA refused gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled or\nrefused) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being\ncancelled). A dismiss: `run_not_dismissable`. An answer to a Claude session's permission\nrequest, which only the session answers: `answered_in_session`. A `machine` key on a route\nthat changes something: `role_not_allowed`.",
             "type": "string"
           },
           "error": {
@@ -4266,6 +4266,7 @@
             "merge_confirm": "#/components/schemas/PersonRequestKindMergeConfirm",
             "merge_sign_off": "#/components/schemas/PersonRequestKindMergeSignOff",
             "not_ready": "#/components/schemas/PersonRequestKindNotReady",
+            "permission": "#/components/schemas/PersonRequestKindPermission",
             "plan_decisions": "#/components/schemas/PersonRequestKindPlanDecisions",
             "question": "#/components/schemas/PersonRequestKindQuestion",
             "release": "#/components/schemas/PersonRequestKindRelease",
@@ -4317,6 +4318,9 @@
           },
           {
             "$ref": "#/components/schemas/PersonRequestKindScriptWait"
+          },
+          {
+            "$ref": "#/components/schemas/PersonRequestKindPermission"
           }
         ]
       },
@@ -4443,6 +4447,21 @@
           "kind": {
             "enum": [
               "not_ready"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "PersonRequestKindPermission": {
+        "description": "An interactive Claude Code session waits for a person to allow a tool (#4802). Only the\nprogram the session runs in answers it, so it has no actions; it ends when the tool has\nrun, the person writes the next prompt or the session ends.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "permission"
             ],
             "type": "string"
           }
@@ -11430,7 +11449,7 @@
     },
     "/api/needs-you": {
       "get": {
-        "description": "The same requests the wait model collects: gates on runs outside the queue that wait for a\nperson, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or\nalready fixed) and agent questions. Requests with the same `since` keep that order.\nClaimed requests are included, with `request.claim` set. Each `about` field is `null` when\nthe server doesn't know it. `handling` says whether an agent is handling the request, and\nuntil when (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. A request in an\nagent's hands stays in the list. The route reads the database only. The `queue_changed`,\n`workflow_gate_waiting` and `feedback_requested` events on `/api/events` say when to fetch\nit again.",
+        "description": "The same requests the wait model collects: gates on runs outside the queue that wait for a\nperson, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or\nalready fixed), agent questions, and Claude sessions' permission requests (kind `permission`,\nwith no actions: only the session answers one). Requests with the same `since` keep that\norder.\nClaimed requests are included, with `request.claim` set. Each `about` field is `null` when\nthe server doesn't know it. `handling` says whether an agent is handling the request, and\nuntil when (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. A request in an\nagent's hands stays in the list. The route reads the database only. The `queue_changed`,\n`workflow_gate_waiting` and `feedback_requested` events on `/api/events` say when to fetch\nit again.",
         "operationId": "get_needs_you",
         "responses": {
           "200": {
@@ -16850,6 +16869,7 @@
     },
     "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond": {
       "post": {
+        "description": "A Claude session's permission request is refused with a 409 `answered_in_session`, and\nnothing changes: only the session answers it.",
         "operationId": "submit_feedback",
         "parameters": [
           {
@@ -16922,6 +16942,16 @@
               }
             },
             "description": "Feedback request not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is a Claude session's permission request, which only the session answers: `answered_in_session`. Nothing was changed."
           },
           "415": {
             "content": {

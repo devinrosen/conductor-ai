@@ -327,6 +327,10 @@ impl App {
             crate::state::NeedsYouTarget::Answer(AnswerTarget::Nothing { asks }) => {
                 self.state.status_message = Some(format!("A script waits for you: {asks}"));
             }
+            // A Claude session's permission request: only the session answers it (#4802).
+            crate::state::NeedsYouTarget::Answer(AnswerTarget::InSession { message }) => {
+                self.state.status_message = Some(message);
+            }
             crate::state::NeedsYouTarget::Answer(AnswerTarget::Gone) => {
                 self.state.status_message = Some("Already answered — refreshing".to_string());
                 self.reload_needs_you();
@@ -334,14 +338,21 @@ impl App {
         }
     }
 
-    /// `f` on the Needs you pane: answer the selected row's question. Any other row shows
-    /// what `f` is for.
+    /// `f` on the Needs you pane: answer the selected row's question. A Claude session's
+    /// permission request shows where to answer it; any other row shows what `f` is for.
     pub(super) fn answer_needs_you_question(&mut self) {
         let question = match self.state.needs_you.rows.get(self.state.needs_you_index) {
             Some(crate::state::NeedsYouRow {
                 target: crate::state::NeedsYouTarget::Answer(AnswerTarget::Question(fb)),
                 ..
             }) => Some(fb.clone()),
+            Some(crate::state::NeedsYouRow {
+                target: crate::state::NeedsYouTarget::Answer(AnswerTarget::InSession { message }),
+                ..
+            }) => {
+                self.state.status_message = Some(message.clone());
+                return;
+            }
             _ => None,
         };
         match question {
@@ -1929,6 +1940,42 @@ mod tests {
         app.workflow_column_select();
         assert!(matches!(app.state.modal, Modal::None));
         assert_eq!(app.state.status_message.as_deref(), Some(command));
+    }
+
+    #[test]
+    fn enter_and_f_on_a_session_permission_open_no_answer_and_show_where_to_answer() {
+        let conn = conductor_core::test_helpers::setup_db();
+        conductor_core::test_helpers::make_session_permission_request(
+            &conn,
+            "s1",
+            "/tmp/ws/feat-test",
+            "2027-01-01T18:02:11Z",
+        );
+        let view = crate::state::load_needs_you(&conn, &conductor_core::config::Config::default());
+        assert_eq!(view.rows.len(), 1, "{:?}", view.error);
+        assert_eq!(view.rows[0].label, "Permission");
+        assert_eq!(view.rows[0].target.hint(), "Enter:show where to answer");
+        let message = "This is a Claude session's permission request: answer it where the \
+                       session runs. Dismiss it if the session no longer waits.";
+
+        let mut app = app_on_needs_you(view.rows);
+        app.workflow_column_select();
+        assert!(
+            matches!(app.state.modal, Modal::None),
+            "{:?}",
+            app.state.modal
+        );
+        assert_eq!(app.state.status_message.as_deref(), Some(message));
+
+        app.state.status_message = None;
+        app.answer_needs_you_question();
+        assert!(
+            matches!(app.state.modal, Modal::None),
+            "{:?}",
+            app.state.modal
+        );
+        assert_eq!(app.state.status_message.as_deref(), Some(message));
+        assert!(!message.contains("answered_in_session"));
     }
 
     #[test]

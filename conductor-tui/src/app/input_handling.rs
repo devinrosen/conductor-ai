@@ -693,6 +693,10 @@ impl App {
                         self.refresh_data();
                         self.reload_needs_you();
                     }
+                    // A Claude session's permission request: only the session answers it (#4802).
+                    Err(e @ conductor_core::error::ConductorError::AnsweredInSession { .. }) => {
+                        self.state.status_message = Some(e.to_string());
+                    }
                     Err(e) => {
                         self.state.modal = Modal::Error {
                             message: format!("Failed to submit feedback: {e}"),

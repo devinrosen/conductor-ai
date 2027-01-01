@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use rusqlite::named_params;
+use rusqlite::{named_params, OptionalExtension};
 
 use crate::db::{query_collect, sql_placeholders};
 use crate::error::{ConductorError, Result};
@@ -156,9 +156,31 @@ impl<'a> AgentManager<'a> {
     }
 
     /// Submit a response to a pending feedback request and resume the run.
+    ///
+    /// A Claude session's permission request ([`crate::waits::feedback_request_kind`]) is
+    /// refused with [`ConductorError::AnsweredInSession`], and nothing changes: only the program
+    /// the session runs in answers it (#4802). [`Self::dismiss_feedback`] still clears one.
     pub fn submit_feedback(&self, feedback_id: &str, response: &str) -> Result<FeedbackRequest> {
         let response = truncate_str(response, FEEDBACK_MAX_LEN);
         let now = Utc::now().to_rfc3339();
+
+        let runtime: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT a.runtime FROM feedback_requests f \
+                 JOIN agent_runs a ON a.id = f.run_id \
+                 WHERE f.id = :id AND f.status = 'pending'",
+                named_params! { ":id": feedback_id },
+                |r| r.get(0),
+            )
+            .optional()?;
+        if runtime.as_deref().map(crate::waits::feedback_request_kind)
+            == Some(crate::waits::PersonRequestKind::Permission)
+        {
+            return Err(ConductorError::AnsweredInSession {
+                id: feedback_id.to_string(),
+            });
+        }
 
         // Update feedback request
         let rows_affected = self.conn.execute(
@@ -422,6 +444,71 @@ mod tests {
 
         let fetched_run = mgr.get_run(&run.id).unwrap().unwrap();
         assert_eq!(fetched_run.status, AgentRunStatus::Running);
+    }
+
+    /// A Claude session's permission request, made by the session hook in the worktree `w1`.
+    fn session_permission(conn: &rusqlite::Connection) -> (String, String) {
+        crate::test_helpers::make_session_permission_request(
+            conn,
+            "s1",
+            "/tmp/ws/feat-test",
+            "2027-01-01T18:02:11Z",
+        )
+    }
+
+    #[test]
+    fn answering_a_session_permission_is_refused_and_changes_nothing() {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let (run_id, feedback_id) = session_permission(&conn);
+
+        let err = mgr.submit_feedback(&feedback_id, "yes").unwrap_err();
+        let refused = matches!(
+            &err,
+            crate::error::ConductorError::AnsweredInSession { id } if *id == feedback_id
+        );
+        assert!(refused, "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "This is a Claude session's permission request: answer it where the session runs. \
+             Dismiss it if the session no longer waits."
+        );
+        assert_eq!(err.to_string(), crate::error::ANSWERED_IN_SESSION_MESSAGE);
+
+        let fb = mgr.get_feedback(&feedback_id).unwrap().unwrap();
+        assert_eq!(fb.status, FeedbackStatus::Pending);
+        assert_eq!(fb.response, None);
+        assert_eq!(fb.responded_at, None);
+        let run = mgr.get_run(&run_id).unwrap().unwrap();
+        assert_eq!(run.status, AgentRunStatus::WaitingForFeedback);
+    }
+
+    #[test]
+    fn a_session_permission_can_still_be_dismissed() {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let (run_id, feedback_id) = session_permission(&conn);
+
+        mgr.dismiss_feedback(&feedback_id).unwrap();
+        let fb = mgr.get_feedback(&feedback_id).unwrap().unwrap();
+        assert_eq!(fb.status, FeedbackStatus::Dismissed);
+        let run = mgr.get_run(&run_id).unwrap().unwrap();
+        assert_eq!(run.status, AgentRunStatus::Running);
+    }
+
+    #[test]
+    fn a_question_of_a_run_that_isnt_interactive_is_still_answered() {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let run = mgr.create_run(Some("w1"), "Fix the bug", None).unwrap();
+        assert_ne!(run.runtime, crate::agent::INTERACTIVE_RUNTIME);
+        let fb = mgr.request_feedback(&run.id, "Which base?", None).unwrap();
+
+        let answered = mgr.submit_feedback(&fb.id, "main").unwrap();
+        assert_eq!(answered.status, FeedbackStatus::Responded);
+        assert_eq!(answered.response.as_deref(), Some("main"));
+        let run = mgr.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(run.status, AgentRunStatus::Running);
     }
 
     #[test]

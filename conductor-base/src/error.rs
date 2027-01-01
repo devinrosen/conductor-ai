@@ -3,6 +3,14 @@ use runkon_ops::OpError;
 use runkon_pool::PoolError;
 use thiserror::Error;
 
+/// The message of [`ConductorError::AnsweredInSession`]: every interface gives this text.
+pub const ANSWERED_IN_SESSION_MESSAGE: &str = "This is a Claude session's permission request: \
+     answer it where the session runs. Dismiss it if the session no longer waits.";
+
+/// The code interfaces give [`ConductorError::AnsweredInSession`] with: the API's `code`, and
+/// the prefix of the MCP tool's error.
+pub const ANSWERED_IN_SESSION_CODE: &str = "answered_in_session";
+
 /// Structured data from a failed subprocess invocation.
 ///
 /// Preserves the command string, exit code, and captured output so callers can
@@ -95,6 +103,12 @@ pub enum ConductorError {
 
     #[error("feedback request {id} is not pending (current status: {status})")]
     FeedbackNotPending { id: String, status: String },
+
+    /// An answer to a Claude session's permission request, which only the program the session
+    /// runs in answers (#4802). Nothing was changed. The message is
+    /// [`ANSWERED_IN_SESSION_MESSAGE`], and interfaces name it with [`ANSWERED_IN_SESSION_CODE`].
+    #[error("{}", ANSWERED_IN_SESSION_MESSAGE)]
+    AnsweredInSession { id: String },
 
     #[error("worktree already has a linked ticket")]
     TicketAlreadyLinked,
@@ -320,6 +334,7 @@ impl ConductorError {
             Self::FeedbackNotPending { .. } => 51,
             Self::AgentRunNotFound { .. } => 52,
             Self::FeedbackNotFound { .. } => 54,
+            Self::AnsweredInSession { .. } => 59,
             Self::Workflow(_) => 60,
             Self::WorkflowCancelled => 65,
             Self::WorkflowLeaseLost => 68,
@@ -385,6 +400,7 @@ mod tests {
                 id: "id".into(),
                 status: "done".into(),
             },
+            ConductorError::AnsweredInSession { id: "id".into() },
             ConductorError::Workflow("wf".into()),
             ConductorError::ScriptLogGone("gone".into()),
             ConductorError::WorkflowCancelled,

@@ -932,6 +932,7 @@ mod description {
                 bare(Question, "question"),
                 bare(BranchSuitesFailed, "branch_suites_failed"),
                 bare(ScriptWait, "script_wait"),
+                bare(Permission, "permission"),
             ],
         );
     }
