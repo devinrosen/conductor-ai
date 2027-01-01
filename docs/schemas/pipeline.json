@@ -32,6 +32,14 @@
       "additionalProperties": false,
       "description": "`[agents]` in `pipeline.toml` (#3729).",
       "properties": {
+        "can_push": {
+          "default": [],
+          "description": "`[agents] can_push`: the agents that may push to GitHub (#4786), by the name their `call`\nuses. Empty, the default: conductor refuses every agent step's push. Only the registered\ncheckout's file counts, so a PR can't allow its own agents.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "isolate": {
           "default": true,
           "description": "`[agents] isolate`: launch agent runs without the user's MCP servers, user plugins,\nuser settings and auto-memory. `true`, the default; `false` is the opt-out for a repo\nwhose agents need an MCP server or a user plugin. A TOML bool only.",

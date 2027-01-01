@@ -1010,6 +1010,8 @@ fn resolve_repo_root(
 /// directory. Needs no database and no config. Exit 0, or 1 with the config error on stderr.
 /// A setting that parses but can't do all it says is a `WARNING:` line on stderr (#4115).
 /// `after_review = "quick"` in a repo whose CI can't run the tests instead is an error (#4367).
+/// A name in `pipeline.toml`'s `[agents] can_push` without an agent file is a `WARNING:` too
+/// (#4786): the agent it was meant for can't push.
 pub fn handle_verify_config(
     repo: Option<&Path>,
     file: Option<&Path>,
@@ -1034,11 +1036,27 @@ pub fn handle_verify_config(
     for w in config.warnings(&path.to_string_lossy()) {
         eprintln!("WARNING: {w}");
     }
+    warn_unknown_can_push(&pipeline::repo_root_of(&path));
     match format {
         VerifyConfigFormat::Sh => print!("{}", config.to_shell()),
         VerifyConfigFormat::Json => println!("{}", serde_json::to_string_pretty(&config)?),
     }
     Ok(0)
+}
+
+/// Warn about each name in `[agents] can_push` of the repo at `root` that no agent file has.
+fn warn_unknown_can_push(root: &Path) {
+    match pipeline::unknown_can_push(root) {
+        Ok(names) => {
+            for name in names {
+                eprintln!(
+                    "WARNING: {}: [agents] can_push names '{name}', which has no agent file",
+                    pipeline::pin_path(root).display()
+                );
+            }
+        }
+        Err(e) => eprintln!("WARNING: cannot check [agents] can_push: {e}"),
+    }
 }
 
 /// The changed paths in `file`, one per line (`-`: stdin), for a `--paths` option.

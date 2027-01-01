@@ -19,6 +19,8 @@
 # the implement and implement-ticket briefs carry the same line (#4625).
 # The plan brief asks for existing code first and for the lists Reuse, Placement and Tests removed or
 # reversed, and the implement brief uses the Reuse list (#4724).
+# No agent file tells its agent to push: conductor refuses an agent step's push by default, and the
+# workflow's scripts push (#4786).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh" || exit 1
 
@@ -389,5 +391,16 @@ for name in $briefs; do
   check_phrases "$AGENTS/$name.md" '`needs_person`' 'outside your worktree' "couldn't undo" 'only the owner can do' \
     'Not for doubts about the code, open questions or what you didn'"'"'t test' 'only shown, never run'
 done
+
+# The needs_person example names a push that a person runs, and some briefs say not to push.
+case_begin "no agent file has a push step, the workflows' own agents included (#4786)"
+found=0
+for brief in "$AGENTS"/*.md "$AGENTS"/../workflows/*/agents/*.md; do
+  [ -f "$brief" ] || continue
+  found=$((found + 1))
+  steps=$(grep -nE 'git push|gh pr merge' "$brief" | grep -vE "needs_person|Do NOT run|[Dd]on't (run|push)")
+  [ -z "$steps" ] || fail "${brief##*/.conductor/} tells its agent to push: $steps"
+done
+[ "$found" -gt 0 ] || fail "no agent file found under $AGENTS"
 
 finish

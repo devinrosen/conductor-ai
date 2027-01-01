@@ -8,6 +8,8 @@ mod ci_at_approval;
 pub(super) mod common;
 #[cfg(unix)]
 mod device_at_approval;
+#[cfg(unix)]
+mod fix_ci;
 mod gates;
 #[cfg(unix)]
 mod hooks;
