@@ -59,6 +59,12 @@ JSON
   blocks 11 0.42.0
 }
 
+# add_issue JSON — adds an issue to the library milestone.
+add_issue() {
+  jq --argjson i "$1" '. + [$i]' "$GH_DIR/library_issues.json" > "$GH_DIR/issues.tmp" \
+    && mv "$GH_DIR/issues.tmp" "$GH_DIR/library_issues.json" || die "jq failed"
+}
+
 # check [ENV=VAL...] — run the script with the usual inputs; a later value wins.
 check() {
   run_script paired-check.sh PATH="$BIN:$PATH" CONDUCTOR_HOME="$HOME_DIR" LIBRARY=runkon \
@@ -70,10 +76,45 @@ setup
 check
 assert_exit 0
 assert_context_contains "runkon#11 by #900"
-assert_context_contains "No host use (label no-host-use): #12 CI only"
+assert_context_contains "No host use: #12 CI only (no-host-use)"
 assert_jq '.paired_library == "runkon" and .paired_library_version == "0.24.0-alpha"'
 assert_jq '.paired_library_repo == "acme/runkon" and .paired_host_repo == "acme/host" and .paired_host_version == "0.42.0"'
 assert_jq ".paired_library_path == \"$LIB_DIR\" and .paired_allow == \"\""
+
+case_begin "an open umbrella and an issue closed as not planned need no host, and the result says why"
+setup
+add_issue '{"number": 13, "title": "events channel", "state": "OPEN", "labels": [{"name": "umbrella"}]}'
+add_issue '{"number": 14, "title": "a script waits", "state": "CLOSED", "stateReason": "NOT_PLANNED", "labels": []}'
+check
+assert_exit 0
+assert_context_contains "No host use: #12 CI only (no-host-use), #13 events channel (umbrella), #14 a script waits (not planned)"
+assert_context_contains "Warning: still open in runkon, so its own release will refuse: #13 events channel"
+assert_stderr_contains "has open issues, which its own release will refuse: #13 events channel"
+
+case_begin "an issue closed as completed, or open without a label, still needs a host"
+setup
+add_issue '{"number": 15, "title": "done work", "state": "CLOSED", "stateReason": "COMPLETED", "labels": []}'
+check
+assert_exit 1
+assert_stderr_contains "FLOW_STOP: paired release: "
+assert_stderr_contains "no issue in milestone 0.42.0 is blocked by: runkon#15 done work (link one, label it no-host-use, or pass it in allow_unvalidated)"
+setup
+add_issue '{"number": 16, "title": "open work", "state": "OPEN", "labels": [{"name": "qualified"}]}'
+check
+assert_exit 1
+assert_stderr_contains "no issue in milestone 0.42.0 is blocked by: runkon#16 open work (link one, label it no-host-use, or pass it in allow_unvalidated)"
+
+case_begin "an umbrella's parts are still checked"
+setup
+add_issue '{"number": 13, "title": "events channel", "state": "OPEN", "labels": [{"name": "umbrella"}]}'
+add_issue '{"number": 17, "title": "a part", "state": "CLOSED", "stateReason": "COMPLETED", "labels": [{"name": "qualified"}]}'
+check
+assert_exit 1
+assert_stderr_contains "no issue in milestone 0.42.0 is blocked by: runkon#17 a part"
+case "$STDERR" in *"runkon#13"*) fail "the umbrella #13 is a reason: $STDERR" ;; esac
+blocks 17 0.42.0
+check
+assert_exit 0
 
 case_begin "host_version defaults to the base branch's, and the library to runkon"
 setup
