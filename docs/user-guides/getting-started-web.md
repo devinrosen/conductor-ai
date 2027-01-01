@@ -604,6 +604,7 @@ The question comes only before the first key, when no token is set up either: un
 - **A name is unique among the keys in use.** A revoked key's name can be used for a new key, and `list` tells the two apart by their `id`.
 - **The first key in use must be a `person` key**, so a machine key alone can't lock the apps out.
 - **`create` and `revoke` are a person's.** In an agent's shell (`CLAUDECODE=1`) they are refused with exit 74, as `conductor queue watch-mode <mode>` is. `list` works there. No MCP tool or route makes or revokes a key.
+- **Another conductor reads this one** with a `machine` key and `conductor server remote add`: see [Reading another machine's queue](two-machines.md).
 
 ### Roles
 

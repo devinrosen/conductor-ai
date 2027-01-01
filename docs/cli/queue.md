@@ -125,6 +125,9 @@ Options:
 
           [default: auto]
 
+      --server <NAME>
+          Ask another conductor server instead: a name from `conductor server remote list`. The output has the same form, without the device suites and what agents may do; where it came from goes to stderr. `--repo` is matched by name and needn't be registered here. That server sends only unfinished items, so `--all` is refused. Exits 36 when it doesn't answer, 37 when it refuses the key, and 27 for an unknown name
+
   -h, --help
           Print help (see a summary with '-h')
 ```

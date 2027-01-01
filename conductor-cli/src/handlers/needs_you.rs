@@ -20,7 +20,7 @@ pub fn handle_needs_you(conn: &Connection, config: &Config, json: bool) -> Resul
 
 /// One line per request, in the report's order (oldest first): how long it has waited, the
 /// kind's label, its subject, what it asks and any claim. `Nothing needs you.` when empty.
-fn render_needs_you(report: &NeedsYou, now: DateTime<Utc>) -> String {
+pub(crate) fn render_needs_you(report: &NeedsYou, now: DateTime<Utc>) -> String {
     if report.requests.is_empty() {
         return "Nothing needs you.\n".to_string();
     }

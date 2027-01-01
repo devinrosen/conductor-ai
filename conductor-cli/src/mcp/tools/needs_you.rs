@@ -1,12 +1,26 @@
 use conductor_core::needs_you::needs_you;
-use conductor_core::Conductor;
+use conductor_core::{server_remotes, Conductor};
 use rmcp::model::CallToolResult;
+use serde_json::Value;
 
-use crate::mcp::helpers::{tool_err, tool_ok};
+use crate::mcp::helpers::{core_err, get_arg, tool_err, tool_ok};
 
 /// `conductor_needs_you`: every open person request, oldest first. The same JSON as
-/// `conductor needs-you --json` and `GET /api/needs-you`.
-pub(super) fn tool_needs_you(conductor: &Conductor) -> CallToolResult {
+/// `conductor needs-you --json` and `GET /api/needs-you`; with `server`, that server's.
+pub(super) fn tool_needs_you(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    if let Some(server) = get_arg(args, "server") {
+        let dir = conductor_core::config::conductor_dir();
+        return match server_remotes::read_needs_you(dir, server) {
+            Ok(answer) => match serde_json::to_string_pretty(&answer.json) {
+                Ok(json) => tool_ok(json),
+                Err(e) => tool_err(e),
+            },
+            Err(e) => core_err(&e),
+        };
+    }
     let report = needs_you(&conductor.conn, &conductor.config)
         .map_err(|e| e.to_string())
         .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()));
@@ -21,10 +35,10 @@ mod tests {
     use super::*;
     use crate::mcp::tools::test_helpers::make_test_conductor;
     use conductor_core::agent::AgentManager;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     fn tool_json(conductor: &Conductor) -> Value {
-        let r = tool_needs_you(conductor);
+        let r = tool_needs_you(conductor, &serde_json::Map::new());
         assert_ne!(r.is_error, Some(true), "{:?}", r.content);
         serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap()
     }

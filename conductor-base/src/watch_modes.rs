@@ -310,7 +310,7 @@ pub(crate) mod fixes_setting {
 }
 
 /// What a mode, or a repo's policy, lets an agent do.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Limits {
     /// `queue recheck`.
@@ -958,7 +958,7 @@ struct StoredMode {
 }
 
 /// The mode in force, with what it allows.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct WatchModeStatus {
     /// Its name: `off` when none was set, or when the set one has ended.

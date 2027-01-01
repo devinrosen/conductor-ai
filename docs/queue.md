@@ -171,6 +171,12 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   every JSON form, and the filters can be combined. `conductor_queue_status` takes the same as
   `repo`, `base`, `open` and `brief`; `open` changes nothing there, because the tool leaves the
   finished items out anyway and counts them in `finished_hidden`.
+- `queue status --server <name>` shows the queue of another machine's conductor server in the same
+  forms (#4809), and `needs-you --server <name>` what needs a person there. `conductor server
+  remote add` connects it. `branch_suites`, `agent_may` and `agent_handling` are left out, and
+  `--all` is refused, because that server sends only its unfinished items. `conductor_queue_status`
+  and `conductor_needs_you` take `server`, without `finished_hidden` then. See
+  [Reading another machine's queue](user-guides/two-machines.md).
 - `queue status` lists only the **current** base branches in its `Device suites on base
   branches:` block and its `branch_suites` key, unless asked for every one (#4782). A base is
   current when an unfinished queue item has it as its base branch, a run of its suites is going

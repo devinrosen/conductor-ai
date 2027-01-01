@@ -952,6 +952,18 @@ fn all_tools() -> Vec<Tool> {
                     "One short object per unfinished item instead of every field (default false)",
                     false,
                 ),
+                (
+                    "server",
+                    "string",
+                    "Ask another machine's conductor server instead, by its name in \
+                     `conductor server remote list`; only a person adds one. The answer has \
+                     the same form without `agent_may`, `agent_handling`, `branch_suites` \
+                     and `finished_hidden`. That server sends only unfinished items, so \
+                     `all` can't go with it, and `repo` is matched by name. An error starts \
+                     with `remote_unavailable` when it didn't answer, or with \
+                     `remote_key_refused`. Its queue can only be read from here",
+                    false,
+                ),
             ]),
         ),
         Tool::new(
@@ -1938,8 +1950,15 @@ fn all_tools() -> Vec<Tool> {
              Answer a request with `conductor_approve_gate` / `conductor_reject_gate` (with \
              `gate`'s `run_id` and `step_id`, or a queue item's `ticket` and the `step_id`), \
              `conductor_queue_approve`, `conductor_queue_retry` or \
-             `conductor_submit_agent_feedback`.",
-            schema(&[]),
+             `conductor_submit_agent_feedback`. With `server` it reads another machine's requests, \
+             which none of these tools can answer: tell the owner.",
+            schema(&[(
+                "server",
+                "Ask another machine's conductor server instead, by its name in `conductor server \
+                 remote list`; only a person adds one. An error starts with `remote_unavailable` \
+                 when it didn't answer, or with `remote_key_refused`",
+                false,
+            )]),
         ),
         Tool::new(
             "conductor_plan",
@@ -2409,7 +2428,7 @@ pub(super) fn dispatch_tool(
         "conductor_get_step_log" => runs::tool_get_step_log(conductor, args),
         "conductor_run_stats" => runs::tool_run_stats(conductor, args),
         "conductor_usage" => runs::tool_usage(conductor),
-        "conductor_needs_you" => needs_you::tool_needs_you(conductor),
+        "conductor_needs_you" => needs_you::tool_needs_you(conductor, args),
         "conductor_plan" => plan::tool_plan(conductor, args),
         "conductor_queue_status" => queue::tool_queue_status(conductor, args),
         "conductor_queue_wait" => queue::tool_queue_wait(conductor, args, progress),

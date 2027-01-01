@@ -16,8 +16,15 @@ pub(crate) const AGENT_NOT_ALLOWED: &str = "agent_not_allowed";
 /// doesn't allow agent issues (#4735).
 pub(crate) const AGENT_ISSUES_NOT_ALLOWED: &str = "agent_issues_not_allowed";
 
+/// The error code an MCP reply starts with when another conductor server didn't answer (#4809).
+pub(crate) const REMOTE_UNAVAILABLE: &str = "remote_unavailable";
+
+/// The error code an MCP reply starts with when another conductor server refused the key (#4809).
+pub(crate) const REMOTE_KEY_REFUSED: &str = "remote_key_refused";
+
 /// A tool error for a core error: an agent's refusal gets the [`AGENT_NOT_ALLOWED`] or the
-/// [`AGENT_ISSUES_NOT_ALLOWED`] code.
+/// [`AGENT_ISSUES_NOT_ALLOWED`] code, another server's failure the [`REMOTE_UNAVAILABLE`] or the
+/// [`REMOTE_KEY_REFUSED`] one.
 pub(crate) fn core_err(e: &conductor_core::error::ConductorError) -> CallToolResult {
     match e {
         conductor_core::error::ConductorError::QueueAgentRefused(_) => {
@@ -25,6 +32,12 @@ pub(crate) fn core_err(e: &conductor_core::error::ConductorError) -> CallToolRes
         }
         conductor_core::error::ConductorError::AgentIssuesNotAllowed { .. } => {
             tool_err(format!("{AGENT_ISSUES_NOT_ALLOWED}: {e}"))
+        }
+        conductor_core::error::ConductorError::RemoteUnavailable(_) => {
+            tool_err(format!("{REMOTE_UNAVAILABLE}: {e}"))
+        }
+        conductor_core::error::ConductorError::RemoteKeyRefused(_) => {
+            tool_err(format!("{REMOTE_KEY_REFUSED}: {e}"))
         }
         _ => tool_err(e),
     }

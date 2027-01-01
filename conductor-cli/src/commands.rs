@@ -126,6 +126,11 @@ pub enum Commands {
         /// Output JSON (the body of GET /api/needs-you)
         #[arg(long)]
         json: bool,
+        /// Ask another conductor server instead: a name from `conductor server remote list`. The
+        /// output has the same form; where it came from goes to stderr. Exits 36 when that server
+        /// doesn't answer, 37 when it refuses the key, and 27 for an unknown name
+        #[arg(long, value_name = "NAME")]
+        server: Option<String>,
     },
     /// The open milestones of each GitHub repo in the owner's order, and what each waits for
     ///
@@ -309,6 +314,57 @@ pub enum ServerCommands {
     Key {
         #[command(subcommand)]
         command: ServerKeyCommands,
+    },
+    /// Connect to other conductor servers, to read their queues from this machine
+    ///
+    /// `queue status` and `needs-you` with `--server <name>` then ask that server, and so do the
+    /// MCP tools `conductor_queue_status` and `conductor_needs_you`. Nothing can be changed there.
+    ///
+    /// The servers and their keys are kept in ~/.conductor/server-remotes.json, mode 0600.
+    Remote {
+        #[command(subcommand)]
+        command: ServerRemoteCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ServerRemoteCommands {
+    /// Connect to another conductor server with a machine key of it, which may only read
+    ///
+    /// Make the key on the other machine with `conductor server key create <name> --role machine`.
+    /// This command asks for it without showing it, or reads one line from stdin when that isn't
+    /// a terminal. There is no option for it, so it doesn't end up in the shell's history.
+    ///
+    /// It asks the server whose key it is before it stores anything, and refuses a person key.
+    /// The key is sent only to this address; a redirect isn't followed.
+    ///
+    /// Exits 27 for a name, address or key it doesn't accept, 36 when the server doesn't answer,
+    /// 37 when it refuses the key, and 74 in an agent's shell (CLAUDECODE=1). It then stores
+    /// nothing.
+    Add {
+        /// The name to give it here: letters, digits, `-`, `_` and `.`
+        name: String,
+        /// Its address, such as https://studio.example.ts.net. Plain http only for this machine
+        /// itself (localhost, 127.0.0.1)
+        url: String,
+        /// Overwrite the server of this name. The key is asked for again
+        #[arg(long)]
+        replace: bool,
+    },
+    /// List the connected servers with their addresses and the names of their keys, never the
+    /// keys. It asks none of them
+    List {
+        /// Output JSON: `remotes`, each with `name`, `url` and `key_name`
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget a server and its key
+    ///
+    /// The key still works until it is revoked on that server. Exits 27 for an unknown name, and
+    /// 74 in an agent's shell (CLAUDECODE=1).
+    Remove {
+        /// The server's name
+        name: String,
     },
 }
 
@@ -615,6 +671,13 @@ pub enum QueueCommands {
         /// `always` and `never` override both
         #[arg(long, value_enum, value_name = "WHEN", default_value = "auto")]
         color: ColorWhen,
+        /// Ask another conductor server instead: a name from `conductor server remote list`. The
+        /// output has the same form, without the device suites and what agents may do; where it
+        /// came from goes to stderr. `--repo` is matched by name and needn't be registered here.
+        /// That server sends only unfinished items, so `--all` is refused. Exits 36 when it
+        /// doesn't answer, 37 when it refuses the key, and 27 for an unknown name
+        #[arg(long, value_name = "NAME")]
+        server: Option<String>,
     },
     /// Show everything about one queue item, in this order and leaving out what doesn't apply:
     /// its state with the base branch, PR and cost; what it waits for (the ready check's
@@ -3444,7 +3507,10 @@ mod tests {
             (vec!["conductor", "needs-you", "--json"], true),
         ] {
             match Cli::try_parse_from(argv).unwrap().command {
-                Commands::NeedsYou { json } => assert_eq!(json, want),
+                Commands::NeedsYou { json, server } => {
+                    assert_eq!(json, want);
+                    assert_eq!(server, None);
+                }
                 _ => panic!("expected needs-you"),
             }
         }

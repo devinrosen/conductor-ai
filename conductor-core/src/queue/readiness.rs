@@ -32,7 +32,8 @@ use super::retry::{retry_plans, RetryPlan};
 use super::store::{Row, Stores, TicketItems};
 use super::watch::KnownGateReasons;
 use super::{
-    live_item_for_ticket, worktree_branch, LiveItem, QueueItem, QueueState, QueueStatusAfter,
+    live_item_for_ticket, park_kind_at, worktree_branch, LiveItem, ParkKind, QueueItem, QueueState,
+    QueueStatusAfter,
 };
 use crate::config::Config;
 use crate::db::query_collect;
@@ -691,10 +692,20 @@ fn shown_state_at(
     for_slot: bool,
     now: DateTime<Utc>,
 ) -> &'static str {
-    if item.state == QueueState::Gated && !at_gate && for_slot {
+    shown_word(item.state, at_gate, for_slot, park_kind_at(item, now))
+}
+
+/// The rule of [`StatusEntry::shown_state`] over plain facts, `kind` being why it is parked.
+pub(super) fn shown_word(
+    state: QueueState,
+    at_gate: bool,
+    for_slot: bool,
+    kind: Option<ParkKind>,
+) -> &'static str {
+    if state == QueueState::Gated && !at_gate && for_slot {
         QueueState::Ready.as_str()
     } else {
-        item.shown_state_at(now)
+        super::shown_word(state, kind)
     }
 }
 

@@ -10,11 +10,10 @@
 //! renames the old file, and [`refuse_old_env`] refuses the old variable.
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::{ConductorError, Result};
+use crate::private_file::{self, create as create_private, io_context};
 
 /// The environment variable that sets the token, overriding the file.
 pub const ENV_VAR: &str = "CONDUCTOR_SERVER_TOKEN";
@@ -96,36 +95,12 @@ pub fn generate() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Open a new file at `path` that only its owner can read and write. Fails if it exists.
-fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
-}
-
-/// Wraps an I/O error with what was being done and to which path, keeping its kind.
-fn io_context<'a>(
-    action: &'a str,
-    path: &'a Path,
-) -> impl FnOnce(std::io::Error) -> ConductorError + 'a {
-    move |e| {
-        ConductorError::Io(std::io::Error::new(
-            e.kind(),
-            format!("failed to {action} {}: {e}", path.display()),
-        ))
-    }
-}
+/// What the errors call the token file.
+const WHAT: &str = "the server token file";
 
 /// Write `token` and a newline to `file`, which is open at `path`, and sync it.
-fn write_token(mut file: std::fs::File, token: &str, path: &Path) -> Result<()> {
-    writeln!(file, "{token}").map_err(io_context("write the server token file", path))?;
-    file.sync_all()
-        .map_err(io_context("sync the server token file", path))
+fn write_token(file: std::fs::File, token: &str, path: &Path) -> Result<()> {
+    private_file::write(file, &format!("{token}\n"), WHAT, path)
 }
 
 fn ensure_parent(path: &Path) -> Result<()> {
@@ -140,27 +115,7 @@ fn ensure_parent(path: &Path) -> Result<()> {
 
 /// Read the token file, refusing one that group or other can read and one that is empty.
 fn read_file(path: &Path) -> Result<String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)
-            .map_err(io_context("read the server token file", path))?
-            .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            return Err(ConductorError::Config(format!(
-                "the server token file {} can be read by other users (mode {:o}); \
-                 run `chmod 600 {}`",
-                path.display(),
-                mode & 0o777,
-                path.display()
-            )));
-        }
-    }
-    let token = std::fs::read_to_string(path)
-        .map_err(io_context("read the server token file", path))?
-        .trim()
-        .to_string();
+    let token = private_file::read(path, WHAT)?.trim().to_string();
     if token.is_empty() {
         return Err(ConductorError::Config(format!(
             "the server token file {} is empty; run `conductor server token --rotate`",
@@ -213,21 +168,8 @@ pub fn store_new(dir: &Path, token: &str) -> Result<PathBuf> {
 pub fn rotate(path: &Path) -> Result<String> {
     ensure_parent(path)?;
     let token = generate()?;
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| FILE_NAME.to_string());
-    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", ulid::Ulid::new()));
-    let result = (|| -> Result<()> {
-        let file =
-            create_private(&tmp).map_err(io_context("create the server token file", &tmp))?;
-        write_token(file, &token, &tmp)?;
-        std::fs::rename(&tmp, path).map_err(io_context("replace the server token file", path))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result.map(|()| token)
+    private_file::replace(path, &format!("{token}\n"), WHAT)?;
+    Ok(token)
 }
 
 /// Whether [`ENV_VAR`] is set to something other than blanks, which the server uses as its token.

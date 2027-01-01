@@ -5,12 +5,13 @@ use conductor_core::queue::{
     self, AddIo, AddRequest, AddSource, Caller, GhMergeLookup, MergeLookup, RetryAction,
     RetryRequest,
 };
+use conductor_core::server_remotes::{self, RemoteStatusRequest};
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
 use crate::mcp::helpers::{
-    anyhow_err, get_arg, get_arg_usize, get_bool_arg, get_list_arg, tool_err, tool_ok,
+    anyhow_err, core_err, get_arg, get_arg_usize, get_bool_arg, get_list_arg, tool_err, tool_ok,
 };
 
 pub(super) fn tool_queue_status(
@@ -24,7 +25,29 @@ pub(super) fn tool_queue_status(
         repos: list_arg!(args, "repo"),
         base: get_arg(args, "base").map(str::to_string),
     };
-    queue_status(conductor, &options, &GhMergeLookup::new())
+    match get_arg(args, "server") {
+        Some(server) => remote_queue_status(server, options),
+        None => queue_status(conductor, &options, &GhMergeLookup::new()),
+    }
+}
+
+/// The queue of the connected server `server` (#4809): what `conductor queue status --server
+/// --json` prints.
+fn remote_queue_status(server: &str, options: StatusOptions) -> CallToolResult {
+    let request = RemoteStatusRequest {
+        repos: options.repos,
+        base: options.base,
+        brief: options.brief,
+        all: options.all,
+    };
+    let dir = conductor_core::config::conductor_dir();
+    match server_remotes::read_queue(dir, server, &request, chrono::Utc::now()) {
+        Ok(queue) => match serde_json::to_string_pretty(&queue.json) {
+            Ok(json) => tool_ok(json),
+            Err(e) => tool_err(e),
+        },
+        Err(e) => core_err(&e),
+    }
 }
 
 /// What `conductor_queue_status` was asked for: the options of `conductor queue status` (#4516).

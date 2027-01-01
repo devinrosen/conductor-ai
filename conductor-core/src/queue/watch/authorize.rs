@@ -42,6 +42,11 @@ pub enum AgentAction {
     ServerKeyCreate,
     /// `server key revoke` (#4533): revoking a key of the API server. Only a person does that.
     ServerKeyRevoke,
+    /// `server remote add` (#4809): storing another server's address and key. Only a person does
+    /// that.
+    ServerRemoteAdd,
+    /// `server remote remove` (#4809). Only a person does that.
+    ServerRemoteRemove,
     /// `queue approve`, `queue recheck` or `queue retry` of a ticket held before it starts
     /// (#4600): `triage` when it has the label `needs-triage`, else its author isn't trusted.
     /// Only a person reads such a ticket and starts it.
@@ -62,6 +67,8 @@ impl AgentAction {
             AgentAction::BranchSuitesAccept => "queue branch-suites --accept",
             AgentAction::ServerKeyCreate => "server key create",
             AgentAction::ServerKeyRevoke => "server key revoke",
+            AgentAction::ServerRemoteAdd => "server remote add",
+            AgentAction::ServerRemoteRemove => "server remote remove",
             AgentAction::StartHeldTicket { .. } => "queue approve (a ticket held before it starts)",
         }
     }
@@ -99,6 +106,8 @@ impl AgentAction {
             | AgentAction::BranchSuitesAccept
             | AgentAction::ServerKeyCreate
             | AgentAction::ServerKeyRevoke
+            | AgentAction::ServerRemoteAdd
+            | AgentAction::ServerRemoteRemove
             | AgentAction::StartHeldTicket { .. } => true,
             AgentAction::Recheck
             | AgentAction::Retry
@@ -138,6 +147,8 @@ impl AgentAction {
             | AgentAction::BranchSuitesAccept
             | AgentAction::ServerKeyCreate
             | AgentAction::ServerKeyRevoke
+            | AgentAction::ServerRemoteAdd
+            | AgentAction::ServerRemoteRemove
             | AgentAction::StartHeldTicket { .. } => Some("person".to_string()),
         }
     }
@@ -164,6 +175,9 @@ impl AgentAction {
 fn refusal_text(command: &str, needs: &str, mode: &str, tail: &str) -> String {
     format!("refused for an agent: `{command}` needs {needs}, which watch mode `{mode}` {tail}")
 }
+
+/// The refusal of an agent's `server remote add` and `server remote remove` (#4809).
+const CONNECTS_A_SERVER: &str = "Only a person may connect a server. Run it in your own terminal.";
 
 /// Decide `action` for an agent under the mode `mode` (`limits`) and the repo's `policy`. On
 /// success, the limits in force: the stricter of both.
@@ -192,6 +206,16 @@ pub fn decide(
             "person".to_string(),
             RefusedBy::Person,
             crate::queue::start_hold::agent_refusal(*triage).to_string(),
+        ));
+    }
+    if matches!(
+        action,
+        AgentAction::ServerRemoteAdd | AgentAction::ServerRemoteRemove
+    ) {
+        return Err(refusal(
+            "person".to_string(),
+            RefusedBy::Person,
+            CONNECTS_A_SERVER.to_string(),
         ));
     }
     if action.is_persons() {

@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use super::branch_suites::{self, SuitesRows, SuitesShown};
 use super::watch::{AgentHandling, AgentMay, WatchModeStatus};
-use super::{find_repo, status_json_with, QueueState, QueueStatusItem, RunnerStatus, StatusEntry};
+use super::{find_repo, status_json_with, RunnerStatus, StatusEntry, StatusRow};
 use crate::config::Config;
 use crate::error::Result;
 
@@ -257,47 +257,7 @@ pub struct BriefItem {
 impl BriefItem {
     /// The brief form of `e` at `now`.
     pub fn of(e: &StatusEntry, now: DateTime<Utc>) -> Self {
-        let full = QueueStatusItem::from(e);
-        let (step, since) = match (&full.running_step, &full.waiting_gate) {
-            (Some(running), _) => (
-                Some(running.step_name.clone()),
-                Some(running.started_at.clone()),
-            ),
-            (None, Some(gate)) => (Some(gate.step_name.clone()), gate.waiting_since.clone()),
-            (None, None) => (None, None),
-        };
-        let step_secs = since
-            .as_deref()
-            .and_then(|since| crate::waits::waited_for(since, now))
-            .map(|waited| waited.num_seconds());
-        let parked = matches!(e.item.state, QueueState::Parked | QueueState::Failed);
-        let set = |text: &&str| !text.trim().is_empty();
-        let reason = full
-            .waiting_gate
-            .as_ref()
-            .and_then(|gate| gate.prompt.as_deref())
-            .filter(set)
-            .or(full.parked_reason.as_deref().filter(|_| parked).filter(set))
-            .or(full
-                .person_request
-                .as_ref()
-                .map(|request| request.asks.as_str())
-                .filter(set))
-            .or(full.display.detail.as_deref())
-            .map(|text| one_line(text, BRIEF_REASON_MAX_CHARS))
-            .filter(|text| !text.is_empty());
-        BriefItem {
-            ticket: format!("{}#{}", full.repo, full.ticket),
-            state: e.shown_state_at(now).to_string(),
-            base_branch: full.base_branch,
-            pr: full.pr_number,
-            run_id: full.active_run_id.or(full.workflow_run_id),
-            step,
-            step_secs,
-            needs_person: full.needs_person,
-            reason,
-            cost_usd: full.cost_usd,
-        }
+        StatusRow::of_entry(e, None, now).brief
     }
 
     /// The step and how long it has been at it, as the brief text line shows them:

@@ -17,6 +17,7 @@ mod queue_contract;
 mod script_progress;
 mod script_wait;
 mod server;
+mod server_remote;
 mod setup_tests;
 mod statusline;
 mod verify_events;

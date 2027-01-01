@@ -12,11 +12,12 @@ use conductor_core::server_token;
 
 use crate::commands::{Commands, DevCommands, ServerCommands, ServerKeyCommands};
 
-/// `conductor server …`. None of it opens the database, except `run`. `key` isn't dispatched here
-/// but from `run()` in main.rs, with the database open ([`handle_key`]).
+/// `conductor server …`. None of it opens the database, except `run`. `key` and `remote` aren't
+/// dispatched here but in main.rs, `key` with the database open ([`handle_key`]).
 pub fn handle_server(command: ServerCommands) -> Result<()> {
     match command {
         ServerCommands::Key { .. } => unreachable!("server key is dispatched in run()"),
+        ServerCommands::Remote { .. } => unreachable!("server remote is dispatched in main.rs"),
         ServerCommands::Run {
             host,
             port,
