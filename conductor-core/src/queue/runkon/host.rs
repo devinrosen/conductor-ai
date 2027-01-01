@@ -3169,7 +3169,8 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 waits => waits,
             },
             // Its worktree would be cut from a base that lacks that PR (#3806), unless its repo
-            // starts during merges and merges the base before verify instead (#4188).
+            // starts during merges and merges the base before verify instead (#4188). An item
+            // that continues its run has its worktree, and waits for neither (#4792).
             RUN_PHASE => {
                 let ahead = start_held_by_merge(&self.config, &snapshot.views, &view, |id| {
                     snapshot.merge_at_gate(id)
@@ -3180,6 +3181,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                         ahead.label(),
                         ahead.base_branch
                     )),
+                    None if view.continues_run() => None,
                     None => self.run_just_ended(&conn, &snapshot, &view)?,
                 };
                 match waits {
