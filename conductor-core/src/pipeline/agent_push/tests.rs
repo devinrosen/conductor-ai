@@ -326,7 +326,11 @@ fn a_name_without_an_agent_file_is_found() {
         "[agents]\ncan_push = [\"sync-docs\", \"gone\", \"local\", \".conductor/agents/sync-docs.md\", \"agents/gone.md\"]\n",
     );
     write(repo.path(), ".conductor/agents/sync-docs.md", AGENT);
-    write(repo.path(), ".conductor/workflows/wf/agents/local.md", AGENT);
+    write(
+        repo.path(),
+        ".conductor/workflows/wf/agents/local.md",
+        AGENT,
+    );
     assert_eq!(
         unknown_can_push(repo.path()).unwrap(),
         ["gone", "agents/gone.md"]

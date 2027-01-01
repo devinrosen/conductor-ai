@@ -632,7 +632,12 @@ mod tests {
         let mut server = mockito::Server::new();
         let base_url = server.url();
         let found = mock_installation(&mut server, "mixowner", PERMISSIONS);
-        let full = mock_token(&mut server, mockito::Matcher::Exact(String::new()), "full", 2);
+        let full = mock_token(
+            &mut server,
+            mockito::Matcher::Exact(String::new()),
+            "full",
+            2,
+        );
         let reduced = mock_token(
             &mut server,
             // Not `Matcher::Json`, which panics on the other request's empty body.

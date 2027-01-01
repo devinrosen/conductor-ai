@@ -930,7 +930,8 @@ mod tests {
         let config = runkon_runtimes::RuntimeConfig {
             runtime_type: Some("script".to_string()),
             command: Some(
-                "echo \"$GIT_CONFIG_COUNT $GIT_CONFIG_VALUE_0 $GIT_CONFIG_KEY_1 $KEPT\"".to_string(),
+                "echo \"$GIT_CONFIG_COUNT $GIT_CONFIG_VALUE_0 $GIT_CONFIG_KEY_1 $KEPT\""
+                    .to_string(),
             ),
             env: [
                 ("GIT_CONFIG_COUNT", "1"),
