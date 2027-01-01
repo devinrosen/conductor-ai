@@ -146,6 +146,48 @@ fn an_item_under_the_cap_runs_on_and_a_start_over_forgets_the_cap_that_parked_it
     assert_eq!(f.raw(1).payload.cost_capped_cents, None);
 }
 
+/// alpha#1, beside alpha#2, stopped by the cap before `review` and parked.
+fn capped_beside_another(f: &Fixture) {
+    f.settle();
+    spend(&f.conn, &f.run_of(1), 23.41);
+    crate::test_helpers::set_watch_mode(&f.conn, "night");
+    f.poll();
+    assert_eq!(pause_by(f).as_deref(), Some(COST_CAP_BY));
+    pause_takes_effect(f, "review");
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.state(2), QueueState::Running);
+}
+
+/// A plain retry after the cap continues the run where it paused while another item on its base
+/// is on its way to merge (#4792), and a new item on that base waits for the merge.
+#[test]
+fn a_retry_after_the_cap_starts_while_another_item_on_its_base_is_approved_preparing_prepared_or_merging(
+) {
+    use super::retries::{only_the_new_start_waits_for, MERGE_STATES};
+
+    for state in MERGE_STATES {
+        let f = Fixture::with_slots(3, 2);
+        capped_beside_another(&f);
+        retry(&f, &RetryRequest::new(None, None).unwrap());
+        assert_eq!(f.item(1).resume_from_step, None);
+        f.add("alpha", "3", "main", None);
+        only_the_new_start_waits_for(&f, 2, 1, 3, state);
+    }
+
+    // As the runner goes: alpha#2 merges, and alpha#1 goes on meanwhile.
+    let f = Fixture::with_slots(2, 2);
+    capped_beside_another(&f);
+    let run = f.run_of(1);
+    f.to_merging(2);
+    retry(&f, &RetryRequest::new(None, None).unwrap());
+    f.settle();
+    assert_eq!(f.fake().resumes, [(run.clone(), None)]);
+    assert_eq!(f.run_of(1), run, "the same run goes on");
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.state(2), QueueState::Merging);
+}
+
 /// The cap's pause in the child run `child`, before `step`, as runkon's ancestor recompute shows
 /// it on the root too (#4501).
 fn cap_pause_in(f: &Fixture, child: &str, step: &str) -> String {
