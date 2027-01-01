@@ -200,54 +200,46 @@ pub fn decide(
             message,
         })
     };
-    // The interface's own words (#4600): `agent_may.reason` shows them as they are.
-    if let AgentAction::StartHeldTicket { triage } = action {
-        return Err(refusal(
-            "person".to_string(),
-            RefusedBy::Person,
-            crate::queue::start_hold::agent_refusal(*triage).to_string(),
-        ));
-    }
-    if matches!(
-        action,
-        AgentAction::ServerRemoteAdd | AgentAction::ServerRemoteRemove
-    ) {
-        return Err(refusal(
-            "person".to_string(),
-            RefusedBy::Person,
-            CONNECTS_A_SERVER.to_string(),
-        ));
-    }
     if action.is_persons() {
-        let what = match action {
-            AgentAction::Gate(GateAsk {
-                kinds,
-                persons: Some(why),
-            }) => {
-                let also = if kinds.is_empty() {
-                    String::new()
-                } else {
-                    let names: Vec<&str> = kinds.iter().map(|k| k.name()).collect();
-                    format!(" (it also asks for {})", names.join(", "))
+        // One refusal for every person-only action; only its words differ. The interface's own
+        // words (#4600) are shown as they are by `agent_may.reason`.
+        let message = match action {
+            AgentAction::StartHeldTicket { triage } => {
+                crate::queue::start_hold::agent_refusal(*triage).to_string()
+            }
+            AgentAction::ServerRemoteAdd | AgentAction::ServerRemoteRemove => {
+                CONNECTS_A_SERVER.to_string()
+            }
+            _ => {
+                let what = match action {
+                    AgentAction::Gate(GateAsk {
+                        kinds,
+                        persons: Some(why),
+                    }) => {
+                        let also = if kinds.is_empty() {
+                            String::new()
+                        } else {
+                            let names: Vec<&str> = kinds.iter().map(|k| k.name()).collect();
+                            format!(" (it also asks for {})", names.join(", "))
+                        };
+                        format!("this gate is a person's: {}{also}", why.phrase())
+                    }
+                    AgentAction::Gate(_) => {
+                        "this gate is a person's (a release's gate, a criterion only a person can \
+                         check, an entry an agent says needs a person, a gate that only asks for a \
+                         confirmation, or one whose kind isn't plan, review_stop, pipeline or \
+                         removed_tests)"
+                            .to_string()
+                    }
+                    _ => format!("`{command}` is a person's"),
                 };
-                format!("this gate is a person's: {}{also}", why.phrase())
+                format!(
+                    "refused for an agent: {what}, in every watch mode (now `{mode}`); a person \
+                     has to do it"
+                )
             }
-            AgentAction::Gate(_) => {
-                "this gate is a person's (a release's gate, a criterion only a person can check, an \
-                 entry an agent says needs a person, a gate that only asks for a confirmation, \
-                 or one whose kind isn't plan, review_stop, pipeline or removed_tests)"
-                    .to_string()
-            }
-            _ => format!("`{command}` is a person's"),
         };
-        return Err(refusal(
-            "person".to_string(),
-            RefusedBy::Person,
-            format!(
-                "refused for an agent: {what}, in every watch mode (now `{mode}`); a person has \
-                 to do it"
-            ),
-        ));
+        return Err(refusal("person".to_string(), RefusedBy::Person, message));
     }
     let policy_limits = match policy {
         AgentPolicy::Table(table) => Ok(table.over_off()),

@@ -674,11 +674,7 @@ pub(crate) fn render_status(
         let status = view.json_for_read(conn, config, entries, runner, mode, now)?;
         return Ok(format!("{}\n", serde_json::to_string_pretty(&status)?));
     }
-    let mut out = format!(
-        "{}\nWatch mode: {}\n",
-        render_runner(runner, now),
-        mode.line()
-    );
+    let mut out = status_header(runner, Some(mode.line()), now);
     if request.brief {
         let hidden = view.keep(&mut entries);
         out.push_str(&render_brief_text(&entries, hidden, painter, now));
@@ -1088,21 +1084,36 @@ fn render_table(rows: impl Iterator<Item = (StatusRow, bool)>, painter: Painter)
 /// [`render_status`], without the device suites and the finished items, which aren't sent.
 pub(crate) fn render_remote_status(text: RemoteQueueText, brief: bool, painter: Painter) -> String {
     let now = Utc::now();
-    let mut out = format!("{}\n", render_runner(&text.runner, now));
-    if let Some(mode) = &text.watch_mode {
-        out.push_str(&format!("Watch mode: {}\n", mode.line()));
-    }
+    let mut out = status_header(
+        &text.runner,
+        text.watch_mode.as_ref().map(|mode| mode.line()),
+        now,
+    );
     let rows: Vec<StatusRow> = text.rows.into_iter().filter(|r| !r.finished).collect();
-    if brief {
-        out.push_str(&brief_lines(&rows, painter).join("\n"));
-    } else if rows.is_empty() {
-        out.push_str(NO_UNFINISHED);
-    } else {
-        let rows = rows.into_iter().map(|row| (row, false));
-        out.push_str(&render_table(rows, painter));
-    }
+    out.push_str(&unfinished_rows_text(rows, brief, painter));
     out.push('\n');
     out
+}
+
+/// The runner line, then the watch mode line when there is a `mode`: the top of `queue status`
+/// as text, whether the queue is this machine's or another server's.
+fn status_header(runner: &RunnerStatus, mode: Option<String>, now: DateTime<Utc>) -> String {
+    let mut out = format!("{}\n", render_runner(runner, now));
+    if let Some(mode) = mode {
+        out.push_str(&format!("Watch mode: {mode}\n"));
+    }
+    out
+}
+
+/// The unfinished `rows` as the brief lines or the table, or the line that says there is none.
+fn unfinished_rows_text(rows: Vec<StatusRow>, brief: bool, painter: Painter) -> String {
+    if brief {
+        brief_lines(&rows, painter).join("\n")
+    } else if rows.is_empty() {
+        NO_UNFINISHED.to_string()
+    } else {
+        render_table(rows.into_iter().map(|row| (row, false)), painter)
+    }
 }
 
 #[cfg(test)]

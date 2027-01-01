@@ -48,6 +48,16 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
     "conductor_list_templates",
 ];
 
+/// The description of the `server` argument of the tools that read another machine: the rules
+/// every one shares, then the `extra` sentences of that tool.
+fn server_arg_description(extra: &str) -> String {
+    format!(
+        "Ask another machine's conductor server instead, by its name in `conductor server \
+         remote list`; only a person adds one.{extra} An error starts with `remote_unavailable` \
+         when it didn't answer, or with `remote_key_refused`"
+    )
+}
+
 /// Tools that mutate state, run workflows, or shell out to the network. Timing
 /// these out would report failure for work that is still in progress.
 #[cfg(test)]
@@ -955,13 +965,13 @@ fn all_tools() -> Vec<Tool> {
                 (
                     "server",
                     "string",
-                    "Ask another machine's conductor server instead, by its name in \
-                     `conductor server remote list`; only a person adds one. The answer has \
-                     the same form without `agent_may`, `agent_handling`, `branch_suites` \
-                     and `finished_hidden`. That server sends only unfinished items, so \
-                     `all` can't go with it, and `repo` is matched by name. An error starts \
-                     with `remote_unavailable` when it didn't answer, or with \
-                     `remote_key_refused`. Its queue can only be read from here",
+                    server_arg_description(
+                        " The answer has the same form without `agent_may`, `agent_handling`, \
+                         `branch_suites` and `finished_hidden`. That server sends only \
+                         unfinished items, so `all` can't go with it, and `repo` is matched by \
+                         name. Its queue can only be read from here",
+                    )
+                    .as_str(),
                     false,
                 ),
             ]),
@@ -1954,9 +1964,7 @@ fn all_tools() -> Vec<Tool> {
              which none of these tools can answer: tell the owner.",
             schema(&[(
                 "server",
-                "Ask another machine's conductor server instead, by its name in `conductor server \
-                 remote list`; only a person adds one. An error starts with `remote_unavailable` \
-                 when it didn't answer, or with `remote_key_refused`",
+                server_arg_description("").as_str(),
                 false,
             )]),
         ),
