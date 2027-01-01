@@ -5,7 +5,7 @@
 #
 # Scripts: .conductor/scripts/continue-fix.sh
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # fresh — a repo whose PR head ($head) has one fix commit on top ($fix); cd's into it.
 fresh() {
