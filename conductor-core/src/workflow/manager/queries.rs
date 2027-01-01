@@ -21,8 +21,7 @@ use crate::workflow::estimation::{
 };
 use crate::workflow::helpers::{gate_step_sql, takes_answer_sql};
 use crate::workflow::run_figures::{
-    current_figures_sql, fill_waits_so_far, load_run_waits_by_step, StepWait,
-    RANKED_RUN_STATUSES,
+    current_figures_sql, fill_waits_so_far, load_run_waits_by_step, StepWait, RANKED_RUN_STATUSES,
 };
 use crate::workflow::working_time::working_ms;
 use rusqlite::Connection;

@@ -4471,7 +4471,14 @@ fn step_wait(
     conn.execute(
         "INSERT INTO workflow_run_waits (id, run_id, step_id, kind, detail, started_at, ended_at) \
          VALUES (?1, ?2, ?3, ?4, 'wait', ?5, ?6)",
-        rusqlite::params![crate::new_id(), run, step_id, kind, minute(from), minute(to)],
+        rusqlite::params![
+            crate::new_id(),
+            run,
+            step_id,
+            kind,
+            minute(from),
+            minute(to)
+        ],
     )
     .unwrap();
 }
@@ -4488,7 +4495,11 @@ fn seed_runs_that_waited_for_ci(conn: &rusqlite::Connection) {
         let run = seed_past_run(
             conn,
             "ci-wf",
-            &[("plan", 0, 5), ("wait-for-checks", 5, 15), ("merge", 15, 17)],
+            &[
+                ("plan", 0, 5),
+                ("wait-for-checks", 5, 15),
+                ("merge", 15, 17),
+            ],
         );
         step_wait(conn, &run, Some(&step_id_of(&run, 1)), "external", 5, 15);
     }
@@ -4521,7 +4532,11 @@ fn the_time_left_and_the_whole_run_leave_a_steps_external_wait_out() {
         7 * 60_000,
         "17 minutes less the 10 of waiting"
     );
-    assert_eq!(minutes_left_after_plan(&conn, "ci-wf"), 2, "only `merge` works");
+    assert_eq!(
+        minutes_left_after_plan(&conn, "ci-wf"),
+        2,
+        "only `merge` works"
+    );
 }
 
 #[test]
@@ -4561,7 +4576,15 @@ fn seed_release_run(conn: &rusqlite::Connection, repo: &str, secs: i64) {
     let end = format!("2024-01-01T00:{:02}:{:02}Z", secs / 60, secs % 60);
     set_run_times(conn, &id, "completed", &minute(0), Some(&end));
     let start = minute(0);
-    insert_timed_step(conn, &id, "wait-for-checks", 0, "completed", Some(&start), Some(&end));
+    insert_timed_step(
+        conn,
+        &id,
+        "wait-for-checks",
+        0,
+        "completed",
+        Some(&start),
+        Some(&end),
+    );
 }
 
 #[test]
