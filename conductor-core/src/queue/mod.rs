@@ -98,7 +98,8 @@ use crate::waits::{PersonRequest, Wait};
 use crate::workflow::step_delay::RunningStep;
 use crate::workflow::stuck_signs::StuckSignSeen;
 use crate::workflow::{
-    DelayLevel, LimitSource, StepDelay, StepProgress, WaitGateSummary, WorkflowRunStatus,
+    DelayLevel, LimitSource, ScriptWait, StepDelay, StepProgress, WaitGateSummary,
+    WorkflowRunStatus,
 };
 
 pub mod actor;
@@ -2367,6 +2368,11 @@ pub struct QueueStatusRunningStep {
     pub progress: Option<StepProgress>,
     /// When a script last printed something; `null` for an agent.
     pub last_output_at: Option<String>,
+    /// What the script says it waits for (#4616): a `person`, with the `message` of what to do,
+    /// or `quiet`, with what it waits for and the `until` it expects, if it knows. `since_at` is
+    /// when the wait started. `null` when it doesn't wait, and for an agent. A client must accept
+    /// a `kind` it doesn't know.
+    pub script_wait: Option<ScriptWait>,
 }
 
 /// A running step that is past its limit, also in `queue wait` (#4003). Time the step waited for
@@ -2376,8 +2382,9 @@ pub struct QueueStatusRunningStep {
 pub struct QueueStatusDelay {
     /// `slow` is past its limit. `stalled` is a step that has also made no progress for
     /// `[queue] stall_floor_minutes`: an agent without an event or a line in its log, or a script
-    /// that reported progress and printed nothing since. A script that never reported progress is
-    /// only ever `slow`.
+    /// that reported progress and no new progress since, whatever it printed. A script that never
+    /// reported progress is only ever `slow`, and so is one that waits quietly before its `until`.
+    /// One that waits for a person is not delayed while it waits (#4616).
     pub level: DelayLevel,
     /// The run that has the step (a child's, maybe).
     pub run_id: String,
@@ -2397,8 +2404,9 @@ pub struct QueueStatusDelay {
     pub p95_secs: Option<i64>,
     /// How many runs `limit_source` had; for the default, the too few in all repos.
     pub samples: usize,
-    /// When the step last made progress: an agent's event or a line in its log, or the last output
-    /// of a script that reported progress. `null` for any other script.
+    /// When the step last made progress: an agent's event or a line in its log, or the last
+    /// progress of a script that reported progress, not before the `until` of a quiet wait that
+    /// passed. `null` for any other script.
     pub last_change_at: Option<String>,
     /// How long ago that was, leaving out time the machine slept just before now.
     pub last_change_secs: Option<i64>,
@@ -2716,6 +2724,8 @@ impl From<&RunningStep> for QueueStatusRunningStep {
             child_run_id: _,
             progress,
             last_output_at,
+            progress_at: _,
+            script_wait,
         } = s.clone();
         QueueStatusRunningStep {
             run_id,
@@ -2726,6 +2736,7 @@ impl From<&RunningStep> for QueueStatusRunningStep {
             started_at,
             progress,
             last_output_at,
+            script_wait,
         }
     }
 }

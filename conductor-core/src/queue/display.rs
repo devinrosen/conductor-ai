@@ -13,8 +13,8 @@ use super::parking::{park_kind_at, ParkKind};
 use super::readiness::{StatusEntry, ORIGIN_GITHUB_BODY, ORIGIN_GITHUB_RELATION};
 use super::{NeedsPerson, QueueItem, QueueState};
 use crate::pipeline::resources::BASE_EXTERNAL_STEPS;
-use crate::waits::{ResourceWait, Wait};
-use crate::workflow::progress_line_with_clock;
+use crate::waits::{PersonRequestKind, ResourceWait, Wait};
+use crate::workflow::{progress_line_with_clock, script_wait_text, ScriptWait};
 
 /// Where an item is, in a small set that every [`QueueState`] (and every way an item is parked)
 /// maps into. The set is closed: adding a value is a breaking API change. A new queue state maps
@@ -361,7 +361,20 @@ pub fn external_wait_text(step: &str) -> String {
 /// `None` when no step runs, or when it reported nothing.
 fn step_progress(e: &StatusEntry) -> Option<(&str, String)> {
     let step = e.running_step.as_ref()?;
-    let line = progress_line_with_clock(step.progress.as_ref()?, step.last_output_at.as_deref())?;
+    let progress = step
+        .progress
+        .as_ref()
+        .and_then(|p| progress_line_with_clock(p, step.last_output_at.as_deref()));
+    // A quiet wait (#4616); one for a person is the item's request, which is shown first.
+    let wait = step
+        .script_wait
+        .as_ref()
+        .filter(|w| !matches!(w, ScriptWait::Person { .. }))
+        .map(script_wait_text);
+    let line = match (progress, wait) {
+        (Some(progress), Some(wait)) => format!("{progress}; {wait}"),
+        (progress, wait) => progress.or(wait)?,
+    };
     Some((&step.name, line))
 }
 
@@ -394,6 +407,13 @@ pub fn waits_on_at(e: &StatusEntry, now: DateTime<Utc>) -> Option<String> {
             g.step_name,
             g.approve_command()
         )
+    } else if let Some(request) = e
+        .person_request
+        .as_ref()
+        .filter(|r| r.kind == PersonRequestKind::ScriptWait)
+    {
+        // A script of its run waits for a person (#4616): its message.
+        format!("a person: {}", request.asks)
     } else if let Some(s) = &e.waiting_for_slot {
         s.describe()
     } else if let Some(Wait::Resource(ResourceWait::BaseConflict { files })) = &e.wait {
@@ -1054,6 +1074,8 @@ mod tests {
                 total: Some(74),
             }),
             last_output_at: Some(at.into()),
+            progress_at: None,
+            script_wait: None,
         };
         (step, format!("UI tests · 43 of 74 (last output {local})"))
     }
@@ -1095,6 +1117,37 @@ mod tests {
             display(&e).detail,
             Some(format!("{notice}; verify: {line}"))
         );
+    }
+
+    #[test]
+    fn a_script_that_waits_shows_what_it_waits_for() {
+        let mut e = entry(item(QueueState::Running));
+        let (mut step, line) = at_work("verify", true);
+        let since = crate::usage::parse_time("2026-12-31T18:02:11Z").unwrap();
+        step.script_wait = Some(ScriptWait::Quiet {
+            message: "CI checks".into(),
+            since_at: since,
+            until: None,
+        });
+        e.running_step = Some(step.clone());
+        assert_eq!(
+            display(&e).detail,
+            Some(format!("verify: {line}; waits quietly for CI checks"))
+        );
+
+        // A person's wait is the item's request: its message goes first.
+        step.script_wait = Some(ScriptWait::Person {
+            message: "Allow access in the dialog on this Mac".into(),
+            since_at: since,
+        });
+        let wait = crate::workflow::PersonScriptWait::of_step(&step).unwrap();
+        e.running_step = Some(step);
+        e.person_request = Some(crate::queue::person::script_wait_request(&e.item, &wait));
+        assert_eq!(
+            waits_on(&e).as_deref(),
+            Some("a person: Allow access in the dialog on this Mac")
+        );
+        assert_eq!(stage(&e), QueueStage::NeedsYou);
     }
 
     #[test]

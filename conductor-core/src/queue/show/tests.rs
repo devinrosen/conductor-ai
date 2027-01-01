@@ -519,3 +519,53 @@ fn a_branch_the_merge_checks_refused_recommends_the_push_before_the_retry() {
         "Runs the merge checks again and merges the PR if they pass."
     );
 }
+
+#[test]
+fn a_script_that_waits_for_a_person_shows_its_message() {
+    let conn = db();
+    run(&conn, "run-5", "ticket-to-pr", "running", None);
+    insert_test_wf_step(
+        &conn,
+        "verify",
+        "run-5",
+        "verify",
+        "script",
+        "running",
+        0,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    );
+    conn.execute(
+        "UPDATE workflow_run_steps SET script_wait = ?1 WHERE id = 'verify'",
+        [r#"{"kind":"person","message":"Allow access in the dialog on this Mac","since_at":"2026-12-31T18:02:11Z"}"#],
+    )
+    .unwrap();
+    let item = insert_item(&conn, "r1", "5");
+    edit_item(&conn, &item, |item| {
+        item.workflow_run_id = Some("run-5".into());
+        item.state = QueueState::Running;
+    })
+    .unwrap();
+
+    let (json, text) = show(&conn, "alpha#5");
+    assert_eq!(
+        json["waits"],
+        serde_json::json!({
+            "kind": "script_wait",
+            "label": "Script waits for you",
+            "message": "Allow access in the dialog on this Mac",
+            "run_id": "run-5",
+            "since": "2026-12-31T18:02:11Z",
+        }),
+        "{json}"
+    );
+    assert!(
+        text.contains("Waits for: you. Script waits for you, since 2026-12-31T18:02:11Z"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Message: Allow access in the dialog on this Mac"),
+        "{text}"
+    );
+}

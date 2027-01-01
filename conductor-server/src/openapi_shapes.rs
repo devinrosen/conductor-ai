@@ -931,6 +931,7 @@ mod description {
                 bare(AlreadyFixed, "already_fixed"),
                 bare(Question, "question"),
                 bare(BranchSuitesFailed, "branch_suites_failed"),
+                bare(ScriptWait, "script_wait"),
             ],
         );
     }

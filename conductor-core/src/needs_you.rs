@@ -25,7 +25,7 @@ use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::waits::{
     collect_waits, try_collect_waits, AgentQuestionSource, GateSource, PersonRequest,
-    PersonRequestKind, ResourceWait, Subject, Wait, WaitSource,
+    PersonRequestKind, ResourceWait, ScriptWaitSource, Subject, Wait, WaitSource,
 };
 use crate::workflow::ConductorWorkflowRun;
 use crate::worktree::{Worktree, WorktreeManager};
@@ -89,6 +89,9 @@ pub enum AnswerTarget {
     Question(Box<FeedbackRequest>),
     /// A queue item: the command that answers it, when its plan recommends one.
     Queue { command: Option<String> },
+    /// Nothing in conductor answers it: a script waits for the person to do what `asks` says
+    /// (#4616), and goes on by itself.
+    Nothing { asks: String },
     /// The gate or question was answered since the request was listed.
     Gone,
 }
@@ -97,6 +100,11 @@ pub enum AnswerTarget {
 /// asks (else the subject run), or a queue item's recommended command. A failed lookup is an
 /// `Err`, never `Gone`, so a caller can tell a database error from an answered request.
 pub fn answer_target(conn: &Connection, request: &PersonRequest) -> Result<AnswerTarget> {
+    if request.kind == PersonRequestKind::ScriptWait {
+        return Ok(AnswerTarget::Nothing {
+            asks: request.asks.clone(),
+        });
+    }
     if request.kind == PersonRequestKind::Question {
         let agent_run = match (&request.asker, &request.subject) {
             (Some(Subject::AgentRun { id }), _) | (_, Subject::AgentRun { id }) => id,
@@ -205,6 +213,7 @@ fn gather(conn: &Connection, config: &Config, collect: Collect) -> Result<Vec<(S
             &GateSource,
             &item_source,
             &AgentQuestionSource,
+            &ScriptWaitSource,
             &queue::branch_suites::HoldSource,
         ],
     )
@@ -221,6 +230,7 @@ fn gather_requests(
     reasons: &RefCell<KnownGateReasons>,
 ) -> Result<Vec<(Subject, Wait)>> {
     let gate_source = OpenGateSource { rows };
+    let script_source = OpenScriptWaitSource { rows };
     let item_source = QueueItemSource::requests_only(config, rows, reasons);
     // The same order as `gather`'s.
     collect(
@@ -229,6 +239,7 @@ fn gather_requests(
             &gate_source,
             &item_source,
             &AgentQuestionSource,
+            &script_source,
             &queue::branch_suites::HoldSource,
         ],
     )
@@ -266,18 +277,38 @@ struct OpenGateSource<'a> {
 impl WaitSource for OpenGateSource<'_> {
     fn waits(&self, conn: &Connection) -> Result<Vec<(Subject, Wait)>> {
         match self.rows {
-            Some(rows) => {
-                let live: Vec<String> = rows
-                    .iter()
-                    .flat_map(|row| [&row.view.workflow_run_id, &row.view.merge_run_id])
-                    .flatten()
-                    .cloned()
-                    .collect();
-                crate::waits::gate_waits(conn, &live)
-            }
+            Some(rows) => crate::waits::gate_waits(conn, &live_runs_of(rows)),
             None => GateSource.waits(conn),
         }
     }
+}
+
+/// [`ScriptWaitSource`], with the queue's open items read already when `rows` is given.
+struct OpenScriptWaitSource<'a> {
+    rows: Option<&'a [Row]>,
+}
+
+impl WaitSource for OpenScriptWaitSource<'_> {
+    fn waits(&self, conn: &Connection) -> Result<Vec<(Subject, Wait)>> {
+        match self.rows {
+            Some(rows) => {
+                // A wait in an item's preparation is the item's too.
+                let mut live = live_runs_of(rows);
+                live.extend(rows.iter().filter_map(|row| row.view.prepare_run_id.clone()));
+                crate::waits::script_waits_outside(conn, &live)
+            }
+            None => ScriptWaitSource.waits(conn),
+        }
+    }
+}
+
+/// The ticket and merge runs of the queue's open items `rows`: their trees are the queue's.
+fn live_runs_of(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .flat_map(|row| [&row.view.workflow_run_id, &row.view.merge_run_id])
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 /// The queue's open items, read once for every part of a person's list. `None` when they can't
@@ -1525,6 +1556,131 @@ mod tests {
         })
         .unwrap();
         (conn, config)
+    }
+
+    const SCRIPT_WAIT: &str = r#"{"kind":"person","message":"Allow access in the dialog on this Mac","since_at":"2026-12-31T18:02:11Z"}"#;
+
+    /// A running queue item whose run `item-run` has the child run `verify-run`, whose script step
+    /// `wait-step` waits for a person. Returns the item's id.
+    fn item_with_a_script_wait(conn: &Connection) -> String {
+        let item = queue::insert_item(conn, "r1", "waits");
+        run(conn, "item-run", "ticket-to-pr", "running", None);
+        run(conn, "verify-run", "verify", "running", Some("item-run"));
+        queue::edit_item(conn, &item, |item| {
+            item.state = queue::QueueState::Running;
+            item.workflow_run_id = Some("item-run".into());
+        })
+        .unwrap();
+        script_step(conn, "wait-step", "verify-run");
+        item
+    }
+
+    /// A running script step `id` of `run_id` that waits for a person.
+    fn script_step(conn: &Connection, id: &str, run_id: &str) {
+        crate::test_helpers::insert_test_wf_step(
+            conn,
+            id,
+            run_id,
+            "verify",
+            "script",
+            "running",
+            0,
+            "2026-12-31T18:00:00Z",
+            None,
+            None,
+        );
+        conn.execute(
+            "UPDATE workflow_run_steps SET script_wait = ?2 WHERE id = ?1",
+            [id, SCRIPT_WAIT],
+        )
+        .unwrap();
+    }
+
+    fn script_waits(conn: &Connection, config: &Config) -> Vec<serde_json::Value> {
+        needs_you_at(conn, config, chrono::Utc::now(), &|_| true)
+            .unwrap()
+            .requests
+            .into_iter()
+            .filter(|e| e.request.kind == PersonRequestKind::ScriptWait)
+            .map(|e| serde_json::to_value(e.request).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_queue_items_script_that_waits_for_a_person_is_a_request_of_the_item() {
+        let conn = setup_db();
+        let config = Config::default();
+        let item = item_with_a_script_wait(&conn);
+        assert_eq!(
+            script_waits(&conn, &config),
+            [serde_json::json!({
+                "kind": "script_wait",
+                "asks": "Allow access in the dialog on this Mac",
+                "who": "person",
+                "subject": {"type": "queue_item", "id": item},
+                "asker": {"type": "run", "id": "verify-run"},
+                "since": "2026-12-31T18:02:11Z",
+                "actions": [],
+                "claim": null,
+                "gate": null,
+            })]
+        );
+        // The item needs a person, and stays running.
+        let entries = queue::snapshot(&conn, &config).unwrap();
+        let entry = entries.iter().find(|e| e.item.id == item).unwrap();
+        assert!(entry.needs_person());
+        assert_eq!(entry.needs_person_reason(), Some(queue::NeedsPerson::ScriptWait));
+        assert_eq!(entry.shown_state(), "running");
+        assert!(matches!(
+            answer_target(&conn, entry.person_request.as_ref().unwrap()).unwrap(),
+            AnswerTarget::Nothing { asks } if asks == "Allow access in the dialog on this Mac"
+        ));
+
+        // Gone once the script clears the wait.
+        conn.execute(
+            "UPDATE workflow_run_steps SET script_wait = NULL WHERE id = 'wait-step'",
+            [],
+        )
+        .unwrap();
+        assert!(script_waits(&conn, &config).is_empty());
+        let entries = queue::snapshot(&conn, &config).unwrap();
+        assert!(!entries.iter().find(|e| e.item.id == item).unwrap().needs_person());
+    }
+
+    #[test]
+    fn a_script_wait_is_gone_when_its_step_ends() {
+        let conn = setup_db();
+        let config = Config::default();
+        item_with_a_script_wait(&conn);
+        run(&conn, "outside", "my-flow", "running", None);
+        script_step(&conn, "outside-step", "outside");
+        assert_eq!(script_waits(&conn, &config).len(), 2);
+        // runkon clears `script_wait` when the step ends; a step that ended counts as no wait
+        // even before that.
+        conn.execute(
+            "UPDATE workflow_run_steps SET status = 'completed', script_wait = NULL",
+            [],
+        )
+        .unwrap();
+        assert!(script_waits(&conn, &config).is_empty());
+    }
+
+    #[test]
+    fn a_run_outside_the_queue_asks_for_its_script_wait() {
+        let conn = setup_db();
+        let config = Config::default();
+        run(&conn, "outside", "my-flow", "running", None);
+        run(&conn, "outside-child", "verify", "running", Some("outside"));
+        script_step(&conn, "outside-step", "outside-child");
+        let waits = script_waits(&conn, &config);
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert_eq!(waits[0]["subject"], serde_json::json!({"type": "run", "id": "outside"}));
+        assert_eq!(
+            waits[0]["asker"],
+            serde_json::json!({"type": "run", "id": "outside-child"})
+        );
+        assert_eq!(waits[0]["actions"], serde_json::json!([]));
+        assert_eq!(waits[0]["asks"], "Allow access in the dialog on this Mac");
     }
 
     /// The list for `conn`, how many statements it ran, and those statements grouped.

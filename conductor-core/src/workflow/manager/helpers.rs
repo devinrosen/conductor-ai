@@ -287,7 +287,10 @@ fn parse_failure_cause(
 
 /// The stored `script_wait` of step `step_id`, as runkon's store reads it: a value that doesn't
 /// parse, or a kind this build doesn't know, is logged and reads as none.
-fn parse_script_wait(json: Option<&str>, step_id: &str) -> Option<runkon_flow::types::ScriptWait> {
+pub(in crate::workflow) fn parse_script_wait(
+    json: Option<&str>,
+    step_id: &str,
+) -> Option<runkon_flow::types::ScriptWait> {
     let json = json?;
     let wait = runkon_flow::types::ScriptWait::from_json(json);
     if wait.is_none() {

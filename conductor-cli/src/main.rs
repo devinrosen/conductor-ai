@@ -45,6 +45,12 @@ fn drops_inherited_env(command: &Commands) -> bool {
 }
 
 fn main() -> Result<()> {
+    // A script step's `"$RUNKON_EVENT" …` is this binary under the name `runkon-event` (#4616):
+    // it only reports the event, before anything else here runs.
+    if let Some(code) = conductor_core::workflow::event_command::run_if_called_as_event_command() {
+        std::process::exit(code);
+    }
+
     // First, while this is the only thread: it can change the environment.
     conductor_core::config::drop_redundant_db_path_env();
     conductor_core::build_info::init(conductor_core::git_build_info!());
@@ -183,7 +189,10 @@ fn main() -> Result<()> {
         let Commands::Server { command } = cli.command else {
             unreachable!()
         };
-        if !matches!(command, ServerCommands::Run { .. }) {
+        if matches!(command, ServerCommands::Run { .. }) {
+            // The API server starts runs, whose script steps report through it.
+            set_up_event_command();
+        } else {
             init_tracing_at("warn");
         }
         return handlers::server::handle_server(command);
@@ -198,6 +207,9 @@ fn main() -> Result<()> {
     } else {
         init_tracing();
     }
+    // Before any run starts: the command its script steps report through (#4616). The commands
+    // dispatched above start no run, so they don't write the home for it.
+    set_up_event_command();
 
     // `github check-text` keeps its own exit codes (1 refused, 2 error), so a failure to open the
     // database must not exit 1.
@@ -225,6 +237,17 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
     result
+}
+
+/// Put the `runkon-event` link to this build under the conductor home, for the script steps of
+/// the runs this process starts (#4616). Logged, and left out, when it can't be made.
+fn set_up_event_command() {
+    if let Ok(exe) = std::env::current_exe() {
+        conductor_core::workflow::event_command::set_up_event_command(
+            exe,
+            conductor_core::config::conductor_dir().clone(),
+        );
+    }
 }
 
 /// The exit code of an error that has one of its own: an agent's refused queue action (74), and

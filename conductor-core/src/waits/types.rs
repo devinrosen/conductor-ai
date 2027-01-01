@@ -56,6 +56,10 @@ pub enum PersonRequestKind {
     /// The device suites failed twice on a base branch, so the queue merges nothing more into it
     /// (#4491). Its subject is the branch.
     BranchSuitesFailed,
+    /// A running script step says it waits for a person (#4616), such as for a system dialog on
+    /// the machine. `asks` is the script's message. Nothing in conductor answers it, so it has no
+    /// actions; it ends when the script clears the wait, or the step ends.
+    ScriptWait,
 }
 
 /// What a person request asks for, in three broad groups. A short summary such as
@@ -75,7 +79,7 @@ impl PersonRequestGroup {
     /// build doesn't know is in [`Self::Decide`].
     pub fn of_kind(kind: &str) -> Self {
         match kind {
-            "question" | "not_ready" => Self::Answer,
+            "question" | "not_ready" | "script_wait" => Self::Answer,
             "failed" | "branch_suites_failed" => Self::Fix,
             _ => Self::Decide,
         }
@@ -107,6 +111,7 @@ impl PersonRequestKind {
             Self::AlreadyFixed => "already_fixed",
             Self::Question => "question",
             Self::BranchSuitesFailed => "branch_suites_failed",
+            Self::ScriptWait => "script_wait",
         }
     }
 
@@ -131,6 +136,7 @@ impl PersonRequestKind {
             Self::AlreadyFixed => "Already fixed",
             Self::Question => "Question",
             Self::BranchSuitesFailed => "Device suites failed",
+            Self::ScriptWait => "Script waits for you",
         }
     }
 
@@ -173,6 +179,7 @@ impl PersonRequestKind {
                  more into it: fix it and run them again, or accept the failure."
                     .into()
             }
+            Self::ScriptWait => "A script waits for you: see its log.".into(),
         }
     }
 }
@@ -256,6 +263,15 @@ impl PersonRequest {
             run_id: run_id.to_string(),
             step_id: step_id.to_string(),
         });
+        self
+    }
+
+    /// The request, asking `asks` instead of its kind's line: what a script said it waits for
+    /// ([`PersonRequestKind::ScriptWait`]). An empty text keeps the kind's line.
+    pub fn with_asks(mut self, asks: String) -> Self {
+        if !asks.trim().is_empty() {
+            self.asks = asks;
+        }
         self
     }
 
@@ -599,6 +615,7 @@ mod tests {
             Failed,
             AlreadyFixed,
             Question,
+            ScriptWait,
         ]
     }
 
@@ -622,6 +639,37 @@ mod tests {
 
         let v = serde_json::to_value(r.with_gate("child", "s1")).unwrap();
         assert_eq!(v["gate"], json!({"run_id": "child", "step_id": "s1"}));
+    }
+
+    #[test]
+    fn a_script_wait_asks_the_scripts_message_and_has_no_actions() {
+        let r = PersonRequest::new(
+            PersonRequestKind::ScriptWait,
+            Subject::QueueItem { id: "item".into() },
+            Some(Subject::Run { id: "run".into() }),
+            "2026-12-31T18:02:11Z".into(),
+            vec![],
+            None,
+        )
+        .with_asks("Allow access in the dialog on this Mac".into());
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            json!({
+                "kind": "script_wait",
+                "asks": "Allow access in the dialog on this Mac",
+                "who": "person",
+                "subject": {"type": "queue_item", "id": "item"},
+                "asker": {"type": "run", "id": "run"},
+                "since": "2026-12-31T18:02:11Z",
+                "actions": [],
+                "claim": null,
+                "gate": null,
+            })
+        );
+        assert_eq!(r.kind.label(), "Script waits for you");
+        assert_eq!(r.kind.group(), PersonRequestGroup::Answer);
+        // An empty message keeps the kind's line.
+        assert_eq!(r.with_asks(" ".into()).asks, "Allow access in the dialog on this Mac");
     }
 
     #[test]
@@ -942,6 +990,7 @@ mod tests {
             ("already_fixed", Decide),
             ("question", Answer),
             ("branch_suites_failed", Fix),
+            ("script_wait", Answer),
         ];
         for kind in crate::waits::test_support::every_kind() {
             let (_, want) = groups

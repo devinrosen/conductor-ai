@@ -4238,7 +4238,8 @@
             "question": "#/components/schemas/PersonRequestKindQuestion",
             "release": "#/components/schemas/PersonRequestKindRelease",
             "review_pushback": "#/components/schemas/PersonRequestKindReviewPushback",
-            "review_stopped": "#/components/schemas/PersonRequestKindReviewStopped"
+            "review_stopped": "#/components/schemas/PersonRequestKindReviewStopped",
+            "script_wait": "#/components/schemas/PersonRequestKindScriptWait"
           },
           "propertyName": "kind"
         },
@@ -4281,6 +4282,9 @@
           },
           {
             "$ref": "#/components/schemas/PersonRequestKindBranchSuitesFailed"
+          },
+          {
+            "$ref": "#/components/schemas/PersonRequestKindScriptWait"
           }
         ]
       },
@@ -4482,6 +4486,21 @@
           "kind": {
             "enum": [
               "review_stopped"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "PersonRequestKindScriptWait": {
+        "description": "A running script step says it waits for a person (#4616), such as for a system dialog on\nthe machine. `asks` is the script's message. Nothing in conductor answers it, so it has no\nactions; it ends when the script clears the wait, or the step ends.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "script_wait"
             ],
             "type": "string"
           }
@@ -6372,6 +6391,17 @@
           "run_id": {
             "description": "The run that has the step (a child's, maybe).",
             "type": "string"
+          },
+          "script_wait": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScriptWait"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the script says it waits for (#4616): a `person`, with the `message` of what to do,\nor `quiet`, with what it waits for and the `until` it expects, if it knows. `since_at` is\nwhen the wait started. `null` when it doesn't wait, and for an agent. A client must accept\na `kind` it doesn't know."
           },
           "started_at": {
             "type": "string"

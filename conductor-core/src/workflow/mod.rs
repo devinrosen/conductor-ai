@@ -14,6 +14,7 @@ mod declared_reviewers;
 pub mod diagram;
 pub(crate) mod engine_error;
 pub(crate) mod engine_store;
+pub mod event_command;
 pub mod estimation;
 pub(crate) mod executors;
 pub(crate) mod gate_refusal;
@@ -43,6 +44,7 @@ pub(crate) mod prompt_builder;
 pub(crate) mod reviewer_convention;
 pub(crate) mod run_context;
 pub(crate) mod runkon_bridge;
+pub mod script_wait;
 mod smoke;
 pub(crate) mod stats_history;
 mod step_attempts;
@@ -209,6 +211,7 @@ pub use step_attempts::{
     step_attempts_for_run_or_empty, step_attempts_for_steps, step_attempts_from_snapshot,
     step_attempts_or_empty, AttemptKind, RetryAttempt, StepAttempt,
 };
+pub use script_wait::PersonScriptWait;
 pub use step_delay::{
     running_scripts, DelayLevel, LimitSource, RunningStep, StepDelay, StepLimit, StepLimits,
 };
@@ -217,7 +220,10 @@ pub use step_log::{
     StepLogTarget,
 };
 pub(crate) use step_progress::progress_line_with_clock;
-pub use step_progress::{progress_text, script_progress, script_progress_line, ScriptProgress};
+pub use step_progress::{
+    progress_text, script_progress, script_progress_line, script_wait_message, script_wait_text,
+    step_script_wait_text, ScriptProgress,
+};
 pub use types::FailedOrStopped;
 pub use types::UsageAdmission;
 pub use types::{
@@ -245,8 +251,8 @@ pub use runkon_flow::dsl::{
 pub use runkon_flow::extensions::LlmRunMetrics;
 pub use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 pub use runkon_flow::types::{
-    extract_workflow_title, ContextEntry, GateWait, PoolKey, StepProgress, StepResult, WaitingOn,
-    WorkflowExecConfig, WorkflowResult, WorkflowRun, WorkflowRunStep, WorkflowStepSummary,
+    extract_workflow_title, ContextEntry, GateWait, PoolKey, ScriptWait, StepProgress, StepResult,
+    WaitingOn, WorkflowExecConfig, WorkflowResult, WorkflowRun, WorkflowRunStep, WorkflowStepSummary,
 };
 
 use crate::agent_config::AgentSpec;

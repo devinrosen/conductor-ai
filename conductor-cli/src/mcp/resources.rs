@@ -482,7 +482,14 @@ impl ActiveStepPools {
                     conductor_core::workflow::script_progress_line(step, chrono::Utc::now())
                         .map(|line| format!(", progress: {line}"))
                         .unwrap_or_default();
-                format!("active_step: {} (pool: {pool}{progress})\n", step.step_name)
+                // What the script says it waits for (#4616).
+                let wait = conductor_core::workflow::step_script_wait_text(step)
+                    .map(|text| format!(", {text}"))
+                    .unwrap_or_default();
+                format!(
+                    "active_step: {} (pool: {pool}{progress}{wait})\n",
+                    step.step_name
+                )
             })
             .collect()
     }
@@ -680,6 +687,10 @@ fn format_run_detail(
         }
         if let Some(line) = conductor_core::workflow::script_progress_line(step, now) {
             out.push_str(&format!("    progress: {line}\n"));
+        }
+        // What the script says it waits for (#4616).
+        if let Some(text) = conductor_core::workflow::step_script_wait_text(step) {
+            out.push_str(&format!("    {text}\n"));
         }
         for sign in conductor_core::workflow::stuck_signs::signs_for_step(&stuck_signs, &step.id) {
             out.push_str(&format!("    {}\n", sign.line()));

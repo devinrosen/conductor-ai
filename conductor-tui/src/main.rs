@@ -19,6 +19,12 @@ use config::{ensure_tui_dirs, load_tui_config};
 use theme::Theme;
 
 fn main() -> Result<()> {
+    // A script step's `"$RUNKON_EVENT" …` of a run this TUI started is this binary under the name
+    // `runkon-event` (#4616): it only reports the event.
+    if let Some(code) = conductor_core::workflow::event_command::run_if_called_as_event_command() {
+        std::process::exit(code);
+    }
+
     // First, while this is the only thread: it can change the environment.
     conductor_core::config::drop_redundant_db_path_env();
     conductor_core::build_info::init(conductor_core::git_build_info!());
@@ -47,6 +53,14 @@ fn main() -> Result<()> {
             .with_writer(std::io::stderr)
             .with_target(false)
             .init();
+    }
+
+    // Before any run starts: the command its script steps report through (#4616).
+    if let Ok(exe) = std::env::current_exe() {
+        conductor_core::workflow::event_command::set_up_event_command(
+            exe,
+            conductor_core::config::conductor_dir().clone(),
+        );
     }
 
     let conductor = Conductor::open()?;

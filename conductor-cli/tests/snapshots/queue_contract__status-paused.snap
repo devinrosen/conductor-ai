@@ -2226,6 +2226,7 @@
         "progress": null,
         "role": "script",
         "run_id": "<run epsilon#1>",
+        "script_wait": null,
         "started_at": "<time>",
         "step_id": "<slow step epsilon#1>",
         "step_name": "verify",

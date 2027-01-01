@@ -9,10 +9,13 @@
 //!   `stall_min_samples`. With fewer there too it is `stall_default_minutes`.
 //! - **`slow`** is a step past its limit. **`stalled`** is one past its limit with no sign of
 //!   progress for the floor time. For an agent that is no event and no growth of its log. For a
-//!   script it is no output, and it counts only for one that has reported progress in this attempt
-//!   ([`super::step_progress`], #4123): any other script may just be quiet, so it is only ever
-//!   `slow`. A retry has a row of its own and a resume clears the row, so a row's progress is
-//!   always of this attempt.
+//!   script it is no new progress (`progress_at`), whatever it printed since, and it counts only
+//!   for one that has reported progress in this attempt ([`super::step_progress`], #4123, #4616):
+//!   any other script may just be quiet, so it is only ever `slow`. A retry has a row of its own
+//!   and a resume clears the row, so a row's progress is always of this attempt.
+//! - **What a script says it waits for** (`script_wait`, #4616): one that waits for a person isn't
+//!   a delay at all while it waits. One that waits quietly is only `slow` until its `until`, and
+//!   always without one; after `until`, its progress counts from `until` at the earliest.
 //! - **Waits don't count**, for a pool place, an outside source, a usage limit or a person: neither
 //!   in a step's time so far nor in the runs it is compared with. A step that waits for a person
 //!   isn't looked at.
@@ -32,10 +35,10 @@ use runkon_stats::{percentile, Interval};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use super::manager::parse_step_progress;
+use super::manager::{parse_script_wait, parse_step_progress};
 use super::working_time::working_ms;
 use super::{
-    StepProgress, WorkflowRun, ANCESTORS_SEEDED_CTE, ROOTS_RUNS_CTE, ROOTS_TREE_CTE, RUN_TREE_CTE,
+    ScriptWait, StepProgress, WorkflowRun, ANCESTORS_SEEDED_CTE, ROOTS_RUNS_CTE, ROOTS_TREE_CTE, RUN_TREE_CTE,
 };
 use crate::agent::AgentManager;
 use crate::config::QueueConfig;
@@ -59,7 +62,8 @@ pub enum DelayLevel {
     /// Past its limit.
     Slow,
     /// Past its limit, with no progress for `[queue] stall_floor_minutes`: an agent step without
-    /// an event, or a script step that reported progress and then printed nothing.
+    /// an event, or a script step that reported progress and then no new progress, whatever it
+    /// printed since.
     Stalled,
 }
 
@@ -108,8 +112,8 @@ pub struct StepLimit {
 pub enum ChangeKind {
     /// An agent's events and its log.
     Agent,
-    /// A script's output.
-    Output,
+    /// A script's reported progress.
+    Progress,
 }
 
 /// When a step last made progress.
@@ -151,7 +155,7 @@ impl StepDelay {
         if let (DelayLevel::Stalled, Some(change)) = (self.level, self.last_change) {
             let what = match change.kind {
                 ChangeKind::Agent => "change",
-                ChangeKind::Output => "output",
+                ChangeKind::Progress => "progress",
             };
             text.push_str(&format!(", no {what} for {} min", minutes(change.age_ms)));
         }
@@ -281,12 +285,20 @@ impl<'a> StepDelays<'a> {
             &crate::db::unique_ids(all.iter().filter_map(|step| step.agent_run_id())),
         )?;
         // The steps past their limit, by root, each with when it last could have changed.
-        let mut past: Vec<(&str, &RunningStep, i64, StepLimit, DateTime<Utc>)> = Vec::new();
+        // `None` for a script that is only ever slow for now.
+        let mut past: Vec<(&str, &RunningStep, i64, StepLimit, Option<DateTime<Utc>>)> =
+            Vec::new();
         // Roots in a fixed order, so that the limits are read in the same order every time.
         let mut roots: Vec<&String> = steps_by_root.keys().collect();
         roots.sort_unstable();
         for root in roots {
             for step in &steps_by_root[root] {
+                // What the script says it waits for (#4616). One that waits for a person isn't
+                // looked at, so its history isn't read.
+                let rule = script_rule(step, now);
+                if rule == ScriptRule::NotDelayed {
+                    continue;
+                }
                 let time = WorkflowRun::parse_stored_time(&step.started_at).and_then(|start| {
                     waits
                         .working_time(&step.run_id, step.agent_run_id(), start, now)
@@ -308,6 +320,12 @@ impl<'a> StepDelays<'a> {
                     continue;
                 }
                 let since = time.last_wait_end.map_or(start, |end| end.max(start));
+                let since = match rule {
+                    ScriptRule::NotDelayed | ScriptRule::Slow => None,
+                    ScriptRule::Progress { not_before } => {
+                        Some(not_before.map_or(since, |at| at.max(since)))
+                    }
+                };
                 past.push((root.as_str(), step, time.working_ms, limit, since));
             }
         }
@@ -319,16 +337,16 @@ impl<'a> StepDelays<'a> {
         let changes = agent_changes(conn, &agent_runs)?;
         let mut out: HashMap<String, Vec<StepDelay>> = HashMap::new();
         for (root, step, working_ms, limit, since) in past {
-            let changed = if !step.is_script() {
-                let at = step
-                    .agent_run_id()
-                    .and_then(|run| changes.get(run).copied().flatten())
-                    .map_or(since, |at| at.max(since));
-                Some((ChangeKind::Agent, at))
-            } else if step.progress.is_some() {
-                Some((ChangeKind::Output, step.last_output(since)))
-            } else {
-                None
+            let changed = match since {
+                None => None,
+                Some(since) if !step.is_script() => {
+                    let at = step
+                        .agent_run_id()
+                        .and_then(|run| changes.get(run).copied().flatten())
+                        .map_or(since, |at| at.max(since));
+                    Some((ChangeKind::Agent, at))
+                }
+                Some(since) => Some((ChangeKind::Progress, step.last_progress(since))),
             };
             let last_change = changed.map(|(kind, at)| {
                 let awake_ms = awake.map_or(i64::MAX, |a| {
@@ -398,6 +416,11 @@ pub struct RunningStep {
     /// What a script reported in this attempt, and when it last printed anything.
     pub progress: Option<StepProgress>,
     pub last_output_at: Option<String>,
+    /// When the script's progress last changed; `None` before it reported any, and on a row an
+    /// older engine wrote.
+    pub progress_at: Option<String>,
+    /// What the script says it waits for; `None` when it doesn't wait.
+    pub script_wait: Option<ScriptWait>,
 }
 
 impl RunningStep {
@@ -409,13 +432,49 @@ impl RunningStep {
         agent_run_of(&self.role, self.child_run_id.as_deref())
     }
 
-    /// When a script last printed, but not before `since`: its start, or the end of its last wait.
-    fn last_output(&self, since: DateTime<Utc>) -> DateTime<Utc> {
-        self.last_output_at
+    /// When a script's progress last changed, but not before `since`: its start, the end of its
+    /// last wait, or the `until` of a quiet wait that passed. A row an older engine wrote has no
+    /// `progress_at`, and then it is when the script last printed.
+    fn last_progress(&self, since: DateTime<Utc>) -> DateTime<Utc> {
+        self.progress_at
             .as_deref()
+            .or(self.last_output_at.as_deref())
             .and_then(WorkflowRun::parse_stored_time)
             .map_or(since, |at| at.max(since))
     }
+}
+
+/// How a step past its limit is judged, by what it says it waits for (#4616).
+#[derive(Debug, PartialEq, Eq)]
+enum ScriptRule {
+    /// A script that waits for a person: not a delay while it waits.
+    NotDelayed,
+    /// Only ever `slow` for now: a script that reported no progress, or that waits quietly and
+    /// hasn't reached its `until`, or has none.
+    Slow,
+    /// By its progress, counted from `not_before` at the earliest (a quiet wait's `until` that
+    /// passed). An agent step is always judged so.
+    Progress { not_before: Option<DateTime<Utc>> },
+}
+
+fn script_rule(step: &RunningStep, now: DateTime<Utc>) -> ScriptRule {
+    if !step.is_script() {
+        return ScriptRule::Progress { not_before: None };
+    }
+    let not_before = match &step.script_wait {
+        Some(ScriptWait::Person { .. }) => return ScriptRule::NotDelayed,
+        Some(ScriptWait::Quiet { until: None, .. }) => return ScriptRule::Slow,
+        Some(ScriptWait::Quiet {
+            until: Some(until), ..
+        }) if *until > now => return ScriptRule::Slow,
+        Some(ScriptWait::Quiet { until, .. }) => *until,
+        // A kind this build doesn't know counts as no wait.
+        _ => None,
+    };
+    if step.progress.is_none() {
+        return ScriptRule::Slow;
+    }
+    ScriptRule::Progress { not_before }
 }
 
 /// The agent run of a step with `role`: its `child_run_id`, unless it is a script.
@@ -454,7 +513,7 @@ pub(crate) fn running_steps_in_trees(
              ORDER BY s.id"
         ),
         named_params! { ":roots": crate::db::json_ids(&roots)? },
-        |r| Ok((r.get(11)?, running_step_of(r)?)),
+        |r| Ok((r.get(13)?, running_step_of(r)?)),
     )?;
     for (root, step) in rows {
         out.entry(root).or_default().push(step);
@@ -477,7 +536,8 @@ pub fn running_scripts(conn: &Connection) -> Result<Vec<RunningStep>> {
 /// The columns of a [`RunningStep`], of the step `s`, its run `r` and that run's repo `p`
 /// ([`RUNNING_STEP_JOINS`]), in the order [`running_step_of`] reads them.
 const RUNNING_STEP_COLUMNS: &str = "s.id, s.workflow_run_id, r.workflow_name, p.id, p.slug, \
-            s.step_name, s.role, s.started_at, s.child_run_id, s.progress, s.last_output_at";
+            s.step_name, s.role, s.started_at, s.child_run_id, s.progress, s.last_output_at, \
+            s.progress_at, s.script_wait";
 
 /// The run `r` and the repo `p` of the step `s`, for [`RUNNING_STEP_COLUMNS`].
 const RUNNING_STEP_JOINS: &str = "JOIN workflow_runs r ON r.id = s.workflow_run_id \
@@ -497,9 +557,12 @@ fn running_step_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunningStep> {
     let slug: Option<String> = r.get(4)?;
     let id: String = r.get(0)?;
     let progress: Option<String> = r.get(9)?;
+    let script_wait: Option<String> = r.get(12)?;
     Ok(RunningStep {
         progress: parse_step_progress(progress.as_deref(), &id),
         last_output_at: r.get(10)?,
+        progress_at: r.get(11)?,
+        script_wait: parse_script_wait(script_wait.as_deref(), &id),
         id,
         run_id: r.get(1)?,
         workflow: r.get(2)?,
@@ -1027,6 +1090,31 @@ mod tests {
             );
         }
 
+        /// Script step `s`'s progress last changed `minutes` ago.
+        fn progress_at(&self, minutes: f64) {
+            self.exec(
+                "UPDATE workflow_run_steps SET progress_at = ?1 WHERE id = 's'",
+                [self.ago(minutes)],
+            );
+        }
+
+        /// Script step `s` says it waits: a `person`, or `quiet` until `until` minutes from now
+        /// (`None` without an `until`). The wait started 30 minutes ago.
+        fn script_wait(&self, kind: &str, until: Option<f64>) {
+            let mut wait = serde_json::json!({
+                "kind": kind,
+                "message": "Allow access in the dialog on this Mac",
+                "since_at": self.ago(30.0),
+            });
+            if kind == "quiet" {
+                wait["until"] = until.map(|m| self.ago(-m)).into();
+            }
+            self.exec(
+                "UPDATE workflow_run_steps SET script_wait = ?1 WHERE id = 's'",
+                [wait.to_string()],
+            );
+        }
+
         /// Agent step `s` of the live run, started `minutes` ago, with [`AGENT`] at work.
         fn agent(&self, minutes: f64) {
             self.step("s", "live", "implement", "actor", "running", minutes, None);
@@ -1111,6 +1199,8 @@ mod tests {
                 child_run_id: None,
                 progress: None,
                 last_output_at: None,
+                progress_at: None,
+                script_wait: None,
             };
             step_limit(&self.conn, &step, &self.config, self.now).unwrap()
         }
@@ -1468,17 +1558,18 @@ mod tests {
         let f = Fixture::new();
         f.script("verify", 60.0);
         f.output(14.0, true);
+        f.progress_at(14.0);
         let delay = f.delay();
         assert_eq!(delay.level, DelayLevel::Stalled);
         let change = delay.last_change.unwrap();
         assert_eq!(
             (change.kind, change.age_ms),
-            (ChangeKind::Output, min(14.0))
+            (ChangeKind::Progress, min(14.0))
         );
         assert_eq!(
             delay.describe(),
-            "verify 60 min, limit 45 min (the default; 0 runs in all repos, under 20), no output \
-             for 14 min"
+            "verify 60 min, limit 45 min (the default; 0 runs in all repos, under 20), no \
+             progress for 14 min"
         );
         // Not when the machine slept since.
         let awake = Some(StdDuration::from_secs(120));
@@ -1486,14 +1577,109 @@ mod tests {
     }
 
     #[test]
-    fn a_script_that_keeps_printing_is_only_slow() {
+    fn a_script_whose_progress_moved_recently_is_only_slow() {
         let f = Fixture::new();
         f.script("verify", 60.0);
         f.output(3.0, true);
+        f.progress_at(3.0);
         let delay = f.delay();
         assert_eq!(delay.level, DelayLevel::Slow);
         assert_eq!(delay.last_change.unwrap().age_ms, min(3.0));
-        assert!(!delay.describe().contains("no output"));
+        assert!(!delay.describe().contains("no progress"));
+    }
+
+    #[test]
+    fn a_script_that_prints_still_running_while_its_progress_stands_still_is_stalled() {
+        let f = Fixture::new();
+        f.script("verify", 60.0);
+        // It printed "still running" a minute ago; its progress last moved 20 minutes ago.
+        f.output(1.0, true);
+        f.progress_at(20.0);
+        let delay = f.delay();
+        assert_eq!(delay.level, DelayLevel::Stalled);
+        let change = delay.last_change.unwrap();
+        assert_eq!(
+            (change.kind, change.age_ms),
+            (ChangeKind::Progress, min(20.0))
+        );
+        assert!(
+            delay.describe().ends_with(", no progress for 20 min"),
+            "{}",
+            delay.describe()
+        );
+    }
+
+    #[test]
+    fn a_row_without_progress_at_falls_back_to_the_last_output() {
+        let f = Fixture::new();
+        f.script("verify", 60.0);
+        f.output(2.0, true);
+        let delay = f.delay();
+        assert_eq!(delay.level, DelayLevel::Slow);
+        assert_eq!(delay.last_change.unwrap().age_ms, min(2.0));
+    }
+
+    #[test]
+    fn a_script_that_waits_for_a_person_is_neither_slow_nor_stalled() {
+        let f = Fixture::new();
+        f.script("verify", 3000.0);
+        f.output(50.0, true);
+        f.progress_at(50.0);
+        f.script_wait("person", None);
+        assert!(f.delays().is_empty(), "{:?}", f.delays());
+        // Once it clears the wait, it is judged by its progress again.
+        f.exec("UPDATE workflow_run_steps SET script_wait = NULL WHERE id = 's'", []);
+        assert_eq!(f.delay().level, DelayLevel::Stalled);
+    }
+
+    #[test]
+    fn a_script_that_waits_quietly_before_its_until_is_only_slow() {
+        let f = Fixture::new();
+        f.script("verify", 60.0);
+        f.output(50.0, true);
+        f.progress_at(50.0);
+        f.script_wait("quiet", Some(10.0));
+        let delay = f.delay();
+        assert_eq!((delay.level, delay.last_change), (DelayLevel::Slow, None));
+    }
+
+    #[test]
+    fn a_script_that_waits_quietly_without_an_until_is_only_slow() {
+        let f = Fixture::new();
+        f.script("verify", 600.0);
+        f.output(500.0, true);
+        f.progress_at(500.0);
+        f.script_wait("quiet", None);
+        let delay = f.delay();
+        assert_eq!((delay.level, delay.last_change), (DelayLevel::Slow, None));
+    }
+
+    #[test]
+    fn a_quiet_wait_past_its_until_counts_the_progress_from_the_until() {
+        let f = Fixture::new();
+        f.script("verify", 60.0);
+        f.output(50.0, true);
+        f.progress_at(50.0);
+        // Just past its until: the old progress counts from the until, so it is only slow.
+        f.script_wait("quiet", Some(-5.0));
+        let delay = f.delay();
+        assert_eq!(delay.level, DelayLevel::Slow);
+        let change = delay.last_change.unwrap();
+        assert_eq!((change.kind, change.age_ms), (ChangeKind::Progress, min(5.0)));
+        // The floor past its until, it is stalled.
+        f.script_wait("quiet", Some(-10.0));
+        let delay = f.delay();
+        assert_eq!(delay.level, DelayLevel::Stalled);
+        assert!(delay.describe().ends_with(", no progress for 10 min"));
+    }
+
+    #[test]
+    fn a_quiet_wait_past_its_until_without_progress_is_only_slow() {
+        let f = Fixture::new();
+        f.script("verify", 60.0);
+        f.script_wait("quiet", Some(-30.0));
+        let delay = f.delay();
+        assert_eq!((delay.level, delay.last_change), (DelayLevel::Slow, None));
     }
 
     #[test]

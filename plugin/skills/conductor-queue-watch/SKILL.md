@@ -63,6 +63,7 @@ A row applies only when the item's `agent_may.allowed` is true. Otherwise the it
 | Removed or changed tests (a `removed_tests` gate) | `removed_tests` | Approve (`conductor_approve_gate`) when the ticket asks for the behaviour change, or another test covers the same thing. | Neither is clearly true |
 | Already fixed (`already fixed:`) | `retry` | Check the evidence against the item's base branch (`origin/<base>`), then `conductor_queue_retry` with `close_as_fixed` (`queue retry <ticket> --close-as-fixed`), else `start_over` (`--start-over`). | The evidence covers only some criteria |
 | A criterion only a person can check | a person | Nothing. | At once |
+| A script waits for a person (`script_waiting`) | a person | Nothing. Tell the owner the script's message (`script_wait.message`). Never cancel, retry or start the step again because of it: the script goes on once the owner has done it. | At once |
 | Stalled (`stalled`) | nothing | Read the step log (`conductor_get_step_log`, `mode: "timeline"`). A step that waits for something that can still come goes on. Never cancel it. | It is stalled a second time without progress since the last report |
 | Over cost (`over_cost`) | nothing | Nothing: the runner stops it when a cap applies. An item parked for its cost is this row, not a failed run. | At once |
 | Usage hold, disk hold (`usage_hold`, `disk_hold`) | nothing | Nothing. Report it and wait again. | |
@@ -105,14 +106,14 @@ When the owner is back, start from `conductor queue recap --since <start> --json
 In a session that can run a background command (Claude Code can), run this as **one background command**:
 
 ```bash
-conductor queue wait --exit-on gate,parked,stalled,done,runner-gone,release-ready --json
+conductor queue wait --exit-on gate,parked,script-wait,stalled,done,runner-gone,release-ready --json
 ```
 
 When `watch_mode.limits.cost_cap_usd` is set, add `--cost-cap <cost_cap_usd>` and `over-cost` to `--exit-on`; without a cap, leave out both. Add `--repo <slug>` (once per repo) when watching only some repos' milestones, and `--ignore <repo>#<n>` (once per item) for each item that waits for the owner (see [What stays with the owner](#what-stays-with-the-owner)). The session is told when the command ends and stays free meanwhile.
 
 **Pass the cursor on.** Every result has a `cursor`. On every wait after the first, add `--since <cursor>` with the `cursor` of the result before it (`since` over MCP), passed back unread. What that result reported (the same gate, failure, held ticket, item over the cap or held base branch) then doesn't end the new wait, while anything new does, also something that happened while you were reporting: such a wait returns at once. So you don't keep a list of what you already reported. Keep `--ignore` only for the items that stay with the owner.
 
-Without a background shell, call `conductor_queue_wait` with `exit_on: ["gate","parked","stalled","done","runner-gone","release-ready"]` (and `since`, and `repo` and `ignore` when needed; with a cap, `cost_cap` and `"over-cost"` in `exit_on`). It blocks the turn, and it is capped like `conductor_wait_run`: when the cap runs out it returns `timeout` with a `note` that says so. A `timeout` only means: wait again.
+Without a background shell, call `conductor_queue_wait` with `exit_on: ["gate","parked","script-wait","stalled","done","runner-gone","release-ready"]` (and `since`, and `repo` and `ignore` when needed; with a cap, `cost_cap` and `"over-cost"` in `exit_on`). It blocks the turn, and it is capped like `conductor_wait_run`: when the cap runs out it returns `timeout` with a `note` that says so. A `timeout` only means: wait again.
 
 - **`slow` is left out on purpose.** A slow step goes on running, and nothing needs doing; leaving it out doesn't use up its report. Add `slow` when the owner wants to hear about slow steps.
 - **An unhandled item makes the next wait return at once, unless the cursor has seen it.** A failed or unsigned item, a held ticket and an unanswered gate each end a wait without `--since` again until someone answers it. With the cursor of the result that reported it, it doesn't, but it stays in your hands: `--since` doesn't tell the owner. So before waiting again, answer each gate, and retry, approve, remove or (a failed item only) mark with `queue fixing` each parked item. Retrying with `after` also stops it ending the wait. When only the owner can answer, pass `--ignore` for the item, as under [What stays with the owner](#what-stays-with-the-owner). `queue fixing` is only for an item someone is fixing.
@@ -123,9 +124,9 @@ Without a background shell, call `conductor_queue_wait` with `exit_on: ["gate","
 
 The exit code and `outcome` say what ended the wait; `items` lists every item behind it. Read:
 
-- `outcome`: `gate_waiting` (4), `parked` (5), `stalled` (3), `slow` (7), `over_cost` (8, only with `--cost-cap`: an item in flight cost more than the cap; its `cost_usd` and the `cost_cap` are in the JSON), `usage_hold` (9: the runner holds new starts until `usage_hold.resets_at`; nothing to do, report it and wait again), `disk_hold` (10: the runner starts nothing new because `disk_hold.path` has only `disk_hold.free_gb` GB free; runs in flight go on, so report it, with the path and the free space, and wait again; a person frees space), `nothing_to_run` (0), `runner_gone` (6), `release_ready` (13: every issue of a release is closed and it hasn't shipped, while the next release's tickets may wait for it; see [`release_ready`](#release_ready)) or `timeout` (2). Any other exit code is an error (an unknown repo, say): report it and stop, don't loop on it.
+- `outcome`: `gate_waiting` (4), `parked` (5), `stalled` (3), `slow` (7), `over_cost` (8, only with `--cost-cap`: an item in flight cost more than the cap; its `cost_usd` and the `cost_cap` are in the JSON), `usage_hold` (9: the runner holds new starts until `usage_hold.resets_at`; nothing to do, report it and wait again), `disk_hold` (10: the runner starts nothing new because `disk_hold.path` has only `disk_hold.free_gb` GB free; runs in flight go on, so report it, with the path and the free space, and wait again; a person frees space), `nothing_to_run` (0), `runner_gone` (6), `release_ready` (13: every issue of a release is closed and it hasn't shipped, while the next release's tickets may wait for it; see [`release_ready`](#release_ready)), `script_waiting` (14: a script step waits for a person; see [`script_waiting`](#script_waiting)) or `timeout` (2). Any other exit code is an error (an unknown repo, say): report it and stop, don't loop on it.
 - `remaining`: how many items are left to run. `runner`: as in `queue status`.
-- `items[]`, each with `cause`: act on `gate`, `parked`, `not_ready`, `stalled` and `slow`. `dependency`, `left_to_run`, `paused` and `run_paused` are context only (see [A paused run](#a-paused-run-run_paused)). Each item also has `state`, `parked_reason`, `parked_from` (`run` or `merge`), `sign_off`, `waiting_gate` (`run_id`, `step_id`, `step_name`, `prompt`), `retry` (`options`, the recommended one first), `check` (with `questions`, for `not_ready`), `delayed_step`, `run_id`, `run_status`, `being_fixed` and `waiting_after`. One with `ignored: true` didn't end the wait: it still waits for the owner. One with `seen: true` didn't end it either: an earlier result reported it, and it still waits for the same thing. The seen items come after the new ones and before the ignored ones; act only on the new ones.
+- `items[]`, each with `cause`: act on `gate`, `parked`, `not_ready`, `script_wait`, `stalled` and `slow`. `dependency`, `left_to_run`, `paused` and `run_paused` are context only (see [A paused run](#a-paused-run-run_paused)). Each item also has `state`, `parked_reason`, `parked_from` (`run` or `merge`), `sign_off`, `waiting_gate` (`run_id`, `step_id`, `step_name`, `prompt`), `retry` (`options`, the recommended one first), `check` (with `questions`, for `not_ready`), `delayed_step`, `script_wait` (`message`, `step_name`, `step_id`, `run_id`, `since_at`, for `script_wait`), `run_id`, `run_status`, `being_fixed` and `waiting_after`. One with `ignored: true` didn't end the wait: it still waits for the owner. One with `seen: true` didn't end it either: an earlier result reported it, and it still waits for the same thing. The seen items come after the new ones and before the ignored ones; act only on the new ones.
 - `releases`: the releases of the wait's repos that are ready to ship and haven't shipped, each as in `runner.releases` of `queue status` (`repo`, `version`, `state`, `open_issues`, `not_queued`, `waiting`). It is set on every outcome, `nothing_to_run` too, and empty when there is none.
 - `nothing_to_ignore`: the items passed to `--ignore` that needed nobody when the wait started.
 - `cursor`: pass it as `--since` (`since`) to the next wait. When a wait refuses the cursor as unreadable, start that one wait without `--since`: it returns at once for everything that waits for a person, so report only what you hadn't reported, and pass its cursor on.
@@ -209,6 +210,14 @@ Someone paused the item's run (`conductor workflow pause`, or `conductor queue p
 - **Resume only when told to:** `conductor workflow resume <run>` for a run a person paused, `conductor queue resume` for the runs the queue pause paused. The owner, or whoever paused it, says when.
 - Mention it in the next message to the owner, once, and in the final report.
 
+### `script_waiting`
+
+A script step of the item's run says that it waits for a person to do something conductor can't see, such as allowing access in a dialog on the Mac (`event wait person`). It is always the owner's, in every watch mode, and no agent can answer it.
+
+- Tell the owner `script_wait.message`, with the item and `script_wait.step_name`, once.
+- Don't cancel, retry, resume or start the step again, and don't answer anything for it: the script goes on by itself once the owner has done it, and clears the wait.
+- Pass `--ignore <repo>#<n>` on each wait from then on, as under [What stays with the owner](#what-stays-with-the-owner). A new message from the script ends the wait again: tell the owner that one too.
+
 ### `slow` (only when asked for with `--exit-on`)
 
 A step takes longer than usual for its repo. Note it to the owner with `delayed_step.description`; there is usually nothing to do.
@@ -233,7 +242,7 @@ The wait's own cap or `--timeout` ran out. Start the wait again.
 
 Anything the owner's instructions reserve for them: a check on a device, a risky decision, a scope or design question, a fix past their limit on time or cost. Also an action the watch mode or the repo's policy doesn't allow, and a refused call (see [Watch modes](#watch-modes)).
 
-This goes for a gate, a failed item, a held (`not_ready`) ticket, an already-fixed item and a sign-off alike:
+This goes for a gate, a failed item, a held (`not_ready`) ticket, an already-fixed item, a sign-off and a script that waits for a person alike:
 
 1. Leave the item as it is, and tell the owner what it waits for.
 2. Pass `--ignore <repo>#<n>` (`ignore` over MCP) on each wait until they have answered, with the full `--exit-on` list. The wait then goes on past what the item waits for now, and still returns for every other item, and for this one when it opens another gate or fails after it ran again. The item keeps asking the owner in every client.

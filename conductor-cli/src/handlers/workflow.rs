@@ -795,6 +795,12 @@ fn step_progress_line(
         .map(|line| format!("        progress: {line}"))
 }
 
+/// The line of a running script step that says it waits (#4616), such as `waits for you: Allow
+/// access in the dialog on this Mac`.
+fn step_wait_line(step: &conductor_core::workflow::WorkflowRunStep) -> Option<String> {
+    conductor_core::workflow::step_script_wait_text(step).map(|text| format!("        {text}"))
+}
+
 /// The line `workflow active` adds for a run that waits for a place in a pool (#4094).
 fn place_wait_line(wait: Option<&Wait>) -> Option<String> {
     match wait {
@@ -1745,6 +1751,9 @@ pub fn handle_workflow(
                                 println!("        pool: {}", pool.as_deref().unwrap_or("none"));
                             }
                             if let Some(line) = step_progress_line(step, chrono::Utc::now()) {
+                                println!("{line}");
+                            }
+                            if let Some(line) = step_wait_line(step) {
                                 println!("{line}");
                             }
                             let key = keys.get(&step.id).map(|key| key.name.as_str());
@@ -2730,6 +2739,51 @@ mod active_tests {
             Some("Waiting for a free queue slot (fix-verify)")
         );
         assert_eq!(place_wait_line(page.wait(&conn, &runs[1]).as_ref()), None);
+    }
+
+    /// `run-show` has what a running script says it waits for, in its JSON and its text, and
+    /// `script_wait` is `null` once it clears it (#4616).
+    #[test]
+    fn a_shown_run_has_what_its_script_waits_for() {
+        let conn = setup_db();
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        let started = "2026-12-31T18:00:00Z";
+        insert_test_wf_step(
+            &conn, "s1", "run1", "verify", "script", "running", 0, started, None, None,
+        );
+        conn.execute(
+            "UPDATE workflow_run_steps SET script_wait = ?1 WHERE id = 's1'",
+            [r#"{"kind":"person","message":"Allow access in the dialog on this Mac","since_at":"2026-12-31T18:02:11Z"}"#],
+        )
+        .unwrap();
+        let json = run_show_json(&conn, "run1").unwrap();
+        assert_eq!(
+            json["steps"][0]["script_wait"],
+            serde_json::json!({
+                "kind": "person",
+                "message": "Allow access in the dialog on this Mac",
+                "since_at": "2026-12-31T18:02:11Z",
+            })
+        );
+        let step = conductor_core::workflow::get_step_by_id(&conn, "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            step_wait_line(&step).as_deref(),
+            Some("        waits for you: Allow access in the dialog on this Mac")
+        );
+
+        conn.execute(
+            "UPDATE workflow_run_steps SET script_wait = NULL WHERE id = 's1'",
+            [],
+        )
+        .unwrap();
+        let json = run_show_json(&conn, "run1").unwrap();
+        assert!(json["steps"][0]["script_wait"].is_null(), "{json}");
+        let step = conductor_core::workflow::get_step_by_id(&conn, "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(step_wait_line(&step), None);
     }
 
     /// `run-show` has the progress a running script reported, and nothing for one that reported

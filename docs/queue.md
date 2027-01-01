@@ -122,11 +122,16 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
     steps at once, one that reported progress goes first, then the latest started. WAITS ON shows
     the progress of a script that [reports it](workflow/language.md#script), with the local time of
     its last output: `verify: UI tests · 43 of 74 (last output 14:03:12)`. It shows where the column
-    would be `-`, and after an outside wait or a slow or stalled notice.
+    would be `-`, and after an outside wait or a slow or stalled notice. A script that says it
+    waits quietly adds it: `…; waits quietly for CI checks until 14:20`. One that waits for a
+    person shows `a person: <its message>` instead (#4616). `running_step.script_wait` has the wait
+    (`kind` `person` or `quiet`, `message`, `since_at`, and `until` for a quiet one), else `null`.
   - **`needs_person`.** Each item in `--json`, `conductor_queue_status` and `GET /api/queue` has
     a `needs_person` boolean. It is true when the item's run or merge waits at a gate a person
-    has to answer (`waiting_gate` is set), when it failed, when it needs a sign-off, and when its
-    run found it already fixed (`already_fixed` is set). It is
+    has to answer (`waiting_gate` is set), when it failed, when it needs a sign-off, when its
+    run found it already fixed (`already_fixed` is set), and when a script step of its run says
+    that it waits for a person (`running_step.script_wait` is a `person` wait, #4616; its
+    `person_request` is a `script_wait` with the script's message, and its state stays `running`). It is
     false for everything else: a gate that was answered (the item waits for a slot or a merge),
     a gate conductor decides itself (`pr_checks`, `quality_gate`), an item that only waits
     behind another one, a `pending` item that waits for another to merge before it retries
@@ -812,7 +817,7 @@ account for every running ticket (#4189):
 `conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--ignore <ticket>]... [--since <cursor>] [--cost-cap <usd>] [--json]` blocks until something
 happens that a person or session should know about. It makes no `gh` calls and doesn't change the
 items; the things it writes are which [slow and stalled steps](#slow-and-stalled-steps) and which
-[stuck signs](#stuck-signs) it has reported, the reset time of the last usage hold and the start of the last disk space hold it reported, and the set of issues of each ready release it reported. Unless `--ignore` or `--since` leaves some out, it returns `gate_waiting` or `parked` for exactly the
+[stuck signs](#stuck-signs) it has reported, the reset time of the last usage hold and the start of the last disk space hold it reported, and the set of issues of each ready release it reported. Unless `--ignore` or `--since` leaves some out, it returns `gate_waiting`, `parked` or `script_waiting` for exactly the
 items whose `needs_person` is true in `queue status --json`, so an answered gate never makes it
 return.
 
@@ -820,7 +825,7 @@ return.
 |---|---|---|
 | 0 | `nothing_to_run` | no item is left to run (the `queue.empty` condition, also an empty queue) and none needs a person. Items held by the queue pause don't count as left to run (see [Pause and resume](#pause-and-resume)) |
 | 2 | `timeout` | `--timeout` seconds passed |
-| 3 | `stalled` | a step is past its usual time and makes no progress: an agent, or a script that reported progress and went silent (see [Slow and stalled steps](#slow-and-stalled-steps)) |
+| 3 | `stalled` | a step is past its usual time and makes no progress: an agent, or a script whose reported progress stands still (see [Slow and stalled steps](#slow-and-stalled-steps)) |
 | 4 | `gate_waiting` | an item's run or merge waits at a gate for a person. Gates conductor decides itself (`pr_checks`, `quality_gate`) and gates already answered don't count. A sign-off asked at the merge's gate returns this too, not `parked` (#3846) |
 | 5 | `parked` | an item failed, shows as `sign-off` or is already fixed and waits for a person to confirm it. One that only waits behind it doesn't count |
 | 6 | `runner_gone` | items are left to run, but no runner is running |
@@ -831,17 +836,18 @@ return.
 | 11 | `branch_suites_failed` | the device suites failed twice on a base branch, so the queue merges nothing more into it ([Device suites on the base branch](#device-suites-on-the-base-branch), #4491) |
 | 12 | `stuck` | an agent step shows a sign of being stuck, such as no change to its worktree in `[agents] stuck_no_change_turns` turns ([Stuck signs](#stuck-signs), #4090); it only warns, and the agent goes on |
 | 13 | `release_ready` | every issue of a release the queue watches is closed and the release hasn't shipped, by the runner's record of it (#4748); a person starts the release |
+| 14 | `script_waiting` | a script step of an item's run says that it waits for a person (`event wait person`, [script events](workflow/language.md#script), #4616): tell the owner its message. Nothing answers it in conductor, and the step must not be started again for it: the script goes on once the person has done it |
 
 Codes 0, 2 and 4 mean what they do for `conductor workflow wait`. Its 3 is also "stalled", but there
 the run's engine died, and here the engine is alive and a step makes no progress. Any other code is an error,
 such as an unknown repo.
 
-- **Order.** When several apply, a gate goes first, then a failed item or a sign-off, then nothing to
-  run, then an item over the cost cap, then a stalled step, then a slow one, then a stuck sign,
+- **Order.** When several apply, a gate goes first, then a failed item or a sign-off, then a script
+  that waits for a person, then nothing to run, then an item over the cost cap, then a stalled step, then a slow one, then a stuck sign,
   then a usage hold,
   then a held base branch, then a disk space hold, then the runner, then a release ready to ship,
   then the timeout. `items` lists all of
-  the first three either way, each with its own `cause`, and the stalled items before the slow ones.
+  the first four either way, each with its own `cause`, and the stalled items before the slow ones.
   A ready release comes after nothing to run too: with nothing left to run the wait still returns
   0, with the ready release in `releases`.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
@@ -854,12 +860,14 @@ such as an unknown repo.
   --json`, else empty) and `cursor` (what this result reported, for `--since`).
   Each item has `ignored`, `seen` (see `--since`), `cause` (`gate`,
   `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `run_paused`, `stalled`, `slow`,
-  `stuck` or `over_cost`), `cost_usd` (for `over_cost`, else `null`), `state`, `parked_reason`, `parked_from`, `sign_off`,
+  `stuck`, `over_cost` or `script_wait`), `cost_usd` (for `over_cost`, else `null`), `state`, `parked_reason`, `parked_from`, `sign_off`,
   `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
   [Failures and retry](#failures-and-retry)), `run_id`, the run to look at or answer, and
   `run_status`, as in `queue status`. For `stalled` and `slow`, `delayed_step` describes the step.
   For `stuck`, `stuck_sign` has the sign, the step and what was seen; other items have no
-  `stuck_sign`.
+  `stuck_sign`. For `script_wait`, `script_wait` has the step's `step_id`, `run_id`, `step_name`,
+  the script's `message` and `since_at`, and `run_id` is the step's run; other items have no
+  `script_wait`.
   The cause `parked` covers a failure, a sign-off and an already-fixed item. The text says
   `already fixed:` instead of `failed:` for the last. A ticket its check held (`not_ready`) has
   `check`, with the check's `questions`, and a gate's `waiting_gate` has its `run_id`, `step_id`,
@@ -867,21 +875,24 @@ such as an unknown repo.
 - **`--exit-on <events>`** ends the wait only on the events named, comma-separated or repeated
   (#4174): `gate` (4), `parked` (5, which also covers `not_ready`), `stalled` (3), `slow` (7),
   `done` (0, `nothing_to_run`), `runner-gone` (6), `over-cost` (8), `usage-hold` (9),
-  `disk-hold` (10), `branch-suites-failed` (11), `stuck` (12) and `release-ready` (13). The
+  `disk-hold` (10), `branch-suites-failed` (11), `stuck` (12), `release-ready` (13) and
+  `script-wait` (14). The
   default is all of them, and a timeout
   always ends the wait. For example `--exit-on gate,parked,stalled,done` waits through a slow step
   and returns 4 or 5 as before. The order above holds among the events left: with `gate` left out, a
   gated item isn't listed and a failure returns `parked`. A step whose event is left out isn't
   counted as reported, so its report stays for the next watcher that asks for it, and the same
   goes for a usage hold when `usage-hold` is left out, a disk space hold when `disk-hold` is, and
-  a ready release when `release-ready` is.
+  a ready release when `release-ready` is. With `script-wait` left out, an item whose script
+  waits for a person is at work as any running item: its steps and its cost count.
   Leaving out
   `stalled` hides a stalled step altogether: it isn't reported as slow instead. Leaving out `done`
   with no `--timeout` waits forever once the queue is empty.
 - **`--ignore <ticket>`** (#4302, repeat for more tickets) is for an item that waits for its owner
   while the rest of the queue goes on. It takes the ticket forms `queue retry` takes.
   - It ignores what the item needs a person for when the wait starts, not the item: its open gate
-    (by `step_id`), its failure, sign-off or already-fixed finding, or its ready-check hold. That
+    (by `step_id`), its failure, sign-off or already-fixed finding, its ready-check hold, or the
+    wait of a script of its run (by its step and the time it began). That
     alone doesn't end the wait. Another gate ends it, also one that opens beside the ignored one,
     and so does a failure after the item ran again, or a hold by a later check. Moving the item or
     marking it with `queue fixing` doesn't make its failure a new one.
@@ -907,9 +918,11 @@ such as an unknown repo.
   - What that result reported doesn't end the wait while it stays the same: a gate by its
     `step_id`, a failure, sign-off or already-fixed finding by its attempt (as `--ignore` tells
     them apart: the same reason and runs, and the run didn't end again), a ready-check hold by its
-    check, an item over the cost cap by its runs and the cap, and a held base branch by its hold.
+    check, an item over the cost cap by its runs and the cap, a held base branch by its hold, and
+    a script's wait for a person by its step and the time it began.
     Another gate of the same item, a failure after the item ran again, a hold by a later check, a
-    retried item still over the cap, another cap, or a base held again end it.
+    retried item still over the cap, another cap, a base held again, or a script's new message
+    end it.
   - The cursor says what was reported when that wait returned, not what is there when the next one
     starts, so anything that happened between the two waits ends the new one at once. Nothing is
     missed while the session reports.
@@ -1027,9 +1040,19 @@ that never comes. So each running step is compared with how long it usually take
   count. With too few there too, the limit is `stall_default_minutes`.
 - **`slow`** is a step past its limit. **`stalled`** is one past its limit that has also made no
   progress for `stall_floor_minutes`. For an agent that is no event, and nothing written to its log.
-  For a script it is no output, and it counts only for a script that has
-  [reported progress](workflow/language.md#script) in this attempt (#4123). Any other script may just
-  be quiet, so it is only ever `slow`.
+  A script is judged by the progress it [reports](workflow/language.md#script) and the wait it
+  says it is in (#4123, #4616):
+
+  | The script step | Past its limit it is | Its progress counts from |
+  |---|---|---|
+  | has reported no progress in this attempt, and says no wait | `slow` | (it may just be quiet) |
+  | has reported progress, and says no wait | `stalled` once its progress has stood still for `stall_floor_minutes`, even while it prints; else `slow` | the last change of its progress (an old conductor's row: its last output) |
+  | says it waits for a person (`event wait person`) | neither: the run or item asks a person instead | |
+  | says it waits quietly, before its `--until`, or with none | `slow` | |
+  | says it waits quietly, past its `--until` | as a script that says no wait | the `--until`, or a later change |
+
+  The same progress reported again doesn't count as a change, so a script that prints "still
+  running" while its count stands still becomes `stalled`.
 - **Waiting doesn't count.** Time spent waiting for a place in a pool, an outside source, a usage
   limit or a person is in neither the step's time nor its history, and a step that waits for a person
   isn't reported. So a script that holds a place in [the external pool](#the-external-pool) isn't

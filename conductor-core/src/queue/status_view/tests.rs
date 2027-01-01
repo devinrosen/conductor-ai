@@ -386,6 +386,8 @@ fn step_and_step_secs_come_from_the_running_step_or_the_gate() {
         child_run_id: None,
         progress: None,
         last_output_at: None,
+        progress_at: None,
+        script_wait: None,
     });
     let brief = BriefItem::of(&running, now);
     assert_eq!(brief.step.as_deref(), Some("implement"));
