@@ -371,7 +371,11 @@ items of other repos and other bases start as before.
 tag is on the default branch: the tagged commit itself or an earlier one, so a tag on a later
 commit of the default branch counts. A release PR closed without merging keeps the items
 waiting. The runner checks at most once a minute. Once it shipped, it fetches the default branch
-and pushes it as the new branch, then starts the first waiting item from it. A branch that exists
+and pushes it as the new branch, then starts the first waiting item from it. The shipped
+release's branch isn't needed: the `release` workflow deletes it after the merge (#4783), and the
+runner knows the release by its merged PR and its tag. An `--after-release` add in the short time
+after the branch is deleted and before the tag is pushed is refused as a release origin doesn't
+know; run it again once the tag is there. A branch that exists
 already is taken as it is when it contains the shipped release's tag. One that lacks it is never
 moved: its items park with the reason, `release/0.47.0 exists but lacks the shipped release
 v0.46.0 (its head is ...); merge origin/main into it, or delete it so the runner cuts it again,

@@ -264,7 +264,7 @@ Each of its jobs first looks its key up (`lookup-only`) and ends without buildin
 Rulesets:
 
 - **`main`:** PRs required, linear history (squash or rebase only), and `Format`, `Clippy`, `Test`, `Validate Workflows`, `Schema Diagram Count` and `Schema Diagram Sync` must pass.
-- **`release/**`:** `Format`, `Clippy`, `Test`, `Validate Workflows`, `Schema Diagram Count` and `Schema Diagram Sync` must pass to merge a PR; no deletion or force push. Repo admins may bypass it, because the branch's creation and its `release:` bump commit are pushed directly.
+- **`release/**`:** `Format`, `Clippy`, `Test`, `Validate Workflows`, `Schema Diagram Count` and `Schema Diagram Sync` must pass to merge a PR; no deletion or force push. Repo admins may bypass it, because the branch's creation and its `release:` bump commit are pushed directly. So the `release` workflow's `delete-release-branch` step deletes the shipped branch only in a run an admin started; for anyone else GitHub refuses the delete, and the step ends with a `release_manual_step` that `release-done` prints. The rule stays as it is.
 - **Tags:** `v*` tags can't be deleted or overwritten.
 
 The repo owner sets the required checks in the repository's rulesets (GitHub settings); a PR can't change them. `Schema Diagram Count` and `Schema Diagram Sync` are required since #4547: a base taken in without a conflict could leave the diagram's header one short of the migrations, and the merge steps look only at required checks. Both jobs run only when a migration, the diagram or `gen_schema_diagram.rs` changed. A job skipped by its `if` counts as passed, so other PRs aren't held up.

@@ -4445,6 +4445,59 @@ fn test_cleanup_removes_release_worktree_after_release_pr_merges() {
     }
 }
 
+/// What the `release` workflow's `delete-release-branch` step leaves (#4783): the worktree's
+/// HEAD was pushed to `release/1.0.0`, and the branch is then gone from the remote and from
+/// the registered checkout.
+fn push_then_delete_release_branch(rel: &ReleaseWorktree) {
+    git(
+        &["push", "-q", "origin", &format!("HEAD:refs/heads/{REL_BASE}")],
+        &rel.wt_path,
+    );
+    git(&["push", "-q", "origin", "--delete", REL_BASE], &rel.local);
+    git(&["fetch", "-q", "--prune", "origin"], &rel.local);
+    git(&["branch", "-D", REL_BASE], &rel.local);
+    assert!(!has_branch(&rel.local, REL_BASE));
+}
+
+/// With the release branch deleted on the remote and locally after a rebase merge, the
+/// release commits are on no branch anywhere: the cleanup still removes the release
+/// worktree, matched by the release PR's head commit (#4783).
+#[test]
+fn test_cleanup_removes_release_worktree_whose_release_branch_is_gone() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let rel = setup_release_worktree(&conn, &config, true);
+    let head = rev_parse(&rel.wt_path, "HEAD");
+    git(&["cherry-pick", &head], &rel.local);
+    push_then_delete_release_branch(&rel);
+
+    let result = cleanup_rel(&conn, &config, release_pr(REL_BASE, head, REL_MERGED));
+    assert_eq!(result.cleaned, 1);
+    assert_eq!(wt_rel_status(&conn), "merged");
+    assert!(!rel.wt_path.exists());
+    assert!(!has_branch(&rel.local, REL_BRANCH));
+}
+
+/// With the release branch gone too, a release worktree with a commit beyond the merged
+/// PR's head is still kept (#4783).
+#[test]
+fn test_cleanup_keeps_release_worktree_with_extra_commit_when_its_branch_is_gone() {
+    assert_release_worktree_kept(
+        "extra commit, release branch gone",
+        true,
+        |_, rel| {
+            let pr_head = rev_parse(&rel.wt_path, "HEAD");
+            git(&["cherry-pick", &pr_head], &rel.local);
+            push_then_delete_release_branch(rel);
+            fs::write(rel.wt_path.join("extra.txt"), "extra").unwrap();
+            git(&["add", "extra.txt"], &rel.wt_path);
+            git(&["commit", "-m", "extra"], &rel.wt_path);
+            pr_head
+        },
+        REL_MERGED,
+    );
+}
+
 /// Run one pass over a release-based worktree that must stay active and on disk.
 fn assert_release_worktree_kept(
     case: &str,

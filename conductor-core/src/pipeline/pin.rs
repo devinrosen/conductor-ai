@@ -116,6 +116,11 @@ pub struct ReleaseConfig {
     /// `"runkon-flow-v{version}"`. It must contain `{version}`, a rule the reader checks.
     #[schemars(extend("default" = "v{version}"))]
     pub tag: Option<String>,
+    /// `[release] deletes_branch`: whether the release deletes its `release/<version>` branch,
+    /// on origin and in the registered checkout, once its PR merged (#4783). Unset means `true`;
+    /// `false` keeps both, for a repo that goes on working on its release branches.
+    #[schemars(extend("default" = true))]
+    pub deletes_branch: Option<bool>,
 }
 
 impl ReleaseConfig {
@@ -1150,10 +1155,11 @@ mod tests {
             "base = \"0.32.0\"\n[release]\nmilestone = \"\"\nmerge_method = \"squash\"\n\
              check_before_merge = \"Test the build on a real iPhone\"\n\
              after_merge = [\"Tag v{version}\", \"Close the milestone\"]\n\
-             tag = \"runkon-flow-v{version}\"\n",
+             tag = \"runkon-flow-v{version}\"\ndeletes_branch = false\n",
         )
         .unwrap();
         assert_eq!(r.tag.as_deref(), Some("runkon-flow-v{version}"));
+        assert_eq!(r.deletes_branch, Some(false));
         assert_eq!(r.milestone.as_deref(), Some(""));
         assert_eq!(r.merge_method, ReleaseMergeMethod::Squash);
         assert_eq!(
@@ -1168,6 +1174,7 @@ mod tests {
         assert_eq!(r.milestone, None);
         assert!(r.after_merge.is_empty());
         assert_eq!(r.tag, None);
+        assert_eq!(r.deletes_branch, None);
         assert_eq!(release_of("base = \"0.32.0\"\n"), None);
     }
 
@@ -1191,6 +1198,14 @@ mod tests {
         assert!(msg.contains("unknown field `milestones`"), "{msg}");
         let msg = err_of("base = \"0.32.0\"\n[release]\nafter_merge = \"one line\"\n");
         assert!(msg.contains("after_merge"), "{msg}");
+        // `deletes_branch` is a boolean: a string, even "true", is refused (#4783).
+        for bad in ["\"no\"", "\"true\"", "1"] {
+            let msg = err_of(&format!(
+                "base = \"0.32.0\"\n[release]\ndeletes_branch = {bad}\n"
+            ));
+            assert!(msg.contains("pipeline.toml"), "{bad}: {msg}");
+            assert!(msg.contains("deletes_branch"), "{bad}: {msg}");
+        }
         // A tag without `{version}` would name the same tag for every release (#4476).
         let msg = err_of("base = \"0.32.0\"\n[release]\ntag = \"runkon-flow\"\n");
         assert!(msg.contains("pipeline.toml"), "{msg}");

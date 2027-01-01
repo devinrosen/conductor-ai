@@ -37,6 +37,7 @@ merge_method = "squash"
 check_before_merge = "the notes"
 after_merge = ["Install {version}"]
 tag = "v{version}"
+deletes_branch = true
 
 [queue]
 give_back_slot_after = "2m"

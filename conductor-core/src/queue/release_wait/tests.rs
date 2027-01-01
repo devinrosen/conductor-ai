@@ -253,6 +253,31 @@ fn a_release_is_known_by_its_branch_or_its_tag() {
     assert!(!live_release_known(&origin.repo, "0.3.0").unwrap());
 }
 
+/// The `release` workflow deletes the released branch after the merge (#4783): the live calls
+/// of the `--after-release` watch still know the release, find its tag and cut the next branch.
+#[test]
+fn a_shipped_release_whose_branch_is_gone_is_still_known_and_the_next_branch_is_cut() {
+    let origin = Origin::new();
+    origin.git(&["push", "-q", "origin", "HEAD:refs/heads/release/0.30.0"]);
+    let tagged = origin.ship_tagged_one_commit_later("0.30.0");
+    origin.git(&["push", "-q", "origin", "--delete", "release/0.30.0"]);
+    assert_eq!(origin.origin_head("release/0.30.0"), None);
+
+    assert!(
+        live_release_known(&origin.repo, "0.30.0").unwrap(),
+        "known by its tag"
+    );
+    assert_eq!(
+        live_tag_on_default(&origin.repo, "v0.30.0").unwrap(),
+        Some(tagged.clone())
+    );
+    assert_eq!(
+        live_ensure_branch(&origin.repo, "release/0.30.1", &tagged).unwrap(),
+        BranchOutcome::Created
+    );
+    assert_eq!(origin.origin_head("release/0.30.1"), Some(tagged));
+}
+
 #[test]
 fn a_release_is_known_by_the_tag_that_release_tag_names() {
     let origin = Origin::new();
