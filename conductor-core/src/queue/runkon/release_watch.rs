@@ -32,6 +32,9 @@ pub(super) struct Found {
     pub(super) state: ReleaseState,
     /// Its milestone, or why it couldn't be read.
     pub(super) milestone: Result<Option<Milestone>, String>,
+    /// Whether origin has its branch or tag, asked only of a release with no PR (#4742); `None`
+    /// when it wasn't asked or the lookup failed.
+    pub(super) on_origin: Option<bool>,
 }
 
 /// One release looked up.
@@ -163,7 +166,8 @@ fn look_up(launcher: &dyn QueueLauncher, releases: Vec<(Repo, String)>, budget: 
     batch
 }
 
-/// The release PR of `version`, its tag once the PR merged, and its milestone. The tag's name is
+/// The release PR of `version`, its tag once the PR merged, its milestone, and, with no PR,
+/// whether origin has its branch or tag. The tag's name is
 /// read from the registered checkout's `[release] tag` (#4476); a `pipeline.toml` that can't be
 /// read makes the release one that couldn't be checked, as a failed GitHub lookup does.
 fn look_up_one(launcher: &dyn QueueLauncher, repo: &Repo, version: &str) -> Result<Found, String> {
@@ -180,8 +184,23 @@ fn look_up_one(launcher: &dyn QueueLauncher, repo: &Repo, version: &str) -> Resu
     let milestone = launcher
         .milestone_issues(repo, version)
         .map_err(|e| e.to_string());
+    // A failed probe only leaves it unknown: the release was still checked.
+    let on_origin = match pr {
+        ReleasePr::None => match launcher.release_known(repo, version) {
+            Ok(known) => Some(known),
+            Err(e) => {
+                tracing::warn!(
+                    "queue: couldn't ask origin of {} about release {version}: {e}",
+                    repo.slug
+                );
+                None
+            }
+        },
+        _ => None,
+    };
     Ok(Found {
         state: ReleaseState { pr, tag, tag_sha },
         milestone,
+        on_origin,
     })
 }

@@ -36,7 +36,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConductorError, Result, SubprocessFailure};
-use crate::queue::QueueState;
+use crate::queue::{QueueItem, QueueState};
 use crate::repo::Repo;
 
 /// The prefix of a release branch.
@@ -248,6 +248,71 @@ pub fn waiting_text(version: &str, state: Option<&str>) -> String {
     }
 }
 
+/// Whether an unfinished item of `repo_id` among `items` goes into release `version`: its base is
+/// `release/<version>` (#4742). Parked and failed items count; merged, closed, handed-off and
+/// cancelled ones don't. `queue add --after-release` takes such a release though origin doesn't
+/// know it yet.
+pub fn queue_goes_into(items: &[QueueItem], repo_id: &str, version: &str) -> bool {
+    let branch = format!("{RELEASE_PREFIX}{version}");
+    items
+        .iter()
+        .any(|i| i.repo_id == repo_id && !i.state.is_finished() && i.base_branch.trim() == branch)
+}
+
+/// The circle of releases that an add of items for release `target`, waiting for `after`, would
+/// close (#4742): `[target, after, …, target]`, or `None` when there is none. The edges are those
+/// of `repo_id`'s items among `items` that still wait: the release of the item's base waits for
+/// its `after_release`.
+pub fn release_circle(
+    items: &[QueueItem],
+    repo_id: &str,
+    target: &str,
+    after: &str,
+) -> Option<Vec<String>> {
+    let mut edges: Vec<(String, String)> = items
+        .iter()
+        .filter(|i| i.repo_id == repo_id)
+        .filter_map(|i| {
+            let wait = i.after_release.as_ref()?;
+            if !wait.waiting(i.state.is_finished()) {
+                return None;
+            }
+            let from = release_version(i.base_branch.trim())?;
+            Some((from.to_string(), wait.version.clone()))
+        })
+        .collect();
+    edges.push((target.to_string(), after.to_string()));
+    edges.sort();
+    edges.dedup();
+    // A walk from `after`, each release with the path that reached it.
+    let mut seen: HashSet<String> = HashSet::from([after.to_string()]);
+    let mut paths: Vec<Vec<String>> = vec![vec![target.to_string(), after.to_string()]];
+    while let Some(path) = paths.pop() {
+        let last = path.last().expect("a path has a release").clone();
+        for (_, to) in edges.iter().filter(|(from, _)| *from == last) {
+            let mut next = path.clone();
+            next.push(to.clone());
+            if to == target {
+                return Some(next);
+            }
+            if seen.insert(to.clone()) {
+                paths.push(next);
+            }
+        }
+    }
+    None
+}
+
+/// What the release watch says of release `version` when nothing unfinished in the queue goes
+/// into it any more and origin has neither its branch nor its tag `tag` (#4742): the items that
+/// wait for it stay `pending` until a person removes them or the release appears.
+pub fn orphaned_text(version: &str, tag: &str) -> String {
+    format!(
+        "nothing in the queue goes into {RELEASE_PREFIX}{version} any more, and origin has \
+         neither {RELEASE_PREFIX}{version} nor tag {tag}"
+    )
+}
+
 /// Whether a release is ready to ship. With its GitHub milestone's issues: none is open. Without
 /// one (a Jira repo, or tickets queued with no milestone), by the queue's own items for its
 /// branch: there is one, and every one merged or was closed. A `handed_off` item doesn't count as
@@ -348,7 +413,8 @@ fn remote_tag(dir: &Path, tag: &str) -> Result<Option<String>> {
 /// Whether `repo`'s origin knows release `version`: it has its branch `release/<version>`, or its
 /// tag (`v<version>`, or as `[release] tag` in the registered checkout names it) once the branch
 /// is gone. A malformed `pipeline.toml` in the checkout is an error. `queue add --after-release`
-/// refuses a release it doesn't know, so a typo can't make items wait for ever.
+/// refuses a release that neither origin nor the queue knows, so a typo can't make items wait for
+/// ever; the runner's release watch asks it of a release with no PR (#4742).
 pub fn live_release_known(repo: &Repo, version: &str) -> Result<bool> {
     let dir = Path::new(&repo.local_path);
     let branch = format!("{RELEASE_PREFIX}{version}");
