@@ -8,7 +8,7 @@ name: Build Cache
 #
 #   clippy: Clippy
 #   test:   Test Build
-#   build:  Validate Workflows, Pipeline Scripts, Pipeline Base and Schema Diagram Sync
+#   build:  Validate Workflows, Pipeline Build and Schema Diagram Sync
 #
 # Each job first looks its key up and ends without building when the cache for the current
 # Cargo.lock and toolchain is there. A new release branch has no cache of its own at first: its

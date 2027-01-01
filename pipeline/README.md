@@ -60,8 +60,9 @@ conductor; domain pipelines (communication, business processes) are separate.
 
 The packaged base must pass its own fixture tests. `.conductor/tests/test-pipeline-base.sh`
 packages `HEAD`, extracts it and, with `PIPELINE_BASE_FULL=1`, runs the extracted `tests/run.sh`
-(the Pipeline Base CI job and a release that runs it on the machine set it; otherwise the case prints a `SKIP`
-line). It always checks that no test kept in the base exercises an excluded path through
+(the Pipeline Base CI parts and a release that runs it on the machine set it; otherwise the case prints a `SKIP`
+line). With `PIPELINE_BASE_PART=I/N` as well, that nested run is `run.sh --part I/N`, one of N parts
+(#4772). It always checks that no test kept in the base exercises an excluded path through
 `$SCRIPTS/`, `$TESTS_DIR/`, `$REPO_ROOT/.conductor/` or `lib_path`; a line marked
 `base-exclude-ok` (a reference guarded by an existence check) is skipped. It also checks that every
 workflow in the extracted base refers only to scripts, agents, child workflows, prompt snippets
@@ -2718,7 +2719,11 @@ them, whatever neither verify nor an earlier step passed on this commit runs on 
    because the check before it failed, the check failed. When it is skipped, renamed or missing, the
    check runs on the machine. Only name a check the job really runs: nothing in the base can tell.
    A name verify doesn't have is ignored. conductor-ai's CI has two of those, which only its own
-   release reads: `cargo build --workspace` and `pipeline base tests` (#4368).
+   release reads: `cargo build --workspace` and `pipeline base tests` (#4368). A suite that a matrix
+   job runs in parts (`run.sh --part ${{ matrix.part }}/N`) has its `ran:` step in the job that
+   waits for the parts (`if: ${{ !cancelled() }}`), after a step that fails unless every part
+   passed or was skipped, and with the parts' `if:`; conductor-ai's Pipeline Scripts and Pipeline
+   Base do so (#4772).
 2. **The `passed-tests` artifact,** for `cargo nextest` checks: `passed-tests.txt` and
    `failed-tests.txt`, one `<nextest binary ID> <test name>` per line. The machine lists its own
    tests and runs only those CI didn't pass, so a test that only this platform compiles still runs.

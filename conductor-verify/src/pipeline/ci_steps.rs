@@ -4,6 +4,11 @@
 //! job: the name is one verify uses, the step right before it runs that check's command, both
 //! run under the same condition, and neither may fail without failing the job.
 //!
+//! A suite run in parts (#4772) has the parts form instead: the `ran:` step is in the job that
+//! decides for a matrix job of parts, whose every part runs its share of the check's command, and
+//! it has the parts' condition; the step before it fails unless every job it waits for passed or
+//! was skipped.
+//!
 //! [`RELEASE_ONLY`] names are read by conductor-ai's release alone (`release-ci-checks.sh`,
 //! #4368). verify must not know them, or the merge workflow would skip a check on their word.
 
@@ -57,9 +62,161 @@ fn command_of(check: &str, crates: &[String]) -> Option<&'static str> {
     }
 }
 
+/// The command each part of a check run in N parts runs, and the `PIPELINE_BASE_PART` it sets, for
+/// the two checks that may run in parts.
+fn part_command(check: &str, n: u64) -> Option<(String, Option<String>)> {
+    let part = format!("${{{{ matrix.part }}}}/{n}");
+    match check {
+        "pipeline script tests" => Some((format!(".conductor/tests/run.sh --part {part}"), None)),
+        BASE_TESTS => Some((
+            ".conductor/tests/run.sh test-pipeline-base.sh".to_string(),
+            Some(part),
+        )),
+        _ => None,
+    }
+}
+
+/// The ids of the jobs `job` needs: `needs` is one id or a list.
+fn needs_of(job: &Value) -> Vec<String> {
+    match job.get("needs") {
+        Some(Value::String(n)) => vec![n.clone()],
+        Some(Value::Sequence(ns)) => ns
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The job `job` needs that is a matrix of parts (`strategy.matrix.part`), with its id.
+fn parts_job<'a>(ci: &'a Value, job: &Value) -> Option<(String, &'a Value)> {
+    needs_of(job).into_iter().find_map(|n| {
+        let p = ci.get("jobs")?.get(n.as_str())?;
+        p.get("strategy")?.get("matrix")?.get("part")?;
+        Some((n, p))
+    })
+}
+
+/// The composite action that decides Pipeline Scripts and Pipeline Base. It owns the rule that
+/// Detect Changes must have succeeded and the build and the parts passed or were skipped.
+const VERDICT_ACTION: &str = "./.github/actions/pipeline-verdict";
+
+/// What is wrong with the `ran:` step `steps[i]` of `check`, in job `job`, that decides for the
+/// parts job `pid`.
+fn parts_problems(
+    check: &str,
+    (job, steps, i): (&Value, &[Value], usize),
+    (pid, parts): (&str, &Value),
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let step = &steps[i];
+    // Not `skipped` in a cancelled run (#4775): a skipped check reads as passed.
+    let job_if = text(job, "if");
+    if !["${{ !cancelled() }}", "always()"].contains(&job_if) {
+        problems.push(format!(
+            "its job has the `if` `{job_if}`, not `${{{{ !cancelled() }}}}`"
+        ));
+    }
+    let needs = needs_of(job);
+    let waits_for: Vec<String> = std::iter::once(pid.to_string())
+        .chain(needs_of(parts))
+        .collect();
+    for n in &waits_for {
+        if !needs.contains(n) {
+            problems.push(format!("its job doesn't wait for {n}"));
+        }
+    }
+    let matrix: Vec<Option<u64>> = parts
+        .get("strategy")
+        .and_then(|s| s.get("matrix"))
+        .and_then(|m| m.get("part"))
+        .and_then(Value::as_sequence)
+        .map(|ps| ps.iter().map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let n = matrix.len() as u64;
+    if n < 2 || matrix != (1..=n).map(Some).collect::<Vec<_>>() {
+        problems.push(format!(
+            "the parts of {pid} are {matrix:?}, not 1 to N for an N of 2 or more"
+        ));
+    }
+    let name = format!("{} (${{{{ matrix.part }}}}/{n})", text(job, "name"));
+    if text(parts, "name") != name {
+        problems.push(format!("{pid} isn't named `{name}`"));
+    }
+    let (want, want_part) = part_command(check, n).unwrap();
+    let parts_steps = parts
+        .get("steps")
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+    let command = parts_steps
+        .iter()
+        .find(|s| s.get("if").is_none() && text(s, "run").trim() == want);
+    match command {
+        None => problems.push(format!(
+            "{pid} doesn't run `{want}` in a step without an `if`"
+        )),
+        Some(command) => {
+            let env = |key: &str| command.get("env").map(|e| text(e, key).to_string());
+            if check == BASE_TESTS && env("PIPELINE_BASE_FULL").as_deref() != Some("1") {
+                problems.push(format!("{pid} doesn't set PIPELINE_BASE_FULL to \"1\""));
+            }
+            if let Some(part) = want_part {
+                if env("PIPELINE_BASE_PART").as_deref() != Some(part.as_str()) {
+                    problems.push(format!("{pid} doesn't set PIPELINE_BASE_PART to `{part}`"));
+                }
+            }
+        }
+    }
+    if text(parts, "if") != text(step, "if") {
+        problems.push(format!("it has another `if` than its parts job {pid}"));
+    }
+    let Some(verdict) = steps[..i]
+        .iter()
+        .rev()
+        .find(|s| !text(s, "name").starts_with(RAN))
+    else {
+        problems.push("no step decides before it".to_string());
+        return problems;
+    };
+    if verdict.get("if").is_some() {
+        problems.push("the step before it has an `if`".to_string());
+    }
+    if text(verdict, "uses") != VERDICT_ACTION {
+        problems.push(format!("the step before it doesn't use {VERDICT_ACTION}"));
+        return problems;
+    }
+    for n in &waits_for {
+        let result = format!("${{{{ needs.{n}.result }}}}");
+        let input = match n.as_str() {
+            "changes" => "changes",
+            n if n == pid => "parts",
+            _ => "build",
+        };
+        if verdict.get("with").map_or("", |w| text(w, input)) != result {
+            problems.push(format!(
+                "the step before it doesn't read the result of {n} as `{input}`"
+            ));
+        }
+    }
+    if [job, parts, verdict, step]
+        .into_iter()
+        .chain(command)
+        .any(|v| v.get("continue-on-error").is_some())
+    {
+        problems.push("continue-on-error hides a failure".to_string());
+    }
+    problems
+}
+
 /// The `ran:` names of the workflow `yaml`, and what is wrong with them.
 fn ran_steps(yaml: &str, cfg: &VerifyConfig) -> (Vec<String>, Vec<String>) {
-    let ci: Value = serde_yml::from_str(yaml).unwrap();
+    ran_steps_of(&serde_yml::from_str(yaml).unwrap(), cfg)
+}
+
+/// [`ran_steps`] of a parsed workflow.
+fn ran_steps_of(ci: &Value, cfg: &VerifyConfig) -> (Vec<String>, Vec<String>) {
     let crates = cfg.crates.clone().unwrap_or_default();
     let plan = decide(Some(&[]), cfg, &[], &WorkflowIndex::default());
     let mut names = Vec::new();
@@ -82,6 +239,15 @@ fn ran_steps(yaml: &str, cfg: &VerifyConfig) -> (Vec<String>, Vec<String>) {
                 problem("no command is known that covers it".to_string());
                 continue;
             };
+            if let Some((pid, parts)) =
+                parts_job(ci, job).filter(|_| part_command(check, 2).is_some())
+            {
+                let at = (job, steps.as_slice(), i);
+                for what in parts_problems(check, at, (pid.as_str(), parts)) {
+                    problem(what);
+                }
+                continue;
+            }
             let Some(before) = steps[..i]
                 .iter()
                 .rev()
@@ -188,8 +354,8 @@ fn a_ran_step_that_doesnt_match_its_job_is_found() {
             "doesn't run `cargo build --workspace`",
         ),
         (
-            "      - name: \"ran: cargo build --workspace\"\n        if: needs.changes.outputs.pipeline_scripts == 'true'\n",
             "      - name: \"ran: cargo build --workspace\"\n",
+            "      - name: \"ran: cargo build --workspace\"\n        if: needs.changes.outputs.rust == 'true'\n",
             "another `if`",
         ),
         (
@@ -216,6 +382,132 @@ fn a_ran_step_that_doesnt_match_its_job_is_found() {
     for (from, to, want) in cases {
         let got = problems(&broken(from, to));
         assert!(got.iter().any(|p| p.contains(want)), "{to}: {got:?}");
+    }
+}
+
+/// `ci` with the value at `path` of job `id` set to the YAML `value`, or removed when it is `None`.
+/// A key `<field>~<text>` (`run~`, `uses~`) picks, from a list of steps, the one whose `<field>`
+/// contains `<text>`.
+fn with_job(ci: &Value, id: &str, path: &[&str], value: Option<&str>) -> Value {
+    let mut ci = ci.clone();
+    let mut at = ci.get_mut("jobs").and_then(|j| j.get_mut(id)).unwrap();
+    let (last, path) = path.split_last().unwrap();
+    for key in path {
+        at = match key.split_once('~') {
+            Some((field, want)) => at
+                .as_sequence_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|s| text(s, field).contains(want))
+                .unwrap(),
+            None => at.get_mut(*key).unwrap(),
+        };
+    }
+    let map = at.as_mapping_mut().unwrap();
+    match value {
+        Some(v) => {
+            map.insert(Value::from(*last), serde_yml::from_str(v).unwrap());
+        }
+        None => {
+            assert!(map.remove(*last).is_some(), "{id}: {last}");
+        }
+    }
+    ci
+}
+
+/// Pipeline Scripts and Pipeline Base run in parts (#4772): each part runs its share of the
+/// suite, under the same `if` as the `ran:` step, and the job that carries the `ran:` step fails
+/// unless the build and every part passed or were skipped. A part that is missing, or that runs
+/// something else, is found.
+#[test]
+fn the_pipeline_parts_cover_their_suite_and_their_job_waits_for_them() {
+    let cfg = config();
+    let ci: Value = serde_yml::from_str(&ci_yml()).unwrap();
+    assert_eq!(ran_steps_of(&ci, &cfg).1, Vec::<String>::new());
+    let scripts_run = "run~.conductor/tests/run.sh --part";
+    let base_run = "run~.conductor/tests/run.sh test-pipeline-base.sh";
+    let scripts_verdict = "uses~pipeline-verdict";
+    let cases: [(&str, &[&str], Option<&str>, &str); 12] = [
+        // A part missing from the matrix, and one more than the command says.
+        (
+            "pipeline-scripts-part",
+            &["strategy", "matrix", "part"],
+            Some("[1]"),
+            "not 1 to N",
+        ),
+        (
+            "pipeline-base-part",
+            &["strategy", "matrix", "part"],
+            Some("[1, 2, 3]"),
+            "doesn't set PIPELINE_BASE_PART to `${{ matrix.part }}/3`",
+        ),
+        (
+            "pipeline-scripts-part",
+            &["name"],
+            Some("Pipeline Scripts (${{ matrix.part }}/3)"),
+            "isn't named `Pipeline Scripts (${{ matrix.part }}/2)`",
+        ),
+        // A part that runs the whole suite, or the whole nested one.
+        (
+            "pipeline-scripts-part",
+            &["steps", scripts_run, "run"],
+            Some(".conductor/tests/run.sh"),
+            "doesn't run `.conductor/tests/run.sh --part ${{ matrix.part }}/2`",
+        ),
+        (
+            "pipeline-base-part",
+            &["steps", base_run, "env", "PIPELINE_BASE_PART"],
+            None,
+            "doesn't set PIPELINE_BASE_PART",
+        ),
+        // The job doesn't wait for its parts: it is held to the plain form.
+        (
+            "pipeline-scripts",
+            &["needs"],
+            Some("[changes, pipeline-build]"),
+            "the step before it doesn't run `.conductor/tests/run.sh`",
+        ),
+        (
+            "pipeline-base",
+            &["needs"],
+            Some("[changes, pipeline-base-part]"),
+            "doesn't wait for pipeline-build",
+        ),
+        // The verdict doesn't read or check a part's result.
+        (
+            "pipeline-scripts",
+            &["steps", scripts_verdict, "with", "parts"],
+            None,
+            "doesn't read the result of pipeline-scripts-part as `parts`",
+        ),
+        (
+            "pipeline-scripts",
+            &["steps", scripts_verdict, "uses"],
+            Some("./.github/actions/pipeline-verdict-other"),
+            "doesn't use ./.github/actions/pipeline-verdict",
+        ),
+        // Skipped, so passed, in a run a newer push cancelled.
+        ("pipeline-base", &["if"], None, "not `${{ !cancelled() }}`"),
+        // The parts run when the `ran:` step doesn't.
+        (
+            "pipeline-scripts-part",
+            &["if"],
+            Some("needs.changes.outputs.pipeline_base == 'true'"),
+            "another `if` than its parts job pipeline-scripts-part",
+        ),
+        (
+            "pipeline-base-part",
+            &["continue-on-error"],
+            Some("true"),
+            "continue-on-error",
+        ),
+    ];
+    for (job, path, value, want) in cases {
+        let got = ran_steps_of(&with_job(&ci, job, path, value), &cfg).1;
+        assert!(
+            got.iter().any(|p| p.contains(want)),
+            "{job} {path:?} = {value:?}: {got:?}"
+        );
     }
 }
 

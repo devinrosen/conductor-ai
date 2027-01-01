@@ -1,0 +1,35 @@
+name: Pipeline verdict
+description: >
+  The verdict of Pipeline Scripts and Pipeline Base (#4772): Detect Changes must have succeeded,
+  and the build and the parts must have passed or been skipped (a matrix job's result is failure
+  when any part fails, cancelled when any is cancelled, skipped when its `if` was false).
+  pipeline::ci_steps holds both jobs to using it. Run it after checkout.
+inputs:
+  changes:
+    description: The result of Detect Changes.
+    required: true
+  build:
+    description: The result of Pipeline Build.
+    required: true
+  parts:
+    description: The result of the parts job.
+    required: true
+  suite:
+    description: The suite's name, for the log.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: The build and all parts passed or were skipped
+      shell: bash
+      env:
+        CHANGES: ${{ inputs.changes }}
+        BUILD: ${{ inputs.build }}
+        PARTS: ${{ inputs.parts }}
+        SUITE: ${{ inputs.suite }}
+      run: |
+        echo "Detect Changes: $CHANGES, Pipeline Build: $BUILD, $SUITE (parts): $PARTS"
+        ok() { [ "$1" = success ] || [ "$1" = skipped ]; }
+        [ "$CHANGES" = success ] || { echo "Detect Changes did not succeed"; exit 1; }
+        ok "$BUILD" || { echo "Pipeline Build failed or was cancelled"; exit 1; }
+        ok "$PARTS" || { echo "a part failed or was cancelled"; exit 1; }
