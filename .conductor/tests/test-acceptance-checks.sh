@@ -278,7 +278,9 @@ new_repo "$CONFIG" "${CI_YML}
         run: echo ran"
 commit_file "$repo" .conductor/tests/run.sh 'echo "run.sh $*" >> "$STUB/calls"; echo "passed: 1, failed: 0"' "run.sh"
 change .conductor/scripts/foo.sh
-record "$HEAD_SHA" '["test targets compile","cargo fmt","cargo clippy -p core","cargo nextest -p core","pipeline script tests (near)"]'
+# A change under .conductor/scripts also needs `conductor workflow validate`, which would start the
+# conductor on PATH: CI has none there.
+record "$HEAD_SHA" '["test targets compile","conductor workflow validate","cargo fmt","cargo clippy -p core","cargo nextest -p core","pipeline script tests (near)"]'
 ci completed "$FMT_OK"
 checks checks
 assert_exit 0
