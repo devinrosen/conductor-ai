@@ -22,8 +22,8 @@ echo "$*" >> "$d/calls"
 [ ! -f "$d/gh_fail" ] || { echo "HTTP 401: Bad credentials" >&2; exit 1; }
 or() { if [ -f "$d/$1" ]; then cat "$d/$1"; else echo '[]'; fi; }
 case " $* " in
-  "pr list "*" --base "*" --state open "*) or base.json; exit 0 ;;
-  "pr list "*" --head "*" --state open "*) or head.json; exit 0 ;;
+  " pr list "*" --base "*" --state open "*) or base.json; exit 0 ;;
+  " pr list "*" --head "*" --state open "*) or head.json; exit 0 ;;
 esac
 echo "gh stub: unexpected call: $*" >&2
 exit 1
