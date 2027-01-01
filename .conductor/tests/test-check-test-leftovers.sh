@@ -4,7 +4,7 @@
 # folder names the test (#4431), one outside any still fails; a missing folder or wrong usage exits
 # 2, never a pass.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 CHECK="$REPO_ROOT/scripts/check-test-leftovers.sh"
 

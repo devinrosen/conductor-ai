@@ -2,7 +2,7 @@
 # triage-coverage.sh: triage-reviews classifies every blocking finding of the round, including
 # the ones the review gate's feedback doesn't name (#3737).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 run_cov() { # PRIOR_CONTEXTS
   run_script triage-coverage.sh "PRIOR_CONTEXTS=$1"

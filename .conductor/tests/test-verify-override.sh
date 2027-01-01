@@ -5,7 +5,7 @@
 # record`, and the messages for a result that doesn't fit pipeline/verify-result.schema.json
 # or doesn't name its stage, which name the script, its layer and the field.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] || die "VERIFY_CONFIG_CONDUCTOR is not set (run.sh sets it)"
 read -ra CONDUCTOR <<< "$VERIFY_CONFIG_CONDUCTOR"

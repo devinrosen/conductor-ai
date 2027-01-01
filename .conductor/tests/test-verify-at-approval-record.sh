@@ -8,7 +8,7 @@
 # one device suite, as in test-acceptance-checks.sh. The workflow wiring is in conductor-core's
 # workflow::tests::device_at_approval.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.44.0 or later"

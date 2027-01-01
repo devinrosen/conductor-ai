@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fetch-previous-round.sh against a stub gh: which review's findings reach the reviewers (#3465).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"

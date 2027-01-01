@@ -3,7 +3,7 @@
 # the scripts that use it (test-ci-check-result.sh, test-release-ci-checks.sh,
 # test-verify-and-merge-wait.sh) run it through lib-pr-checks.sh with a stub gh.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 PY="$SCRIPTS/newest-check-run.py"
 run() { python3 -I -B "$PY" "$@"; }

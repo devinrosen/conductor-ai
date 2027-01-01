@@ -5,7 +5,7 @@
 # paired-start-ci.sh beside a stub of the base's wait-for-pr-checks. Not in the pipeline base,
 # like the workflow.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 export GH_RETRY_DELAYS=0
 WF="$REPO_ROOT/.conductor/workflows/paired-start.wf"

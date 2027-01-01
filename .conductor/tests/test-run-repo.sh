@@ -2,7 +2,7 @@
 # run.sh --repo DIR (#3595): a downstream repo's own fixture tests run on the base's harness,
 # loading lib.sh and base libraries from the base through CONDUCTOR_PIPELINE_BASE.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 RUN_SH="$TESTS_DIR/run.sh"
 
@@ -16,9 +16,9 @@ make_repo() {
 set -u
 # shellcheck source=/dev/null
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
-  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")" || exit 1
 # shellcheck source=/dev/null
-source "$(lib_path lib-diff-range.sh)"
+source "$(lib_path lib-diff-range.sh)" || exit 1
 type resolve_diff_range >/dev/null && echo "loaded base lib"
 EOF2
   cat > "$d/.conductor/tests/test-x.sh" <<EOF2
@@ -26,7 +26,7 @@ EOF2
 set -uo pipefail
 # shellcheck source=/dev/null
 source "\$(d=\$(dirname "\$0"); [ -f "\$d/lib.sh" ] && echo "\$d/lib.sh" \\
-  || echo "\${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/tests/lib.sh")"
+  || echo "\${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/tests/lib.sh")" || exit 1
 case_begin "repo script loads a base library"
 run_script x.sh
 assert_exit 0

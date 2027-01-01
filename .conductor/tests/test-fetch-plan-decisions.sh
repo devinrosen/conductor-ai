@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fetch-plan-decisions.sh against a stub gh: which plan-gate decisions reach the reviewers (#3484).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   pr.json    the PR object `gh api repos/o/r/pulls/7` prints

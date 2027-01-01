@@ -2,7 +2,7 @@
 # record-review-acceptance.sh: the comment that shows who accepted which findings at
 # iterate-pr's review stop (#3853), against a stub gh and a stub conductor.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 

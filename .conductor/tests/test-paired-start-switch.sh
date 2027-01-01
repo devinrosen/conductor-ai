@@ -5,7 +5,7 @@
 # run, change nothing. `cargo` and `gh` are stubs; git is real. Not in the pipeline base, like the
 # script.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 export GH_RETRY_DELAYS=0
 

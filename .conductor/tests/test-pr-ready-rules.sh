@@ -5,13 +5,13 @@
 # against the stub gh of lib-verify-and-merge.sh. The floor under the rules has its unit tests in
 # conductor-core's pipeline::pr_ready.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
 command -v python3 >/dev/null 2>&1 || die "python3 is not installed"
 
-source "$(dirname "$0")/lib-verify-and-merge.sh"
+source "$(dirname "$0")/lib-verify-and-merge.sh" || exit 1
 
 case_begin "the rules: every rule passes, fails and meets missing data (pr_ready_rules_test.py)"
 out=$(python3 -B "$(dirname "$0")/pr_ready_rules_test.py" 2>&1) || fail "$out"

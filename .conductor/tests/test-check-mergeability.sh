@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # check-mergeability.sh against a stub gh: a failed lookup fails the step (#3537).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   out.N     stdout of the Nth `gh pr view` call (the last file repeats)

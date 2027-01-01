@@ -3,12 +3,13 @@
 # the repo layer prints a canned result for most cases; the last ones run the real verify.sh
 # and `conductor pipeline verify --stage device --defer` in a command-mode scratch repo.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # new_case — a scratch repo with one commit, cd'd into, and a repo layer whose verify.sh logs
 # its VERIFY_STAGE and VERIFY_DEFER and prints $STUB_RESULT (raw, so a case can print garbage).
 new_case() {
   repo=$(scratch_repo)
+  need_path "$repo" "new_case: repo"
   commit_file "$repo" a.txt a init
   cd "$repo" || die "cd failed"
   layer=$(scratch_dir)

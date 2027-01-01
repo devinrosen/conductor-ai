@@ -4,7 +4,7 @@
 # branch. `gh` and `conductor` are stubs; the host's origin is a real bare repo, where the stub's
 # POST creates the branch. Not in the pipeline base, like the script.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 export GH_RETRY_DELAYS=0
 

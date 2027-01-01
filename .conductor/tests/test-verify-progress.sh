@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # verify-progress.sh: compares the last two verify signatures (#3486).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # v CONTEXT COUNT FAILURES_JSON — a verify entry whose structured_output is a JSON string.
 v() {

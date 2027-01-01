@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # verify-next.sh: what verify.wf does after a failed round of stages (#4115).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # round STAGE COUNT FAILURES_JSON [FIX_CHECKS] — a `verify` summary entry whose
 # structured_output (a JSON string) failed at STAGE; STAGE "pass" is a passing round. The

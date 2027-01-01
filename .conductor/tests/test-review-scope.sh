@@ -5,7 +5,7 @@
 # emits review_head, the commit the reviewers read (#3860). SCOPE=resolution, the re-review
 # after a base conflict, limits an incremental review to the PR's files that changed (#4211).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
@@ -46,6 +46,7 @@ review() {
 # new_case — a scratch repo with two commits ($base, then $head) and a stub with no reviews.
 new_case() {
   repo=$(scratch_repo)
+  need_path "$repo" "new_case: repo"
   commit_file "$repo" README.md base init
   base=$(git -C "$repo" rev-parse HEAD)
   commit_file "$repo" README.md next second

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # submit-review.sh end to end against a stub gh: the posted-review lookup (#3331).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
@@ -156,6 +156,7 @@ PRIOR='{"overall_approved":false,"reviewed_by":"Correctness","summary":"s",
 # new_case — scratch repo with a non-pipeline change, a stub dir in $stub, and cd into the repo.
 new_case() {
   repo=$(scratch_repo)
+  need_path "$repo" "new_case: repo"
   cd "$repo" || die "cd failed"
   commit_file "$repo" README.md base init
   git update-ref refs/remotes/origin/main HEAD

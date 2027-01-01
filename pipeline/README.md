@@ -248,10 +248,14 @@ base's `lib.sh` with
 
 ```bash
 source "$(d=$(dirname "$0"); [ -f "$d/lib.sh" ] && echo "$d/lib.sh" \
-  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/tests/lib.sh")"
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/tests/lib.sh")" || exit 1
 ```
 
 and a repo script under test loads base libraries with the `lib_path` bootstrap ([above](#scripts-and-libraries-in-overrides)).
+The `|| exit 1` stops a test file whose library didn't load, before it goes on in the wrong folder (#4784). run.sh fails
+a file of its own `.conductor/tests` without it, and prints a `WARN` line for a repo test without it; a later minor
+release will fail those too. `run.sh --case TEXT` runs only the cases whose name contains TEXT
+([.conductor/tests/README.md](../.conductor/tests/README.md#running-some-cases---case)).
 `--repo` needs a base of 0.26.0 or later; the action itself fetches any released base. Add `.conductor/pipeline.toml` to the
 CI path filter, so a pin change re-runs the tests.
 

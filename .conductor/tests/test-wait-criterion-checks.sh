@@ -3,7 +3,7 @@
 # needs_check is settled from the GitHub check it names, on the verified head only, and
 # merge-gate.sh reads the rewritten report.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   checks/<name, URL-encoded>/<n>.json

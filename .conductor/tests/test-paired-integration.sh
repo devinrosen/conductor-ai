@@ -4,7 +4,7 @@
 # `gh` and the built `conductor` are stubs; git is real, with a scratch library and host. Not in the
 # pipeline base, like the script.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is required"
 export GH_RETRY_DELAYS=0

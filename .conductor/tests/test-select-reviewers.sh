@@ -2,7 +2,7 @@
 # select-reviewers.sh against a stub gh: the disputed-only re-review's selection and the
 # carry check (#3720).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
@@ -55,6 +55,7 @@ review() {
 # new_case — a scratch repo (cd into it) and a stub with the disputed review on HEAD.
 new_case() {
   repo=$(scratch_repo)
+  need_path "$repo" "new_case: repo"
   cd "$repo" || die "cd failed"
   commit_file "$repo" README.md base init
   head=$(git rev-parse HEAD)
