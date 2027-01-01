@@ -504,7 +504,7 @@ fn a_branch_the_merge_checks_refused_recommends_the_push_before_the_retry() {
         does.contains("refuse until the local branch is the PR head"),
         "{does}"
     );
-    assert!(text.contains("push origin HEAD:feat/test"), "{text}");
+    assert!(text.contains("push origin HEAD:'feat/test'"), "{text}");
 
     // Pushed by hand since: the plain retry is the one to run again.
     git_fixture(
