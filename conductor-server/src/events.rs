@@ -1,3 +1,4 @@
+use conductor_core::milestones::ReleasedMilestone;
 use conductor_core::workflow::StepProgress;
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -25,6 +26,9 @@ pub enum ConductorEvent {
         run_id: String,
         worktree_id: Option<String>,
         status: String,
+        /// The milestone the run releases, as the run's `releases_milestone` has it (#4716):
+        /// `null` for every run but a top-level `release` run of a repo's open milestone.
+        releases_milestone: Option<ReleasedMilestone>,
     },
     #[serde(rename = "workflow_step_status_changed")]
     WorkflowStepStatusChanged {
@@ -173,8 +177,28 @@ mod tests {
                     run_id: "r".into(),
                     worktree_id: None,
                     status: "running".into(),
+                    releases_milestone: None,
                 },
-                json!({"run_id": "r", "worktree_id": null, "status": "running"}),
+                json!({
+                    "run_id": "r", "worktree_id": null, "status": "running",
+                    "releases_milestone": null,
+                }),
+            ),
+            (
+                ConductorEvent::WorkflowRunStatusChanged {
+                    run_id: "r".into(),
+                    worktree_id: None,
+                    status: "running".into(),
+                    releases_milestone: Some(ReleasedMilestone {
+                        repo: "app".into(),
+                        number: 28,
+                        title: "1.19.1".into(),
+                    }),
+                },
+                json!({
+                    "run_id": "r", "worktree_id": null, "status": "running",
+                    "releases_milestone": {"repo": "app", "number": 28, "title": "1.19.1"},
+                }),
             ),
             (
                 ConductorEvent::WorkflowStepStatusChanged {
@@ -265,6 +289,7 @@ mod tests {
                     run_id: "".into(),
                     worktree_id: None,
                     status: "".into(),
+                    releases_milestone: None,
                 },
                 "workflow_run_status_changed",
             ),

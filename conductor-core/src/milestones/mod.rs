@@ -136,8 +136,24 @@ pub struct OpenMilestone {
     pub description: Option<String>,
     /// Its page on GitHub.
     pub url: String,
+    /// True when this server's queue has merged a ticket of the milestone, or has an item for one
+    /// that has started: it is `merged` or has a run recorded, in any state, failed and cancelled
+    /// ones included. The ready check's run doesn't count. False when no item of its tickets has
+    /// started here, and once those items are cleared.
+    pub worked_here: bool,
     /// Its issues, open and closed, by number. Pull requests aren't listed.
     pub tickets: Vec<MilestoneTicket>,
+}
+
+/// The milestone that a `release` run releases (#4716).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasedMilestone {
+    /// The slug of the run's repo.
+    pub repo: String,
+    pub number: u64,
+    /// The release's version.
+    pub title: String,
 }
 
 /// An issue in an open milestone.
@@ -208,10 +224,16 @@ pub struct MilestoneTicketDetail {
 /// The stored open milestones of every GitHub repo. A repo that was never synced is listed without
 /// any.
 pub fn list_milestones(conn: &Connection) -> Result<MilestoneList> {
+    // Before the read transaction: the queue's stores open transactions of their own.
+    let in_milestones: HashSet<String> = store::all_ticket_ids(conn)?
+        .into_values()
+        .flat_map(|ids| ids.into_values())
+        .collect();
+    let started = crate::queue::store::started_tickets(conn, &in_milestones)?;
     // One read transaction, so that the answer doesn't mix the data of two syncs.
     let tx = conn.unchecked_transaction()?;
     let known = KnownRepos::read(&tx)?;
-    let repos = read_milestones(&tx, &known)?;
+    let repos = read_milestones(&tx, &known, &started)?;
     let repos = repos
         .into_iter()
         .map(|(_, milestones)| milestones)
@@ -220,10 +242,12 @@ pub fn list_milestones(conn: &Connection) -> Result<MilestoneList> {
 }
 
 /// The stored open milestones of each repo of `known` whose tickets come from GitHub, by slug,
-/// with the repo. `conn` is the read transaction that `known` was read in.
+/// with the repo. `conn` is the read transaction that `known` was read in. `started` holds
+/// `(repo ID, ticket number)` of the tickets whose queue item has started, for `worked_here`.
 fn read_milestones<'k>(
     conn: &Connection,
     known: &'k KnownRepos,
+    started: &HashSet<(String, u64)>,
 ) -> Result<Vec<(&'k KnownRepo, RepoMilestones)>> {
     // One query for each kind of row, for every repo (#4497).
     let mut contents = store::all_contents(conn)?;
@@ -235,9 +259,21 @@ fn read_milestones<'k>(
         .map(|repo| {
             let contents = contents.remove(&repo.row.id).unwrap_or_default();
             let ids = ids.remove(&repo.row.id).unwrap_or_default();
-            (repo, known.milestones_of(repo, contents, &ids))
+            (repo, known.milestones_of(repo, contents, &ids, started))
         })
         .collect())
+}
+
+/// The open milestone of each `(repo ID, title)` of `pairs` that has one, by that pair, for the
+/// `releases_milestone` of runs (#4716). One query for any number of pairs, and none for none.
+pub(crate) fn released_milestones(
+    conn: &Connection,
+    pairs: &[(&str, &str)],
+) -> Result<HashMap<(String, String), ReleasedMilestone>> {
+    if pairs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    store::open_milestones_titled(conn, pairs)
 }
 
 /// The stored ticket `number` of the repo with the slug `repo`. An error when no repo has the slug,
@@ -358,12 +394,14 @@ impl KnownRepos {
             .find(|repo| repo.has_name(name))
     }
 
-    /// The milestones of `repo`, from its stored `contents` and the IDs of its tickets.
+    /// The milestones of `repo`, from its stored `contents` and the IDs of its tickets. `started`
+    /// is as [`read_milestones`] has it.
     fn milestones_of(
         &self,
         repo: &KnownRepo,
         contents: Contents,
         ids: &HashMap<u64, String>,
+        started: &HashSet<(String, u64)>,
     ) -> RepoMilestones {
         let Contents {
             milestones,
@@ -378,7 +416,11 @@ impl KnownRepos {
                 .push(blocker);
         }
         let mut tickets_of: HashMap<u64, Vec<MilestoneTicket>> = HashMap::new();
+        let mut worked: HashSet<u64> = HashSet::new();
         for ticket in tickets {
+            if started.contains(&(repo.row.id.clone(), ticket.number)) {
+                worked.insert(ticket.milestone_number);
+            }
             let blockers = blockers_of.remove(&ticket.number).unwrap_or_default();
             tickets_of
                 .entry(ticket.milestone_number)
@@ -393,6 +435,7 @@ impl KnownRepos {
                 .into_iter()
                 .map(|m| OpenMilestone {
                     tickets: tickets_of.remove(&m.number).unwrap_or_default(),
+                    worked_here: worked.contains(&m.number),
                     number: m.number,
                     title: m.title,
                     description: m.description,

@@ -739,3 +739,149 @@ fn what_is_read_for_every_repo_at_once_is_what_is_read_for_each_repo() {
     let tickets: usize = beta.milestones.iter().map(|m| m.tickets.len()).sum();
     assert_eq!(tickets, 4);
 }
+
+/// `worked_here` of a milestone (#4716): whether this server's queue started one of its tickets.
+mod worked_here {
+    use super::*;
+    use crate::milestones::test_support::{store_synced, SeedMilestone, SeedTicket};
+    use crate::queue::{
+        edit_item, insert_item, park_item, remove_item, CheckState, ItemCheck, ParkedFrom,
+        QueueItem, QueueState,
+    };
+
+    /// alpha (`r1`) with milestones 1 (ticket 1) and 2 (ticket 2).
+    fn two_milestones() -> Connection {
+        let conn = db();
+        let milestones = [
+            SeedMilestone::new("o/alpha", 1, "1.0", None),
+            SeedMilestone::new("o/alpha", 2, "2.0", None),
+        ];
+        let tickets = [
+            SeedTicket::new(1, 1, MilestoneIssueState::Open),
+            SeedTicket::new(2, 2, MilestoneIssueState::Done),
+        ];
+        store_synced(&conn, "r1", "o/alpha", &milestones, &tickets, at(0, 0));
+        conn
+    }
+
+    /// Queue ticket 1 of alpha and make its item what `change` says. Returns its ID.
+    fn queue_ticket_1(conn: &Connection, change: impl Fn(&mut QueueItem)) -> String {
+        let id = insert_item(conn, "r1", "1");
+        edit_item(conn, &id, change).unwrap();
+        id
+    }
+
+    /// `(number, worked_here)` of alpha's milestones.
+    fn worked(conn: &Connection) -> Vec<(u64, bool)> {
+        let milestones = repo_of(conn, "alpha").milestones;
+        milestones
+            .iter()
+            .map(|m| (m.number, m.worked_here))
+            .collect()
+    }
+
+    #[test]
+    fn a_merged_ticket_counts() {
+        let conn = two_milestones();
+        queue_ticket_1(&conn, |item| item.state = QueueState::Merged);
+        assert_eq!(worked(&conn), [(1, true), (2, false)]);
+    }
+
+    #[test]
+    fn a_started_ticket_counts() {
+        let conn = two_milestones();
+        queue_ticket_1(&conn, |item| {
+            item.state = QueueState::Running;
+            item.workflow_run_id = Some("run-1".into());
+        });
+        assert_eq!(worked(&conn), [(1, true), (2, false)]);
+    }
+
+    #[test]
+    fn a_ticket_that_only_waits_in_the_queue_doesnt_count() {
+        let conn = two_milestones();
+        insert_item(&conn, "r1", "1");
+        assert_eq!(worked(&conn), [(1, false), (2, false)]);
+    }
+
+    #[test]
+    fn a_ticket_that_failed_after_its_run_began_counts() {
+        let conn = two_milestones();
+        let id = queue_ticket_1(&conn, |item| {
+            item.state = QueueState::Running;
+            item.workflow_run_id = Some("run-1".into());
+        });
+        park_item(&conn, &id, "run failed", ParkedFrom::Run, None, None, None).unwrap();
+        assert_eq!(
+            crate::queue::get_item(&conn, &id).unwrap().state,
+            QueueState::Parked
+        );
+        assert_eq!(worked(&conn), [(1, true), (2, false)]);
+    }
+
+    #[test]
+    fn a_ticket_cancelled_before_it_had_a_run_doesnt_count() {
+        // Cancelling an item removes it: runkon-queue has no cancelled state to store.
+        let conn = two_milestones();
+        let id = queue_ticket_1(&conn, |_| {});
+        let removed = remove_item(&conn, &id).unwrap();
+        assert!(removed.run_ids().is_empty());
+        assert_eq!(worked(&conn), [(1, false), (2, false)]);
+    }
+
+    #[test]
+    fn a_ticket_held_by_its_ready_check_doesnt_count() {
+        let conn = two_milestones();
+        let id = queue_ticket_1(&conn, |item| {
+            item.state = QueueState::Parked;
+            item.parked_from = Some(ParkedFrom::Run);
+            item.parked_reason = Some(crate::queue::check::not_ready_reason("which one?"));
+            item.check = Some(ItemCheck {
+                run_id: Some("check-run".into()),
+                ..crate::test_helpers::queue_fixture::check(CheckState::Held)
+            });
+        });
+        let item = crate::queue::get_item(&conn, &id).unwrap();
+        assert_eq!(item.check_state(), Some(CheckState::Held));
+        let check_run = item.check.as_ref().and_then(|c| c.run_id.as_deref());
+        assert_eq!(check_run, Some("check-run"));
+        assert!(item.run_ids().is_empty(), "{:?}", item.run_ids());
+        assert_eq!(worked(&conn), [(1, false), (2, false)]);
+    }
+
+    #[test]
+    fn no_queue_items_is_false_everywhere() {
+        let conn = two_milestones();
+        assert_eq!(worked(&conn), [(1, false), (2, false)]);
+    }
+
+    #[test]
+    fn a_merged_ticket_whose_item_was_cleared_doesnt_count() {
+        let conn = two_milestones();
+        let id = queue_ticket_1(&conn, |item| item.state = QueueState::Merged);
+        assert_eq!(worked(&conn), [(1, true), (2, false)]);
+        remove_item(&conn, &id).unwrap();
+        assert_eq!(worked(&conn), [(1, false), (2, false)]);
+    }
+
+    #[test]
+    fn an_unreadable_item_leaves_the_other_tickets_right() {
+        let conn = two_milestones();
+        queue_ticket_1(&conn, |item| item.state = QueueState::Merged);
+        let bad = insert_item(&conn, "r1", "2");
+        conn.execute(
+            "UPDATE runkon_queue_items SET payload = '{}' WHERE id = ?1",
+            [&bad],
+        )
+        .unwrap();
+        assert_eq!(worked(&conn), [(1, true), (2, false)]);
+    }
+
+    #[test]
+    fn a_ticket_of_another_repo_with_the_same_number_doesnt_count() {
+        let conn = two_milestones();
+        let id = insert_item(&conn, "r2", "1");
+        edit_item(&conn, &id, |item| item.state = QueueState::Merged).unwrap();
+        assert_eq!(worked(&conn), [(1, false), (2, false)]);
+    }
+}

@@ -234,7 +234,8 @@ pub fn plan(
         // One read transaction, so that the plan doesn't mix the data of two syncs.
         let tx = conn.unchecked_transaction()?;
         let known = KnownRepos::read(&tx)?;
-        let read = read_milestones(&tx, &known)?;
+        // The plan doesn't show `worked_here`, so it reads no started items.
+        let read = read_milestones(&tx, &known, &HashSet::new())?;
         let ids: HashMap<String, String> = read
             .iter()
             .map(|(repo, list)| (list.repo.clone(), repo.row.id.clone()))

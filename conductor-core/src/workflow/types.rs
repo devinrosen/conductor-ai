@@ -41,6 +41,12 @@ pub struct ConductorWorkflowRun {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub refused: Option<RunRefusal>,
+    /// The milestone a `release` run releases (#4716): the repo's open milestone whose title is
+    /// the run's version (its `version` input, or else the version in its base branch
+    /// `release/<version>`). `null` for every other workflow, for a dry run, for a run that
+    /// another run started, and when the repo has no open milestone of that title. The run's own
+    /// `status` and gate say how the release goes.
+    pub releases_milestone: Option<crate::milestones::ReleasedMilestone>,
     #[serde(flatten)]
     pub figures: RunFigures,
     #[serde(flatten)]
@@ -315,6 +321,12 @@ pub struct ListedConductorWorkflowRun {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub refused: Option<RunRefusal>,
+    /// The milestone a `release` run releases (#4716): the repo's open milestone whose title is
+    /// the run's version (its `version` input, or else the version in its base branch
+    /// `release/<version>`). `null` for every other workflow, for a dry run, for a run that
+    /// another run started, and when the repo has no open milestone of that title. The run's own
+    /// `status` and gate say how the release goes.
+    pub releases_milestone: Option<crate::milestones::ReleasedMilestone>,
     #[serde(flatten)]
     pub figures: RunFigures,
     #[serde(flatten)]
@@ -333,6 +345,7 @@ impl From<&ConductorWorkflowRun> for ListedConductorWorkflowRun {
             usage_limit: run.usage_limit.clone(),
             stop_reason: run.stop_reason.clone(),
             refused: run.refused.clone(),
+            releases_milestone: run.releases_milestone.clone(),
             figures: run.figures.clone(),
             waits_so_far: run.waits_so_far.clone(),
         }
@@ -892,6 +905,7 @@ mod tests {
                 reason: "no".into(),
             }),
             figures: RunFigures::default(),
+            releases_milestone: None,
             waits_so_far: RunWaitsSoFar::default(),
         };
         let full = serde_json::to_value(&run).unwrap();

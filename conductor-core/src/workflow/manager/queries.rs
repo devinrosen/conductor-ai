@@ -221,6 +221,43 @@ fn enrich_runs(conn: &Connection, runs: &mut [ConductorWorkflowRun]) {
         fill_stop_reason(run, chain_reason);
     }
     fill_waits_so_far(conn, runs);
+    fill_releases_milestone(conn, runs);
+}
+
+/// Set `releases_milestone` of each `release` run that releases a version of its repo's open
+/// milestone (#4716). No query when no run releases a version, and one for any number that do. On
+/// an error the runs keep `null`, with a warning.
+fn fill_releases_milestone(conn: &Connection, runs: &mut [ConductorWorkflowRun]) {
+    let wanted: Vec<(usize, (&str, &str))> = runs
+        .iter()
+        .enumerate()
+        .filter_map(|(at, run)| {
+            let repo_id = run.repo_id.as_deref()?;
+            let version = crate::queue::release_wait::run_release_version(&run.run)?;
+            Some((at, (repo_id, version)))
+        })
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let pairs: Vec<(&str, &str)> = wanted.iter().map(|(_, pair)| *pair).collect();
+    let found = match crate::milestones::released_milestones(conn, &pairs) {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!("could not read the milestones that release runs release: {e}");
+            return;
+        }
+    };
+    let filled: Vec<(usize, crate::milestones::ReleasedMilestone)> = wanted
+        .iter()
+        .filter_map(|(at, (repo_id, version))| {
+            let key = (repo_id.to_string(), version.to_string());
+            Some((*at, found.get(&key)?.clone()))
+        })
+        .collect();
+    for (at, milestone) in filled {
+        runs[at].releases_milestone = Some(milestone);
+    }
 }
 
 /// Run a list query that selects run rows, and enrich them with [`enrich_runs`].

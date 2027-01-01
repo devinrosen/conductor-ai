@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
-use super::{MilestoneIssueState, MilestoneLabel};
+use super::{MilestoneIssueState, MilestoneLabel, ReleasedMilestone};
 use crate::db::{group_by_key, immediate, query_collect};
 use crate::error::{ConductorError, Result};
 
@@ -295,6 +295,37 @@ pub(super) fn parts(conn: &Connection) -> Result<Vec<(String, u64, String)>> {
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
+}
+
+/// The stored (open) milestone of each `(repo ID, title)` of `pairs` that has one, by that pair,
+/// with the repo's slug: one query for them all. A pair without one has no entry.
+pub(super) fn open_milestones_titled(
+    conn: &Connection,
+    pairs: &[(&str, &str)],
+) -> Result<HashMap<(String, String), ReleasedMilestone>> {
+    let rows: Vec<(String, ReleasedMilestone)> = query_collect(
+        conn,
+        "SELECT m.repo_id, r.slug, m.number, m.title \
+         FROM json_each(:pairs) p \
+         CROSS JOIN milestones m ON m.repo_id = json_extract(p.value, '$[0]') \
+             AND m.title = json_extract(p.value, '$[1]') \
+         CROSS JOIN repos r ON r.id = m.repo_id",
+        named_params! { ":pairs": serde_json::json!(pairs).to_string() },
+        |row| {
+            Ok((
+                row.get(0)?,
+                ReleasedMilestone {
+                    repo: row.get(1)?,
+                    number: row.get(2)?,
+                    title: row.get(3)?,
+                },
+            ))
+        },
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|(repo_id, m)| ((repo_id, m.title.clone()), m))
+        .collect())
 }
 
 /// A time that `milestone_syncs` records. Its column is interpolated into the SQL, so it is one of
