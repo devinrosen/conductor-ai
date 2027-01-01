@@ -180,7 +180,10 @@ fn a_continued_item_whose_pr_conflicts_starts_and_once_approved_waits_for_the_me
     f.settle();
     f.assert_waits_for(2, 1, QueueState::Preparing);
     let prepares = f.launches_of(PREPARE_WORKFLOW);
-    assert!(prepares.iter().all(|l| l.item != f.item(2).id), "{prepares:?}");
+    assert!(
+        prepares.iter().all(|l| l.item != f.item(2).id),
+        "{prepares:?}"
+    );
 
     f.finish_prepare(1);
     assert_eq!(f.state(1), QueueState::Merging);

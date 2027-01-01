@@ -131,7 +131,10 @@ pub(super) fn only_the_new_start_waits_for(
     let ahead = held.waiting_for_merge.as_ref().map(|w| w.item_id.clone());
     assert_eq!(ahead, Some(f.item(other).id), "{state}: {held:?}");
     let text = crate::queue::display::waits_on(&held).unwrap_or_default();
-    assert!(text.contains(&format!("#{other} to merge")), "{state}: {text}");
+    assert!(
+        text.contains(&format!("#{other} to merge")),
+        "{state}: {text}"
+    );
     assert_eq!(goes_on.waiting_for_merge, None, "{state}: {goes_on:?}");
     let text = crate::queue::display::waits_on(&goes_on).unwrap_or_default();
     assert!(!text.contains("to merge"), "{state}: {text}");
@@ -275,8 +278,7 @@ fn a_continued_item_still_waits_for_a_slot_a_pause_and_its_after_item() {
 /// merged brings the new base in before its own merge: its `prepare-merge` runs first, as for an
 /// item that never stopped (#4217).
 #[test]
-fn a_continued_item_that_is_approved_after_the_other_merged_gets_the_new_base_before_its_merge()
-{
+fn a_continued_item_that_is_approved_after_the_other_merged_gets_the_new_base_before_its_merge() {
     use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
 
     let f = Fixture::split(2, 2);
@@ -296,7 +298,10 @@ fn a_continued_item_that_is_approved_after_the_other_merged_gets_the_new_base_be
     f.finish_approved(2);
     f.settle();
     assert_eq!(f.state(2), QueueState::Preparing, "{:?}", f.item(2));
-    assert!(launched(PREPARE_WORKFLOW), "its prepare brings the new base in");
+    assert!(
+        launched(PREPARE_WORKFLOW),
+        "its prepare brings the new base in"
+    );
     assert!(!launched(MERGE_PREPARED_WORKFLOW), "before its merge");
 
     f.finish_prepare(2);
