@@ -1,6 +1,7 @@
 //! What an item needs a person for, as `queue wait --ignore` (#4302) and `--since` (#4517) tell
 //! one need from another: a gate by its step, a ready-check hold by its check, a park by its kind,
-//! reason and runs, and by when its run ended.
+//! reason and runs, and by when its run ended, and a script that waits for a person by its step
+//! and when the wait started (#4616).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -37,6 +38,12 @@ pub(super) enum Need {
         /// with the same reason.
         ended_at: Option<String>,
     },
+    /// A running script step that waits for a person (#4616). A new message is a new wait, with
+    /// a new `since_at`; the same wait sent again keeps it.
+    ScriptWait {
+        step_id: String,
+        since_at: String,
+    },
 }
 
 impl Need {
@@ -65,8 +72,9 @@ impl Need {
             Some(kind @ (ParkKind::SignOff | ParkKind::AlreadyFixed | ParkKind::StartHeld)) => kind,
             Some(
                 ParkKind::Waiting | ParkKind::Settling | ParkKind::Held | ParkKind::TransientRetry,
-            )
-            | None => return Ok(None),
+            ) => return Ok(None),
+            // A script of its run may wait for a person.
+            None => return Self::script_wait_of(conn, item),
         };
         let run = match parked_run_id(item) {
             Some(id) => crate::workflow::get_workflow_run(conn, id)?,
@@ -78,6 +86,23 @@ impl Need {
             run_ids: item.run_ids(),
             ended_at: run.and_then(|r| r.run.ended_at),
         }))
+    }
+}
+
+impl Need {
+    /// The oldest script wait for a person in the tree of `item`'s own run, if any.
+    fn script_wait_of(conn: &Connection, item: &QueueItem) -> Result<Option<Self>> {
+        let Some(run) = item.own_run_id() else {
+            return Ok(None);
+        };
+        Ok(
+            crate::workflow::script_wait::oldest_person_script_wait(conn, run)?.map(|wait| {
+                Need::ScriptWait {
+                    since_at: wait.since(),
+                    step_id: wait.step_id,
+                }
+            }),
+        )
     }
 }
 
@@ -152,6 +177,10 @@ pub(super) enum Note {
         #[serde(rename = "e")]
         ended_at: Option<String>,
     },
+    /// The digest of the step of a script that waits for a person and when its wait started
+    /// (#4616). A cursor from before it has no such note, so it still reads.
+    #[serde(rename = "s")]
+    ScriptWait(String),
 }
 
 /// The stable name of a park kind in a digest: `Debug` may change, a cursor mustn't.
@@ -190,6 +219,9 @@ impl Note {
                     ended_at: ended_at.clone(),
                 }
             }
+            Need::ScriptWait { step_id, since_at } => {
+                Note::ScriptWait(digest([step_id.as_str(), since_at.as_str()]))
+            }
         }
     }
 
@@ -217,7 +249,9 @@ impl Note {
                     ended_at.is_some() && now_ended_at.is_some() && ended_at != now_ended_at;
                 *digest == now_digest && !ended_again
             }
-            (Note::Hold(_), Need::Hold { .. }) => *self == Note::of(need),
+            (Note::Hold(_), Need::Hold { .. }) | (Note::ScriptWait(_), Need::ScriptWait { .. }) => {
+                *self == Note::of(need)
+            }
             _ => false,
         }
     }

@@ -2303,6 +2303,60 @@ mod tests {
         }
     }
 
+    /// A running item whose script says that it waits for a person gives `script_waiting`, with
+    /// the script's message, after a failed item (#4616).
+    #[test]
+    fn wait_returns_script_waiting_for_a_script_that_waits_for_a_person() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        let item = queue::resolve_item(&c.conn, "alpha#1").unwrap();
+        let th = conductor_core::test_helpers::insert_test_wf_run;
+        th(&c.conn, "run1", "ticket-to-pr", "running", None);
+        conductor_core::test_helpers::insert_test_wf_step(
+            &c.conn,
+            "step1",
+            "run1",
+            "verify",
+            "script",
+            "running",
+            0,
+            &chrono::Utc::now().to_rfc3339(),
+            None,
+            None,
+        );
+        let message = "Allow access in the dialog on this Mac";
+        let wait =
+            json!({"kind": "person", "message": message, "since_at": "2026-01-01T00:03:00Z"});
+        c.conn
+            .execute(
+                "UPDATE workflow_run_steps SET script_wait = ?1 WHERE id = 'step1'",
+                [wait.to_string()],
+            )
+            .unwrap();
+        queue::set_run(&c.conn, &item.id, "run1").unwrap();
+        queue::set_state(&c.conn, &item.id, queue::QueueState::Running, None).unwrap();
+
+        let wait = |call: Value| -> Value {
+            let result = tool_queue_wait(&c, &args(call), None);
+            serde_json::from_str(&text(&result)).unwrap()
+        };
+        let json = wait(json!({"timeout_secs": 0}));
+        assert_eq!(json["outcome"], "script_waiting", "{json}");
+        assert_eq!(json["items"][0]["ticket"], "1");
+        assert_eq!(json["items"][0]["cause"], "script_wait");
+        assert_eq!(json["items"][0]["script_wait"]["message"], message);
+        assert_eq!(json["items"][0]["run_id"], "run1");
+
+        park(&c, "alpha#2", queue::ParkedFrom::Run, None);
+        assert_eq!(wait(json!({"timeout_secs": 0}))["outcome"], "parked");
+        let json = wait(json!({"timeout_secs": 0, "exit_on": "script-wait"}));
+        assert_eq!(json["outcome"], "script_waiting", "{json}");
+    }
+
     /// `ignore` takes the tickets `--ignore` does, as an array or comma-separated (#4302).
     #[test]
     fn wait_goes_on_past_the_items_of_ignore() {

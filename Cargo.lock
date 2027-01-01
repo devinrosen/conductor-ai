@@ -532,6 +532,7 @@ dependencies = [
  "plist",
  "regex-lite",
  "runkon-anthropic",
+ "runkon-events",
  "runkon-flow",
  "runkon-flow-executors",
  "runkon-google",

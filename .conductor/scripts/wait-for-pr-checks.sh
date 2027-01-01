@@ -173,6 +173,11 @@ if [ "${DRY_RUN}" = "true" ]; then
 fi
 
 [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || fail "wait-for-pr-checks needs PR_NUMBER"
+# Tell the engine it waits quietly, up to its timeout, so the queue calls it slow, not stalled
+# (#4616). Without RUNKON_EVENT (an older conductor, a run by hand) the calls do nothing.
+event() { "${RUNKON_EVENT:-true}" "$@" 2>/dev/null || true; }
+trap 'event wait clear' EXIT
+event wait quiet "CI checks" --until "${WAIT_TIMEOUT}s"
 LOCAL_HEAD=$(git rev-parse HEAD)
 SHORT="${LOCAL_HEAD:0:7}"
 START=$(date +%s)

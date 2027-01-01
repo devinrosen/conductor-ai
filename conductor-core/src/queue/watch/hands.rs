@@ -289,6 +289,9 @@ fn actions_for(
                     Some(AgentAction::Retry)
                 }
                 PersonRequestKind::NotReady => Some(AgentAction::Recheck),
+                // Only a person at the machine can do what a script waits for (#4616), whatever
+                // the watch mode.
+                PersonRequestKind::ScriptWait => None,
                 _ => None,
             }
         })
@@ -663,6 +666,33 @@ mod tests {
             outside,
             AgentHandling::persons(HandlingReason::OutsideQueue)
         );
+    }
+
+    /// No agent can do what a script waits for (#4616): no action answers it, so it is the
+    /// person's in every watch mode, also one that lets agents answer gates and retry.
+    #[test]
+    fn a_script_wait_is_the_persons_in_every_mode() {
+        let conn = crate::test_helpers::create_test_conn();
+        let request = crate::waits::PersonRequest::new(
+            PersonRequestKind::ScriptWait,
+            crate::waits::Subject::QueueItem { id: "i1".into() },
+            Some(crate::waits::Subject::Run { id: "run".into() }),
+            rfc3339(at(0)),
+            Vec::new(),
+            None,
+        );
+        let actions = actions_for(&conn, &[&request], &KnownGateReasons::new()).unwrap();
+        assert_eq!(actions, [None]);
+        for mode in [
+            night(),
+            mode("day", Limits::day()),
+            mode("off", Limits::off()),
+        ] {
+            let got = decide_at(&[running(0)], None, &mode, &allowing(), None, 5);
+            assert!(!got.in_agent_hands, "{}: {got:?}", mode.mode);
+        }
+        let got = decide_at(&[running(0)], None, &night(), &allowing(), None, 5);
+        assert_eq!(got, AgentHandling::persons(HandlingReason::PersonOnly));
     }
 
     #[test]

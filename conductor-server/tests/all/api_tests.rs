@@ -1193,6 +1193,52 @@ async fn contract_workflow_run_detail_and_steps() {
     assert!(steps[1]["last_output_at"].is_null(), "{steps}");
 }
 
+/// A running script step that says it waits for a person has it in `script_wait` of its step,
+/// and `GET /api/needs-you` lists it as the run's `script_wait` request, with the script's
+/// message (#4616).
+#[tokio::test]
+async fn contract_a_script_that_waits_for_a_person() {
+    let message = "Allow access in the dialog on this Mac";
+    let server =
+        TestServer::spawn(|conn| {
+            let run_id = seed_check_run(conn, "running");
+            seed_check_step(conn, &run_id, "running");
+            conn.execute(
+            "UPDATE workflow_run_steps SET script_wait = ?1 WHERE id = 's1'",
+            [json!({"kind": "person", "message": message, "since_at": "2026-01-01T00:03:00Z"})
+                .to_string()],
+        )
+        .unwrap();
+        })
+        .await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (_, list) = get_json(runs.clone()).await;
+    let run_id = list[0]["id"].as_str().unwrap();
+
+    let (status, steps) = get_json(format!("{runs}/{run_id}/steps")).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        steps[0]["script_wait"],
+        json!({"kind": "person", "message": message, "since_at": "2026-01-01T00:03:00Z"}),
+        "{steps}"
+    );
+
+    let (status, body) = get_json(format!("{}/api/needs-you", server.base)).await;
+    assert_eq!(status, 200);
+    let requests: Vec<&Value> = body["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["request"]["kind"] == "script_wait")
+        .collect();
+    assert_eq!(requests.len(), 1, "{body}");
+    let request = &requests[0]["request"];
+    assert_eq!(request["asks"], message);
+    assert_eq!(request["subject"], json!({"type": "run", "id": run_id}));
+    assert_eq!(request["since"], "2026-01-01T00:03:00Z");
+    assert_eq!(request["actions"], json!([]));
+}
+
 /// Cancelling answers, stores the status and announces it on the event stream.
 #[tokio::test]
 async fn contract_cancel_and_live_event() {

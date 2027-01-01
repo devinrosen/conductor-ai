@@ -26,7 +26,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::ops::{read_evaluated, read_queue_at, ItemFilter, QueueRead};
-use super::person::{person_request, NeedsPerson};
+use super::person::{person_request_with_script_wait, NeedsPerson};
 use super::pool_wait::{item_slot_wait_with, KnownFacts, WaitingForSlot};
 use super::retry::{retry_plans, RetryPlan};
 use super::store::{Row, Stores, TicketItems};
@@ -1196,7 +1196,8 @@ pub(super) fn entry_person_request(
     now: DateTime<Utc>,
 ) -> Option<PersonRequest> {
     let kind = waiting_gate.map(|g| gate_kind(conn, g));
-    person_request(item, waiting_gate, kind, retry, now)
+    let script_wait = script_wait_of_item(conn, item);
+    person_request_with_script_wait(item, waiting_gate, kind, retry, script_wait.as_ref(), now)
 }
 
 /// How a failed gate lookup is handled by [`item_facts`].
@@ -1220,6 +1221,9 @@ pub(super) struct ItemFacts {
     /// read it with it (#4494).
     pub(super) gate_reasons: Option<(String, crate::waits::gate_kind::GateAsk)>,
     pub(super) run_status: Option<WorkflowRunStatus>,
+    /// The oldest script step of the item's run that waits for a person (#4616), when the person
+    /// request is of it.
+    pub(super) script_wait: Option<crate::workflow::PersonScriptWait>,
 }
 
 /// The [`ItemFacts`] of `item` at `now`, worked out the same way for `queue status` and
@@ -1255,6 +1259,8 @@ pub(super) fn item_facts_one_by_one(
     let retry = super::retry::retry_plan_or_none(conn, item);
     let person_request =
         entry_person_request(conn, item, waiting_gate.as_ref(), retry.as_ref(), now);
+    let script_wait =
+        script_wait_of_request(person_request.as_ref(), script_wait_of_item(conn, item));
     Ok(ItemFacts {
         waiting_gate,
         waiting_for_slot: waiting_for_slot(conn, item),
@@ -1262,6 +1268,7 @@ pub(super) fn item_facts_one_by_one(
         person_request,
         gate_reasons: None,
         run_status: own_run_status(conn, item),
+        script_wait,
     })
 }
 
@@ -1433,6 +1440,7 @@ fn request_facts_with(
         tracing::warn!("retry lookup failed for the queue's items: {e}");
         HashMap::new()
     });
+    let script_waits = items_script_waits(conn, items);
     Ok(items
         .iter()
         .map(|item| {
@@ -1447,8 +1455,15 @@ fn request_facts_with(
             });
             let waiting_gate = gate.map(|g| g.summary.clone());
             let retry = plans.remove(&item.id).flatten();
-            let person_request =
-                person_request(item, waiting_gate.as_ref(), kind, retry.as_ref(), now);
+            let script_wait = oldest_script_wait(&script_waits, item);
+            let person_request = person_request_with_script_wait(
+                item,
+                waiting_gate.as_ref(),
+                kind,
+                retry.as_ref(),
+                script_wait.as_ref(),
+                now,
+            );
             // What an agent answering the gate has to give, read here with the gate, so the
             // handling of the request needn't read it again (#4494).
             let gate_reasons = match (gate, person_request.as_ref().and_then(|r| r.gate.as_ref())) {
@@ -1462,16 +1477,56 @@ fn request_facts_with(
                 )),
                 _ => None,
             };
+            let script_wait = script_wait_of_request(person_request.as_ref(), script_wait);
             let facts = ItemFacts {
                 waiting_gate,
                 retry,
                 person_request,
                 gate_reasons,
+                script_wait,
                 ..ItemFacts::default()
             };
             (item.id.clone(), facts)
         })
         .collect())
+}
+
+/// The script steps that wait for a person (#4616) in the trees of the own runs of `items`
+/// ([`own_run_id`]), by run, the oldest first, in one query however many there are. A failed
+/// lookup is logged and gives none.
+fn items_script_waits(
+    conn: &Connection,
+    items: &[&QueueItem],
+) -> HashMap<String, Vec<crate::workflow::PersonScriptWait>> {
+    let roots: Vec<&str> = items.iter().filter_map(|item| own_run_id(item)).collect();
+    crate::workflow::script_wait::person_script_waits_in_trees(conn, &roots).unwrap_or_else(|e| {
+        tracing::warn!("lookup of the script waits failed for the queue's items: {e}");
+        HashMap::new()
+    })
+}
+
+/// The oldest of `item`'s script waits in `waits`, by run, as [`items_script_waits`] reads them.
+fn oldest_script_wait(
+    waits: &HashMap<String, Vec<crate::workflow::PersonScriptWait>>,
+    item: &QueueItem,
+) -> Option<crate::workflow::PersonScriptWait> {
+    waits.get(own_run_id(item)?)?.first().cloned()
+}
+
+/// The oldest script wait of the one `item`, looked up alone.
+fn script_wait_of_item(
+    conn: &Connection,
+    item: &QueueItem,
+) -> Option<crate::workflow::PersonScriptWait> {
+    oldest_script_wait(&items_script_waits(conn, &[item]), item)
+}
+
+/// `wait`, when `request` is of it.
+fn script_wait_of_request(
+    request: Option<&PersonRequest>,
+    wait: Option<crate::workflow::PersonScriptWait>,
+) -> Option<crate::workflow::PersonScriptWait> {
+    wait.filter(|_| request.is_some_and(|r| r.kind == PersonRequestKind::ScriptWait))
 }
 
 /// The request a person has to answer for each of the open items `rows` at `now`, in queue

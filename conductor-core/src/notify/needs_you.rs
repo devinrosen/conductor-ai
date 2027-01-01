@@ -65,11 +65,19 @@ pub struct NeedsYouFired {
 }
 
 /// The key of `entry`'s request, the same in every poll and process: its gate's step, the agent
-/// run that asks, else the subject and the kind.
+/// run that asks, the run of a script that waits and when its wait started, else the subject and
+/// the kind.
 pub fn request_key(entry: &NeedsYouEntry) -> String {
     let request = &entry.request;
     if let Some(gate) = &request.gate {
         return format!("gate|{}", gate.step_id);
+    }
+    // One key for each wait (#4616): the same wait sent again keeps its start, a new message is a
+    // new wait with a new start.
+    if request.kind == PersonRequestKind::ScriptWait {
+        if let Some(Subject::Run { id }) = &request.asker {
+            return format!("script_wait|{id}|{}", request.since);
+        }
     }
     if request.kind == PersonRequestKind::Question {
         let asker = match (&request.asker, &request.subject) {
@@ -451,6 +459,7 @@ pub const APP_QUEUE_TARGET: &str = "conductor://queue";
 /// - a queue item: `conductor://queue/items/<id>`;
 /// - a gate: `conductor://runs/<run_id>/gates/<step_id>`;
 /// - another request of a run: `conductor://runs/<run_id>`;
+/// - a script that waits for a person: `conductor://runs/<run_id>` of the script's run;
 /// - a question: `conductor://agent-runs/<id>`;
 /// - else, and for a gate with no run, [`APP_QUEUE_TARGET`].
 pub fn app_target(key: &str, run_id: Option<&str>) -> String {
@@ -463,7 +472,7 @@ pub fn app_target(key: &str, run_id: Option<&str>) -> String {
             Some(run) => format!("conductor://runs/{run}/gates/{step}"),
             None => APP_QUEUE_TARGET.to_string(),
         },
-        (Some("run"), Some(id)) => format!("conductor://runs/{id}"),
+        (Some("run" | "script_wait"), Some(id)) => format!("conductor://runs/{id}"),
         (Some("question" | "agent_run"), Some(id)) => format!("conductor://agent-runs/{id}"),
         _ => APP_QUEUE_TARGET.to_string(),
     }

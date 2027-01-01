@@ -610,6 +610,112 @@ fn app_targets_name_the_request() {
         app_target("agent_run|A1|failed", None),
         "conductor://agent-runs/A1"
     );
+    assert_eq!(
+        app_target("script_wait|R1|2026-12-31T18:02:11Z", None),
+        "conductor://runs/R1"
+    );
     assert_eq!(app_target("summary|night", None), APP_QUEUE_TARGET);
     assert_eq!(app_target("", None), APP_QUEUE_TARGET);
+}
+
+/// A running queue item of repo `r1` whose run `q1` has the script step `s` that waits for a
+/// person with `message`, since `since`.
+fn script_waiting_item(conn: &Connection, message: &str, since: &str) -> String {
+    run(conn, "q1", "ticket-to-pr", "running", None);
+    let item = queue_item(conn, "1", "running", Some("q1"), None);
+    crate::test_helpers::insert_test_wf_step(
+        conn,
+        "s",
+        "q1",
+        "verify",
+        "script",
+        "running",
+        0,
+        "2026-12-31T18:00:00Z",
+        None,
+        None,
+    );
+    set_script_wait(conn, message, since);
+    item
+}
+
+/// Script step `s` waits for a person with `message`, as runkon writes it: the same wait sent
+/// again keeps its `since`.
+fn set_script_wait(conn: &Connection, message: &str, since: &str) {
+    let wait = serde_json::json!({"kind": "person", "message": message, "since_at": since});
+    conn.execute(
+        "UPDATE workflow_run_steps SET script_wait = ?1 WHERE id = 's'",
+        [wait.to_string()],
+    )
+    .unwrap();
+}
+
+fn clear_script_wait(conn: &Connection) {
+    conn.execute(
+        "UPDATE workflow_run_steps SET script_wait = NULL WHERE id = 's'",
+        [],
+    )
+    .unwrap();
+}
+
+const FIRST_WAIT: &str = "2026-12-31T18:02:11Z";
+const SECOND_WAIT: &str = "2026-12-31T18:05:00Z";
+
+/// The `needs_you` events of a script wait in the polls at `at`: once for a wait, not again when
+/// it is sent again, again for a new message, and done when it is cleared.
+fn script_wait_events(conn: &Connection, config: &Config, at: DateTime<Utc>) {
+    let store = Arc::new(RecordingStore::default());
+    let mut n = notifier();
+    let first = format!("script_wait|q1|{FIRST_WAIT}");
+    let second = format!("script_wait|q1|{SECOND_WAIT}");
+    assert_eq!(
+        poll(&mut n, conn, config, &store, minutes(at, 1)),
+        [waiting(&first, false)]
+    );
+    // The same wait sent again keeps its start.
+    set_script_wait(conn, "Allow access in the dialog on this Mac", FIRST_WAIT);
+    assert!(poll(&mut n, conn, config, &store, minutes(at, 2)).is_empty());
+    assert!(poll(&mut n, conn, config, &store, minutes(at, 20)).is_empty());
+    // A new message is a new wait.
+    set_script_wait(conn, "Enter the password in the dialog", SECOND_WAIT);
+    let fired = poll(&mut n, conn, config, &store, minutes(at, 21));
+    assert_eq!(fired.len(), 2, "{fired:?}");
+    assert!(fired.contains(&waiting(&second, false)), "{fired:?}");
+    assert!(fired.contains(&done(&first, false)), "{fired:?}");
+    // Over once the script clears it.
+    clear_script_wait(conn);
+    assert_eq!(
+        poll(&mut n, conn, config, &store, minutes(at, 22)),
+        [done(&second, false)]
+    );
+    assert!(poll(&mut n, conn, config, &store, minutes(at, 23)).is_empty());
+}
+
+#[test]
+fn a_script_wait_fires_waiting_once_for_each_wait_and_done_when_it_is_over() {
+    let conn = setup_db();
+    let config = config(None);
+    script_waiting_item(&conn, "Allow access in the dialog on this Mac", FIRST_WAIT);
+    script_wait_events(&conn, &config, t0());
+}
+
+#[test]
+fn a_script_wait_is_the_persons_at_once_also_when_agents_may_answer_gates() {
+    let conn = setup_db();
+    let config = config(None);
+    script_waiting_item(&conn, "Allow access in the dialog on this Mac", FIRST_WAIT);
+    // `night` lets an agent answer gates and retry, and an agent watches the queue.
+    let checkout = tempfile::tempdir().unwrap();
+    let_agents_act(&conn, "r1", checkout.path());
+    crate::queue::watch::modes::store_mode(&conn, &config.watch_modes(), "night", None, t0())
+        .unwrap();
+    agent_wait(&conn, t0(), &[]);
+    let needs = crate::needs_you::needs_you_at(&conn, &config, t0(), &alive).unwrap();
+    let entry = needs
+        .requests
+        .iter()
+        .find(|e| e.request.kind == PersonRequestKind::ScriptWait)
+        .expect("the script wait asks");
+    assert!(!entry.handling.in_agent_hands, "{:?}", entry.handling);
+    script_wait_events(&conn, &config, t0());
 }

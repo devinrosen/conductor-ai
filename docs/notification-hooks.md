@@ -897,6 +897,8 @@ run = 'my-phone-notify --remove "$RUNKON_NOTIFY_FIELD_KEY"'
 
 `needs_you.waiting` has the request's `kind` and `label`, its `repo`, `ticket`, `run_id` and `gate_step_id` when it has them, `title`, `body`, `url` and `left_by_agent`. Keep a hook on `workflow_run.failed` for a failed run you want to hear of even while an agent retries it.
 
+A script step that says it waits for a person (`event wait person <message>`, [script events](workflow/language.md#script), #4616) is a request of the kind `script_wait`, labelled "Script waits for you", whose body is the script's message, such as `Allow access in the dialog on this Mac`. It is always the person's, also in a watch mode that lets agents answer gates, so `needs_you.waiting` fires for it at once. It fires once for a wait: the script sending the same wait again doesn't fire it again, and a new message does, as a new request. `needs_you.done` fires when the script clears the wait or the step ends. `run_id` is the run of the script's step, and the iPhone app opens that run. Nothing in conductor answers it: the script goes on once the person has done it.
+
 ### Worktree events
 
 `worktree.created` and `worktree.removed` fire from `conductor-core`'s worktree code, so the CLI, MCP, TUI, web, ticket sync, the background merged-PR cleanup and the queue runner's cleanup after a merge all fire them. The fields are listed under each event above.

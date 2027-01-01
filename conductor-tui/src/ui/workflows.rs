@@ -945,6 +945,13 @@ fn render_step_list(
                 Style::default().fg(state.theme.label_primary),
             ));
         }
+        // What the script says it waits for (#4616).
+        if let Some(wait) = conductor_core::workflow::step_script_wait_text(step) {
+            spans.push(Span::styled(
+                format!("  {}", truncate(&wait, PROGRESS_MAX_CHARS)),
+                Style::default().fg(state.theme.status_waiting),
+            ));
+        }
         if let Some(turns) = continued {
             spans.push(Span::styled(
                 format!(

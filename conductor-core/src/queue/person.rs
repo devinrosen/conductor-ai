@@ -14,7 +14,7 @@ use super::QueueItem;
 use crate::waits::{
     ActionKind, Claim, Claimant, PersonRequest, PersonRequestKind, RequestAction, Subject,
 };
-use crate::workflow::WaitGateSummary;
+use crate::workflow::{PersonScriptWait, WaitGateSummary};
 
 /// The request a person has to answer for `item` at `now`, or `None` when it only waits.
 ///
@@ -162,6 +162,30 @@ pub fn person_request(
     ))
 }
 
+/// The request of a running script step of `item`'s run that waits for a person (#4616): the
+/// script's message, with no actions, since nothing in conductor answers it. The item's own
+/// request ([`person_request`]), from a gate or a park, comes first, so this is for an item that
+/// has none.
+pub fn script_wait_request(item: &QueueItem, wait: &PersonScriptWait) -> PersonRequest {
+    let subject = Subject::QueueItem {
+        id: item.id.clone(),
+    };
+    crate::waits::script_wait_request(wait, subject)
+}
+
+/// [`person_request`], then the request of the script wait `script_wait` when there is no other.
+pub fn person_request_with_script_wait(
+    item: &QueueItem,
+    waiting_gate: Option<&WaitGateSummary>,
+    gate_kind: Option<PersonRequestKind>,
+    retry: Option<&RetryPlan>,
+    script_wait: Option<&PersonScriptWait>,
+    now: DateTime<Utc>,
+) -> Option<PersonRequest> {
+    person_request(item, waiting_gate, gate_kind, retry, now)
+        .or_else(|| script_wait.map(|wait| script_wait_request(item, wait)))
+}
+
 /// The kind of the request a just-parked `item` puts to a person at `now`, for its
 /// `queue.item_parked` notification (#3928): `Failed`, `MergeSignOff` or `AlreadyFixed`. A
 /// park that notifies always asks a person, so anything else (a dependency park, a check
@@ -258,6 +282,8 @@ pub enum NeedsPerson {
     AlreadyFixed,
     /// The item's check found its ticket not ready (#3872); a person answers or starts it anyway.
     NotReady,
+    /// A script step of the item's run waits for a person (#4616). The item stays `running`.
+    ScriptWait,
 }
 
 impl NeedsPerson {
@@ -278,6 +304,7 @@ impl NeedsPerson {
             PersonRequestKind::MergeSignOff { .. } => NeedsPerson::SignOff,
             PersonRequestKind::AlreadyFixed => NeedsPerson::AlreadyFixed,
             PersonRequestKind::NotReady => NeedsPerson::NotReady,
+            PersonRequestKind::ScriptWait => NeedsPerson::ScriptWait,
             _ => NeedsPerson::Gate,
         }
     }

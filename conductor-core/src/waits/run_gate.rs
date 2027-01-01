@@ -278,6 +278,7 @@ pub(crate) mod test_support {
             AlreadyFixed,
             Question,
             BranchSuitesFailed,
+            ScriptWait,
         ];
         for kind in &kinds {
             match kind {
@@ -293,7 +294,8 @@ pub(crate) mod test_support {
                 | Failed
                 | AlreadyFixed
                 | Question
-                | BranchSuitesFailed => {}
+                | BranchSuitesFailed
+                | ScriptWait => {}
             }
         }
         kinds

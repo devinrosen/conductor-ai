@@ -7,11 +7,14 @@
 //! reads them. The one rule that does look at them is the `stalled` of a script
 //! ([`super::step_delay`]).
 //!
+//! What a script says it waits for (`script_wait`, #4616) is worded here too:
+//! [`script_wait_text`].
+//!
 //! What a running agent step is doing comes from its log instead: `running_step_progress`.
 
 use chrono::{DateTime, Local, Utc};
 use runkon_flow::constants::STEP_ROLE_SCRIPT;
-use runkon_flow::types::StepProgress;
+use runkon_flow::types::{ScriptWait, StepProgress};
 
 use super::step_log::fmt_ms;
 use super::{WorkflowRun, WorkflowRunStep, WorkflowStepStatus};
@@ -23,17 +26,54 @@ const MAX_DOING_CHARS: usize = 60;
 /// become spaces, and white space runs collapse, so that a script can't redraw a terminal or fake
 /// a line (#4123). Longer than [`MAX_DOING_CHARS`] is cut.
 fn clean_doing(doing: &str) -> String {
-    let flat: String = doing
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = flatten(doing);
     if flat.chars().count() > MAX_DOING_CHARS {
         let cut: String = flat.chars().take(MAX_DOING_CHARS - 1).collect();
         format!("{}…", cut.trim_end())
     } else {
         flat
     }
+}
+
+/// `text` with its control characters as spaces and its white space runs collapsed.
+fn flatten(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    flat.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What a script says it waits for, fit to show, by the rule of [`clean_doing`] but not cut:
+/// runkon keeps at most 200 characters of it, and a person needs all of it (#4616).
+pub fn script_wait_message(message: &str) -> String {
+    flatten(message)
+}
+
+/// What a script waits for, in words: `waits for you: Allow access in the dialog on this Mac`,
+/// `waits quietly for CI checks until 18:22` (the local time) or `waits quietly for CI checks`
+/// without an `until`. A kind this build doesn't know gives `waits: <message>`.
+pub fn script_wait_text(wait: &ScriptWait) -> String {
+    let message = script_wait_message(wait.message());
+    match wait {
+        ScriptWait::Person { .. } => format!("waits for you: {message}"),
+        ScriptWait::Quiet {
+            until: Some(until), ..
+        } => format!(
+            "waits quietly for {message} until {}",
+            until.with_timezone(&Local).format("%H:%M")
+        ),
+        ScriptWait::Quiet { until: None, .. } => format!("waits quietly for {message}"),
+        _ => format!("waits: {message}"),
+    }
+}
+
+/// [`script_wait_text`] of `step`, when it is a running script that says it waits.
+pub fn step_script_wait_text(step: &WorkflowRunStep) -> Option<String> {
+    if step.status != WorkflowStepStatus::Running || step.role != STEP_ROLE_SCRIPT {
+        return None;
+    }
+    step.script_wait.as_ref().map(script_wait_text)
 }
 
 /// `UI tests · 43 of 74`; `UI tests · 43 done` without a total, and `UI tests` without a count.
@@ -223,6 +263,57 @@ mod tests {
             progress_line_with_clock(&progress("", None, None), Some(at)),
             None
         );
+    }
+
+    #[test]
+    fn each_kind_of_script_wait_has_its_text() {
+        let since = now();
+        let person = ScriptWait::Person {
+            message: "Allow access\nin the dialog on this Mac".into(),
+            since_at: since,
+        };
+        assert_eq!(
+            script_wait_text(&person),
+            "waits for you: Allow access in the dialog on this Mac"
+        );
+        let until = since + chrono::Duration::minutes(20);
+        let quiet = |until| ScriptWait::Quiet {
+            message: "CI checks".into(),
+            since_at: since,
+            until,
+        };
+        let local = until.with_timezone(&Local).format("%H:%M").to_string();
+        assert_eq!(
+            script_wait_text(&quiet(Some(until))),
+            format!("waits quietly for CI checks until {local}")
+        );
+        assert_eq!(
+            script_wait_text(&quiet(None)),
+            "waits quietly for CI checks"
+        );
+        // Not cut, as a progress text is.
+        let long = "x".repeat(200);
+        assert_eq!(script_wait_message(&long), long);
+    }
+
+    #[test]
+    fn only_a_running_script_shows_its_wait() {
+        let conn = setup_db();
+        add_step(&conn, "s", "script", "running");
+        add_step(&conn, "ended", "script", "completed");
+        conn.execute(
+            "UPDATE workflow_run_steps SET script_wait = '{\"kind\":\"person\",\"message\":\
+             \"Allow access in the dialog on this Mac\",\"since_at\":\"2026-12-31T18:02:11Z\"}'",
+            [],
+        )
+        .unwrap();
+        let get = |id| super::super::get_step_by_id(&conn, id).unwrap().unwrap();
+        assert_eq!(
+            step_script_wait_text(&get("s")).as_deref(),
+            Some("waits for you: Allow access in the dialog on this Mac")
+        );
+        assert_eq!(step_script_wait_text(&get("ended")), None);
+        assert_eq!(step_script_wait_text(&step("script", "running")), None);
     }
 
     #[test]

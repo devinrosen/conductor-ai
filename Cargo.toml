@@ -28,6 +28,7 @@ debug = "line-tables-only"
 # unreleased runkon".
 [patch.crates-io]
 runkon-anthropic = { git = "https://github.com/runkon/runkon", branch = "release/0.30.0-alpha" }
+runkon-events = { git = "https://github.com/runkon/runkon", branch = "release/0.30.0-alpha" }
 runkon-flow = { git = "https://github.com/runkon/runkon", branch = "release/0.30.0-alpha" }
 runkon-flow-executors = { git = "https://github.com/runkon/runkon", branch = "release/0.30.0-alpha" }
 runkon-google = { git = "https://github.com/runkon/runkon", branch = "release/0.30.0-alpha" }

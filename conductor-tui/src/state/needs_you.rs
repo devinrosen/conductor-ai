@@ -69,6 +69,7 @@ impl NeedsYouTarget {
             Self::Answer(AnswerTarget::Question(_)) => "Enter/f:answer",
             Self::Answer(AnswerTarget::Queue { .. }) => "Enter:show command",
             Self::Answer(AnswerTarget::Gone) => "Enter:refresh",
+            Self::Answer(AnswerTarget::Nothing { .. }) => "Enter:show what it asks",
             Self::Failed(_) => "Enter:show error",
         }
     }
