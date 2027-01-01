@@ -3,7 +3,7 @@
 # message as a path, and from a subshell it stops the whole test file, so no caller goes on with
 # an empty path; run.sh still prints and counts the failure.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 RUN_SH="$TESTS_DIR/run.sh"
 export LIB_SH="$TESTS_DIR/lib.sh"
@@ -12,7 +12,7 @@ export LIB_SH="$TESTS_DIR/lib.sh"
 child() {
   local d
   d=$(cd "$(scratch_dir)" && pwd)
-  printf '#!/usr/bin/env bash\nset -uo pipefail\n# shellcheck source=/dev/null\nsource "$LIB_SH"\n%s\n' "$1" > "$d/test-child.sh"
+  printf '#!/usr/bin/env bash\nset -uo pipefail\n# shellcheck source=/dev/null\nsource "$LIB_SH" || exit 1\n%s\n' "$1" > "$d/test-child.sh"
   echo "$d/test-child.sh"
 }
 

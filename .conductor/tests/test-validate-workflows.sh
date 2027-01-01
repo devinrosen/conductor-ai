@@ -2,7 +2,7 @@
 # validate-workflows.sh: the conductor command and --templates come from the repo's
 # .conductor/verify.toml (#3569), with a stub conductor in scratch repos.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 STUB_DIR=$(scratch_dir)
 export STUB_DIR

@@ -6,7 +6,7 @@
 # cancelled run). Command mode throughout, so no cargo stub is needed; the cargo-mode checks
 # are in test-verify.sh and test-verify-recorded.sh.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # cmd_repo CONFIG — a scratch repo with CONFIG as .conductor/verify.toml and src/app.swift on
 # main; cd into it on branch `feature`, where src/app.swift changes (so the commands run).

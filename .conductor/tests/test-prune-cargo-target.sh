@@ -2,7 +2,7 @@
 # scripts/prune-cargo-target.sh (#3685) against a scratch cargo target dir: which build units
 # it deletes, dry-run, the age setting and the skip while a build holds debug/.cargo-lock.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 command -v perl >/dev/null 2>&1 || die "perl is required"
 

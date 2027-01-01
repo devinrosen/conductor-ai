@@ -3,7 +3,7 @@
 # folder, then $CONDUCTOR_PIPELINE_REPO/scripts, then $CONDUCTOR_PIPELINE_BASE/scripts; and a
 # repo override of a base script runs with no library copies.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # make_layers — scratch own/repo/base dirs (each with scripts/); sets OWN REPO BASE.
 make_layers() {
@@ -14,7 +14,7 @@ make_layers() {
   cat > "$OWN/caller.sh" <<'EOF2'
 #!/usr/bin/env bash
 set -u
-source "$(dirname "${BASH_SOURCE[0]}")/lib-path.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib-path.sh" || exit 1
 lib_path "$1"
 EOF2
 }
@@ -76,7 +76,7 @@ case_begin "finds the caller's folder when called from a function, via a relativ
 make_layers
 echo own > "$OWN/lib-x.sh"
 cat > "$OWN/fn.sh" <<'EOF2'
-source "$(dirname "${BASH_SOURCE[0]}")/lib-path.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib-path.sh" || exit 1
 f() { lib_path lib-x.sh; }
 f
 EOF2
@@ -199,7 +199,7 @@ make_layers
 cat > "$OWN/run.sh" <<'EOF2'
 #!/usr/bin/env bash
 set -u
-source "$(dirname "${BASH_SOURCE[0]}")/lib-path.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib-path.sh" || exit 1
 lib_run "$(lib_path "$1")" arg1
 EOF2
 printf 'echo "sh:$1"\n' > "$REPO/scripts/s.sh"

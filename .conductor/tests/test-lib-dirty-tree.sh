@@ -2,8 +2,8 @@
 # lib-dirty-tree.sh unit cases: the list of files a refusal for uncommitted changes names, and
 # the mark on a likely `sed -i` backup (#4142).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
-source "$SCRIPTS/lib-dirty-tree.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
+source "$SCRIPTS/lib-dirty-tree.sh" || exit 1
 
 # fresh — a new repo with tracked src/a.rs, b.txt and docs/c.md; cd's into it.
 fresh() {

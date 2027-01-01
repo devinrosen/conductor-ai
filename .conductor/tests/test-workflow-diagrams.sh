@@ -6,7 +6,7 @@
 # files are drawn and how (added, changed, deleted, unchanged, a template that doesn't parse),
 # the caps, the off switch and an older conductor, on any installed conductor.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 STUB_DIR=$(scratch_dir)
 # The stub: `workflow diagram (--file|--template-file) PATH [--no-validate]`. It logs its

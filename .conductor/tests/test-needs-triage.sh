@@ -3,7 +3,7 @@
 # decides it (#3721): approved accepts the PR, rejected (on_reject = continue, #3724) runs another
 # round with the feedback.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 run_needs() { # PRIOR_CONTEXTS [GATE_FEEDBACK]
   run_script needs-triage.sh "PRIOR_CONTEXTS=$1" "GATE_FEEDBACK=${2:-}"

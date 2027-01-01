@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lint-fix-progress.sh: lint-fix stops at the first fix round that changes nothing (#3667).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # entry STEP ITERATION CONTEXT [STRUCTURED_OUTPUT_JSON] — a prior_contexts entry;
 # the structured output is stored as a JSON string, as the engine does.

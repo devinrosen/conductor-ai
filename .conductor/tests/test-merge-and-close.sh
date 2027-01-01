@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # merge-and-close.sh against a stub gh: failures must fail the step with gh's error (#3537).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   state          the PR state `gh pr view` prints (default OPEN); a successful `gh pr merge` sets MERGED

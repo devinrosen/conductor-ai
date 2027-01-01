@@ -2,8 +2,8 @@
 # lib-version.sh unit cases: which versions a release branch may carry, and their SemVer order
 # (#4294).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
-source "$SCRIPTS/lib-version.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
+source "$SCRIPTS/lib-version.sh" || exit 1
 
 case_begin "release_version_valid accepts X.Y, X.Y.Z and X.Y.Z-<pre>"
 for v in 0.24.0-alpha 1.2.3-rc.1 1.2 1.2.3 0.24.0-alpha.2 1.0.0-x-y.7 1.0.0-0 10.20.30; do

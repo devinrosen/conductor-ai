@@ -3,7 +3,7 @@
 # as its own marker, rereview_blocking. prepare-merge reads it no more (fix-round.sh asks the merge
 # check, #4655); a copy of an older prepare-merge does.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 outcome() { run_script rereview-outcome.sh "$@"; }
 

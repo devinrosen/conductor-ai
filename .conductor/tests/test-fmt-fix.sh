@@ -2,7 +2,7 @@
 # fmt-fix.sh against a scratch one-file crate with the real cargo fmt, and in command mode
 # (verify.toml [commands], #3625) against a scratch repo with no crate and stub fixers.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 if ! cargo fmt --version >/dev/null 2>&1; then
   die "rustfmt is required: rustup component add rustfmt"

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # sync-with-base.sh in scratch repos with a local bare origin (#3537).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # new_case — a bare origin, a second clone `other` for pushing base commits, and
 # a work clone on branch `feature`; cd into the work clone.
 new_case() {
   local root
   root=$(scratch_dir)
+  need_path "$root" "new_case: root"
   origin="$root/origin.git"
   git init -q --bare "$origin" || die "init bare failed"
   git -C "$origin" symbolic-ref HEAD refs/heads/main

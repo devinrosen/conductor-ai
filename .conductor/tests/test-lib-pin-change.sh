@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # lib-pin-change.sh unit cases: the release range and the pin parser (#3596).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
-source "$SCRIPTS/lib-review-pipeline.sh"
-source "$SCRIPTS/lib-pin-change.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
+source "$SCRIPTS/lib-review-pipeline.sh" || exit 1
+source "$SCRIPTS/lib-pin-change.sh" || exit 1
 
 case_begin "release_range is numeric, ascending, (from, to], ignores non-semver tags"
 got=$(printf 'v0.10.0\nv0.9.0\nv0.2.0\nnightly\nv0.11.0\nv0.9.1\n' | release_range 0.9.0 0.11.0 | tr '\n' ' ')

@@ -5,7 +5,7 @@
 # build is a stub (PAIRED_CONDUCTOR_BIN) that changes the copy as told. Not in the pipeline base,
 # like the script.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is required"
 

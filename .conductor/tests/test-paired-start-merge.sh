@@ -5,7 +5,7 @@
 # of the blocked-by links). `gh`, `conductor` and the base's squash-merge are stubs. Not in the
 # pipeline base, like the scripts.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 export GH_RETRY_DELAYS=0
 APPROVED=1111111111111111111111111111111111111111

@@ -4,7 +4,7 @@
 # PR and the gate say where each check ran. `gh`, `cargo` and the checkout's run.sh are stubs; git,
 # lib-pr-checks.sh and ci-check-result.sh are real. Not in the pipeline base, like the script.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 export GH_RETRY_DELAYS=0
 

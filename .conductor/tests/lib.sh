@@ -11,6 +11,10 @@
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+# Git reaches only local folders (#4784): a fetch, push or clone over https, ssh or git@host: fails
+# with `transport '…' not allowed` before any network call, so a test that ends up in the wrong
+# folder can't reach GitHub. URLs that are only read (`git remote get-url`) still work.
+export GIT_ALLOW_PROTOCOL=file
 
 CASE_NAME=""
 CASE_FAILED=0
@@ -36,14 +40,15 @@ _cleanup() {
   chmod -R u+w "$TEST_TMP" 2>/dev/null
   rm -rf "$TEST_TMP"
 }
-trap _cleanup EXIT
+# _CASE_SKIP=0 first: under --case a skipped case's DEBUG trap (below) would skip the cleanup.
+trap '_CASE_SKIP=0; _cleanup' EXIT
 
 # The test file's main shell. A die in a subshell sends it USR1 (#3702): bash runs this trap
 # once its foreground subshell has ended, the EXIT trap above still cleans up, and the file
 # exits 1. Subshells reset caught traps, so only the main shell handles it; a test file must
 # not trap or ignore USR1 itself.
 _LIB_MAIN_PID=$$
-trap 'exit 1' USR1
+trap '_CASE_SKIP=0; exit 1' USR1
 
 # CHECK_TEXT_CONDUCTOR — the command lib-check-text.sh runs before a script posts to GitHub
 # (#4176). It defaults to a stub that allows every text, so the posting fixtures never run a real
@@ -59,8 +64,10 @@ fi
 # environment is broken. Called in a subshell, as in `x=$(scratch_dir)`, it stops the whole
 # file, not only the subshell (#3702): it signals the main shell and TERMs every subshell
 # between itself and the main shell, so no caller goes on with an empty value (an empty path
-# makes `git -C "" …`, `cd ""` or `mkdir -p "/x"` act on the current directory). The message
-# goes to stderr so a `$(…)` never captures it as a value; run.sh reads stderr with stdout.
+# makes `git -C "" …`, `cd ""` or `mkdir -p "/x"` act on the current directory; need_path, below,
+# checks a path before the first command that uses it). It protects only a file that loaded lib.sh:
+# a test file loads it with `source … || exit 1`, which run.sh enforces (#4784). The message goes to
+# stderr so a `$(…)` never captures it as a value; run.sh reads stderr with stdout.
 die() {
   echo "FAIL  ${CASE_NAME:-setup}: $*" >&2
   if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then _die_abort_main; fi
@@ -89,14 +96,34 @@ _die_abort_main() {
   return 0
 }
 
+# need_path VALUE WHAT — die unless VALUE is a folder that exists. Call it in a setup helper on each
+# repo or folder path it makes, before the first git, cd or mkdir that uses it: `cd ""` succeeds
+# and stays put, and `git -C ""` works on the current folder (#4784).
+need_path() {
+  [ -n "$1" ] || die "$2 is empty"
+  [ -d "$1" ] || die "$2 is not a folder: $1"
+}
+
+# case_begin NAME — end the case before and start this one. Under run.sh --case TEXT (RUN_CASE,
+# #4784; _CASE_TEXT, read at the end of this file) a case whose NAME doesn't contain TEXT as plain
+# text is skipped (see _case_debug below), and the name of one that does is added to RUN_CASE_LOG,
+# so run.sh sees the match even when the case dies early.
 case_begin() {
   case_end
   CASE_NAME="$1"
   CASE_FAILED=0
+  [ -n "$_CASE_TEXT" ] || return 0
+  case "$1" in
+    *"$_CASE_TEXT"*)
+      _CASE_SKIP=0
+      [ -z "$_CASE_LOG" ] || printf '%s\n' "$1" >>"$_CASE_LOG"
+      ;;
+    *) _CASE_SKIP=1 _CASE_LAST=0 _CASE_SEEN="" ;;
+  esac
 }
 
 case_end() {
-  if [ -n "$CASE_NAME" ]; then
+  if [ -n "$CASE_NAME" ] && [ "${_CASE_SKIP:-0}" != 1 ]; then
     if [ "$CASE_FAILED" -eq 0 ]; then
       echo "PASS  $CASE_NAME"
     else
@@ -109,6 +136,7 @@ case_end() {
 # Call at the end of a test file; exits non-zero when any case failed.
 finish() {
   case_end
+  _CASE_SKIP=0
   [ "$FAILED_CASES" -eq 0 ]
   exit $?
 }
@@ -178,8 +206,10 @@ STUB
   chmod +x "$1"
 }
 
-# commit_file REPO PATH CONTENT MSG — write a file and commit it.
+# commit_file REPO PATH CONTENT MSG — write a file and commit it. An empty REPO stops the test
+# file before anything is written (#4784).
 commit_file() {
+  need_path "$1" "commit_file: repo"
   mkdir -p "$(dirname "$1/$2")"
   printf '%s\n' "$3" > "$1/$2"
   git -C "$1" add -A
@@ -474,3 +504,120 @@ big_compare() {
   assert_eq "$env_out" "$file_out" "output with the history in PRIOR_CONTEXTS_FILE"
   assert_eq "$env_snap" "$file_snap" "${BIG_SNAPSHOT:-snapshot} with the history in PRIOR_CONTEXTS_FILE"
 }
+
+# --- run.sh --case TEXT (#4784) ----------------------------------------------------------------
+# Cases are plain code between two case_begin lines, so a case that doesn't match is skipped by a
+# DEBUG trap under extdebug: while _CASE_SKIP is 1, each command of the test file's own top level
+# is skipped, except case_begin, case_end, finish, source and `.`, a `for` header (a case_begin can
+# sit in the loop), a call of a function that calls case_begin (a wrapper such as new_case NAME), and
+# plain assignments (`name=…`, export, declare, readonly), with the command substitutions in them,
+# because later cases use what they set. Function definitions aren't simple commands, so they always
+# run. Commands in functions and sourced files run as usual. A skipped command returns 0, so a
+# `while` in a skipped case would loop forever: a skipped command at a line before the last one, or
+# the same command again on a line, means a loop, and the trap runs `break`.
+# Before the first case the file moves to an empty folder outside any git repo, so a case that runs
+# without the `cd "$repo"` of a skipped one before it can't reach the caller's checkout.
+
+# _case_assignment CMD — CMD is only assignments: each word until the end is NAME=VALUE, and no
+# unquoted blank, `;`, `&` or `|` outside $(…), ${…} and quotes leads to another word.
+_CASE_ASSIGN_RE='^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?='
+_case_assignment() {
+  local s=$1 c i=0 n q="" d=0 rest
+  [[ $s =~ $_CASE_ASSIGN_RE ]] || return 1
+  case "$s" in *[[:space:]\;\&\|]*) ;; *) return 0 ;; esac
+  n=${#s}
+  while [ "$i" -lt "$n" ]; do
+    c=${s:i:1}
+    if [ "$q" = "'" ]; then
+      [ "$c" = "'" ] && q=""
+    elif [ "$c" = '\' ]; then
+      i=$((i + 1))
+    elif [ "$q" = '"' ] && [ "$d" -eq 0 ]; then
+      [ "$c" = '"' ] && q=""
+    else
+      case "$c" in
+        "'") [ "$d" -eq 0 ] && q="'" ;;
+        '"') [ "$d" -eq 0 ] && q='"' ;;
+        '(' | '{') d=$((d + 1)) ;;
+        ')' | '}') d=$((d - 1)) ;;
+        ' ' | $'\t' | $'\n' | ';' | '&' | '|')
+          if [ "$d" -eq 0 ]; then
+            rest=${s:i+1}
+            [[ $rest =~ ^[[:space:]]*$ ]] && return 0
+            rest=${rest#"${rest%%[![:space:]]*}"}
+            [[ $rest =~ $_CASE_ASSIGN_RE ]] || return 1
+          fi
+          ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  return 0
+}
+
+# _case_wrapper NAME — NAME is a function that calls case_begin; cached in _CASE_WRAPPERS and
+# _CASE_PLAIN.
+_CASE_WRAPPERS=" " _CASE_PLAIN=" "
+_case_wrapper() {
+  case "$_CASE_WRAPPERS" in *" $1 "*) return 0 ;; esac
+  case "$_CASE_PLAIN" in *" $1 "*) return 1 ;; esac
+  case "$1" in '' | *[!A-Za-z0-9_-]*) return 1 ;; esac
+  if declare -F "$1" >/dev/null && case "$(declare -f "$1")" in *case_begin*) true ;; *) false ;; esac; then
+    _CASE_WRAPPERS="$_CASE_WRAPPERS$1 "
+    return 0
+  fi
+  _CASE_PLAIN="$_CASE_PLAIN$1 "
+  return 1
+}
+
+# _case_debug DEPTH LINE — for the DEBUG trap in a skipped case: 0 runs the command, 1 skips it and 3
+# skips it and ends the loop it is in. DEPTH is ${#BASH_SOURCE[@]}: above 1 in a function or a
+# sourced file. A subshell (BASH_SUBSHELL) runs only inside the lines of the last command that ran,
+# from the line after the one before it: the $(…) of an assignment, not a `( … )` of the case.
+_CASE_SKIP=0 _CASE_LAST=0 _CASE_SEEN="" _CASE_SUB_FROM=0 _CASE_SUB_TO=0
+_case_debug() {
+  [ "$1" -le 1 ] || return 0
+  local line=$2 cmd=$BASH_COMMAND from loop=0
+  if [ "$BASH_SUBSHELL" -gt 0 ]; then
+    [ "$line" -gt "$_CASE_SUB_FROM" ] && [ "$line" -le "$_CASE_SUB_TO" ] && return 0
+    return 1
+  fi
+  from=$_CASE_LAST
+  if [ "$line" -lt "$_CASE_LAST" ]; then
+    loop=1
+    _CASE_SEEN="<$cmd>"
+  elif [ "$line" -eq "$_CASE_LAST" ]; then
+    case "$_CASE_SEEN" in *"<$cmd>"*) loop=1 _CASE_SEEN="" ;; esac
+    _CASE_SEEN="$_CASE_SEEN<$cmd>"
+  else
+    _CASE_SEEN="<$cmd>"
+  fi
+  _CASE_LAST=$line
+  case "$cmd" in
+    case_begin | case_begin\ * | case_end | finish | source\ * | .\ * | for\ * \
+      | export\ * | declare\ * | typeset\ * | readonly\ *)
+      _CASE_SUB_FROM=$from _CASE_SUB_TO=$line
+      return 0
+      ;;
+  esac
+  if _case_assignment "$cmd" || _case_wrapper "${cmd%%[[:space:]]*}"; then
+    _CASE_SUB_FROM=$from _CASE_SUB_TO=$line
+    return 0
+  fi
+  [ "$loop" -eq 0 ] || return 3
+  return 1
+}
+
+# Read once and unset, so a test file this one starts (test-lib.sh's children) runs whole.
+_CASE_TEXT=${RUN_CASE:-} _CASE_LOG=${RUN_CASE_LOG:-}
+unset RUN_CASE RUN_CASE_LOG
+if [ -n "$_CASE_TEXT" ]; then
+  mkdir "$TEST_TMP/cwd" && cd "$TEST_TMP/cwd" || die "--case: can't make its empty folder"
+  export GIT_CEILING_DIRECTORIES="$TEST_TMP"
+  if git rev-parse --git-dir >/dev/null 2>&1; then
+    die "--case: its empty folder $TEST_TMP/cwd is inside a git repo"
+  fi
+  shopt -s extdebug
+  # The trap's last status decides: not 0 skips the command. `break` runs here, in the loop's scope.
+  trap 'if [ "${_CASE_SKIP:-0}" = 1 ]; then _case_debug "${#BASH_SOURCE[@]}" "$LINENO"; case $? in 0) true ;; 1) false ;; *) break 2>/dev/null; false ;; esac; fi' DEBUG
+fi

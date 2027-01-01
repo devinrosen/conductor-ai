@@ -9,7 +9,7 @@
 # the nested suite in parts); without it the nested run is whole. Excluded from the base itself
 # (pipeline/base.toml).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 PACKAGE="$REPO_ROOT/scripts/release/package-base.sh"
 

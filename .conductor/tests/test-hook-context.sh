@@ -10,7 +10,7 @@
 # case end to end, and the all-empty fallback when the command can't run. run.sh exports a
 # real conductor as VERIFY_CONFIG_CONDUCTOR.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.29.0 or later"

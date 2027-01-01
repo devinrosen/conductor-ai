@@ -315,6 +315,8 @@ review() {
 make_template() {
   TEMPLATE_REPO=$(scratch_repo)
   TEMPLATE_ORIGIN=$(scratch_dir)
+  need_path "$TEMPLATE_REPO" "make_template: repo"
+  need_path "$TEMPLATE_ORIGIN" "make_template: origin"
   git init -q --bare "$TEMPLATE_ORIGIN" >/dev/null 2>&1 \
     && git -C "$TEMPLATE_REPO" remote add origin "$TEMPLATE_ORIGIN" \
     && commit_file "$TEMPLATE_REPO" README.md base init \
@@ -331,9 +333,12 @@ make_template
 
 # new_case — a repo and an origin of its own, copied from the template (make_template), with an
 # approved review on its head, passing checks and an open PR. Its stubs are links (write_stub).
+# An empty path stops the file before the first cd or git (#4784).
 new_case() {
   repo=$(scratch_dir)
   origin=$(scratch_dir)
+  need_path "$repo" "new_case: repo"
+  need_path "$origin" "new_case: origin"
   cp -R "$TEMPLATE_REPO/." "$repo/" && cp -R "$TEMPLATE_ORIGIN/." "$origin/" || die "copying the template failed"
   cd "$repo" || die "cd failed"
   git remote set-url origin "$origin" || die "setting the origin URL failed"

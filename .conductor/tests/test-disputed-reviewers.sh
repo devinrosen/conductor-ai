@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # disputed-reviewers.sh: which reviewers a pushback-only re-review re-runs (#3720).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 run_disputed() { run_script disputed-reviewers.sh "PRIOR_CONTEXTS=$1"; }
 

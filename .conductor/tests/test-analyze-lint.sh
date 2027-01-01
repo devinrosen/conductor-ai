@@ -2,7 +2,7 @@
 # analyze-lint.sh: which crates get clippy, the configured pre-build, and the workflow
 # validation fallback, with a stub cargo and conductor in scratch repos (#3569).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 STUB_DIR=$(scratch_dir)
 export STUB_DIR
