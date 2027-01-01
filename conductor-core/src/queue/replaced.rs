@@ -54,7 +54,10 @@ pub(crate) fn replacements(
     if wanted.is_empty() {
         return Ok(HashMap::new());
     }
-    let tickets: HashSet<&str> = wanted.iter().filter_map(|r| r.ticket_id.as_deref()).collect();
+    let tickets: HashSet<&str> = wanted
+        .iter()
+        .filter_map(|r| r.ticket_id.as_deref())
+        .collect();
     let worktrees: HashSet<&str> = wanted
         .iter()
         .filter_map(|r| r.worktree_id.as_deref())

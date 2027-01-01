@@ -93,8 +93,7 @@ async fn a_replaced_run_names_its_replacement_on_both_routes_and_is_not_resumed(
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["code"], "run_not_resumable", "{body}");
     assert_eq!(
-        body["error"],
-        "Cannot resume workflow run old: run new of queue item app#41 replaced it.",
+        body["error"], "Cannot resume workflow run old: run new of queue item app#41 replaced it.",
         "{body}"
     );
     let (_, one) = call(&state, "GET", "/api/workflows/runs/old", None).await;

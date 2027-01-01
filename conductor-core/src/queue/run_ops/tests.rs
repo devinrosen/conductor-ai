@@ -463,7 +463,10 @@ fn the_queue_runner_resumes_the_run_of_a_failed_item_that_replaced_an_older_one(
     )
     .unwrap();
     set(&conn, &format!("workflow_name = '{workflow}'"));
-    let replaced_by = get_workflow_run(&conn, "run0").unwrap().unwrap().replaced_by;
+    let replaced_by = get_workflow_run(&conn, "run0")
+        .unwrap()
+        .unwrap()
+        .replaced_by;
     assert_eq!(replaced_by.map(|r| r.run_id).as_deref(), Some("run1"));
 
     match resume(&conn, "run1", &plain()).unwrap() {
