@@ -1191,8 +1191,14 @@ mod tests {
             for i in [&resumed, &from_step] {
                 let e = with_wait(i);
                 let shown = display_at(&e, t0());
+                // A `--from-step` resume names its step as its detail, as before.
+                let detail = match &e.item.resume_from_step {
+                    Some(step) => Some(format!("resume from step {step}")),
+                    None => start.detail.clone(),
+                };
                 let want = QueueDisplay {
                     label: "Ready to continue".into(),
+                    detail,
                     ..start.clone()
                 };
                 assert_eq!(shown, want, "{wait:?}");

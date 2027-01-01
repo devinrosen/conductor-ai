@@ -194,7 +194,16 @@ fn a_new_start_and_a_start_over_still_wait_for_the_merge_into_their_base() {
     let old = f.run_of(2);
     f.run_fails(2, "checks failed");
     f.to_merging(1);
-    f.retry(2, RetryOption::RunPhaseAgain);
+    // `queue retry --start-over`: conductor's part forgets the run, which the fixture's
+    // `retry` leaves alone.
+    crate::queue::retry_item(
+        &f.conn,
+        "alpha#2",
+        &crate::queue::RetryRequest::StartOver,
+        &crate::queue::test_support::NoClose,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     f.add("alpha", "3", "main", None);
     f.settle();
     let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
@@ -241,7 +250,8 @@ fn a_continued_item_still_waits_for_a_slot_a_pause_and_its_after_item() {
     let entry = entries.iter().find(|e| e.item.id == f.item(1).id).unwrap();
     let shown = crate::queue::display::display(entry);
     assert_eq!(shown.label, "Ready to continue");
-    assert_eq!(shown.detail.as_deref(), Some("waiting for a free slot"));
+    // A `--from-step` resume names its step before what it waits for, as before (#4792).
+    assert_eq!(shown.detail.as_deref(), Some("resume from step verify"));
     f.run_fails(2, "checks failed");
     assert_eq!(f.fake().resumes, [(run, Some("verify".into()))]);
 
