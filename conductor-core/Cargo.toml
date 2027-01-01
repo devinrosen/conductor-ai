@@ -30,22 +30,22 @@ test = false
 conductor-base = { path = "../conductor-base" }
 # The code behind `conductor pipeline verify`, which `pipeline` re-exports.
 conductor-verify = { path = "../conductor-verify" }
-runkon-flow = { version = "0.29.0-alpha", features = ["sqlite", "diagnostics"] }
-runkon-flow-executors = "0.29.0-alpha"
+runkon-flow = { version = "0.30.0-alpha", features = ["sqlite", "diagnostics"] }
+runkon-flow-executors = "0.30.0-alpha"
 # The `runkon-event` command that script steps call (`workflow::event_command`).
-runkon-events = "0.29.0-alpha"
-runkon-runtimes = "0.29.0-alpha"
-runkon-anthropic = "0.29.0-alpha"
-runkon-google = "0.29.0-alpha"
-runkon-notify = "0.29.0-alpha"
+runkon-events = "0.30.0-alpha"
+runkon-runtimes = "0.30.0-alpha"
+runkon-anthropic = "0.30.0-alpha"
+runkon-google = "0.30.0-alpha"
+runkon-notify = "0.30.0-alpha"
 # The milestone queue runs on these two (`queue::runkon`).
-runkon-pool = { version = "0.29.0-alpha", features = ["sqlite"] }
-runkon-queue = { version = "0.29.0-alpha", features = ["sqlite"] }
+runkon-pool = { version = "0.30.0-alpha", features = ["sqlite"] }
+runkon-queue = { version = "0.30.0-alpha", features = ["sqlite"] }
 # What a person does with the pools (`queue::pools`).
-runkon-ops = "0.29.0-alpha"
+runkon-ops = "0.30.0-alpha"
 # Percentiles, ranks and time intervals (`workflow::{estimation, run_figures, step_delay}`), and
 # the run times and waits of a set of runs (`queue::report`).
-runkon-stats = "0.29.0-alpha"
+runkon-stats = "0.30.0-alpha"
 rusqlite = { version = "0.32", features = ["bundled", "trace"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -75,7 +75,7 @@ rust-embed = { version = "8", features = ["include-exclude"] }
 schemars = "1"
 utoipa = { version = "5", optional = true }
 # The query plan check (`db::query_plan`) and the recording of the SQL the tests run (`db::record`).
-runkon-sql-check = { version = "0.29.0-alpha", optional = true }
+runkon-sql-check = { version = "0.30.0-alpha", optional = true }
 
 [features]
 test-helpers = ["conductor-base/test-helpers", "dep:runkon-sql-check"]
@@ -84,11 +84,11 @@ openapi = ["conductor-base/openapi", "dep:utoipa", "runkon-flow/utoipa", "runkon
 [dev-dependencies]
 conductor-core = { path = ".", features = ["test-helpers"] }
 tracing-test = "0.2"
-runkon-flow = { version = "0.29.0-alpha", features = ["test-utils"] }
+runkon-flow = { version = "0.30.0-alpha", features = ["test-utils"] }
 # runkon's store conformance suite (flow_store_conformance!). Not on crates.io, so it comes from
 # git: from the branch the root Cargo.toml's `[patch.crates-io]` names while there is a patch, else
 # from the tag of the runkon release the other crates are at.
-runkon-test-support = { git = "https://github.com/runkon/runkon", branch = "release/0.30.0-alpha" }
+runkon-test-support = { git = "https://github.com/runkon/runkon", tag = "runkon-flow-v0.30.0-alpha" }
 mockito = "0.32"
 # Validates the settings files against their JSON Schemas in `settings_schema`'s tests. No HTTP
 # or file resolver: the schemas reference only themselves.
