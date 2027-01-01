@@ -37,6 +37,7 @@ fn resume_and_follow(
         restart: start.options.restart,
         db_path: Some(db),
         conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
+        branch_build: None,
         shutdown: None,
         event_sinks: vec![],
     })?;

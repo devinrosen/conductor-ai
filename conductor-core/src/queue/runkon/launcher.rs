@@ -1,8 +1,8 @@
 //! What the host on runkon-queue asks of the process it runs in: usage admission, worktrees, git
 //! and the runs themselves. Tests fake it; `conductor-cli` has the real one.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 pub use runkon_queue::{PhaseLaunch, ResumeReason, RunResume, RunStart};
 use rusqlite::Connection;
@@ -10,6 +10,7 @@ use rusqlite::Connection;
 use crate::config::Config;
 use crate::error::Result;
 use crate::queue::base_check::{self, ThreadCheck};
+use crate::queue::branch_build::{BaseHead, BuildRequest, PendingBuild};
 use crate::queue::conflict_wait::{self, TrialMerge};
 use crate::queue::follow_up::PendingCheck;
 use crate::queue::release_wait::{BaseNeeds, BranchOutcome, Milestone, ReleasePr};
@@ -101,11 +102,24 @@ pub trait QueueLauncher: Send + Sync {
     ) -> Result<String>;
 
     /// Start the pending run `run_id` in its own process. Starting one twice does nothing the
-    /// second time.
-    fn start_run(&self, conn: &Connection, run_id: &str, start: &RunStart) -> Result<()>;
+    /// second time. `branch_build` is the queue's build of the item's base branch (#4752), which
+    /// the run's script steps get as `CONDUCTOR_BRANCH_BUILD`.
+    fn start_run(
+        &self,
+        conn: &Connection,
+        run_id: &str,
+        start: &RunStart,
+        branch_build: Option<&Path>,
+    ) -> Result<()>;
 
-    /// Resume the run `run_id` in its own process.
-    fn resume_run(&self, conn: &Connection, run_id: &str, resume: &RunResume) -> Result<()>;
+    /// Resume the run `run_id` in its own process, with `branch_build` as [`Self::start_run`].
+    fn resume_run(
+        &self,
+        conn: &Connection,
+        run_id: &str,
+        resume: &RunResume,
+        branch_build: Option<&Path>,
+    ) -> Result<()>;
 
     /// The PR number for `branch`, when GitHub can say.
     fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64>;
@@ -216,6 +230,45 @@ pub trait QueueLauncher: Send + Sync {
     fn pipeline_min_conductor(&self, _repo: &Repo, _base: &str) -> Result<Option<BaseNeeds>> {
         Ok(None)
     }
+
+    // The build of a base branch (#4752). A launcher that doesn't override these knows no
+    // branch's head, so no lane gets a build. `conductor-cli`'s launcher does the git work and
+    // the build with [`crate::queue::branch_build`].
+
+    /// The head of `base` on `repo`'s origin and the build its `verify.toml` asks for. `None`
+    /// when origin has no such branch.
+    fn branch_build_head(&self, _repo: &Repo, _base: &str) -> Result<Option<BaseHead>> {
+        Ok(None)
+    }
+
+    /// The files changed from commit `from` to commit `to` in `repo`.
+    fn changed_files(&self, _repo: &Repo, from: &str, to: &str) -> Result<Vec<String>> {
+        Err(crate::error::ConductorError::InvalidInput(format!(
+            "this runner can't compare {from} with {to}"
+        )))
+    }
+
+    /// Start the build `request` asks for, on a thread of its own with its own connection, and
+    /// return it without waiting for it.
+    fn start_branch_build(
+        &self,
+        _conn: &Connection,
+        _config: &Config,
+        request: &BuildRequest<'_>,
+    ) -> Result<Box<dyn PendingBuild>> {
+        Err(crate::error::ConductorError::InvalidInput(format!(
+            "this runner can't build conductor from {}",
+            request.base
+        )))
+    }
+
+    /// The newest build of `base` kept on disk: its commit and its binary.
+    fn find_branch_build(&self, _repo: &Repo, _base: &str) -> Option<(String, PathBuf)> {
+        None
+    }
+
+    /// Remove the builds of `base` whose binary isn't in `keep`.
+    fn prune_branch_builds(&self, _repo: &Repo, _base: &str, _keep: &HashSet<PathBuf>) {}
 
     /// Start the `branch-suites` workflow on `request.base` (#4491), in the base's worktree
     /// brought to its newest commit (or to `request.at`), as a run outside the queue, and return

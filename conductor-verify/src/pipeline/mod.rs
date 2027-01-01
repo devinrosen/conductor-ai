@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 mod ci_steps;
+pub mod command_order;
 pub mod env_value;
 pub mod setting_names;
 pub mod test_names;

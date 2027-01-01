@@ -1296,6 +1296,7 @@ pub async fn resume_workflow_endpoint(
             restart: start.options.restart,
             db_path: Some(state_clone.db_path.clone()),
             conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
+            branch_build: None,
             shutdown: None,
             event_sinks: vec![],
         };

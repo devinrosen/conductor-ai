@@ -9,6 +9,7 @@
 
 mod acceptance;
 mod answer;
+mod branch_builds;
 mod branch_suites;
 mod checks;
 mod commands;
@@ -166,6 +167,21 @@ struct Fake {
     trial_calls: Vec<(String, String)>,
     /// How many PR heads were read from git.
     head_reads: usize,
+    /// The head of each base and the build its `verify.toml` asks for (#4752); a base missing
+    /// here has no branch on origin.
+    build_heads: HashMap<String, crate::queue::branch_build::BaseHead>,
+    /// How many times a base's head was read from origin.
+    build_head_reads: usize,
+    /// The files changed between two commits, by (from, to); a pair missing here fails.
+    changed_files: HashMap<(String, String), Vec<String>>,
+    /// Each build started: its base, commit and spec.
+    builds: Vec<(String, String, crate::queue::branch_build::BuildSpec)>,
+    /// The builds kept on disk, by base: their commit and binary.
+    disk_builds: HashMap<String, (String, PathBuf)>,
+    /// Each prune: the base and what it kept.
+    prunes: Vec<(String, HashSet<PathBuf>)>,
+    /// The build each run was started or resumed with, in order.
+    run_builds: Vec<(String, Option<PathBuf>)>,
 }
 
 /// What GitHub says of an issue by an `OWNER`, with no labels: it starts.
@@ -199,6 +215,8 @@ struct FakeLauncher {
     /// While closed (`true`), `release_pr` waits for it to open, without holding `fake`: a slow
     /// GitHub (#4478).
     release_gate: Arc<(Mutex<bool>, Condvar)>,
+    /// How the builds of conductor end (#4752).
+    build_ends: BuildEnds,
 }
 
 impl FakeLauncher {
@@ -211,6 +229,20 @@ impl FakeLauncher {
 }
 
 struct FakeBaseCheck(Arc<Mutex<Option<CheckOutcome>>>);
+
+/// How each fake build ended, by commit; a commit missing here still builds (#4752).
+type BuildEnds = Arc<Mutex<HashMap<String, crate::queue::branch_build::BuildOutcome>>>;
+
+struct FakeBuild {
+    sha: String,
+    ends: BuildEnds,
+}
+
+impl crate::queue::branch_build::PendingBuild for FakeBuild {
+    fn poll(&mut self) -> Option<crate::queue::branch_build::BuildOutcome> {
+        self.ends.lock().unwrap().get(&self.sha).cloned()
+    }
+}
 
 impl PendingCheck for FakeBaseCheck {
     fn poll(&mut self) -> Option<CheckOutcome> {
@@ -435,22 +467,39 @@ impl QueueLauncher for FakeLauncher {
         Ok(run)
     }
 
-    fn start_run(&self, conn: &Connection, run_id: &str, start: &RunStart) -> Result<()> {
+    fn start_run(
+        &self,
+        conn: &Connection,
+        run_id: &str,
+        start: &RunStart,
+        branch_build: Option<&Path>,
+    ) -> Result<()> {
         if fails(&mut self.fake().start_failures) {
             return Err(ConductorError::Workflow("no process".into()));
         }
+        self.fake()
+            .run_builds
+            .push((run_id.into(), branch_build.map(Path::to_path_buf)));
         self.take_over(start.start_place.as_ref(), run_id);
         set_status(conn, run_id, "running");
         Ok(())
     }
 
-    fn resume_run(&self, conn: &Connection, run_id: &str, resume: &RunResume) -> Result<()> {
+    fn resume_run(
+        &self,
+        conn: &Connection,
+        run_id: &str,
+        resume: &RunResume,
+        branch_build: Option<&Path>,
+    ) -> Result<()> {
         let step = match &resume.reason {
             ResumeReason::Retried { step } => step.clone(),
             _ => None,
         };
         {
             let mut fake = self.fake();
+            fake.run_builds
+                .push((run_id.into(), branch_build.map(Path::to_path_buf)));
             fake.resumes.push((run_id.into(), step));
             fake.last_resume = Some(resume.clone());
         }
@@ -664,6 +713,49 @@ impl QueueLauncher for FakeLauncher {
             sha,
             since,
         })
+    }
+
+    fn branch_build_head(
+        &self,
+        _: &Repo,
+        base: &str,
+    ) -> Result<Option<crate::queue::branch_build::BaseHead>> {
+        let mut fake = self.fake();
+        fake.build_head_reads += 1;
+        Ok(fake.build_heads.get(base).cloned())
+    }
+
+    fn changed_files(&self, _: &Repo, from: &str, to: &str) -> Result<Vec<String>> {
+        let fake = self.fake();
+        fake.changed_files
+            .get(&(from.to_string(), to.to_string()))
+            .cloned()
+            .ok_or_else(|| ConductorError::InvalidInput(format!("no diff of {from}..{to}")))
+    }
+
+    fn start_branch_build(
+        &self,
+        _: &Connection,
+        _: &Config,
+        request: &crate::queue::branch_build::BuildRequest<'_>,
+    ) -> Result<Box<dyn crate::queue::branch_build::PendingBuild>> {
+        self.fake().builds.push((
+            request.base.to_string(),
+            request.sha.to_string(),
+            request.spec.clone(),
+        ));
+        Ok(Box::new(FakeBuild {
+            sha: request.sha.to_string(),
+            ends: self.build_ends.clone(),
+        }))
+    }
+
+    fn find_branch_build(&self, _: &Repo, base: &str) -> Option<(String, PathBuf)> {
+        self.fake().disk_builds.get(base).cloned()
+    }
+
+    fn prune_branch_builds(&self, _: &Repo, base: &str, keep: &HashSet<PathBuf>) {
+        self.fake().prunes.push((base.to_string(), keep.clone()));
     }
 
     fn clean_merged(
@@ -1028,6 +1120,7 @@ impl Fixture {
             base_check: Arc::new(Mutex::new(Some(CheckOutcome::Passed { note: None }))),
             on_clean: Mutex::default(),
             release_gate: Arc::default(),
+            build_ends: Arc::default(),
         });
         let github = Arc::default();
         let (host, driver) = start_driver(

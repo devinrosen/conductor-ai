@@ -288,6 +288,8 @@ pub(crate) struct ConductorChildWorkflowRunner {
     places: RunPlaces,
     /// The agent binary of the parent run, handed to every child (tests only: the stub agent).
     agent_bin: Option<std::path::PathBuf>,
+    /// The queue's build of the parent run's base branch, handed to every child (#4752).
+    branch_build: Option<std::path::PathBuf>,
 }
 
 impl ConductorChildWorkflowRunner {
@@ -310,7 +312,14 @@ impl ConductorChildWorkflowRunner {
             pools: None,
             places: RunPlaces::Queue,
             agent_bin: None,
+            branch_build: None,
         }
+    }
+
+    /// Give every child the parent run's `CONDUCTOR_BRANCH_BUILD` (#4752).
+    pub(crate) fn with_branch_build(mut self, branch_build: Option<std::path::PathBuf>) -> Self {
+        self.branch_build = branch_build;
+        self
     }
 
     /// Run `agent_bin` as the agent in every child, as in the parent (tests only).
@@ -421,6 +430,7 @@ impl ConductorChildWorkflowRunner {
             run_id_notify: None,
             triggered_by_hook: self.triggered_by_hook,
             conductor_bin_dir: None,
+            branch_build: self.branch_build.clone(),
             force: false,
             extra_plugin_dirs: parent_ctx.extra_plugin_dirs.clone(),
             db_path: Some(self.db_path.clone()),
@@ -495,6 +505,7 @@ impl ConductorChildWorkflowRunner {
             from_step: None,
             restart: false,
             conductor_bin_dir: None,
+            branch_build: self.branch_build.clone(),
             event_sinks: parent_ctx.event_sinks.iter().cloned().collect(),
             db_path: Some(self.db_path.clone()),
             shutdown: None,
@@ -672,6 +683,35 @@ mod tests {
              regression check for prior `event_sinks: vec![]` bug"
         );
         assert_eq!(input.workflow_run_id, "child-run-1");
+    }
+
+    #[test]
+    fn children_get_the_branch_build_of_the_parent_run() {
+        use runkon_flow::engine::ChildWorkflowContext;
+        use runkon_flow::events::EventSink;
+
+        let conn = Arc::new(Mutex::new(crate::test_helpers::setup_db()));
+        let build = std::path::PathBuf::from("/h/branch-builds/r/abc/conductor");
+        let runner = ConductorChildWorkflowRunner::new(
+            std::path::PathBuf::from("/tmp/test.db"),
+            crate::config::Config::default(),
+            conn,
+            None,
+            false,
+        )
+        .with_branch_build(Some(build.clone()));
+        let parent_ctx = ChildWorkflowContext::new(
+            std::sync::Arc::new(runkon_flow::traits::run_context::NoopRunContext::default())
+                as std::sync::Arc<dyn runkon_flow::traits::run_context::RunContext>,
+            vec![],
+            "parent-run".to_string(),
+            None,
+            crate::workflow::WorkflowExecConfig::default(),
+            HashMap::new(),
+            Arc::<[Arc<dyn EventSink>]>::from(vec![]),
+        );
+        let input = runner.build_resume_input("child-run-1", None, &parent_ctx);
+        assert_eq!(input.branch_build, Some(build));
     }
 
     #[test]

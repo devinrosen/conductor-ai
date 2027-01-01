@@ -851,6 +851,7 @@ fn a_gate_whose_time_ran_out_while_no_engine_ran_is_not_asked_again() {
         restart: false,
         db_path: Some(f.db()),
         conductor_bin_dir: None,
+        branch_build: None,
         shutdown: Some(stop.clone()),
         event_sinks: Vec::new(),
         usage_admission: Default::default(),

@@ -8,7 +8,7 @@
 //!
 //! | Stage    | Cargo mode | Command mode |
 //! |----------|------------|--------------|
-//! | `lint`   | `cargo fmt`, `cargo clippy -p <crate>` | each `lint` command |
+//! | `lint`   | `pipeline command order`, `cargo fmt`, `cargo clippy -p <crate>` | `pipeline command order`, each `lint` command |
 //! | `build`  | `test targets compile`, `pending snapshots`, `cargo build` (only `--bin <X>` for validate and the smokes, or when nothing else compiles), `conductor workflow validate` | `build`, validate |
 //! | `test`   | `cargo nextest -p <crate>` (run as `--workspace -E 'package(<crate>)'`), `flaky tests`, `[[test_when]]`, `workflow smokes`, `pipeline script tests` | each `test` command, `[[test_when]]`, smokes, script tests |
 //! | `device` | `[[test_when]]` with `stage = "device"` | each `device` command, those `[[test_when]]` |
@@ -170,6 +170,7 @@ use self::near::NearTests;
 use self::progress::Reporter;
 use self::result::{Common, Recorder, StageStatus, VerifyResult};
 use self::store::{Got, Store};
+use crate::pipeline::command_order;
 use crate::pipeline::env_value::env_value;
 use crate::pipeline::verify_config::{
     load_verify_config, ReaderKind, ScriptTestsBeforePr, Stage, VerifyConfig,
@@ -1202,6 +1203,7 @@ impl Run<'_> {
     // --- lint ---------------------------------------------------------------------------
 
     fn lint(&mut self, rec: &mut Recorder) {
+        self.command_order(rec);
         if let Some(c) = self.cfg.commands.clone() {
             if self.plan.commands {
                 for (name, cmd, i) in cmd_checks("lint", &c.lint) {
@@ -1224,6 +1226,33 @@ impl Run<'_> {
             if self.cancelled {
                 return;
             }
+        }
+    }
+
+    /// `pipeline command order` (#4752): a changed script calls no `conductor pipeline`
+    /// subcommand that is new in this PR ([`command_order`]). Recorded only when it applies: a
+    /// changed script, and the CLI reference at the merge base and in the tree.
+    fn command_order(&mut self, rec: &mut Recorder) {
+        let name = command_order::CHECK_NAME;
+        let Some(base) = self.plan.merge_base.clone() else {
+            return;
+        };
+        let found =
+            command_order::command_order_problems(&self.opts.repo, &base, &self.plan.changed);
+        let Some(problems) = found.transpose() else {
+            return;
+        };
+        if self.gate(rec, name) != Gated::Run {
+            return;
+        }
+        match problems {
+            Ok(p) if p.is_empty() => rec.pass(
+                name,
+                "no changed script calls a pipeline subcommand new in this PR",
+                0,
+            ),
+            Ok(p) => rec.fail(name, &p.join(" "), 0, &p.join("\n"), &[]),
+            Err(e) => rec.skip(name, &format!("not run: {e}")),
         }
     }
 
@@ -2577,8 +2606,9 @@ fn package_filter(krate: &str, filter: Option<&str>) -> String {
 /// The `cargo build` arguments after `build` that build the binary a `cargo run` conductor
 /// command runs (#4205): its `--bin`, with its `-p`/`--package`, `--release` and `--profile`,
 /// in the order given. `None` when the command isn't `cargo run` or names no `--bin` (then
-/// there is no one binary to build).
-fn cargo_run_bin_args(conductor: &[String]) -> Option<Vec<String>> {
+/// there is no one binary to build). The queue's build of a base branch reads the same key
+/// (conductor-core's `queue::branch_build`, #4752).
+pub fn cargo_run_bin_args(conductor: &[String]) -> Option<Vec<String>> {
     let mut words = conductor.iter().map(String::as_str);
     if words.next() != Some("cargo") || words.next() != Some("run") {
         return None;
