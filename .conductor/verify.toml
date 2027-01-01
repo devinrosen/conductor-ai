@@ -20,7 +20,7 @@ checks_after_review = "quick"
 # change, and CI runs the rest (#4773). Near files would have caught 11 of the 13 first rounds
 # that failed in the script tests. An installed conductor older than 0.53.2 refuses the key, so
 # the 0.53.2 release commit turns it on (scripts/release/bump.sh).
-# Turn it on with the 0.53.2 release: script_tests_before_pr = "near"
+script_tests_before_pr = "near"
 
 [features]
 conductor-core = ["test-helpers"]
