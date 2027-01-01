@@ -12,7 +12,7 @@ use conductor_core::db::open_database;
 use conductor_core::error::ConductorError;
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::{LiveFetch, RepoTarget, SourceSync, TicketSyncer};
-use conductor_core::workflow::WorkflowHistory;
+use conductor_core::workflow::{HistoryKey, WorkflowHistory};
 use conductor_core::worktree::{MergedCleanup, WorktreeManager};
 use rusqlite::Connection;
 
@@ -47,8 +47,8 @@ pub struct DataPoller {
     /// connection, which `data_version` doesn't count, makes the next poll load.
     last_total_changes: u64,
     last_load_at: Option<Instant>,
-    /// Each workflow's history for the time estimates, valid for `history_version`.
-    history: HashMap<String, WorkflowHistory>,
+    /// Each workflow's history in each repo for the time estimates, valid for `history_version`.
+    history: HashMap<HistoryKey, WorkflowHistory>,
     history_version: Option<i64>,
     /// Unix seconds of the last reap.
     last_reap: i64,
@@ -676,13 +676,13 @@ fn build_fallback_events(
 ///
 /// `selected_worktree_id` scopes the agent-event query to the currently-viewed
 /// worktree only, preventing a full table scan on every load. `history` holds each
-/// workflow's history for the time estimates; a workflow missing from it is loaded and
-/// counted in `history_loads`.
+/// workflow's history in each repo for the time estimates; a pair missing from it is loaded
+/// and counted in `history_loads`.
 fn load_poll_data(
     conn: &Connection,
     config: &Config,
     selected_worktree_id: Option<String>,
-    history: &mut HashMap<String, WorkflowHistory>,
+    history: &mut HashMap<HistoryKey, WorkflowHistory>,
     history_loads: &mut u64,
 ) -> Result<DataRefreshedPayload, ConductorError> {
     let repo_mgr = RepoManager::new(conn, config);
@@ -796,21 +796,27 @@ fn load_poll_data(
             chrono::Utc::now(),
         );
 
-        // Each workflow's history comes from the poller's cache, loaded on a miss. A failed
-        // load is used empty for this load and not cached, so the next load retries it.
+        // Each workflow's history in the run's repo comes from the poller's cache, loaded on a
+        // miss. A failed load is used empty for this load and not cached, so the next load
+        // retries it.
         let empty_history = WorkflowHistory::default();
         for run in &active_runs {
             let name = run.workflow_name.as_str();
-            if !history.contains_key(name) {
+            let key: HistoryKey = (run.repo_id.clone(), name.to_string());
+            if !history.contains_key(&key) {
                 *history_loads += 1;
-                match conductor_core::workflow::load_workflow_history(conn, name) {
+                match conductor_core::workflow::load_workflow_history(
+                    conn,
+                    run.repo_id.as_deref(),
+                    name,
+                ) {
                     Ok(h) => {
-                        history.insert(name.to_string(), h);
+                        history.insert(key.clone(), h);
                     }
                     Err(e) => tracing::warn!("load_workflow_history({name}) failed: {e}"),
                 }
             }
-            let wf_history = history.get(name).unwrap_or(&empty_history);
+            let wf_history = history.get(&key).unwrap_or(&empty_history);
 
             let steps = all_steps_by_run
                 .get(&run.id)
