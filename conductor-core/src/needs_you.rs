@@ -92,6 +92,10 @@ pub enum AnswerTarget {
     /// Nothing in conductor answers it: a script waits for the person to do what `asks` says
     /// (#4616), and goes on by itself.
     Nothing { asks: String },
+    /// A Claude session's permission request (#4802): nothing in conductor answers it, only the
+    /// program the session runs in. `message` says so, as
+    /// [`crate::error::ANSWERED_IN_SESSION_MESSAGE`].
+    InSession { message: String },
     /// The gate or question was answered since the request was listed.
     Gone,
 }
@@ -103,6 +107,11 @@ pub fn answer_target(conn: &Connection, request: &PersonRequest) -> Result<Answe
     if request.kind == PersonRequestKind::ScriptWait {
         return Ok(AnswerTarget::Nothing {
             asks: request.asks.clone(),
+        });
+    }
+    if request.kind == PersonRequestKind::Permission {
+        return Ok(AnswerTarget::InSession {
+            message: crate::error::ANSWERED_IN_SESSION_MESSAGE.to_string(),
         });
     }
     if request.kind == PersonRequestKind::Question {
@@ -1597,6 +1606,147 @@ mod tests {
             [id, SCRIPT_WAIT],
         )
         .unwrap();
+    }
+
+    /// The requests of `kind` in the list, as JSON.
+    fn listed(
+        conn: &Connection,
+        config: &Config,
+        kind: PersonRequestKind,
+    ) -> Vec<serde_json::Value> {
+        needs_you_at(conn, config, chrono::Utc::now(), &|_| true)
+            .unwrap()
+            .requests
+            .into_iter()
+            .filter(|e| e.request.kind == kind)
+            .map(|e| serde_json::to_value(e.request).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_session_permission_request_is_listed_as_a_permission_with_no_actions() {
+        let conn = setup_db();
+        let config = Config::default();
+        let (run_id, _) = crate::test_helpers::make_session_permission_request(
+            &conn,
+            "s1",
+            "/tmp/ws/feat-test",
+            "2027-01-01T18:02:11Z",
+        );
+        assert_eq!(
+            listed(&conn, &config, PersonRequestKind::Permission),
+            [serde_json::json!({
+                "kind": "permission",
+                "asks": "A Claude session waits for a permission: answer it where the session runs.",
+                "who": "person",
+                "subject": { "type": "agent_run", "id": run_id },
+                "asker": { "type": "agent_run", "id": run_id },
+                "since": "2027-01-01T18:02:11Z",
+                "actions": [],
+                "claim": null,
+                "gate": null,
+            })]
+        );
+        assert!(listed(&conn, &config, PersonRequestKind::Question).is_empty());
+        assert_eq!(PersonRequestKind::Permission.label(), "Permission");
+        assert_eq!(
+            open_request_kinds(&conn, &config).unwrap(),
+            [PersonRequestKind::Permission]
+        );
+
+        let entry = needs_you_at(&conn, &config, chrono::Utc::now(), &|_| true)
+            .unwrap()
+            .requests
+            .remove(0);
+        let message = crate::error::ANSWERED_IN_SESSION_MESSAGE;
+        assert!(matches!(
+            answer_target(&conn, &entry.request).unwrap(),
+            AnswerTarget::InSession { message: m } if m == message
+        ));
+    }
+
+    #[test]
+    fn a_session_permission_leaves_the_list_when_dismissed_or_once_the_tool_has_run() {
+        use crate::session::hook::{apply_hook_event, HookEnv, HookEvent};
+        let conn = setup_db();
+        let config = Config::default();
+        let (_, feedback_id) = crate::test_helpers::make_session_permission_request(
+            &conn,
+            "s1",
+            "/tmp/ws/feat-test",
+            "2027-01-01T18:02:11Z",
+        );
+        AgentManager::new(&conn)
+            .dismiss_feedback(&feedback_id)
+            .unwrap();
+        assert!(listed(&conn, &config, PersonRequestKind::Permission).is_empty());
+
+        // Another session asks, and the person allows the tool where the session runs.
+        let (run_id, feedback_id) = crate::test_helpers::make_session_permission_request(
+            &conn,
+            "s2",
+            "/tmp/ws/feat-test",
+            "2027-01-01T18:03:00Z",
+        );
+        assert_eq!(
+            listed(&conn, &config, PersonRequestKind::Permission).len(),
+            1
+        );
+        let post = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s2",
+            "cwd": "/tmp/ws/feat-test",
+            "tool_name": "Bash",
+            "tool_input": {"command": "rm -rf x"},
+        });
+        let env = HookEnv {
+            attended: true,
+            claude_pid: None,
+            tmux_pane: None,
+        };
+        apply_hook_event(
+            &conn,
+            &HookEvent::from_payload(&post, env, "2027-01-01T18:03:05Z".into()),
+        )
+        .unwrap();
+        assert!(listed(&conn, &config, PersonRequestKind::Permission).is_empty());
+        let mgr = AgentManager::new(&conn);
+        let fb = mgr.get_feedback(&feedback_id).unwrap().unwrap();
+        assert_eq!(fb.status, crate::agent::FeedbackStatus::Responded);
+        assert_eq!(
+            mgr.get_run(&run_id).unwrap().unwrap().status,
+            crate::agent::AgentRunStatus::Running
+        );
+    }
+
+    #[test]
+    fn a_question_of_a_run_that_isnt_interactive_stays_a_question_with_its_reply() {
+        let conn = setup_db();
+        let config = Config::default();
+        insert_test_agent_run(&conn, "asker", "w1");
+        let fb = AgentManager::new(&conn)
+            .request_feedback("asker", "Which base?", None)
+            .unwrap();
+        let got = listed(&conn, &config, PersonRequestKind::Question);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0]["kind"], "question");
+        assert_eq!(got[0]["asks"], "An agent asked a question: reply to it.");
+        assert_eq!(got[0]["actions"][0]["action"], "reply");
+        assert!(listed(&conn, &config, PersonRequestKind::Permission).is_empty());
+
+        let entry = needs_you_at(&conn, &config, chrono::Utc::now(), &|_| true)
+            .unwrap()
+            .requests
+            .remove(0);
+        assert!(matches!(
+            answer_target(&conn, &entry.request).unwrap(),
+            AnswerTarget::Question(q) if q.id == fb.id
+        ));
+        let answered = AgentManager::new(&conn)
+            .submit_feedback(&fb.id, "main")
+            .unwrap();
+        assert_eq!(answered.response.as_deref(), Some("main"));
+        assert!(listed(&conn, &config, PersonRequestKind::Question).is_empty());
     }
 
     fn script_waits(conn: &Connection, config: &Config) -> Vec<serde_json::Value> {
