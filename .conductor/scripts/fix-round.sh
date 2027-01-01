@@ -59,7 +59,8 @@ fail() {
 }
 
 # Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413).
-if ! PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || ! MARKER=$(jq -r '
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=UNREADABLE
+if [ "${PRIOR_CONTEXTS}" = UNREADABLE ] || ! MARKER=$(jq -r '
     [.[] | select(.step == "check-pr-ready")] | last | .markers // []
     | map(select(. == "base_merged" or . == "needs_rereview" or . == "base_conflicts")) | first // ""' \
     <<<"${PRIOR_CONTEXTS:-[]}" 2>/dev/null); then

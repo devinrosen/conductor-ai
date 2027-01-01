@@ -545,6 +545,8 @@ mod tests {
                 names.add(&runkon_flow::dsl::parse_workflow_str(&src, &name).unwrap());
             }
         }
+        // Still listed for a repo's copy of prepare-merge older than template 1.18.0.
+        const LEGACY_WAITS: [&str; 2] = ["wait-for-pr-checks", "wait-for-start-conflict-checks"];
         let waits: BTreeSet<&str> = names
             .scripts
             .iter()
@@ -553,6 +555,7 @@ mod tests {
                 name.starts_with("wait-for-")
                     && (name.ends_with("-checks") || name.ends_with("-results"))
             })
+            .chain(LEGACY_WAITS)
             .collect();
         let listed: BTreeSet<&str> = BASE_EXTERNAL_STEPS.iter().copied().collect();
         assert_eq!(listed, waits);

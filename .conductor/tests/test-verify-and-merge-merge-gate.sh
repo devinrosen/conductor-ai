@@ -1108,9 +1108,6 @@ ws_gate
 assert_exit 0
 assert_no_markers
 assert_jq '.asked_person == "false" and .asked_sign_off == "false" and .merge_gate_prompt == ""'
-# After an agent resolved a conflict in this run it isn't looked for (#4655).
-run_ws POST_CONFLICT=true
-ws_asks "one given before an agent resolved the conflict"
 assert_jq '.sign_off_pr == "" and .sign_off_head == ""'
 assert_jq ".context == \"No criterion needs a person; the changes to the review pipeline were signed off at ${signed:0:7} in run $WS_RUN1, and only merges of release/0.22.2 came after. Merging without a gate.\""
 # record-prepared records the earlier commit as the sign-off, and the line says where it was given.
@@ -1125,6 +1122,9 @@ run_ready WAIT_FOR_CHECKS=false ASK_SIGN_OFF=true AFTER_GATE=true SIGNED_OFF_SHA
 assert_exit 0
 assert_marker pr_ready
 assert_jq '.earlier_signed_off_sha == "" and .earlier_signed_off_run == ""'
+# After an agent resolved a conflict in this run it isn't looked for (#4655).
+run_ws POST_CONFLICT=true
+ws_asks "one given before an agent resolved the conflict"
 
 case_begin "earlier sign-off: the same head prepared again doesn't ask either, and every result carries the fields (#4649)"
 ws_case
