@@ -22,6 +22,12 @@
 #                      the commit, the numbers and the load average, then a "No measurement for:"
 #                      line for each planned one that has none (lib-measurements.sh). Built here,
 #                      like the proof. Omitted when the plan lists none and no entry took one
+#   ## Needs a person  what an agent says needs a person (#4785): the `needs_person` entries of
+#                      every change report in the history, each `what` once, with its command as
+#                      inline code (shown, never run), and the same as base64 JSON in an HTML
+#                      comment that update-pr-smokes.sh and needs-person.sh read
+#                      (lib-needs-person.sh). Spliced in before ## Measurements. Omitted without
+#                      an entry
 #   ## Proof of the criteria  the tests an agent listed for each acceptance criterion (#4365),
 #                      from the last entry with a `proof`, or why there is none, and the same as
 #                      JSON in an HTML comment that acceptance-checks.sh and check-proof.sh read
@@ -56,7 +62,8 @@
 # without its heading (empty when there is none), for push-and-pr.sh's plan_decisions export,
 # which reaches the reviewers (#3484), PR_BODY_SECTION=proof only the ## Proof of the
 # criteria section (#4365), for update-pr-smokes.sh, and PR_BODY_SECTION=measurements only the
-# ## Measurements section (#4522). Output is empty (exit 0) when there is no plan or implement summary, so the caller falls
+# ## Measurements section (#4522), and PR_BODY_SECTION=needs_person only the ## Needs a person
+# section (#4785), for update-pr-smokes.sh. Output is empty (exit 0) when there is no plan or implement summary, so the caller falls
 # back to the commit bodies. Exit 1 with no stderr when PRIOR_CONTEXTS is unset or empty;
 # exit non-zero with the reason on stderr when it can't be
 # parsed.
@@ -92,6 +99,8 @@ source "$(lib_path lib-pipeline-conductor.sh)"
 source "$(lib_path lib-criteria-proof.sh)" || exit 1
 # shellcheck source=lib-measurements.sh
 source "$(lib_path lib-measurements.sh)" || exit 1
+# shellcheck source=lib-needs-person.sh
+source "$(lib_path lib-needs-person.sh)" || exit 1
 
 # Before the conductor call: an older conductor prints the whole body for a section it doesn't
 # know (#4365).
@@ -110,6 +119,14 @@ if [ "${PR_BODY_SECTION:-}" = "measurements" ]; then
     exit 1
   fi
   measurements_section "${planned}" "${taken}"
+  exit $?
+fi
+if [ "${PR_BODY_SECTION:-}" = "needs_person" ]; then
+  if ! entries=$(needs_person_from_contexts <<< "${PRIOR_CONTEXTS}"); then
+    echo "pr-body.sh: PRIOR_CONTEXTS is not a JSON array" >&2
+    exit 1
+  fi
+  needs_person_section "${entries}"
   exit $?
 fi
 
@@ -185,10 +202,31 @@ with_measurements() {
   if [ -n "${section}" ]; then measurements_splice "$1" "${section}"; else printf '%s\n' "$1"; fi
 }
 
+# with_needs_person BODY — BODY with the ## Needs a person section (#4785). BODY unchanged when no
+# step returned an entry, or when the section doesn't fit in the description.
+with_needs_person() {
+  local entries section=""
+  if entries=$(needs_person_from_contexts <<< "${PRIOR_CONTEXTS}"); then
+    section=$(needs_person_section "${entries}") || section=""
+  else
+    echo "WARNING: pr-body.sh: what an agent says needs a person could not be read; section left out" >&2
+  fi
+  if [ -n "${section}" ] && [ $((${#1} + ${#section} + 4)) -gt "${PR_BODY_LIMIT}" ]; then
+    echo "WARNING: pr-body.sh: what an agent says needs a person doesn't fit in the description; left out" >&2
+    section=""
+  fi
+  if [ -n "${section}" ]; then
+    measurements_splice "$1" "${section}" "${NEEDS_PERSON_HEADING}"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
 if pipeline_conductor pipeline pr-body; then
   [ -z "${PC_ERR}" ] || printf '%s\n' "${PC_ERR}" >&2
   if [ -n "${PC_OUT}" ] && [ -z "${PR_BODY_SECTION:-}" ]; then
     PC_OUT=$(with_measurements "${PC_OUT}")
+    PC_OUT=$(with_needs_person "${PC_OUT}")
     PC_OUT=$(with_proof "${PC_OUT}")
   fi
   if [ -n "${PC_OUT}" ] && [ -z "${PR_BODY_SECTION:-}" ] && [ -n "${PR_BODY_BASE:-}" ]; then

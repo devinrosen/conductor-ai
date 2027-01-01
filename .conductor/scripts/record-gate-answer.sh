@@ -16,6 +16,9 @@
 #                        removed or flipped tests (#4301), and with `kind: "accepted_finding"`
 #                        those accepted before their code changed (#4520). Read as
 #                        ACCEPTED_UNVERIFIED is
+#   ASKED_NEEDS_PERSON   merge-gate's asked_needs_person: a JSON array of the entries an agent says
+#                        need a person that the gate showed (#4785), read as ACCEPTED_UNVERIFIED is
+#                        (an array of objects)
 #   WORKFLOW_RUN_ID      names the run in the comment's hidden marker
 #   TRUSTED_REVIEW_BOTS  bot logins whose earlier comment counts as already posted
 #   DRY_RUN              "true" prints the comment instead of posting it
@@ -39,6 +42,10 @@
 # When the tests can't be listed, the approval counts all the same, with a warning, and the next
 # review asks about them again. A rejection, and an approval that asked about no such finding,
 # record none.
+# An approval's comment lists the entries an agent says need a person that the gate showed (#4785),
+# and carries `<!-- conductor:needs-person-approved … -->` with their keys (lib-needs-person.sh):
+# needs-person.sh reads it from a trusted comment, so a later commit or merge preparation doesn't
+# ask about them again. A rejection records no approval. An entry's command is only shown.
 # A finding accepted again holds for later commits while the files it is about stay the same
 # (#4520). conductor reads that from the gate's own rows, so it needs no record here.
 # A resume re-runs an unfinished step, so the comment carries a marker with the run, the
@@ -62,6 +69,8 @@ source "$(lib_path lib-check-text.sh)"
 source "$(lib_path lib-pipeline-conductor.sh)"
 # shellcheck source=lib-removed-tests.sh
 source "$(lib_path lib-removed-tests.sh)"
+# shellcheck source=lib-needs-person.sh
+source "$(lib_path lib-needs-person.sh)"
 
 # A deliberate refusal ends the run `stopped`: the FLOW_STOP marker must be the last stderr
 # line, and the message is flattened to one line (see post-verification.sh, #3747).
@@ -102,6 +111,17 @@ if [ -n "${ASKED_FINDINGS:-}" ]; then
   fi
 fi
 
+NEEDS="[]"
+if [ -n "${ASKED_NEEDS_PERSON:-}" ]; then
+  if ! NEEDS=$(jq -ce "${NEEDS_PERSON_JQ_DEFS}"'select(type == "array" and all(.[]; type == "object")) | np_clean' <<< "${ASKED_NEEDS_PERSON}" 2>/dev/null); then
+    NEEDS="[]"
+    [ "${DECISION}" = "rejected" ] \
+      || fail "could not read what an agent says needs a person at human_review; nothing was merged"
+  fi
+fi
+NEEDS_MARKER=""
+[ "${DECISION}" != "approved" ] || [ "${NEEDS}" = "[]" ] || NEEDS_MARKER=$(needs_person_approved_marker "${NEEDS}")
+
 NOTE="${NOTE:-}"
 [[ "${NOTE}" =~ [^[:space:]] ]] || NOTE=""
 
@@ -124,8 +144,10 @@ post_answer() {
   marker="<!-- conductor-gate-answer run=${WORKFLOW_RUN_ID} decision=${DECISION} note=$(printf '%s' "${NOTE}" | cksum | cut -d' ' -f1) -->"
   jq -nr --arg marker "${marker}" --arg decision "${DECISION}" --arg sha "${HEAD_SHA}" --arg note "${NOTE}" \
     --arg asked "${ASKED_SIGN_OFF}" --argjson accepted "${ACCEPTED}" --argjson findings "${FINDINGS}" --argjson tests "${TESTS}" \
-    "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}${REMOVED_TESTS_JQ_DEFS}"'
+    --argjson needs "${NEEDS}" --arg needs_marker "${NEEDS_MARKER}" \
+    "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}${REMOVED_TESTS_JQ_DEFS}${NEEDS_PERSON_JQ_DEFS}"'
     $marker,
+    (if $needs_marker == "" then empty else $needs_marker end),
     "## verify-and-merge — \(if $decision == "approved" then "Approved" else "Rejected" end) at the gate",
     "",
     (if $decision == "approved"
@@ -160,6 +182,9 @@ post_answer() {
        "",
        ($tests | accepted_tests_text)
      else empty end),
+    (if $needs_marker == "" then empty else
+       "Approved as dealt with or able to wait, at `\($sha[0:7])`: what an agent says needs a person. It is not asked about again:",
+       "", ($needs | np_lines(np_defused))[], "" end),
     (if $note == "" then "No note was given."
      else "Note:", "",
        # GitHub refuses a body over 65536 characters.

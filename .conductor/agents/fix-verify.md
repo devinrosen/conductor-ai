@@ -55,6 +55,10 @@ Do NOT run the build, tests, linters or formatters (the Developer context at the
 
 The PR lists the tests that prove each acceptance criterion, as `proof`. When you add a test that proves a criterion, or rename, move or remove a listed one, return `proof` in your FLOW_OUTPUT too: the whole list, updated, with the entries that didn't change, since it replaces the old one. The current list is the last `proof` an earlier step returned (in a `structured_output` of the `prior_contexts` variable at the end of this prompt), else the JSON in the last line of the `## Proof of the criteria` section of the PR body (`gh pr view --json body --jq .body`; there may be no PR yet). Each entry is `{"criterion", "tests": [{"file", "name"}], "no_test"?}`; keep each `criterion` word for word, and list only a test that would fail if the criterion didn't hold. A Rust `name` has its module path, as nextest prints it. When no listed test changed, leave `proof` out: the list stays as it is.
 
+## What needs a person
+
+When you changed something outside your worktree and couldn't undo it (a branch you pushed by mistake that a repository rule won't let you delete), or something only the owner can do has to happen, add it to `needs_person` in your FLOW_OUTPUT: `[{"what": "Delete the branch release/0.22.2 on GitHub. I pushed it by mistake, and a repository rule refuses my delete.", "command": "git push origin --delete release/0.22.2"}]`. `what` says what to do and why; `command` is optional. The PR description lists each entry under `## Needs a person`, and a person is asked about it before the merge. The `command` is only shown, never run. Use it only for these. Not for doubts about the code, open questions or what you didn't test: those go in your context. Leave the list out when there is nothing.
+
 ## Leave the worktree clean
 
 Edit files with the edit tool, not `sed -i`. When `sed -i` is unavoidable, remember macOS has BSD sed: write `sed -i '' -E 's/…/…/' file`, never `sed -i -E …`, which BSD sed reads as the backup suffix `-E` and leaves an untracked `file-E` behind.
