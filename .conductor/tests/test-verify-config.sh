@@ -751,6 +751,17 @@ case_begin "after_review: a file the conductor can't read counts as full"
 lc 'after_reviewed = "quick"' "$CI_RAN"'vc_after_review_quick me 2>&1; echo "rc=$?"'
 case "$STDOUT" in "WARNING: me: checks_after_review can't be read"*"rc=2") ;; *) fail "$STDOUT" ;; esac
 
+# --- script_tests_before_pr (#4773) ---------------------------------------------------------
+
+case_begin "script_tests_before_pr: near is refused without checks_after_review = quick, and another value at its line"
+lc 'script_tests_before_pr = "near"' "$CI_RAN"'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in "rc=1"*'script_tests_before_pr = "near" needs checks_after_review = "quick"'*) ;; *) fail "near with full: $STDOUT" ;; esac
+lc 'script_tests_before_pr = "near"
+checks_after_review = "quick"' "$CI_RAN"'vc_load; echo "rc=$?"'
+assert_eq "rc=0" "$STDOUT" "near with quick"
+lc 'script_tests_before_pr = "all"' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in "rc=1"*'verify.toml:1: script_tests_before_pr must be "affected" or "near", got `all`'*) ;; *) fail "a bad value: $STDOUT" ;; esac
+
 # --- the new setting names (#4605) -----------------------------------------------------------
 
 case_begin "checks_after_review: read as after_review is, under its new name (#4605)"

@@ -272,6 +272,19 @@ for steps in '[["fmt","skipped"],["ran: cargo fmt","skipped"]]' '[["fmt","succes
 done
 assert_row "cargo fmt" 'CI has no `ran: cargo fmt` step on this commit'
 
+case_begin "a near pass of the script tests isn't a pass of them: with no CI result they run here (#4773)"
+new_repo
+commit_file "$repo" .conductor/tests/run.sh 'echo "run.sh $*" >> "$STUB/calls"; echo "passed: 1, failed: 0"' "run.sh"
+change .conductor/scripts/foo.sh
+record "$HEAD_SHA" '["test targets compile","cargo fmt","cargo clippy -p core","cargo nextest -p core","pipeline script tests (near)"]'
+ci completed "$FMT_OK"
+checks checks
+assert_exit 0
+assert_no_markers
+assert_ran '^run.sh'
+assert_not_ran '^nextest run'
+assert_row "pipeline script tests" 'CI has no `ran: pipeline script tests` step on this commit'
+
 case_begin "a check that failed in CI fails here without a run"
 new_repo
 ci completed '[["fmt","failure"],["ran: cargo fmt","skipped"]]'

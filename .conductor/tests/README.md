@@ -66,7 +66,11 @@ exports `RUN_JOBS`, so the extracted base's own suite in `test-pipeline-base.sh`
 affect and its own `RUN_JOBS` share of the cores (#4275; see pipeline/README.md); a run with no file
 names still runs them all. Verify keeps a pass of them and reports it again, without running run.sh,
 while nothing they read has changed: the files under `.conductor/` and `pipeline/`, the files they
-name through `$REPO_ROOT/` and the conductor binary they run (#4696, pipeline/README.md).
+name through `$REPO_ROOT/` and the conductor binary they run (#4696, pipeline/README.md). With
+`script_tests_before_pr = "near"` in verify.toml, `ticket-to-pr`'s first verify passes only the files
+nearest to the change and leaves the rest to CI, as `pipeline script tests (near)` (#4773,
+pipeline/README.md); a file that checks a rule over all scripts is in the list `RULE_CHECKS` of
+conductor-verify's `script_near.rs`, and renaming or removing one fails its test there.
 
 `--part I/N` (#4772) runs part I of N of the files run.sh would run otherwise: the files are dealt
 out one at a time in start order, the `SLOW_FIRST` files first and then the rest in file order, so

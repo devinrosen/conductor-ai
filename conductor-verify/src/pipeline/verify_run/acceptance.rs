@@ -342,6 +342,7 @@ pub(super) fn run_acceptance_with(
         defer: false,
         early: false,
         device_on_base: false,
+        before_pr: false,
         compute_places: opts.compute_places.clone(),
         passed_suites: None,
         run_id: None,

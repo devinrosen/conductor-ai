@@ -1004,6 +1004,7 @@ fn every_check_belongs_to_exactly_one_stage() {
         ("test: make test".into(), Stage::Test),
         ("flaky tests".into(), Stage::Test),
         ("pipeline script tests".into(), Stage::Test),
+        ("pipeline script tests (near)".into(), Stage::Test),
         ("workflow smokes".into(), Stage::Test),
         (p.test_when[0].name.clone(), Stage::Test),
         ("device: xcodebuild test".into(), Stage::Device),

@@ -89,6 +89,16 @@
 //! Without an entry with `run_early`, or when [`memo::find_skip`] skips the stage, `early`
 //! changes nothing.
 //!
+//! Near script tests before the PR (#4773): with `before_pr` (`--before-pr`, `ticket-to-pr`'s
+//! first verify and its fix rounds) and `script_tests_before_pr = "near"` in verify.toml, the
+//! test stage runs run.sh on the files nearest to the change only ([`script_near`]), under the
+//! check name `pipeline script tests (near)`, with the summary `N near files passed; M left to
+//! CI; …`. When nothing is near nothing runs, and the check is skipped, `no near files; M left
+//! to CI`. It is not a pass of `pipeline script tests`: the stage's record keeps no stage memo
+//! and no script memo, so a later verify on the same commit runs them, and the acceptance
+//! checks take CI's `ran: pipeline script tests` or run them here. With an unknown diff, or
+//! when every affected file is near, the check runs as without it.
+//!
 //! Left to the base branch (#4492): with `device_on_base` (`--device-on-base`, merge-prepared's
 //! verify after the base moved) a device stage that would run checks first asks
 //! [`VerifyHost::device_on_base`] whether the queue runs the
@@ -139,6 +149,7 @@ pub mod readers;
 pub mod result;
 pub mod schema;
 pub mod script_memo;
+pub mod script_near;
 pub mod script_select;
 pub mod store;
 pub mod test_list;
@@ -160,7 +171,9 @@ use self::progress::Reporter;
 use self::result::{Common, Recorder, StageStatus, VerifyResult};
 use self::store::{Got, Store};
 use crate::pipeline::env_value::env_value;
-use crate::pipeline::verify_config::{load_verify_config, ReaderKind, Stage, VerifyConfig};
+use crate::pipeline::verify_config::{
+    load_verify_config, ReaderKind, ScriptTestsBeforePr, Stage, VerifyConfig,
+};
 use crate::pipeline::verify_plan::{
     changed_paths, decide, resolve_crates, run_cargo_metadata, workflow_index, VerifyPlan,
 };
@@ -214,6 +227,11 @@ pub struct VerifyOptions {
     /// verify asks again itself, so a stale answer of an earlier step can only run the stage.
     /// The CLI refuses it with `defer`, `early` and `summary`.
     pub device_on_base: bool,
+    /// `ticket-to-pr`'s first verify, its fix rounds included (#4773): with
+    /// `script_tests_before_pr = "near"` the script tests run only the near files, and the test
+    /// stage keeps no memo. Only with `stage` = test or none; the CLI refuses it otherwise and
+    /// with `summary`, `defer` and `device_on_base`.
+    pub before_pr: bool,
     /// The size the `compute` pool has now, which the caller reads once, before verify starts.
     pub compute_places: ComputePlaces,
     /// The `[[test_when]]` suites an earlier step of the same run passed (#4410): the JSON of
@@ -489,6 +507,7 @@ fn run_verify_with(
         near: None,
         passed: passed.unwrap_or_default(),
         ran_early: Vec::new(),
+        ran_near: false,
         scripts_store: None,
         script_memo: None,
     };
@@ -579,6 +598,7 @@ fn run_verify_with(
         // record it replays; a run sets it in `script_tests`.
         let mut script_tests: Option<serde_json::Value> = None;
         run.script_memo = None;
+        run.ran_near = false;
         if skip.is_some() {
             // Nothing matched (a match clears the plan's skip), but the skips are reported.
             run.test_when_skips(stage, &mut rec);
@@ -664,8 +684,10 @@ fn run_verify_with(
         } else if let Some(store) = &store {
             // Remember a pass that ran on a clean, unmoved tree with no untracked covered
             // file. A skip keeps the memo it stood on: it names the commit the checks ran on.
+            // A run of the near script tests only is not a pass of the stage (#4773).
             let remember = deciders.as_ref().filter(|_| {
-                stage_result.passed
+                !run.ran_near
+                    && stage_result.passed
                     && (passed_on.is_some()
                         || (!stage_common.tested_sha.is_empty()
                             && memo::untracked(&opts.repo)
@@ -680,7 +702,7 @@ fn run_verify_with(
             // A pass of the script tests, or the one a reuse stood on, is kept when the tree was
             // clean and HEAD didn't move, whether the stage passed or not (#4696).
             if let Some(m) = run.script_memo.take() {
-                if !stage_common.tested_sha.is_empty() {
+                if !stage_common.tested_sha.is_empty() && !run.ran_near {
                     script_tests = script_memo::to_value(&m);
                 }
             }
@@ -1050,6 +1072,9 @@ struct Run<'a> {
     /// The device entries that ran their early check (#4470), `(run_early, run)`, in this
     /// run's stage; empty without `early`.
     ran_early: Vec<(String, String)>,
+    /// Whether this stage's script tests ran the near files only (#4773), or skipped them for
+    /// none being near: the stage's record then keeps no memo.
+    ran_near: bool,
     /// Where a pass of `pipeline script tests` is kept and found (#4696): the store in plain
     /// verify, `None` in the acceptance checks and the quick check, which run the tests as
     /// before.
@@ -2079,15 +2104,41 @@ impl Run<'_> {
             env.retain(|(k, _)| k != "RUN_JOBS");
             env.push(("RUN_JOBS".into(), jobs.clone().into()));
         }
-        let mut suffix = format!("{}; RUN_JOBS={jobs}", selection.describe());
+        let mut jobs_part = format!("RUN_JOBS={jobs}");
         if let Some(note) = places_note {
-            suffix.push_str(&format!(" ({note})"));
+            jobs_part.push_str(&format!(" ({note})"));
         }
-        self.begin(NAME);
-        // A kept pass that still holds (#4696): plain verify only.
+        // Before the PR, only the near files (#4773): under its own name, and nothing kept.
+        let near = self.near_scripts(&selection);
+        let (name, args, pass_lead, fail_lead, suffix) = match &near {
+            Some((files, left)) => {
+                self.ran_near = true;
+                if files.is_empty() {
+                    rec.skip(script_near::NAME, &format!("no near files; {left} left to CI"));
+                    return;
+                }
+                let n = files.len();
+                (
+                    script_near::NAME,
+                    files.clone(),
+                    format!("{n} near files passed; {left} left to CI; "),
+                    format!("{n} near files; {left} left to CI; "),
+                    jobs_part,
+                )
+            }
+            None => (
+                NAME,
+                selection.args().to_vec(),
+                String::new(),
+                String::new(),
+                format!("{}; {jobs_part}", selection.describe()),
+            ),
+        };
+        self.begin(name);
+        // A kept pass that still holds (#4696): plain verify only, and not for the near files.
         let mut key: Option<String> = None;
         let tested_on = head_sha(&self.opts.repo);
-        if let Some(store) = self.scripts_store.clone() {
+        if let Some(store) = self.scripts_store.clone().filter(|_| near.is_none()) {
             let binary = self.script_binary();
             if self.cancelled {
                 return;
@@ -2126,7 +2177,7 @@ impl Run<'_> {
         let mut spec =
             Spec::bash_file(".conductor/tests/run.sh", &self.opts.repo, env, log.clone())
                 .with_timeout(self.timeout(None));
-        spec.args.extend(selection.args().iter().cloned());
+        spec.args.extend(args);
         let t0 = Instant::now();
         let ended = self.exec(&spec);
         if self.cancelled {
@@ -2140,8 +2191,8 @@ impl Run<'_> {
             } else {
                 summary
             };
-            let s = format!("{s}; {suffix}");
-            rec.pass(NAME, &s, secs);
+            let s = format!("{pass_lead}{s}; {suffix}");
+            rec.pass(name, &s, secs);
             if let (Some(key), false) = (key, tested_on.is_empty()) {
                 self.script_memo = Some(script_memo::ScriptTestsMemo {
                     passed_on: tested_on,
@@ -2151,20 +2202,37 @@ impl Run<'_> {
             }
         } else {
             let s = if summary.is_empty() {
-                format!("run.sh {}; {suffix}", ended.describe())
+                format!("{fail_lead}run.sh {}; {suffix}", ended.describe())
             } else {
-                format!("{summary}; {suffix}")
+                format!("{fail_lead}{summary}; {suffix}")
             };
             let names = readers::script_failure_names(&log);
-            self.failing(NAME, &names);
+            self.failing(name, &names);
             rec.fail(
-                NAME,
+                name,
                 &s,
                 secs,
                 &format!("Failing cases:\n{}", readers::script_failures(&log)),
                 &names,
             );
         }
+    }
+
+    /// The near files and how many affected files that leaves to CI (#4773), when this run is
+    /// `ticket-to-pr`'s first verify, verify.toml says `script_tests_before_pr = "near"`, the
+    /// diff is known and some affected file is not near; `None` when the affected files run.
+    fn near_scripts(&self, affected: &script_select::Selection) -> Option<(Vec<String>, usize)> {
+        if !self.opts.before_pr
+            || self.cfg.script_tests_before_pr != ScriptTestsBeforePr::Near
+            || self.plan.unknown_diff
+            || self.gate.is_some()
+        {
+            return None;
+        }
+        let tests = script_near::list_tests(&self.opts.repo);
+        let near = script_near::near(&self.plan.changed, &tests);
+        let left = script_near::left_to_ci(affected, &near, tests.len());
+        (left > 0).then_some((near, left))
     }
 
     /// The conductor the script tests run (#4696), the one their kept pass is keyed on: for a
