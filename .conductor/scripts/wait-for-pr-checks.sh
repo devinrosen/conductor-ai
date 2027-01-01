@@ -26,7 +26,9 @@
 # false` in .conductor/pipeline.toml (the repo's PRs run no CI, #3812; pr_runs_no_ci in
 # lib-pr-checks.sh), it doesn't wait out EMPTY_GRACE. Reported and named checks always count.
 #
-# Checks that aren't required never refuse (#4105). Once the required ones have settled:
+# Checks that aren't required never refuse (#4105): a failing one stays a note here. One whose job
+# has a `ran: <check>` step is acceptance-checks.sh's to fail, which reads CI's `ran:` steps on the
+# head also when the check passed on this machine (#4780). Once the required ones have settled:
 # - By default it reads all checks once, without waiting for any, and names the failing ones that
 #   aren't required in the context. When they can't be read it prints a note and passes.
 # - With WAIT_ALL_CHECKS=true (the release workflow) it polls until every check has finished, or
