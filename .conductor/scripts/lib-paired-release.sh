@@ -42,7 +42,9 @@
 #                                blocks (GitHub's blocked-by links). Prints tab-separated lines:
 #                                  number N            every issue of the milestone
 #                                  open N TITLE        one still open
-#                                  no_host N TITLE     labelled no-host-use
+#                                  no_host N TITLE (REASON)  labelled no-host-use or umbrella,
+#                                                      or closed as not planned; REASON is
+#                                                      no-host-use, umbrella or not planned
 #                                  excused N TITLE     named in ALLOWED (issue numbers, one a line)
 #                                  used N HOST         blocks HOST, an issue of the host milestone
 #                                  unused N TITLE      blocks none of them
@@ -233,10 +235,14 @@ paired_library_links() {
   local err issues rows n exempt state title blocks host
   err=$(mktemp "${TMPDIR:-/tmp}/paired_links.XXXXXX") || { printf 'reason\tmktemp failed\n'; return 1; }
   if ! issues=$(gh_retry gh issue list --repo "${lib_repo}" --milestone "${lib_version}" --state all \
-         --limit 500 --json number,title,labels,state < /dev/null 2>"${err}"); then
+         --limit 500 --json number,title,labels,state,stateReason < /dev/null 2>"${err}"); then
     printf 'reason\tcould not list %s'"'"'s milestone %s: %s\n' "${lib_repo}" "${lib_version}" "$(_paired_why "${err}")"
   elif ! rows=$(jq -r '.[] | [ (.number | tostring),
-           (if ([.labels[]?.name] | index("no-host-use")) != null then "1" else "0" end),
+           ([.labels[]?.name] as $l
+            | if ($l | index("no-host-use")) != null then "no-host-use"
+              elif ($l | index("umbrella")) != null then "umbrella"
+              elif .state == "CLOSED" and .stateReason == "NOT_PLANNED" then "not planned"
+              else "-" end),
            (.state // ""), .title ] | @tsv' <<< "${issues}" 2>"${err}"); then
     printf 'reason\tcould not read %s'"'"'s milestone %s: %s\n' "${lib_repo}" "${lib_version}" "$(_paired_why "${err}")"
   elif [ -z "${rows}" ]; then
@@ -246,8 +252,8 @@ paired_library_links() {
       [ -n "${n}" ] || continue
       printf 'number\t%s\n' "${n}"
       [ "${state}" != "OPEN" ] || printf 'open\t%s\t%s\n' "${n}" "${title}"
-      if [ "${exempt}" = 1 ]; then
-        printf 'no_host\t%s\t%s\n' "${n}" "${title}"
+      if [ "${exempt}" != - ]; then
+        printf 'no_host\t%s\t%s (%s)\n' "${n}" "${title}" "${exempt}"
       elif grep -qxF -- "${n}" <<< "${allowed}"; then
         printf 'excused\t%s\t%s\n' "${n}" "${title}"
       elif ! blocks=$(gh_retry gh api --paginate "repos/${lib_repo}/issues/${n}/dependencies/blocking?per_page=100" \
