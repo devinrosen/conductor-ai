@@ -11,9 +11,12 @@
 //! - [`merged_cleanup`]: the cleanup of an item's worktree after its merge, on its own thread.
 //! - [`release_watch`]: the GitHub lookups of the release watch, on their own thread.
 //! - [`run_loop`]: the queue runner, which drives the driver until it is told to stop.
+//! - [`branch_builds`]: when the driver builds conductor from a base branch, and what it holds
+//!   while it does (#4752).
 //! - [`launcher`]: the [`QueueLauncher`], the side effects of both, which `conductor-cli`
 //!   implements and tests fake.
 
+mod branch_builds;
 pub mod host;
 #[cfg(test)]
 mod host_tests;

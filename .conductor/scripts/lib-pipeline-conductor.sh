@@ -14,7 +14,7 @@
 #
 # pipeline_conductor ARGS...
 #   Runs `<conductor> ARGS...` and sets PC_OUT (stdout), PC_ERR (stderr), PC_RC (exit
-#   status) and PC_CMD_TEXT (the command as text). Succeeds when the command did. PC_TMPFAIL
+#   status) and PC_CMD_TEXT (the command as text; the branch build when that answered). Succeeds when the command did. PC_TMPFAIL
 #   is 1 when no temp file could be made (then nothing ran). With PC_STDIN_FILE set, that file
 #   is the command's stdin, opened again for each binary it tries.
 #
@@ -23,6 +23,15 @@
 #   it serves every subcommand here), else `conductor` (in a workflow script step, the running
 #   binary). It is never taken from verify.toml's `conductor` key: that file is under review
 #   (a PR can edit it), so running its command would run PR-controlled code.
+#
+#   A `pipeline …` subcommand asks CONDUCTOR_BRANCH_BUILD first, when it is set and executable
+#   and VERIFY_CONFIG_CONDUCTOR is unset: the queue's build of the run's base branch, which
+#   conductor sets on a run's script steps (#4752). So a subcommand the base branch has and
+#   the installed conductor lacks, or answers differently, is answered by the base branch. It
+#   is never the PR's own code: the base branch is already merged. When that binary can't be
+#   started (exit 126/127) or predates the subcommand, the installed conductor answers. With
+#   CONDUCTOR_BRANCH_BUILD set, one stderr line names the binary that answered:
+#   `pipeline-conductor: pipeline <sub> answered by <binary>`.
 #
 #   When the installed conductor predates the subcommand (`unrecognized subcommand`), it tries
 #   the fallback binaries: VERIFY_CONFIG_CONDUCTOR_FALLBACK, a space-separated list of
@@ -57,6 +66,13 @@ _pc_run() {
   PC_ERR=$(cat "${errf}" 2>/dev/null)
 }
 
+# _pc_unanswered — succeeds when the last _pc_run couldn't start the binary (exit 126/127) or the
+# binary predates the subcommand.
+_pc_unanswered() {
+  [ "${PC_RC}" -eq 126 ] || [ "${PC_RC}" -eq 127 ] && return 0
+  [ "${PC_RC}" -ne 0 ] && case "${PC_ERR}" in *"unrecognized subcommand"*) true ;; *) false ;; esac
+}
+
 pipeline_conductor() {
   PC_OUT=""
   PC_ERR=""
@@ -64,21 +80,35 @@ pipeline_conductor() {
   PC_TMPFAIL=0
   _pc_command
   PC_CMD_TEXT="${_PC_CMD[*]}"
-  local errf cand
+  local errf cand build="${CONDUCTOR_BRANCH_BUILD:-}" by_build=0 who
   errf=$(mktemp "${TMPDIR:-/tmp}/pipeline-conductor-err.XXXXXX") || {
     PC_RC=2
     PC_TMPFAIL=1
     return 2
   }
-  _pc_run "${errf}" "${_PC_CMD[@]}" "$@"
-  if [ "${PC_RC}" -ne 0 ] && [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
-     && case "${PC_ERR}" in *"unrecognized subcommand"*) true ;; *) false ;; esac; then
-    for cand in ${VERIFY_CONFIG_CONDUCTOR_FALLBACK:-}; do
-      [ -x "${cand}" ] || continue
-      _pc_run "${errf}" "${cand}" "$@"
-      [ "${PC_RC}" -eq 0 ] && break
-    done
+  if [ -n "${build}" ] && [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] && [ "${1:-}" = pipeline ] \
+     && [ -f "${build}" ] && [ -x "${build}" ]; then
+    _pc_run "${errf}" "${build}" "$@"
+    _pc_unanswered || by_build=1
   fi
+  if [ "${by_build}" -eq 1 ]; then
+    PC_CMD_TEXT="${build}"
+    who="${build}"
+  else
+    _pc_run "${errf}" "${_PC_CMD[@]}" "$@"
+    who="${PC_CMD_TEXT}"
+    if [ "${PC_RC}" -ne 0 ] && [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+       && case "${PC_ERR}" in *"unrecognized subcommand"*) true ;; *) false ;; esac; then
+      for cand in ${VERIFY_CONFIG_CONDUCTOR_FALLBACK:-}; do
+        [ -x "${cand}" ] || continue
+        _pc_run "${errf}" "${cand}" "$@"
+        who="${cand}"
+        [ "${PC_RC}" -eq 0 ] && break
+      done
+    fi
+  fi
+  [ -z "${build}" ] || [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] || [ "${1:-}" != pipeline ] \
+    || echo "pipeline-conductor: pipeline ${2:-} answered by ${who}" >&2
   rm -f "${errf}"
   [ "${PC_RC}" -eq 0 ]
 }

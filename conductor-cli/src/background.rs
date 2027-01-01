@@ -140,6 +140,10 @@ pub enum LaunchSpec {
         /// The place and pool runkon's queue gives the resumed run (#4020).
         #[serde(default)]
         queue: Option<RunResume>,
+        /// The queue's build of the run's base branch (#4752): the run's script steps get it as
+        /// `CONDUCTOR_BRANCH_BUILD`. An older child ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_build: Option<PathBuf>,
     },
     /// Drive a run whose row exists already, `pending` (#4020). Its own kind, and not a field of
     /// `Run`: a binary that predates it refuses the spec, where an ignored field would make it
@@ -149,6 +153,9 @@ pub enum LaunchSpec {
         start: RunStart,
         #[serde(default)]
         db_path: Option<PathBuf>,
+        /// As `Resume`'s (#4752).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_build: Option<PathBuf>,
     },
 }
 
@@ -1194,6 +1201,7 @@ mod tests {
                 start_place: None,
                 gate_place: None,
             }),
+            branch_build: Some(PathBuf::from("/h/branch-builds/r/abc/conductor")),
         };
         let start = LaunchSpec::Start {
             run_id: "01Y".into(),
@@ -1208,6 +1216,7 @@ mod tests {
                 gate_place: None,
             },
             db_path: Some(PathBuf::from("/tmp/db")),
+            branch_build: None,
         };
         for spec in [run, resume, start] {
             let json = serde_json::to_vec(&spec).unwrap();

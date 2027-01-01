@@ -3,10 +3,14 @@
 //! same `workflow launch-detached` path `conductor_run_workflow` uses, so they keep going when
 //! the runner stops.
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
 use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::error::{ConductorError, Result as CoreResult};
+use conductor_core::queue::branch_build::{self, BaseHead, BuildRequest, PendingBuild, ThreadBuild};
 use conductor_core::queue::branch_suites;
 use conductor_core::queue::runkon::launcher::{
     BranchSuitesRequest, BranchSuitesStart, ResumeReason, RunResume, RunStart,
@@ -80,16 +84,29 @@ impl QueueLauncher for CliQueueLauncher {
         })
     }
 
-    fn start_run(&self, conn: &Connection, run_id: &str, start: &RunStart) -> CoreResult<()> {
+    fn start_run(
+        &self,
+        conn: &Connection,
+        run_id: &str,
+        start: &RunStart,
+        branch_build: Option<&Path>,
+    ) -> CoreResult<()> {
         launch(&LaunchSpec::Start {
             run_id: run_id.to_string(),
             start: start.clone(),
             db_path: conductor_core::db::connection_db_path(conn),
+            branch_build: branch_build.map(Path::to_path_buf),
         })
     }
 
-    fn resume_run(&self, conn: &Connection, run_id: &str, resume: &RunResume) -> CoreResult<()> {
-        launch(&resume_spec(conn, run_id, resume))
+    fn resume_run(
+        &self,
+        conn: &Connection,
+        run_id: &str,
+        resume: &RunResume,
+        branch_build: Option<&Path>,
+    ) -> CoreResult<()> {
+        launch(&resume_spec(conn, run_id, resume, branch_build))
     }
 
     fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64> {
@@ -137,6 +154,38 @@ impl QueueLauncher for CliQueueLauncher {
         base: &str,
     ) -> CoreResult<Option<release_wait::BaseNeeds>> {
         release_wait::live_min_conductor(repo, base)
+    }
+
+    // The build of conductor of a base branch (#4752): git from the repo's checkout, and the
+    // build on a thread of its own.
+
+    fn branch_build_head(&self, repo: &Repo, base: &str) -> CoreResult<Option<BaseHead>> {
+        branch_build::read_head(repo, base)
+    }
+
+    fn changed_files(&self, repo: &Repo, from: &str, to: &str) -> CoreResult<Vec<String>> {
+        branch_build::changed_files(repo, from, to)
+    }
+
+    fn start_branch_build(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        request: &BuildRequest<'_>,
+    ) -> CoreResult<Box<dyn PendingBuild>> {
+        let db = conductor_core::db::connection_db_path(conn).ok_or_else(|| {
+            ConductorError::InvalidInput("the build of a base branch needs a database file".into())
+        })?;
+        let build = ThreadBuild::spawn(db, config, request, branch_build::builds_root())?;
+        Ok(Box::new(build))
+    }
+
+    fn find_branch_build(&self, repo: &Repo, base: &str) -> Option<(String, PathBuf)> {
+        branch_build::find_build(&branch_build::builds_root(), &repo.slug, base)
+    }
+
+    fn prune_branch_builds(&self, repo: &Repo, base: &str, keep: &HashSet<PathBuf>) {
+        branch_build::prune(&branch_build::builds_root(), &repo.slug, base, keep);
     }
 
     /// The device suites of a base branch (#4491): the base's worktree brought to its newest
@@ -192,7 +241,12 @@ fn launch(spec: &LaunchSpec) -> CoreResult<()> {
 
 /// What the resumed run's process is told. Admission was checked by the runner, so none is made
 /// there.
-fn resume_spec(conn: &Connection, run_id: &str, resume: &RunResume) -> LaunchSpec {
+fn resume_spec(
+    conn: &Connection,
+    run_id: &str,
+    resume: &RunResume,
+    branch_build: Option<&Path>,
+) -> LaunchSpec {
     let from_step = match &resume.reason {
         ResumeReason::Retried { step } => step.clone(),
         // A paused run goes on before the step it paused at, as a died one does.
@@ -205,6 +259,7 @@ fn resume_spec(conn: &Connection, run_id: &str, resume: &RunResume) -> LaunchSpe
         db_path: conductor_core::db::connection_db_path(conn),
         usage_admission: None,
         queue: Some(resume.clone()),
+        branch_build: branch_build.map(Path::to_path_buf),
     }
 }
 
@@ -241,7 +296,7 @@ mod tests {
                 db_path,
                 queue,
                 ..
-            } = resume_spec(&conn, "run-1", &resume)
+            } = resume_spec(&conn, "run-1", &resume, None)
             else {
                 panic!("not a resume");
             };
@@ -260,7 +315,7 @@ mod tests {
         let conn = open_test_db_file(&dir.path().join("conductor.db"));
         let resume = resume(ResumeReason::Died);
         assert!(CliQueueLauncher
-            .resume_run(&conn, "run-1", &resume)
+            .resume_run(&conn, "run-1", &resume, None)
             .is_err());
     }
 }

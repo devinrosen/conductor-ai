@@ -98,6 +98,7 @@ mod tests {
             db_path: None,
             usage_admission: None,
             queue: None,
+            branch_build: None,
         }
     }
 

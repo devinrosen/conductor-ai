@@ -601,6 +601,64 @@ assert_eq "pipeline verify" "$(cat "$TEST_TMP/args")" "the arguments"
 assert_stderr_contains "older than 0.45.0"
 assert_jq '.passed'
 
+# who_conductor DIR NAME — a conductor shim in DIR that answers `pipeline verify` with a passing
+# result and writes "NAME ARGS" to $ARGS_LOG.
+who_conductor() {
+  mkdir -p "$1"
+  cat > "$1/conductor" <<SHIM
+#!/usr/bin/env bash
+if [ "\$3" = "--help" ]; then echo "Usage: conductor pipeline verify [--stage <STAGE>]"; exit 0; fi
+echo "$2 \$*" > "\$ARGS_LOG"
+echo '<<<FLOW_OUTPUT>>>'
+echo '{"markers": [], "context": "PASS $2", "passed": true, "checks": [], "failures": [], "failure_count": 0, "stage": "device"}'
+echo '<<<END_FLOW_OUTPUT>>>'
+SHIM
+  chmod +x "$1/conductor"
+}
+WHO_DIR=$(scratch_dir)
+who_conductor "$WHO_DIR/installed" installed
+who_conductor "$WHO_DIR/build" build
+WHO_PATH="$WHO_DIR/installed:$PATH"
+
+case_begin "CONDUCTOR_BRANCH_BUILD answers pipeline verify before the installed conductor, and the log names it (#4752)"
+new_repo "$PASSING"
+run_script verify.sh -u VERIFY_CONFIG_CONDUCTOR PATH="$WHO_PATH" ARGS_LOG="$TEST_TMP/args" \
+  CONDUCTOR_BRANCH_BUILD="$WHO_DIR/build/conductor" VERIFY_STAGE=device
+assert_exit 0
+assert_eq "build pipeline verify --stage device" "$(cat "$TEST_TMP/args")" "the binary that ran"
+assert_stderr_contains "verify: pipeline verify answered by $WHO_DIR/build/conductor"
+assert_jq '.context == "PASS build"'
+
+case_begin "the installed conductor answers pipeline verify when CONDUCTOR_BRANCH_BUILD is unset or can't be started (#4752)"
+new_repo "$PASSING"
+run_script verify.sh -u VERIFY_CONFIG_CONDUCTOR -u CONDUCTOR_BRANCH_BUILD PATH="$WHO_PATH" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=device
+assert_exit 0
+assert_eq "installed pipeline verify --stage device" "$(cat "$TEST_TMP/args")" "unset: the binary that ran"
+case "$STDERR" in *"answered by"*) fail "unset: no binary was chosen, so nothing is logged; stderr: $STDERR" ;; esac
+printf '#!/usr/bin/env bash\nexit 0\n' > "$WHO_DIR/not-executable"
+for b in "$WHO_DIR/missing/conductor" "$WHO_DIR/not-executable" "$WHO_DIR"; do
+  rm -f "$TEST_TMP/args"
+  run_script verify.sh -u VERIFY_CONFIG_CONDUCTOR PATH="$WHO_PATH" ARGS_LOG="$TEST_TMP/args" \
+    CONDUCTOR_BRANCH_BUILD="$b" VERIFY_STAGE=device
+  assert_exit 0
+  assert_eq "installed pipeline verify --stage device" "$(cat "$TEST_TMP/args" 2>/dev/null)" "$b: the binary that ran"
+  assert_stderr_contains "verify: pipeline verify answered by conductor"
+done
+rm -f "$TEST_TMP/args"
+run_script verify.sh -u VERIFY_CONFIG_CONDUCTOR PATH="$WHO_PATH" ARGS_LOG="$TEST_TMP/args" \
+  CONDUCTOR_BRANCH_BUILD="$OLD_CONDUCTOR/conductor" VERIFY_STAGE=device
+assert_exit 0
+assert_eq "installed pipeline verify --stage device" "$(cat "$TEST_TMP/args" 2>/dev/null)" "a build without pipeline verify: the binary that ran"
+assert_stderr_contains "verify: pipeline verify answered by conductor"
+
+case_begin "VERIFY_CONFIG_CONDUCTOR still wins over CONDUCTOR_BRANCH_BUILD in verify.sh (#4752)"
+new_repo "$PASSING"
+run_script verify.sh PATH="$WHO_PATH" ARGS_LOG="$TEST_TMP/args" VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" \
+  CONDUCTOR_BRANCH_BUILD="$WHO_DIR/build/conductor" VERIFY_STAGE=device
+assert_exit 0
+assert_eq "pipeline verify --stage device" "$(cat "$TEST_TMP/args")" "the binary that ran"
+case "$STDERR" in *"answered by"*) fail "nothing is chosen, so nothing is logged; stderr: $STDERR" ;; esac
+
 case_begin "a conductor that fails the probe for another reason reports that error, not 'too old'"
 new_repo "$PASSING"
 BROKEN_CONDUCTOR=$(scratch_dir)

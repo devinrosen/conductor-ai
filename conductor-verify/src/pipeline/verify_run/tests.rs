@@ -3349,3 +3349,70 @@ fn with_nothing_near_no_script_test_runs_and_nothing_is_kept() {
     run_test_stage(&sc, false);
     assert_eq!(script_runs(&sc), s(&["test-b.sh"]));
 }
+
+// --- pipeline command order (#4752) ---------------------------------------------------------
+
+/// A [`Scratch`] whose `main` documents `pipeline verify` in the CLI reference, then the `feat`
+/// branch rebased on it.
+fn scratch_with_cli_doc() -> Scratch {
+    let sc = Scratch::new();
+    sc.git(&["checkout", "-q", "main"]);
+    sc.write(
+        crate::pipeline::command_order::CLI_DOC,
+        "# conductor pipeline\n\n## conductor pipeline verify\n",
+    );
+    sc.commit("cli doc");
+    sc.git(&["checkout", "-q", "feat"]);
+    sc.git(&["rebase", "-q", "main"]);
+    sc
+}
+
+fn command_order_check(r: &VerifyResult) -> Option<&result::CheckRecord> {
+    r.checks
+        .iter()
+        .find(|c| c.name == crate::pipeline::command_order::CHECK_NAME)
+}
+
+#[test]
+fn a_pr_that_adds_a_subcommand_and_calls_it_from_a_script_fails_its_first_verify() {
+    let sc = scratch_with_cli_doc();
+    sc.write(
+        crate::pipeline::command_order::CLI_DOC,
+        "# conductor pipeline\n\n## conductor pipeline verify\n\n## conductor pipeline review-body\n",
+    );
+    sc.write(
+        ".conductor/scripts/submit-review.sh",
+        "pipeline_conductor pipeline review-body\n",
+    );
+    sc.commit("add review-body and call it");
+    let r = sc.run(Stage::Lint);
+    assert!(!r.passed, "{}", r.context);
+    let c = command_order_check(&r).expect("the check ran");
+    assert_eq!(c.status, "fail");
+    assert_eq!(
+        c.summary,
+        "pipeline command order: review-body is new in this PR and submit-review.sh already calls it. Merge the command first, and the scripts that call it in a ticket of their own."
+    );
+    assert!(r.failures.iter().any(|f| f == "pipeline command order"), "{:?}", r.failures);
+}
+
+#[test]
+fn a_pr_that_only_adds_a_subcommand_or_only_calls_one_the_base_has_passes_verify() {
+    // Only adds it.
+    let sc = scratch_with_cli_doc();
+    sc.write(
+        crate::pipeline::command_order::CLI_DOC,
+        "# conductor pipeline\n\n## conductor pipeline verify\n\n## conductor pipeline review-body\n",
+    );
+    sc.commit("add review-body");
+    let r = sc.run(Stage::Lint);
+    assert!(r.passed, "{}", r.context);
+    assert!(command_order_check(&r).is_none(), "no changed script: no check");
+    // Only calls one the base has.
+    let sc = scratch_with_cli_doc();
+    sc.write(".conductor/scripts/verify.sh", "exec conductor pipeline verify\n");
+    sc.commit("call verify");
+    let r = sc.run(Stage::Lint);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(command_order_check(&r).map(|c| c.status.as_str()), Some("pass"));
+}

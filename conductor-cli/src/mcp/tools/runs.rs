@@ -486,6 +486,7 @@ pub(super) fn tool_resume_run(
             _ => None,
         },
         queue: None,
+        branch_build: None,
     };
     let launched = match crate::background::launch::launch(&spec) {
         Ok(l) => l,

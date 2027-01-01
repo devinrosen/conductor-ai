@@ -43,6 +43,7 @@ pub(crate) mod prompt_builder;
 pub(crate) mod reviewer_convention;
 pub(crate) mod run_context;
 pub(crate) mod runkon_bridge;
+pub use runkon_bridge::set_process_branch_build;
 mod smoke;
 pub(crate) mod stats_history;
 mod step_attempts;

@@ -44,7 +44,10 @@ else: the caller's
 `VERIFY_CONFIG_CONDUCTOR`, else in conductor-ai this checkout's `cargo build -q --bin conductor` (in CI the
 **Pipeline Build** job builds it once, and each part sets the variable to that binary), else the installed `conductor` (a downstream repo's `--repo` run). It must be
 conductor 0.29.0 or later; set `VERIFY_CONFIG_CONDUCTOR=/path/to/conductor` to test with another build. A test file run
-without run.sh needs the variable set too.
+without run.sh needs the variable set too. run.sh unsets every `CONDUCTOR_*` variable, so also `CONDUCTOR_BRANCH_BUILD`, the
+queue's build of the base branch that `lib-pipeline-conductor.sh` and `verify.sh` ask first (#4752): the cases of that choice,
+`test-pipeline-conductor.sh` and the `CONDUCTOR_BRANCH_BUILD` cases of `test-verify.sh`, unset `VERIFY_CONFIG_CONDUCTOR` and set
+`CONDUCTOR_BRANCH_BUILD` themselves, to stub binaries.
 
 ```bash
 .conductor/tests/run.sh                      # everything
