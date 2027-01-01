@@ -72,6 +72,7 @@
   "nothing_to_ignore": [],
   "outcome": "runner_gone",
   "remaining": 2,
+  "releases": [],
   "repos": [
     "gamma"
   ],

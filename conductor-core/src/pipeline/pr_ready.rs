@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::accepted_tests::short;
+use super::posted_review::is_full_sha;
 use super::pr_facts::{Checks, CoversHead, EarlierAcceptance, EndedAcceptance, PrFacts, PrState};
 use super::review_state::model::{prefix_chars, to_jq_json};
 
@@ -688,10 +689,11 @@ fn read_review(at: &At) -> Result<NextReview, String> {
             since.wrong("left out or null with a full review")
         };
     }
-    let is_commit = |text: &&str| {
-        text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    };
-    let Some(since) = since.value.and_then(Value::as_str).filter(is_commit) else {
+    let Some(since) = since
+        .value
+        .and_then(Value::as_str)
+        .filter(|s| is_full_sha(s))
+    else {
         return since.wrong("a commit of 40 characters");
     };
     let since = since.to_string();

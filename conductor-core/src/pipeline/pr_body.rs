@@ -75,6 +75,7 @@ pub const REMOVED_TESTS_HEADING: &str = "## Removed or changed tests";
 use regex_lite::Regex;
 use serde_json::Value;
 
+use super::posted_review::is_full_sha;
 use super::review_state::model::tostring;
 use super::text_scrub::{
     input_lines, is_word_char, names_local_path, scrub_lines, split_sentences,
@@ -429,11 +430,6 @@ struct Ctx<'a> {
     feedback: &'a str,
     /// The commit the body is written for, when known (#4022).
     head: Option<&'a str>,
-}
-
-/// A full commit SHA: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
-fn is_full_sha(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The JSON array of `names` for the passed-checks comment, with `>` and `--` escaped so the

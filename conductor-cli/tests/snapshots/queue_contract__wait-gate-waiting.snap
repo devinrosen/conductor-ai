@@ -335,6 +335,7 @@
   "nothing_to_ignore": [],
   "outcome": "gate_waiting",
   "remaining": 13,
+  "releases": [],
   "repos": [
     "alpha"
   ],

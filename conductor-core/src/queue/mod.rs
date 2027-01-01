@@ -240,7 +240,7 @@ pub use trends::{
 pub use wait::{
     format_queue_wait, format_queue_wait_progress, parse_cost_cap, wait_for_queue, wait_json,
     QueueWaitCause, QueueWaitEvent, QueueWaitItem, QueueWaitOptions, QueueWaitOutcome,
-    QueueWaitProgress, QueueWaitSummary, UsageHoldReport,
+    QueueWaitProgress, QueueWaitSummary, ReadyRelease, UsageHoldReport,
 };
 
 /// The workflow a queue item runs when none is given.

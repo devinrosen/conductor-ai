@@ -446,6 +446,31 @@ pub fn seed_releases(conn: &Connection, releases: Vec<super::release_wait::Queue
     write_notes(conn, &notes).unwrap();
 }
 
+/// Note `release` of the repo `repo_id` as one the runner last found, with the ready key of the
+/// issues `members` when it is ready (#4748). It replaces what the notes had of that release.
+pub fn seed_ready_release(
+    conn: &Connection,
+    release: super::release_wait::QueueRelease,
+    repo_id: &str,
+    members: &[&str],
+) {
+    let mut notes = read_notes(conn).unwrap();
+    let same = |repo: &str, version: &str| repo == release.repo && version == release.version;
+    notes.releases.retain(|r| !same(&r.repo, &r.version));
+    notes.ready_keys.retain(|k| !same(&k.repo, &k.version));
+    if release.ready {
+        let members: Vec<String> = members.iter().map(|m| m.to_string()).collect();
+        notes.ready_keys.push(super::runner::ReadyKey {
+            repo_id: repo_id.to_string(),
+            repo: release.repo.clone(),
+            version: release.version.clone(),
+            key: super::release_wait::ready_key(repo_id, &release.version, &members),
+        });
+    }
+    notes.releases.push(release);
+    write_notes(conn, &notes).unwrap();
+}
+
 /// The runner's last poll kept the approved item `item_id` from preparing because its PR
 /// conflicts with that of the item `ahead_id` (#4587).
 pub fn seed_conflict_wait(conn: &Connection, item_id: &str, ahead_id: &str) {
