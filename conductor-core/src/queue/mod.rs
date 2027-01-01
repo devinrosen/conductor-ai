@@ -214,8 +214,8 @@ pub use recheck::{
     RecheckRefusalReason, RecheckStatus,
 };
 pub use report::{
-    format_report, milestone_report, nothing_to_report, IdleStretch, PoolWaitsRecorded,
-    QueueReport, ReportWaits, TicketTimes,
+    format_report, milestone_report, nothing_to_report, IdleStretch, PoolWaitTimes,
+    PoolWaitsRecorded, QueueReport, ReportWaits, TicketTimes,
 };
 pub(crate) use retry::is_current_ticket_run;
 pub use retry::{
