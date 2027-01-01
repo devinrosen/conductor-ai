@@ -574,6 +574,7 @@ const WORKFLOW_RUN_KEYS: &[&str] = &[
     "duration_percentile",
     "waited_ms",
     "waiting_since",
+    "releases_milestone",
 ];
 
 /// The keys of a run in `GET /api/workflows/runs`: those of [`WORKFLOW_RUN_KEYS`] without
@@ -1227,7 +1228,7 @@ async fn contract_cancel_and_live_event() {
         serde_json::from_str::<Value>(data).unwrap(),
         json!({
             "event": "workflow_run_status_changed",
-            "data": {"run_id": run_id, "worktree_id": "w1", "status": "cancelled"},
+            "data": {"run_id": run_id, "worktree_id": "w1", "status": "cancelled", "releases_milestone": null},
         })
     );
 

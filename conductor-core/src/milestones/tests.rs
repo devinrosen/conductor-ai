@@ -821,13 +821,11 @@ mod worked_here {
 
     #[test]
     fn a_ticket_cancelled_before_it_had_a_run_doesnt_count() {
+        // Cancelling an item removes it: runkon-queue has no cancelled state to store.
         let conn = two_milestones();
-        let id = queue_ticket_1(&conn, |item| item.state = QueueState::Cancelled);
-        let item = crate::queue::get_item(&conn, &id).unwrap();
-        assert_eq!(
-            (item.state, item.run_ids()),
-            (QueueState::Cancelled, vec![])
-        );
+        let id = queue_ticket_1(&conn, |_| {});
+        let removed = remove_item(&conn, &id).unwrap();
+        assert!(removed.run_ids().is_empty());
         assert_eq!(worked(&conn), [(1, false), (2, false)]);
     }
 
