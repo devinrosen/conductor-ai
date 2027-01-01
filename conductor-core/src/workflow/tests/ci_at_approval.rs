@@ -28,7 +28,7 @@ use crate::pipeline::base_cache_root;
 use crate::pipeline::resolve::install_fixture_base;
 
 /// The start of every stub: the state directory, `log` and `out MARKERS CONTEXT [FIELDS]`.
-const PRELUDE: &str = r#"#!/usr/bin/env bash
+pub(super) const PRELUDE: &str = r#"#!/usr/bin/env bash
 S='@S'
 log() { echo "$1" >> "$S/log"; }
 count() { grep -cx "$1" "$S/log" 2>/dev/null || true; }
@@ -157,7 +157,7 @@ const STUB_REVIEW_PR: &str = r#"workflow review-pr {
 
 /// The workflow without what the test's config can't resolve: the bots' `as`, and the schemas the
 /// stub agent's output doesn't have.
-fn real_workflow(name: &str) -> String {
+pub(super) fn real_workflow(name: &str) -> String {
     without_as_and_output(&real(&format!(".conductor/workflows/{name}.wf")))
 }
 

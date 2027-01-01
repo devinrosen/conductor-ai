@@ -73,6 +73,31 @@ pub(super) fn derive_runtime_from_model(
     None
 }
 
+/// Whether agent step `agent` may push to GitHub (#4786). A `pipeline.toml` that can't be read
+/// refuses, with a warning.
+fn agent_push(agent: &str, repo_path: &str) -> crate::pipeline::AgentPush {
+    crate::pipeline::resolve_agent_push(Some(agent), std::path::Path::new(repo_path))
+        .unwrap_or_else(|e| {
+            tracing::warn!("step '{agent}': {e}; refusing the agent's pushes to GitHub");
+            crate::pipeline::AgentPush::Refused
+        })
+}
+
+/// Log whether agent step `agent` may push, and the remotes of `working_dir` that the refusal
+/// doesn't cover.
+fn log_agent_push(agent: &str, push: crate::pipeline::AgentPush, working_dir: &std::path::Path) {
+    tracing::info!("step '{agent}': push to GitHub: {}", push.describe());
+    if push == crate::pipeline::AgentPush::Refused {
+        let env = crate::pipeline::process_push_env(push);
+        for remote in crate::pipeline::unrefused_remotes(working_dir, &env) {
+            tracing::warn!(
+                "step '{agent}': remote '{remote}' has a push address of its own that points to a \
+                 server; a push to it isn't refused"
+            );
+        }
+    }
+}
+
 impl RkActionExecutorAdapter {
     /// The model agent step `params.name` runs on (#3646): the run-level model
     /// (`params.model`), else the user's `[repos.<slug>.models]` entry (the slug found from the
@@ -502,6 +527,8 @@ impl RkActionExecutorAdapter {
         let cache_env =
             self.step_cache_env(ctx, params, agent_def.as_ref(), &repo_path, &config_dir);
 
+        let push = agent_push(&params.name, &repo_path);
+
         // Build per-step RuntimeOptions — max_turns is step-level so the resolver is fresh per call.
         // `env` reaches the `conductor agent run` subprocess and through it every `claude` turn,
         // including resumes.
@@ -536,6 +563,7 @@ impl RkActionExecutorAdapter {
                 .to_runtime_permission_mode(),
             runtimes: self.config.runtimes.clone(),
             options,
+            push,
         });
 
         let host = crate::runtime::adapter::SqliteHostAdapter::new(self.db_path.clone())
@@ -552,6 +580,14 @@ impl RkActionExecutorAdapter {
             .runtime_override
             .clone()
             .or_else(|| derive_runtime_from_model(model.as_deref(), &self.config.runtimes));
+
+        // `conductor agent run` logs this itself, in the agent's log.
+        let runtime = runtime_override
+            .as_deref()
+            .or(agent_def.as_ref().map(|d| d.runtime.as_str()));
+        if runtime.is_some_and(|r| r != "claude") {
+            log_agent_push(&params.name, push, &working_dir);
+        }
 
         // `create_child_run` hardcodes `runtime = "claude"` at row creation
         // (it has no way to know the eventual resolution). Patch the row now

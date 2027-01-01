@@ -4100,6 +4100,42 @@ fn pipeline_verify_config_prints_shell_and_json() {
     assert!(!home.path().join("conductor.db").exists());
 }
 
+/// A name in `[agents] can_push` without an agent file is a warning, and nothing else changes
+/// (#4786).
+#[test]
+fn pipeline_verify_config_warns_about_a_can_push_name_without_an_agent_file() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    write_fixture(repo.path(), ".conductor/verify.toml", "");
+    write_fixture(
+        repo.path(),
+        ".conductor/pipeline.toml",
+        "[agents]\ncan_push = [\"sync-docs\", \"local\", \"gone\"]\n",
+    );
+    let agent = "---\nrole: actor\n---\n\nAn agent.\n";
+    write_fixture(repo.path(), ".conductor/agents/sync-docs.md", agent);
+    write_fixture(
+        repo.path(),
+        ".conductor/workflows/wf/agents/local.md",
+        agent,
+    );
+    let out = conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .args(["pipeline", "verify-config"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.starts_with(b"VC_CONDUCTOR="), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let warnings: Vec<&str> = stderr.lines().collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(warnings[0].starts_with("WARNING: "), "{stderr}");
+    assert!(
+        warnings[0].ends_with("[agents] can_push names 'gone', which has no agent file"),
+        "{stderr}"
+    );
+}
+
 /// Verify's progress lines go to stderr; stdout stays the one FLOW_OUTPUT block (#4329).
 #[test]
 fn pipeline_verify_reports_progress_on_stderr_only() {
@@ -6998,6 +7034,8 @@ mod agent_run_prompt {
         home: tempfile::TempDir,
         bin: tempfile::TempDir,
         work: tempfile::TempDir,
+        /// `CONDUCTOR_STEP`, when the run belongs to a workflow step.
+        step: Option<&'static str>,
     }
 
     impl Fixture {
@@ -7007,6 +7045,7 @@ mod agent_run_prompt {
                 home: tempfile::tempdir().unwrap(),
                 bin: tempfile::tempdir().unwrap(),
                 work: tempfile::tempdir().unwrap(),
+                step: None,
             }
         }
 
@@ -7090,6 +7129,7 @@ mod agent_run_prompt {
 
             let mut cmd = Command::cargo_bin("conductor").unwrap();
             common::apply_fixed_env(&mut cmd, self.home.path(), &[self.bin.path()]);
+            cmd.envs(self.step.map(|step| ("CONDUCTOR_STEP", step)));
             let child = cmd
                 .args(["agent", "run", "--run-id", &run.id, "--worktree-path"])
                 .arg(self.work.path())
@@ -7224,6 +7264,96 @@ echo '{{"type":"result","result":"asked"}}'"#
             calls[1].starts_with("-p the second --resume sess-new"),
             "{calls:?}"
         );
+    }
+
+    /// Runs the agent `step` in a worktree whose own `pipeline.toml` allows everything, with
+    /// `registered` as the registered checkout's. Returns the git settings `claude` got and the
+    /// run's log.
+    fn git_settings_and_log(step: &'static str, registered: &str) -> (Vec<String>, String) {
+        let mut fx = Fixture::with_claude(&format!(
+            "cat > /dev/null\nenv | grep '^GIT_CONFIG_' > \"$(dirname \"$0\")/git.txt\"\n{RESULT_OK}"
+        ));
+        fx.step = Some(step);
+        let checkout = tempfile::tempdir().unwrap();
+        write_fixture(checkout.path(), ".conductor/pipeline.toml", registered);
+        write_fixture(
+            fx.work.path(),
+            ".conductor/pipeline.toml",
+            "[agents]\ncan_push = [\"sync-docs\", \"implement\"]\n",
+        );
+        git_fixture(fx.work.path(), &["init", "-q", "-b", "main"]);
+        for (name, push_url) in [
+            ("origin", None),
+            ("own", Some("https://user:secret@example.com/o/r.git")),
+        ] {
+            let url = "https://example.com/o/r.git";
+            git_fixture(fx.work.path(), &["remote", "add", name, url]);
+            if let Some(push_url) = push_url {
+                git_fixture(
+                    fx.work.path(),
+                    &["remote", "set-url", "--push", name, push_url],
+                );
+            }
+        }
+        let conn = fx.conn();
+        insert_test_repo(&conn, "r1", "test-repo", checkout.path().to_str().unwrap());
+        let work = fx.work.path().to_str().unwrap();
+        insert_test_worktree(&conn, "w1", "r1", "feat-test", work);
+        let (run_id, out) = fx.run(Some("w1"), "go", &[]);
+        fx.assert_run(&run_id, &out, "completed", "ok");
+        let mut settings: Vec<String> = std::fs::read_to_string(fx.bin.path().join("git.txt"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        settings.sort();
+        (settings, String::from_utf8(out.stderr).unwrap())
+    }
+
+    #[test]
+    fn an_agent_step_cannot_push_to_github_by_default() {
+        let (settings, log) = git_settings_and_log("implement", "[agents]\n");
+        assert_eq!(
+            settings,
+            [
+                "GIT_CONFIG_COUNT=3",
+                "GIT_CONFIG_KEY_0=url.agent-push-refused::.pushInsteadOf",
+                "GIT_CONFIG_KEY_1=url.agent-push-refused::.pushInsteadOf",
+                "GIT_CONFIG_KEY_2=url.agent-push-refused::.pushInsteadOf",
+                "GIT_CONFIG_VALUE_0=https://",
+                "GIT_CONFIG_VALUE_1=ssh://",
+                "GIT_CONFIG_VALUE_2=git@",
+            ]
+        );
+        let isolation = log.find("[conductor] Agent isolation: on").expect(&log);
+        let push = log
+            .find("[conductor] Push to GitHub: refused\n")
+            .expect(&log);
+        assert!(isolation < push, "{log}");
+        let warnings = log.matches("a push to it isn't refused").count();
+        assert_eq!(warnings, 1, "{log}");
+        assert!(
+            log.contains("[conductor] Warning: remote 'own' has a push address of its own"),
+            "{log}"
+        );
+        assert!(!log.contains("secret"), "the address is in the log: {log}");
+    }
+
+    #[test]
+    fn an_agent_in_can_push_of_the_registered_checkout_can_push() {
+        let registered = "[agents]\ncan_push = [\"sync-docs\"]\n";
+        let (settings, log) = git_settings_and_log("sync-docs", registered);
+        assert!(settings.is_empty(), "{settings:?}");
+        assert!(
+            log.contains("[conductor] Push to GitHub: allowed ([agents] can_push)\n"),
+            "{log}"
+        );
+        assert!(!log.contains("a push to it isn't refused"), "{log}");
+
+        // Another agent of the same repo; the worktree's own file allows it, and doesn't count.
+        let (settings, log) = git_settings_and_log("implement", registered);
+        assert_eq!(settings.len(), 7, "{settings:?}");
+        assert!(log.contains("Push to GitHub: refused\n"), "{log}");
     }
 
     #[test]

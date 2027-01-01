@@ -27,6 +27,8 @@ use crate::github_app::{resolve_named_app_token, TokenResolution};
 ///    config dir). Scripts find sibling libraries through them (`lib-path.sh`).
 /// 4. `CONDUCTOR_BRANCH_BUILD`, when the queue gave the run a build of its base branch (#4752):
 ///    `lib-pipeline-conductor.sh` and `verify.sh` ask it first for `conductor pipeline …`.
+/// 5. The git settings without those that refuse an agent's push (#4786), when the workflow was
+///    started by such an agent and inherited them: script steps push.
 pub(crate) struct ConductorScriptEnvProvider {
     conductor_bin_dir: Option<std::path::PathBuf>,
     extra_plugin_dirs: Vec<String>,
@@ -56,11 +58,18 @@ impl ConductorScriptEnvProvider {
         self.branch_build = branch_build;
         self
     }
-}
 
-impl ScriptEnvProvider for ConductorScriptEnvProvider {
-    fn env(&self, ctx: &dyn RunContext, as_identity: Option<&str>) -> HashMap<String, String> {
-        let mut env = HashMap::new();
+    /// [`ScriptEnvProvider::env`], with `inherited` reading this process's environment.
+    fn env_over(
+        &self,
+        ctx: &dyn RunContext,
+        as_identity: Option<&str>,
+        inherited: impl Fn(&str) -> Option<String>,
+    ) -> HashMap<String, String> {
+        let mut env: HashMap<String, String> =
+            crate::pipeline::push_env(crate::pipeline::AgentPush::Allowed, inherited)
+                .into_iter()
+                .collect();
         if let Some(ref bin_dir) = self.conductor_bin_dir {
             let existing = std::env::var("PATH").unwrap_or_default();
             let mut parts = vec![bin_dir.display().to_string()];
@@ -127,6 +136,12 @@ impl ScriptEnvProvider for ConductorScriptEnvProvider {
 
         env
     }
+}
+
+impl ScriptEnvProvider for ConductorScriptEnvProvider {
+    fn env(&self, ctx: &dyn RunContext, as_identity: Option<&str>) -> HashMap<String, String> {
+        self.env_over(ctx, as_identity, |name| std::env::var(name).ok())
+    }
 
     fn input_env_prefix(&self) -> &str {
         "CONDUCTOR_"
@@ -168,10 +183,26 @@ mod tests {
         let provider =
             ConductorScriptEnvProvider::new(None, vec![], Arc::new(Config::default()), None);
         let ctx = noop_ctx().with_repo_path("");
-        let env = provider.env(&ctx, None);
+        let env = provider.env_over(&ctx, None, |_| None);
         assert!(
             env.is_empty(),
             "expected empty env when no bin_dir, no bot and no repo path, got: {env:?}"
+        );
+    }
+
+    #[test]
+    fn a_script_step_loses_the_settings_that_refuse_an_agents_push() {
+        let inherited: HashMap<String, String> =
+            crate::pipeline::push_env(crate::pipeline::AgentPush::Refused, |_| None)
+                .into_iter()
+                .collect();
+        let provider =
+            ConductorScriptEnvProvider::new(None, vec![], Arc::new(Config::default()), None);
+        let ctx = noop_ctx().with_repo_path("");
+        let env = provider.env_over(&ctx, None, |name| inherited.get(name).cloned());
+        assert_eq!(
+            env,
+            HashMap::from([("GIT_CONFIG_COUNT".to_string(), "0".to_string())])
         );
     }
 

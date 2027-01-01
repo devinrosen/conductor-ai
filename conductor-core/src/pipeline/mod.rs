@@ -7,6 +7,7 @@
 pub mod accepted_findings;
 pub mod accepted_tests;
 pub mod after_review;
+pub mod agent_push;
 pub mod base;
 pub mod bump;
 pub mod cache_ttl;
@@ -48,6 +49,9 @@ pub use accepted_tests::{
     AboutTest, AcceptedBy, AcceptedState, AcceptedTest, AcceptedVia, TestHistory,
 };
 pub use after_review::{after_review_problem, repo_root_of};
+pub use agent_push::{
+    process_push_env, push_env, resolve_agent_push, unknown_can_push, unrefused_remotes, AgentPush,
+};
 pub use base::{
     asset_name, base_cache_root, base_dir_override, cached_base, check_min_conductor,
     check_min_conductor_for, default_release_url, ensure_base, fetch_base, http_download,

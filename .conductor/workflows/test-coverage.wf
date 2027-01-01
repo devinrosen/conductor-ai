@@ -15,6 +15,12 @@ workflow test-coverage {
 
   if analyze-coverage.has_missing_tests {
     call write-tests
+
+    // The agent only commits: an agent step can't push to GitHub by default (#4786).
+    script push {
+      run = ".conductor/scripts/push"
+      as  = "developer"
+    }
   }
 
   call report-coverage

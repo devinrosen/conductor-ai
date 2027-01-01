@@ -15,8 +15,8 @@ use conductor_core::worktree::WorktreeManager;
 
 use crate::commands::{AgentCommands, CONDUCTOR_RUN_ID_ENV};
 use crate::helpers::{
-    apply_agent_isolation, join_prompt_writer, read_and_maybe_cleanup_prompt_file,
-    write_prompt_to_stdin,
+    apply_agent_isolation, apply_agent_push, join_prompt_writer,
+    read_and_maybe_cleanup_prompt_file, write_prompt_to_stdin,
 };
 
 pub fn handle_agent(command: AgentCommands, conn: &Connection, config: &Config) -> Result<()> {
@@ -198,6 +198,35 @@ fn agent_isolation(
     }
 }
 
+/// Whether the agent of this run may push to GitHub (#4786): `[agents] can_push` in the registered
+/// checkout's `.conductor/pipeline.toml` names the step this process belongs to. A run outside a
+/// workflow has no step and may not. A `pipeline.toml` that can't be read refuses, with a warning.
+fn agent_push(repo: Option<&conductor_core::repo::Repo>) -> conductor_core::pipeline::AgentPush {
+    let step = std::env::var(conductor_core::workflow::step_env::STEP_ENV).ok();
+    let repo_path = repo.map(|r| r.local_path.as_str()).unwrap_or("");
+    conductor_core::pipeline::resolve_agent_push(step.as_deref(), std::path::Path::new(repo_path))
+        .unwrap_or_else(|e| {
+            eprintln!("[conductor] Warning: {e}; refusing the agent's pushes to GitHub");
+            conductor_core::pipeline::AgentPush::Refused
+        })
+}
+
+/// Log whether the agent may push, with a warning for each remote a refused one could still push
+/// to: git's own settings can beat the ones conductor adds.
+fn log_agent_push(push: conductor_core::pipeline::AgentPush, worktree_path: &str) {
+    use conductor_core::pipeline::{process_push_env, unrefused_remotes, AgentPush};
+    eprintln!("[conductor] Push to GitHub: {}", push.describe());
+    if push == AgentPush::Refused {
+        let worktree = std::path::Path::new(worktree_path);
+        for remote in unrefused_remotes(worktree, &process_push_env(push)) {
+            eprintln!(
+                "[conductor] Warning: remote '{remote}' has a push address of its own that points \
+                 to a server; a push to it isn't refused"
+            );
+        }
+    }
+}
+
 /// Run a Claude agent for a worktree as a headless subprocess.
 ///
 /// Uses `--output-format stream-json` to emit structured events. Claude's output is streamed
@@ -252,8 +281,8 @@ fn run_agent(
     };
 
     // The run's registered repo: its worktree's repo (also the GitHub App token's owner),
-    // else, for the isolation settings only, the repo whose checkout contains the working
-    // directory.
+    // else, for the isolation and push settings only, the repo whose checkout contains the
+    // working directory.
     let wt_repo = worktree_repo(conn, &config, run.worktree_id.as_deref());
     let settings_repo = wt_repo.clone().or_else(|| {
         RepoManager::new(conn, &config)
@@ -272,6 +301,9 @@ fn run_agent(
             isolation.source.describe()
         );
     }
+
+    let push = agent_push(settings_repo.as_ref());
+    log_agent_push(push, worktree_path);
 
     if resume_session_id.is_some() {
         eprintln!("[conductor] Resuming session...");
@@ -362,6 +394,7 @@ fn run_agent(
         }
         // Every turn, feedback resumes included, so a resumed session keeps the same setup.
         apply_agent_isolation(&mut cmd, isolation.enabled);
+        apply_agent_push(&mut cmd, push, |name| std::env::var(name).ok());
         cmd.env(CONDUCTOR_RUN_ID_ENV, run_id)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -381,13 +414,15 @@ fn run_agent(
 
         // Inject GH_TOKEN from the GitHub App installation token so all `gh` calls
         // made by the agent (including `gh pr create`) use the bot identity rather
-        // than the human `gh` CLI user. Fall back gracefully when not configured.
+        // than the human `gh` CLI user. Fall back gracefully when not configured. An agent that
+        // may not push gets a token that can't write contents.
         let repo_owner: String = wt_repo
             .as_ref()
             .and_then(|repo| github::parse_github_remote(&repo.remote_url))
             .map(|(owner, _)| owner)
             .unwrap_or_default();
-        match github_app::resolve_named_app_token(&config, bot_name, &repo_owner, "agent-run") {
+        let access = push.token_access();
+        match github_app::resolve_agent_app_token(&config, bot_name, &repo_owner, access) {
             github_app::TokenResolution::AppToken(token) => {
                 if let Some(name) = bot_name {
                     eprintln!("[conductor] Using GitHub App token for bot identity: {name}");

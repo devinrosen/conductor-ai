@@ -344,11 +344,11 @@ git update-ref refs/remotes/origin/feature HEAD
 run_script approval-outcome.sh OUTCOME=fixed
 assert_exit 1
 
-case_begin "the fix agent's brief: with ci_failures it neither pushes nor polls"
+case_begin "the fix agent's brief: it reads ci_failures and neither pushes nor polls"
 brief="$(dirname "$SCRIPTS")/agents/fix-ci-failures.md"
-part=$(awk '/^\{\{#if ci_failures\}\}$/ { n++ } n == 2 && /^\{\{else\}\}$/ { exit } n == 2 { print }' "$brief")
-case "$part" in *'{{ci_failures}}'*"Don't push"*) ;; *) fail "the brief's part for ci_failures: $part" ;; esac
-case "$part" in *"git push"* | *"--watch"* | *"--workspace"*) fail "the brief's part for ci_failures pushes, polls or runs the suite" ;; esac
+part=$(cat "$brief")
+case "$part" in *'{{ci_failures}}'*"Don't push"*) ;; *) fail "the brief: $part" ;; esac
+case "$part" in *"git push"* | *"--watch"* | *"--workspace"*) fail "the brief pushes, polls or runs the suite" ;; esac
 
 cd / || exit 1
 finish
