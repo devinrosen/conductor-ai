@@ -66,8 +66,8 @@ use crate::queue::readiness::{evaluate_with, start_held_by_merge, BlockerAnswer}
 use crate::queue::release_wait::waiting_text;
 use crate::queue::run_ops::{tree_hold, tree_is_held, TreeHold};
 use crate::queue::runner::{
-    approved_ending, finish_workflow, handoff_end, handoff_inputs, held_until, merge_end,
-    merge_inputs, note_fix_inputs, run_end_of, run_inputs, start_failure_is_transient,
+    approved_ending, continue_fix_inputs, finish_workflow, handoff_end, handoff_inputs, held_until,
+    merge_end, merge_inputs, note_fix_inputs, run_end_of, run_inputs, start_failure_is_transient,
     unreadable_merge_holds, ApprovedEnding, ConflictWait, DiskHold, HandoffEnd, MergeEnd,
     PrepareAgain, RunEnd, DEFAULT_HOLD_SECS, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
 };
@@ -1899,12 +1899,14 @@ impl ConductorQueueHost {
             PREPARE_PHASE => {
                 let mut inputs = merge_inputs(conn, &self.config, item, PREPARE_WORKFLOW);
                 note_fix_inputs(conn, &self.config, item, PREPARE_WORKFLOW, &mut inputs)?;
+                continue_fix_inputs(conn, &self.config, item, PREPARE_WORKFLOW, &mut inputs)?;
                 inputs
             }
             MERGE_PHASE if prepares => HashMap::new(),
             MERGE_PHASE => {
                 let mut inputs = merge_inputs(conn, &self.config, item, MERGE_WORKFLOW);
                 note_fix_inputs(conn, &self.config, item, MERGE_WORKFLOW, &mut inputs)?;
+                continue_fix_inputs(conn, &self.config, item, MERGE_WORKFLOW, &mut inputs)?;
                 inputs
             }
             RUN_PHASE => run_inputs(conn, &self.config, item),

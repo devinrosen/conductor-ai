@@ -545,6 +545,7 @@ mod tests {
                     option: None,
                 },
             ],
+            hand_step: None,
         }
     }
 

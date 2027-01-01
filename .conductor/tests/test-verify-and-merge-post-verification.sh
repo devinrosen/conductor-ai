@@ -934,6 +934,17 @@ assert_jq '.fix_report | fromjson | .fixes[0].criterion == "it works" and .test_
 assert_eq "$fixed" "$(git rev-parse HEAD)" "the fix is kept"
 assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 
+case_begin "acceptance-fix check: a good fix records fix_head and fix_commits, for a retry that continues it (#4766)"
+sync_case
+fix_commit
+first=$(git rev-parse HEAD)
+commit_file "$repo" b.txt more "fix: the second part"
+fixed=$(git rev-parse HEAD)
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_exit 0
+assert_jq ".fix_head == \"$fixed\""
+assert_jq ".fix_commits | fromjson == [{sha: \"$first\", subject: \"fix: the button\"}, {sha: \"$fixed\", subject: \"fix: the second part\"}]"
+
 case_begin "acceptance-fix push: pushes, comments with each fix and test reason, and emits the heads; once (#3876)"
 sync_case
 fix_commit

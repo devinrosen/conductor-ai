@@ -1,7 +1,7 @@
 ---
 name: verify-and-merge
 description: Check a conductor-reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence as a PR comment, then squash-merge it
-version: "2.1.0"
+version: "2.2.0"
 target_types:
   - worktree
 hints:
@@ -9,6 +9,7 @@ hints:
   - "Changed from 1.x: a base that conflicts after the gate, a hand-edited base merge, or a failure of the suites, verify or the checks after the base moved is no longer resolved, reviewed and verified again in the same run. merge-prepared ends with prepare_again, and this workflow stops with the reason (conflict, failed_after_base, head_moved or not_prepared); a new run prepares the PR again. The stop reason never says \"a person must approve\""
   - "The queue passes sign_off and ask_sign_off by name and reads the gate of the prepare-merge child run as the merge's gate, and lets other merges pass while it waits because this workflow calls merge-prepared (conductor 0.38.0 or later). Keep the input names, the call names and the step name prepared-outcome"
   - "Fixing from a person's note (2.1.0, #4251): the inputs person_note and note_prompt go through to prepare-merge 1.3.0 or later, which first makes one fix for the note of the human_review gate a person rejected in an earlier run. The milestone queue passes them for `conductor queue retry --fix-from-note` when this workflow declares person_note"
+  - "Continuing an interrupted fix (2.2.0, #4766): the input continue_fix goes through to prepare-merge 1.19.0 or later, which builds, tests, pushes and reviews a fix after a failed verification that an earlier run committed and didn't push, before its checks. The milestone queue passes it with the merge again when this workflow declares continue_fix"
   - "If the repo uses release branches, the recipe confirms the PR targets the open release branch, and a release to default-branch PR stays a manual rebase-merge"
 ---
 workflow verify-and-merge {
@@ -38,6 +39,9 @@ workflow verify-and-merge {
     // (#4251), passed to prepare-merge, which first makes one fix for the note.
     person_note default = ""
     note_prompt default = ""
+    // The fix an earlier run committed and didn't push (#4766), passed to prepare-merge, which
+    // continues it before the checks. The milestone queue passes it with the merge again.
+    continue_fix default = ""
   }
 
   // Two parts since 2.0.0 (#4216). prepare-merge does everything that doesn't need the latest
@@ -56,6 +60,7 @@ workflow verify-and-merge {
       auto_fix        = "{{auto_fix}}"
       person_note     = "{{person_note}}"
       note_prompt     = "{{note_prompt}}"
+      continue_fix    = "{{continue_fix}}"
     }
   }
 

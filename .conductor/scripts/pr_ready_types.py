@@ -183,6 +183,25 @@ class GithubApproval(TypedDict):
     by: Optional[str]
 
 
+# The commits on the branch checked out that the PR head doesn't have, and the other way round.
+class LocalAhead(TypedDict):
+    # How many commits the branch has that the PR head doesn't.
+    ahead: int
+    # How many commits the PR head has that the branch doesn't: more than 0 when they diverged.
+    behind: int
+    # The first of the commits the PR head doesn't have, oldest first: at most
+    # [`MAX_LOCAL_COMMITS`]. `ahead` counts them all.
+    commits: List[LocalCommit]
+
+
+# A commit, for a person to recognise.
+class LocalCommit(TypedDict):
+    # The full SHA.
+    sha: str
+    # The first line of its message.
+    subject: str
+
+
 Mergeable = Literal["mergeable", "conflicting", "unknown"]
 
 
@@ -249,6 +268,11 @@ class PrFacts(TypedDict):
     # A person's sign-off at this run's own merge gate.
     gate_sign_off: Optional[GateSignOff]
     github_approval: Optional[GithubApproval]
+    # How the branch checked out differs from the PR head (#4766), when they differ: the commits
+    # the PR lacks and how many of the PR's the branch lacks. Null when they are the same, and
+    # when git can't tell (the PR head isn't in the object store). Never a reason to refuse by
+    # itself: it only says what the refusal of a head that isn't pushed names.
+    local_ahead: Optional[LocalAhead]
     # The commit checked out.
     local_head: Optional[str]
     # The review-pipeline files the whole PR changes.

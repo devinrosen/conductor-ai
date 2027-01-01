@@ -48,8 +48,9 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   # The template is not in the pipeline base.
   [ -f "$wf" ] || continue
   # The first steps and blocks at the top level, in order.
-  order=$(wf_body "$wf" | grep -oE '^  (script|if) [a-z_.-]+' | awk '{ print $2 }' | head -6 | paste -sd ' ' -)
-  assert_eq "check-pr-ready check-pr-ready.needs_rereview check-pr-ready.base_conflicts fix-round fix-round.fix_round fix-round.new_head" \
+  # The continued fix (#4766) comes first, before check-pr-ready would refuse a branch ahead of the PR.
+  order=$(wf_body "$wf" | grep -oE '^  (script|if) [a-z_.-]+' | awk '{ print $2 }' | head -8 | paste -sd ' ' -)
+  assert_eq "continue-fix continue-fix.continue_fix check-pr-ready check-pr-ready.needs_rereview check-pr-ready.base_conflicts fix-round fix-round.fix_round fix-round.new_head" \
     "$order" "$wf: the way back"
 
   # The one round: iterate-pr is called once, in this block, and nothing here loops.
@@ -89,6 +90,35 @@ child="$REPO_ROOT/.conductor/workflows/resolve-base-conflict.wf"
 grep -q 'call resolve-base-merge' "$child" || fail "resolve-base-conflict.wf doesn't call resolve-base-merge"
 grep -q 'RESTORE_ON_REFUSE = "true"' "$child" || fail "resolve-base-conflict.wf doesn't pass RESTORE_ON_REFUSE"
 grep -q 'CONFLICT_FILES = "{{conflict_files}}"' "$child" || fail "resolve-base-conflict.wf doesn't pass CONFLICT_FILES"
+
+case_begin "prepare-merge: a fix a run committed and didn't push is continued before check-pr-ready (#4766)"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  [ -f "$wf" ] || continue
+  grep -qE '^    continue_fix default = ""$' "$wf" || fail "$wf has no continue_fix input"
+  step=$(env_of "$wf" continue-fix)
+  for want in 'CONTINUE_FIX = "{{continue_fix}}"' 'DRY_RUN = "{{dry_run}}"'; do
+    case "$step" in *"$want"*) ;; *) fail "$wf: continue-fix lacks $want" ;; esac
+  done
+  block=$(awk '/^  if continue-fix\.continue_fix \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  assert_eq "fix-failed-verification" "$(steps_of "$block")" "$wf: the steps on continue_fix"
+  # The fix run's own inputs, not prepare-merge's: person_note would start note-fix's round.
+  for want in 'head_sha           = "{{continue_head_sha}}"' 'pr_number          = "{{continue_pr_number}}"' \
+    'person_note        = "{{continue_person_note}}"' 'first_verification = "{{continue_first_verification}}"' \
+    'continue_fix       = "{{continue_fix}}"'; do
+    grep -qF "$want" <<< "$block" || fail "$wf: the continue-fix block doesn't pass $want"
+  done
+done
+for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+  [ -f "$wf" ] || continue
+  grep -qE '^    continue_fix default = ""$' "$wf" || fail "$wf has no continue_fix input"
+  grep -qE '^      continue_fix +=  *"\{\{continue_fix\}\}"$' "$wf" || fail "$wf doesn't pass continue_fix to prepare-merge"
+done
+ffv="$REPO_ROOT/.conductor/workflows/fix-failed-verification.wf"
+grep -qE '^    continue_fix +default = ""$' "$ffv" || fail "fix-failed-verification.wf has no continue_fix input"
+# The agent and its check are skipped for a continued fix; verify, the push and the review are not.
+skipped=$(awk '/^  unless continued-fix\.continued \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$ffv")
+assert_eq "fix-acceptance check-acceptance-fix" "$(steps_of "$skipped")" "fix-failed-verification's steps skipped for a continued fix"
+grep -qF 'CONTINUE_FIX = "{{continue_fix}}"' <<< "$(env_of "$ffv" continued-fix)" || fail "continued-fix doesn't get CONTINUE_FIX"
 
 case_begin "resolve-base-conflict: reviews what changed since the last review, and leaves the fix round to prepare-merge (#4211)"
 grep -qE '^    rereview_scope default = "full"$' "$child" || fail "resolve-base-conflict.wf: no rereview_scope input defaulting to full"
@@ -135,7 +165,8 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.18.0 since #4655, the one way back to a clean review (1.17.0 was #4520, the gate for a finding accepted before its code changed; 1.16.0 was #4649, a sign-off that holds when a PR is prepared again; 1.15.0 was #4628, the end of a preparation whose PR starts to conflict; 1.14.0 was #4521, the wait for a check a criterion depends on; 1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+# prepare-merge is 1.19.0 since #4766, the continued fix that a run committed and didn't push, and
+# verify-and-merge 2.2.0, which passes it on (1.18.0 was #4655, the one way back to a clean review; 1.17.0 was #4520, the gate for a finding accepted before its code changed; 1.16.0 was #4649, a sign-off that holds when a PR is prepared again; 1.15.0 was #4628, the end of a preparation whose PR starts to conflict; 1.14.0 was #4521, the wait for a check a criterion depends on; 1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
 # criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.7.0 since #4617, the wait for CI apart from the checks (1.6.0 was #4594, the
@@ -143,14 +174,14 @@ done
 # #4269, the retry after a refused merge; 1.2.0 #4367, the branch where CI tests the merged head;
 # 1.3.0 #4410, each suite once, and nothing after a failed one; 1.4.0 #4492, the device suites
 # left to the base branch; 1.5.0 #4595, the build before the suites).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.18.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.2.0 prepare-merge:1.19.0 merge-prepared:1.7.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
 fix="$REPO_ROOT/.conductor/workflows/fix-failed-verification.wf"
 [ -f "$fix" ] || fail "no fix-failed-verification.wf"
 order=$(grep -oE '^ +(call workflow|call|script) [a-z-]+' "$fix" | awk '{ print $NF }' | paste -sd ' ' -)
-assert_eq "fix-acceptance check-acceptance-fix verify push-acceptance-fix update-pr-smokes review-pr" "$order" "fix-failed-verification's steps"
+assert_eq "continued-fix fix-acceptance check-acceptance-fix verify push-acceptance-fix update-pr-smokes review-pr" "$order" "fix-failed-verification's steps"
 # verify, the push and the review sit in the unless for a criterion a person is asked about (#4171).
 skipped=$(awk '/^  unless check-acceptance-fix\.accept_unverified \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$fix")
 order=$(printf '%s\n' "$skipped" | grep -oE '(call workflow|call|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
@@ -398,7 +429,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$uw")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.18.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.2.0 prepare-merge:1.19.0 merge-prepared:1.7.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done

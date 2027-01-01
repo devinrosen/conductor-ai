@@ -14,6 +14,7 @@
 //! with what the runner noted about itself: the usage hold and its last error.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -1291,6 +1292,54 @@ pub(super) fn note_fix_inputs(
     })?;
     inputs.insert(PERSON_NOTE_INPUT.to_string(), gate.note);
     inputs.insert(NOTE_PROMPT_INPUT.to_string(), gate.prompt);
+    Ok(())
+}
+
+/// The input of `prepare-merge` and `verify-and-merge` that has the run continue a fix after a
+/// failed verification that the item's last merge run committed and didn't push (#4766).
+pub(super) const CONTINUE_FIX_INPUT: &str = "continue_fix";
+
+/// Add [`CONTINUE_FIX_INPUT`] to `inputs` of `item`'s `workflow` run when its last merge run
+/// recorded a fix it didn't push and the worktree is still exactly that fix on top of the PR head
+/// ([`super::interrupted_fix`]): the merge again that `queue retry` recommends then continues it.
+/// Nothing for a retry that fixes from a note, or when the fix can't be continued: the run's
+/// check-pr-ready refuses the branch, naming its commits. A workflow without the input (an older
+/// pipeline base) gets nothing either, with a warning, and refuses the same way. Runs git only for
+/// an item with such a recorded fix; the runner's thread calls it, never the TUI's.
+pub(super) fn continue_fix_inputs(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    workflow: &str,
+    inputs: &mut HashMap<String, String>,
+) -> Result<()> {
+    use super::interrupted_fix::{continue_fix_input, fix_state, FixState};
+    if item.fix_from_note.is_some() {
+        return Ok(());
+    }
+    let Some(root) = super::interrupted_fix::launch_tree_root(conn, item, workflow)? else {
+        return Ok(());
+    };
+    let Some(fix) = super::interrupted_fix::recorded_fix(conn, &root)? else {
+        return Ok(());
+    };
+    let Some(worktree) = super::item_worktree(conn, config, item)? else {
+        return Ok(());
+    };
+    let Some(FixState::Continuable { .. }) = fix_state(Path::new(&worktree.path), &fix) else {
+        return Ok(());
+    };
+    let def = super::item_workflow_def(conn, config, item, workflow)?;
+    if !def.inputs.iter().any(|i| i.name == CONTINUE_FIX_INPUT) {
+        tracing::warn!(
+            "{}: {workflow} has no {CONTINUE_FIX_INPUT} input, so it can't continue the fix that \
+             run {} committed and didn't push; update the pipeline base, or push the fix by hand",
+            item.label(),
+            fix.run_id
+        );
+        return Ok(());
+    }
+    inputs.insert(CONTINUE_FIX_INPUT.to_string(), continue_fix_input(&fix));
     Ok(())
 }
 

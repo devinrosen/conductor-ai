@@ -374,7 +374,7 @@ fn git_failure(what: &str, output: &std::process::Output) -> ConductorError {
 }
 
 /// Whether commit `ancestor` is on `of`: `git merge-base --is-ancestor`.
-fn is_ancestor(dir: &Path, ancestor: &str, of: &str) -> Result<bool> {
+pub(super) fn is_ancestor(dir: &Path, ancestor: &str, of: &str) -> Result<bool> {
     let output = crate::git::git_in(dir)
         .args(["merge-base", "--is-ancestor", ancestor, of])
         .output()

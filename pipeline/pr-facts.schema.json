@@ -378,6 +378,54 @@
       ],
       "type": "object"
     },
+    "LocalAhead": {
+      "description": "The commits on the branch checked out that the PR head doesn't have, and the other way round.",
+      "properties": {
+        "ahead": {
+          "description": "How many commits the branch has that the PR head doesn't.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "behind": {
+          "description": "How many commits the PR head has that the branch doesn't: more than 0 when they diverged.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "commits": {
+          "description": "The first of the commits the PR head doesn't have, oldest first: at most\n[`MAX_LOCAL_COMMITS`]. `ahead` counts them all.",
+          "items": {
+            "$ref": "#/definitions/LocalCommit"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "commits",
+        "ahead",
+        "behind"
+      ],
+      "type": "object"
+    },
+    "LocalCommit": {
+      "description": "A commit, for a person to recognise.",
+      "properties": {
+        "sha": {
+          "description": "The full SHA.",
+          "type": "string"
+        },
+        "subject": {
+          "description": "The first line of its message.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sha",
+        "subject"
+      ],
+      "type": "object"
+    },
     "Mergeable": {
       "oneOf": [
         {
@@ -752,6 +800,18 @@
         }
       ]
     },
+    "local_ahead": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/LocalAhead"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "How the branch checked out differs from the PR head (#4766), when they differ: the commits\nthe PR lacks and how many of the PR's the branch lacks. Null when they are the same, and\nwhen git can't tell (the PR head isn't in the object store). Never a reason to refuse by\nitself: it only says what the refusal of a head that isn't pushed names."
+    },
     "local_head": {
       "description": "The commit checked out.",
       "type": [
@@ -829,6 +889,7 @@
   "required": [
     "pr",
     "local_head",
+    "local_ahead",
     "verify_recipe",
     "verify_recipe_path",
     "review",

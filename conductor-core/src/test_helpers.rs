@@ -397,6 +397,64 @@ pub fn insert_test_step_output(
     .unwrap();
 }
 
+/// The recorded shape of a `fix-failed-verification` run `fix`, a child of the existing run
+/// `root`, that was interrupted between the fix commit and the push: `check-acceptance-fix`
+/// recorded `fix_head` on top of `head_sha`, and the `verify` step ended without a result.
+pub fn insert_interrupted_fix_run(
+    conn: &Connection,
+    root: &str,
+    fix: &str,
+    head_sha: &str,
+    fix_head: &str,
+) {
+    insert_test_wf_run(
+        conn,
+        fix,
+        "fix-failed-verification",
+        "failed",
+        Some("Step failed"),
+    );
+    let inputs = serde_json::json!({
+        "head_sha": head_sha, "pr_number": "7", "base_branch": "main",
+        "first_verification": "{\"failed_criteria\":[]}", "linked_issues": "3",
+        "person_note": "", "sent_back": "",
+    });
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = ?2, inputs = ?3 WHERE id = ?1",
+        rusqlite::params![fix, root, inputs.to_string()],
+    )
+    .unwrap();
+    let commits = serde_json::json!([{"sha": fix_head, "subject": "fix: the failed criterion"}]);
+    let recorded = serde_json::json!({
+        "markers": [], "context": "safe",
+        "fix_report": "{\"fixes\":[],\"test_changes\":[],\"summary\":\"s\"}",
+        "fix_head": fix_head, "fix_commits": commits.to_string(),
+    });
+    insert_test_step_output(
+        conn,
+        &format!("{fix}-check"),
+        fix,
+        "check-acceptance-fix",
+        "script",
+        1,
+        "2026-01-01T00:00:01Z",
+        "[]",
+        &recorded.to_string(),
+    );
+    insert_test_wf_step(
+        conn,
+        &format!("{fix}-verify"),
+        fix,
+        "workflow:verify",
+        "workflow",
+        "failed",
+        2,
+        "2026-01-01T00:00:02Z",
+        None,
+        Some("interrupted"),
+    );
+}
+
 /// The output of a `review-stop` that stopped on PR `pr` at `head`, showing one finding of
 /// review 55.
 pub fn test_review_stop_output(pr: u64, head: &str, incomplete: &str) -> String {
