@@ -9,12 +9,15 @@
 # `conductor pipeline acceptance-checks` (conductor 0.44.0) decides and runs: the checks, their
 # names, readers and limits are verify's. This script reads what already ran on HEAD_SHA:
 #   - verify's record in the PR body (verified-sha.sh);
-#   - CI, only when something is still left: the `ran: <check>` steps and the passed-tests list
-#     of the commit's Actions runs (ci-check-result.sh --report). It waits only for the names the
-#     checkout's .github/workflows declare and a check left to run needs, until each has a result
-#     or the runs have ended, at most ACCEPTANCE_CI_WAIT seconds (default 1800; at most
-#     ACCEPTANCE_CI_GRACE, default 300, when the commit has no run at all). Whatever CI has no
-#     result for by then runs here.
+#   - CI, whenever the checkout's .github/workflows declare a `ran: <check>` step or a check left
+#     to run needs the passed-tests list: the `ran:` steps and the passed-tests list of the
+#     commit's Actions runs (ci-check-result.sh --report). It waits only for the names the
+#     workflows declare and a check left to run needs, until each has a result or the runs have
+#     ended, at most ACCEPTANCE_CI_WAIT seconds (default 1800; at most ACCEPTANCE_CI_GRACE, default
+#     300, when the commit has no run at all); with nothing left it takes the first answer.
+#     Whatever CI has no result for by then runs here. A `ran:` step CI failed fails its check,
+#     also when verify or an earlier step passed it here and for a name verify doesn't have
+#     (#4780; conductor 0.53.3); a cancelled or unfinished one changes nothing.
 # Neither counts for a PR from a fork, or when gh can't say: a fork can edit both.
 #
 # conductor itself also takes what an earlier step in this worktree ran and passed on this commit
@@ -302,14 +305,15 @@ read_verified() {
 
 # wanted_ci LEFT(JSON array) — print the names worth waiting for, as a JSON array: the `ran:`
 # steps of the checkout's workflows that are left to run, and "tests" for the passed-tests list
-# when a crate's tests are.
+# when a crate's tests are. null when there is none and no workflow declares a `ran:` step: then
+# CI can't fail a check either (#4780).
 wanted_ci() {
   local f files=() tests=false
   for f in .github/workflows/*.yml .github/workflows/*.yaml; do
     [ ! -f "${f}" ] || files+=("${f}")
   done
   if [ "${#files[@]}" -eq 0 ]; then
-    echo '[]'
+    echo null
     return 0
   fi
   ! grep -qhE "^[[:space:]]*(-[[:space:]]+)?name:[[:space:]]*[\"']?passed-tests[\"']?[[:space:]]*(#.*)?\$" "${files[@]}" \
@@ -317,8 +321,9 @@ wanted_ci() {
   sed -nE "s/^[[:space:]]*(-[[:space:]]+)?name:[[:space:]]*[\"']ran: (.*)[\"'][[:space:]]*(#.*)?\$/\\2/p" "${files[@]}" \
     | jq -cRn --argjson left "$1" --argjson tests "${tests}" '
       [inputs] as $ran
-      | ([$left[] | select(. as $n | $ran | any(.[]; . == $n))] | unique)
-        + if $tests and ($left | any(.[]; startswith("cargo nextest -p "))) then ["tests"] else [] end'
+      | (([$left[] | select(. as $n | $ran | any(.[]; . == $n))] | unique)
+        + if $tests and ($left | any(.[]; startswith("cargo nextest -p "))) then ["tests"] else [] end)
+      | if . == [] and ($ran | length) == 0 then null else . end'
 }
 
 # unsettled WANTED REPORT-FILE — print the wanted names CI has no result for yet (JSON array).
@@ -437,19 +442,21 @@ rust_proof() {
   [ -n "${PROOF_LIST}" ] && jq -e 'any(.[]; (.file // "") | endswith(".rs"))' <<< "${PROOF_LIST}" > /dev/null 2>&1
 }
 
-# gather — verify's record, then CI's results when something is still left. Writes the evidence,
-# and the list in list.json when the PR's record and CI count; READ_CI says whether CI was read.
+# gather — verify's record, then CI's results, also when nothing is left: a `ran:` step CI failed
+# fails its check even when verify passed it (#4780). It waits only for what is left; with nothing
+# left it takes CI's first answer. Writes the evidence, and the list in list.json when the PR's
+# record and CI count; READ_CI says whether CI was read.
 READ_CI=0
+LEFT='[]'
 gather() {
   read_verified
   evidence "${VERIFIED}" "${VERIFIED_NOTE}" null "${CI_NOTE}"
   [ "${TRUSTED}" -eq 1 ] || return 0
   run_checks "${work}/list.json" --list
   LEFT=$(jq -c '(.left // []) + (.device_left // [])' "${work}/list.json")
-  [ "${LEFT}" != '[]' ] || return 0
   WANTED=$(wanted_ci "${LEFT}") || fail "could not read the repo's workflows"
-  if [ "${WANTED}" = '[]' ]; then
-    CI_NOTE="no CI workflow reports it (no \`ran:\` step)"
+  if [ "${WANTED}" = null ]; then
+    [ "${LEFT}" = '[]' ] || CI_NOTE="no CI workflow reports it (no \`ran:\` step)"
   else
     read_ci "${WANTED}"
     READ_CI=1
@@ -487,8 +494,9 @@ else
   if [ "${SPLIT}" = "wait" ]; then
     [ "${TRUSTED}" -eq 1 ] \
       || handover "Neither verify's record nor CI counts on ${HEAD:0:7} (${VERIFIED_NOTE}): the checks step runs every check that no earlier step here passed on it."
-    # With CI's results, the checks still left; the last list holds when CI wasn't read.
-    [ "${READ_CI}" -eq 0 ] || run_checks "${work}/list.json" --list
+    # With CI's results, the checks still left; the last list holds when CI wasn't read, or when
+    # nothing was left (CI's results only take checks off it).
+    [ "${READ_CI}" -eq 0 ] || [ "${LEFT}" = '[]' ] || run_checks "${work}/list.json" --list
     if [ "$(jq -r '(.left // []) | length' "${work}/list.json")" -gt 0 ]; then
       handover "Left for the checks step on ${HEAD:0:7}: $(jq -r '.left | join(", ")' "${work}/list.json")." "${work}/list.json"
     fi

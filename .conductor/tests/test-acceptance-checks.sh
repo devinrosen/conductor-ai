@@ -147,6 +147,13 @@ ci() {
   jq -nc --arg s "$1" --argjson st "$2" '{jobs: [{name: "Checks", status: $s, html_url: "https://ci/job", steps: ($st | map({name: .[0], conclusion: .[1]}))}]}' > "$STUB/jobs.json"
 }
 FMT_OK='[["fmt","success"],["ran: cargo fmt","success"]]'
+# ci_jobs STATUS JOBS_JSON — one CI run with several jobs, each {name, status, steps: [[name,
+# conclusion]...]}; the Nth job's link is https://ci/job/N.
+ci_jobs() {
+  jq -nc --arg s "$1" '{workflow_runs: [{id: 101, workflow_id: 1, name: "CI", status: $s, html_url: "https://ci/run", run_started_at: "2026-01-01T10:00:00Z"}]}' > "$STUB/actions.json"
+  jq -nc --argjson j "$2" '{jobs: [$j | to_entries[] | .value + {html_url: "https://ci/job/\(.key + 1)",
+    steps: (.value.steps | map({name: .[0], conclusion: .[1]}))}]}' > "$STUB/jobs.json"
+}
 # ci_tests PASSED FAILED — the run's passed-tests artifact.
 ci_tests() {
   echo '{"artifacts":[{"id":1,"name":"passed-tests","expired":false,"created_at":"2026-01-01T10:05:00Z"}]}' > "$STUB/arts.json"
@@ -176,6 +183,7 @@ assert_all_ran() {
   assert_ran '^nextest run .*package\(core\)$'
 }
 assert_ci_not_read() { if grep -q "actions/runs" "$STUB/gh"; then fail "CI was read: $(cat "$STUB/gh")"; fi; }
+assert_ci_read_once() { assert_eq 1 "$(grep -c 'actions/runs?head_sha' "$STUB/gh")" "CI reads"; }
 # assert_row CHECK TEXT — CHECK's row of the report contains TEXT.
 assert_row() {
   local row
@@ -185,14 +193,15 @@ assert_row() {
 
 # --- verify's record --------------------------------------------------------------------------
 
-case_begin "the head is the commit verify passed on: nothing runs and CI isn't read"
+case_begin "the head is the commit verify passed on: nothing runs, and CI is read once without waiting"
 new_repo
 record "$HEAD_SHA" "$NAMES"
-checks checks
+# CI is read for a failed ran: step, which counts even for a check verify passed (#4780).
+checks checks ACCEPTANCE_CI_WAIT=60 ACCEPTANCE_CI_GRACE=60
 assert_exit 0
 assert_no_markers
 assert_eq "" "$(cat "$STUB/calls")" "commands run"
-assert_ci_not_read
+assert_ci_read_once
 assert_row "cargo nextest -p core" "| passed | \`${HEAD_SHA:0:7}\` | verify passed it on this commit |"
 assert_jq '.suite_report == "" and .device_report == "" and .verified_sha_script == ""'
 
@@ -736,6 +745,107 @@ assert_exit 0
 assert_stderr_contains "no usable evidence from the wait step"
 assert_eq 1 "$(ran '^nextest run ')" "test runs"
 assert_row "cargo nextest -p core" "1 of 3 tests aren't in CI's list of passed tests"
+
+# --- a ran: step CI failed counts, also for a check that passed here (#4780) -----------------------
+
+case_begin "verify passed every check, and CI's ran: cargo fmt was skipped after its check failed: the check fails, with CI's job and link (#4780)"
+new_repo
+record "$HEAD_SHA" "$NAMES"
+ci completed '[["fmt","failure"],["ran: cargo fmt","skipped"]]'
+checks checks
+assert_exit 0
+assert_marker suites_failed
+assert_eq "" "$(cat "$STUB/calls")" "commands run"
+assert_row "cargo fmt" '| **failed** |'
+assert_row "cargo fmt" 'CI job `Checks` failed it on this commit ([job](https://ci/job))'
+assert_jq '.suite_report | fromjson | .checks | any(.command == "cargo fmt" and .result == "fail" and (.excerpt | contains("https://ci/job")))'
+one=$(same_result)
+: > "$STUB/calls"
+two_steps
+assert_no_run_step
+assert_marker suites_failed
+assert_no_marker checks_left
+assert_eq "" "$(cat "$STUB/calls")" "commands run in two steps"
+assert_eq "$one" "$(same_result)" "the wait step's failure report"
+
+case_begin "a check verify never runs: a failure of CI's ran: pipeline base tests fails the checks, with the job and its link (#4780)"
+new_repo "$CONFIG" "${CI_YML}
+  base:
+    steps:
+      - name: \"ran: pipeline base tests\"
+        run: echo ran"
+record "$HEAD_SHA" "$NAMES"
+ci_jobs completed '[{"name": "Checks", "status": "completed", "steps": [["fmt","success"],["ran: cargo fmt","success"]]},
+  {"name": "Pipeline Base", "status": "completed", "steps": [["Run ./.github/actions/pipeline-verdict","failure"],["ran: pipeline base tests","skipped"]]}]'
+for split in "" wait; do
+  : > "$STUB/calls"
+  checks checks SPLIT="$split"
+  assert_exit 0
+  assert_marker suites_failed
+  assert_no_marker checks_left
+  assert_eq "" "$(cat "$STUB/calls")" "commands run (SPLIT=$split)"
+  assert_row "pipeline base tests" '| **failed** |'
+  assert_row "pipeline base tests" 'CI job `Pipeline Base` failed it on this commit ([job](https://ci/job/2))'
+  assert_row "cargo fmt" "verify passed it on this commit"
+  assert_jq '.suite_report | fromjson | .checks | any(.command == "pipeline base tests" and .result == "fail" and (.excerpt | contains("https://ci/job/2")))'
+done
+
+case_begin "every check passed here: a ran: job that was cancelled, or is still running, fails nothing and adds no wait (#4780)"
+for kind in cancelled running; do
+  new_repo
+  record "$HEAD_SHA" "$NAMES"
+  if [ "$kind" = cancelled ]; then
+    ci completed '[["fmt","cancelled"],["ran: cargo fmt","skipped"]]'
+  else
+    ci in_progress '[["fmt",null],["ran: cargo fmt",null]]'
+  fi
+  echo 1000 > "$STUB/clock"
+  checks checks ACCEPTANCE_CI_WAIT=60 ACCEPTANCE_CI_GRACE=60
+  assert_exit 0
+  assert_no_markers
+  assert_no_progress
+  assert_eq "" "$(cat "$STUB/calls")" "commands run ($kind)"
+  assert_ci_read_once
+  assert_row "cargo fmt" "| passed | \`${HEAD_SHA:0:7}\` | verify passed it on this commit |"
+  : > "$STUB/gh"
+  two_steps ACCEPTANCE_CI_WAIT=60 ACCEPTANCE_CI_GRACE=60
+  assert_no_run_step
+  assert_no_markers
+  assert_no_progress
+  assert_ci_read_once
+done
+
+case_begin "a failing job without a ran: step, which isn't required, stays a note and doesn't fail the checks (#4780)"
+new_repo
+record "$HEAD_SHA" "$NAMES"
+ci_jobs completed '[{"name": "Checks", "status": "completed", "steps": [["fmt","success"],["ran: cargo fmt","success"]]},
+  {"name": "Schema Diagram Count", "status": "completed", "steps": [["count","failure"]]}]'
+checks checks
+assert_exit 0
+assert_no_markers
+assert_eq "" "$(cat "$STUB/calls")" "commands run"
+assert_jq '.suite_report == "" and (.checks_report | contains("**failed**") | not)'
+
+case_begin "the matrix form: a part that failed is found through the last job, which carries the ran: step (#4772, #4780)"
+new_repo "$CONFIG" "${CI_YML}
+  scripts:
+    steps:
+      - name: \"ran: pipeline script tests\"
+        run: echo ran"
+commit_file "$repo" .conductor/tests/run.sh 'echo "run.sh $*" >> "$STUB/calls"; echo "passed: 1, failed: 0"' "run.sh"
+change .conductor/scripts/foo.sh
+record "$HEAD_SHA" '["test targets compile","conductor workflow validate","cargo fmt","cargo clippy -p core","cargo nextest -p core","pipeline script tests"]'
+ci_jobs completed '[{"name": "Checks", "status": "completed", "steps": [["fmt","success"],["ran: cargo fmt","success"]]},
+  {"name": "Pipeline Scripts (1/2)", "status": "completed", "steps": [["Run the tests","failure"]]},
+  {"name": "Pipeline Scripts (2/2)", "status": "completed", "steps": [["Run the tests","success"]]},
+  {"name": "Pipeline Scripts", "status": "completed", "steps": [["Run ./.github/actions/pipeline-verdict","failure"],["ran: pipeline script tests","skipped"]]}]'
+checks checks
+assert_exit 0
+assert_marker suites_failed
+assert_not_ran '^run.sh'
+assert_row "pipeline script tests" '| **failed** |'
+assert_row "pipeline script tests" 'CI job `Pipeline Scripts` failed it on this commit ([job](https://ci/job/4))'
+assert_jq '.suite_report | fromjson | .checks | any(.command == "pipeline script tests" and .result == "fail" and (.excerpt | contains("https://ci/job/4")))'
 
 # --- ci-at-approval and merge-prepared split the same way (#4617) --------------------------------
 
