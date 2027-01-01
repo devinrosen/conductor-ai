@@ -39,17 +39,7 @@ fn run(
         .create_run(None, "workflow", None)
         .unwrap();
     let run = crate::workflow::create_workflow_run_with_targets(
-        conn,
-        "release",
-        None,
-        None,
-        repo_id,
-        &agent.id,
-        false,
-        "manual",
-        None,
-        parent,
-        None,
+        conn, "release", None, None, repo_id, &agent.id, false, "manual", None, parent, None,
     )
     .unwrap();
     let inputs: HashMap<String, String> = inputs
