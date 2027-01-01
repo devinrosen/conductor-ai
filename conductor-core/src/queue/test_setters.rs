@@ -392,6 +392,11 @@ pub fn seed_start_hold_at(
     assert!(beat.is_applied(), "the seeded runner has exited");
 }
 
+/// Store `state` as the device-suites state of its repo's base (#4782).
+pub fn seed_suites_state(conn: &Connection, state: &super::branch_suites::SuitesState) {
+    super::branch_suites::write_state(conn, state).unwrap();
+}
+
 /// The queue runner exits, if one is live.
 pub fn stop_seeded_runner(conn: &Connection) {
     stop_seeded_runner_at(conn, t0());

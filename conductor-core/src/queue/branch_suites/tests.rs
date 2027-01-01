@@ -257,3 +257,104 @@ fn the_workflow_defaults_since_to_the_ref_that_plans_every_device_check() {
         "branch-suites.wf must default `since` to NO_GOOD_COMMIT"
     );
 }
+
+/// The stored state of `r1`'s `base` after a run that passed: nothing left to do.
+fn passed_state(base: &str) -> SuitesState {
+    SuitesState {
+        last_good_sha: Some("abc1234".to_string()),
+        last_good_kind: Some("passed".to_string()),
+        last_run_id: Some("old-run".to_string()),
+        last_result: Some("passed".to_string()),
+        ..SuitesState::new("r1", base)
+    }
+}
+
+fn unfinished_on(bases: &[(&str, &str)]) -> HashSet<(String, String)> {
+    bases
+        .iter()
+        .map(|(repo, base)| (repo.to_string(), base.to_string()))
+        .collect()
+}
+
+#[test]
+fn a_base_with_an_unfinished_item_is_current() {
+    let state = passed_state("release/1.0");
+    assert!(state.is_current(&unfinished_on(&[("r1", "release/1.0")])));
+    // An unfinished item of another repo or onto another base doesn't make it current.
+    assert!(!state.is_current(&unfinished_on(&[("r2", "release/1.0"), ("r1", "main")])));
+}
+
+#[test]
+fn a_base_with_a_run_going_on_is_current() {
+    let state = SuitesState {
+        run_id: Some("run".to_string()),
+        ..passed_state("release/1.0")
+    };
+    assert!(state.is_current(&HashSet::new()));
+}
+
+#[test]
+fn a_base_whose_run_starts_again_later_is_current() {
+    let state = SuitesState {
+        retry_after: Some(stored(now())),
+        last_result: Some("not_run".to_string()),
+        ..passed_state("release/1.0")
+    };
+    assert!(state.is_current(&HashSet::new()));
+}
+
+#[test]
+fn a_held_base_with_no_item_left_is_current() {
+    let state = SuitesState {
+        held_at: Some(stored(now())),
+        held_sha: Some("def5678".to_string()),
+        last_result: Some("failed".to_string()),
+        ..passed_state("release/1.0")
+    };
+    assert!(state.is_current(&HashSet::new()));
+}
+
+#[test]
+fn a_base_with_only_finished_items_is_not_current() {
+    let conn = setup_db();
+    crate::queue::insert_merged_ticket(&conn, "r1", "1", "release/1.0", now());
+    let unfinished = crate::queue::store::unfinished_bases(&conn).unwrap();
+    assert!(unfinished.is_empty(), "{unfinished:?}");
+    assert!(!passed_state("release/1.0").is_current(&unfinished));
+}
+
+#[test]
+fn status_rows_shown_lists_the_current_bases_and_counts_the_others_in_scope() {
+    let conn = setup_db();
+    crate::queue::insert_item_on_base(&conn, "r1", "1", "release/2.0", now());
+    crate::queue::insert_merged_ticket(&conn, "r1", "2", "release/1.0", now());
+    for base in ["release/1.0", "release/2.0"] {
+        write_state(&conn, &passed_state(base)).unwrap();
+    }
+    let bases = |rows: &SuitesRows| -> Vec<String> {
+        rows.rows.iter().map(|r| r.base_branch.clone()).collect()
+    };
+
+    let current = status_rows_shown(&conn, SuitesShown::Current, |_, _| true).unwrap();
+    assert_eq!(bases(&current), ["release/2.0"]);
+    assert_eq!(current.left_out, 1);
+
+    let all = status_rows_shown(&conn, SuitesShown::All, |_, _| true).unwrap();
+    assert_eq!(bases(&all), ["release/1.0", "release/2.0"]);
+    assert_eq!(all.left_out, 0);
+    // The same rows, field for field, as every base on record.
+    assert_eq!(all.rows, status_rows(&conn).unwrap());
+
+    // The scope narrows the list and the count alike.
+    let only_old = |repo: &str, base: &str| repo == "test-repo" && base == "release/1.0";
+    let current = status_rows_shown(&conn, SuitesShown::Current, only_old).unwrap();
+    assert!(current.rows.is_empty());
+    assert_eq!(current.left_out, 1);
+    let current = status_rows_shown(&conn, SuitesShown::Current, |_, b| b == "release/2.0").unwrap();
+    assert_eq!(bases(&current), ["release/2.0"]);
+    assert_eq!(current.left_out, 0);
+    let all = status_rows_shown(&conn, SuitesShown::All, only_old).unwrap();
+    assert_eq!(bases(&all), ["release/1.0"]);
+    let other_repo = status_rows_shown(&conn, SuitesShown::Current, |r, _| r == "beta").unwrap();
+    assert_eq!(other_repo, SuitesRows::default());
+}

@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::branch_suites::{self, BranchSuitesStatus};
+use super::branch_suites::{self, SuitesRows, SuitesShown};
 use super::watch::{AgentHandling, AgentMay, WatchModeStatus};
 use super::{find_repo, status_json_with, QueueState, QueueStatusItem, RunnerStatus, StatusEntry};
 use crate::config::Config;
@@ -84,22 +84,24 @@ impl ResolvedFilter {
         entries.retain(|e| self.keeps_place(&e.item.repo_slug, &e.item.base_branch));
     }
 
-    /// Whether a base's branch-suites row is in scope.
-    pub fn keeps_suite(&self, row: &BranchSuitesStatus) -> bool {
-        self.keeps_place(&row.repo, &row.base_branch)
+    /// The bases on record that are in scope and that `shown` lists (#4782), as the text form
+    /// lists them, with how many in scope it left out.
+    pub fn suite_rows(&self, conn: &Connection, shown: SuitesShown) -> Result<SuitesRows> {
+        branch_suites::status_rows_shown(conn, shown, |repo, base| self.keeps_place(repo, base))
     }
 
-    /// The bases on record that are in scope, as the text form lists them.
-    pub fn suite_rows(&self, conn: &Connection) -> Result<Vec<BranchSuitesStatus>> {
-        let mut rows = branch_suites::status_rows(conn)?;
-        rows.retain(|row| self.keeps_suite(row));
-        Ok(rows)
-    }
-
-    /// Add the bases in scope to `json` as `branch_suites`, when there are some. Unscoped it
-    /// keeps every base, as [`branch_suites::add_to_status_json`] does.
-    pub fn add_suites_to_json(&self, conn: &Connection, json: &mut Value) -> Result<()> {
-        branch_suites::add_to_status_json_where(conn, json, |row| self.keeps_suite(row))
+    /// Add the bases in scope that `shown` lists to `json` as `branch_suites`, when there are
+    /// some. Unscoped and with [`SuitesShown::All`] it keeps every base, as
+    /// [`branch_suites::add_to_status_json`] does.
+    pub fn add_suites_to_json(
+        &self,
+        conn: &Connection,
+        json: &mut Value,
+        shown: SuitesShown,
+    ) -> Result<()> {
+        branch_suites::add_to_status_json_where(conn, json, shown, |repo, base| {
+            self.keeps_place(repo, base)
+        })
     }
 }
 
@@ -125,6 +127,16 @@ pub struct StatusParts<'a> {
 }
 
 impl StatusView {
+    /// Which bases on record the JSON lists (#4782): only the current ones when the filter is
+    /// `open` or the view is brief (`conductor_queue_status` without `all` too), else every one.
+    pub fn suites_shown(&self) -> SuitesShown {
+        if self.filter.open || self.brief {
+            SuitesShown::Current
+        } else {
+            SuitesShown::All
+        }
+    }
+
     /// Keep in `entries` what the view shows: the items in scope, without the finished ones when
     /// the filter is `open` or the view is brief. Returns how many finished items in scope were
     /// left out.
@@ -209,7 +221,7 @@ impl StatusView {
         if self.count_hidden {
             json["finished_hidden"] = hidden.into();
         }
-        self.filter.add_suites_to_json(conn, &mut json)?;
+        self.filter.add_suites_to_json(conn, &mut json, self.suites_shown())?;
         Ok(json)
     }
 }

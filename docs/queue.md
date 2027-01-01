@@ -164,6 +164,17 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   every JSON form, and the filters can be combined. `conductor_queue_status` takes the same as
   `repo`, `base`, `open` and `brief`; `open` changes nothing there, because the tool leaves the
   finished items out anyway and counts them in `finished_hidden`.
+- `queue status` lists only the **current** base branches in its `Device suites on base
+  branches:` block and its `branch_suites` key, unless asked for every one (#4782). A base is
+  current when an unfinished queue item has it as its base branch, a run of its suites is going
+  on (`run_id`) or starts again later (`retry_after`), or its merges are held (`hold`). The text
+  form, `--brief`, `--open` and `conductor_queue_status` without `all` list only the current
+  bases; `--all`, `--json` without `--open` or `--brief`, and `conductor_queue_status` with
+  `all: true` list every base on record, with the same fields. It is worked out from the database
+  at each call, and no row is deleted. With no current base the `branch_suites` key is left out,
+  and the text ends the block with how many bases it left out, such as `11 bases with nothing to
+  do left out (--all shows them)`; with no base on record there is no block. `--repo` and
+  `--base` narrow the list and the count alike.
 - `GET /api/queue` of `conductor server run` shows the queue for the iPhone app, from the database
   alone, so `waiting_on` and readiness can lag behind GitHub
   ([differences](user-guides/getting-started-web.md#the-milestone-queue)). It is runkon's view of
@@ -2683,8 +2694,9 @@ base_branch = "release/*"
   <sha>`. Tickets of other bases, and the ticket runs of this one, go on. One
   `queue.branch_suites_failed` notification is sent, with the failing tests and the PRs merged since
   the last good commit; the base shows in `needs-you` for a person, `queue status` lists it under
-  `Device suites on base branches:` and in the `branch_suites` key of its JSON, and `queue wait`
-  returns `branch_suites_failed` (11).
+  `Device suites on base branches:` and in the `branch_suites` key of its JSON (a held base is
+  always current, so every form lists it), and `queue wait` returns `branch_suites_failed` (11).
+  `queue branch-suites <repo> --base <branch>` shows any base on record, current or not.
 - **A run that never got to its checks** (cancelled, its place in the pool lost, or ended before
   its step had a result) holds nothing and starts again after 10 minutes.
 - **Lifting the hold.** After a fix lands, `conductor queue branch-suites <repo> --base <branch>

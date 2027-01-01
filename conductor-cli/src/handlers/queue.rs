@@ -650,8 +650,9 @@ pub(crate) struct StatusRequest {
 }
 
 /// What `conductor queue status` prints for `request`, from the read `entries`, the runner and
-/// the watch mode in force. Without `--repo`, `--base`, `--open` and `--brief` it is the full JSON
-/// or the runner, the watch mode, the table and the bases on record, as before them (#4516).
+/// the watch mode in force. Without `--repo`, `--base`, `--open` and `--brief` the JSON is the full
+/// JSON, as before them (#4516). The text lists the current bases, and every base on record with
+/// `--all` (#4782).
 pub(crate) fn render_status(
     conn: &Connection,
     config: &Config,
@@ -691,11 +692,24 @@ pub(crate) fn render_status(
         ));
     }
     out.push('\n');
-    let suites = request.filter.suite_rows(conn)?;
-    if !suites.is_empty() {
+    // Without `--all`, only the current bases (#4782), and how many others are on record.
+    let shown = if request.all {
+        queue::branch_suites::SuitesShown::All
+    } else {
+        queue::branch_suites::SuitesShown::Current
+    };
+    let suites = request.filter.suite_rows(conn, shown)?;
+    if !suites.rows.is_empty() || suites.left_out > 0 {
         out.push_str("\nDevice suites on base branches:\n");
-        for row in &suites {
+        for row in &suites.rows {
             out.push_str(&queue::branch_suites::format_status(row));
+        }
+        match suites.left_out {
+            0 => {}
+            1 => out.push_str("1 base with nothing to do left out (--all shows them)\n"),
+            n => out.push_str(&format!(
+                "{n} bases with nothing to do left out (--all shows them)\n"
+            )),
         }
     }
     Ok(out)
@@ -2858,5 +2872,186 @@ mod tests {
         assert_eq!(json["items"][1]["reason"], "step implement failed");
         assert_eq!(json["runner"]["running"], false);
         assert!(json.get("watch_mode").is_some(), "{json}");
+    }
+
+    /// Store a device-suites state of `repo_id`'s `base` whose last run passed, changed by
+    /// `change`.
+    fn seed_base(
+        conn: &Connection,
+        repo_id: &str,
+        base: &str,
+        change: impl Fn(&mut queue::branch_suites::SuitesState),
+    ) {
+        let mut state = queue::branch_suites::SuitesState {
+            repo_id: repo_id.into(),
+            base_branch: base.into(),
+            last_good_sha: Some("abc1234".into()),
+            last_good_kind: Some("passed".into()),
+            last_result: Some("passed".into()),
+            ..Default::default()
+        };
+        change(&mut state);
+        queue::seed_suites_state(conn, &state);
+    }
+
+    /// [`two_repos`] with alpha's main held (current), and alpha's release/0.9 and beta's
+    /// release/0.8 with nothing to do, on record.
+    fn two_repos_with_bases() -> (Connection, Config, Vec<StatusEntry>) {
+        let (conn, config, entries) = two_repos();
+        seed_base(&conn, "r1", "main", |s| {
+            s.held_at = Some("2026-06-01T12:00:00Z".into())
+        });
+        seed_base(&conn, "r1", "release/0.9", |_| {});
+        seed_base(&conn, "r2", "release/0.8", |_| {});
+        (conn, config, entries)
+    }
+
+    /// `repo base` of each entry of `branch_suites` in `queue status --json` for `request`;
+    /// `None` when the key is left out.
+    fn json_suite_bases(
+        conn: &Connection,
+        config: &Config,
+        request: &StatusRequest,
+        entries: &[StatusEntry],
+    ) -> Option<Vec<String>> {
+        let json: serde_json::Value =
+            serde_json::from_str(&status_of(conn, config, request, entries)).unwrap();
+        json.get("branch_suites").map(|rows| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    format!(
+                        "{} {}",
+                        row["repo"].as_str().unwrap(),
+                        row["base_branch"].as_str().unwrap()
+                    )
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn the_status_text_lists_the_current_bases_and_how_many_were_left_out() {
+        let (conn, config, entries) = two_repos_with_bases();
+        for brief in [false, true] {
+            let request = StatusRequest {
+                brief,
+                ..Default::default()
+            };
+            let text = status_of(&conn, &config, &request, &entries);
+            assert!(text.contains("\nDevice suites on base branches:\n"), "{text}");
+            assert!(text.contains("alpha main: "), "{text}");
+            assert!(!text.contains("release/0.9"), "{text}");
+            assert!(!text.contains("release/0.8"), "{text}");
+            assert!(
+                text.ends_with("\n2 bases with nothing to do left out (--all shows them)\n"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_status_text_with_all_lists_every_base_without_the_count() {
+        let (conn, config, entries) = two_repos_with_bases();
+        let request = StatusRequest {
+            all: true,
+            ..Default::default()
+        };
+        let text = status_of(&conn, &config, &request, &entries);
+        for base in ["alpha main: ", "alpha release/0.9: ", "beta release/0.8: "] {
+            assert!(text.contains(base), "{base}: {text}");
+        }
+        assert!(!text.contains("left out (--all shows them)"), "{text}");
+    }
+
+    #[test]
+    fn the_status_text_has_no_device_suites_block_when_no_base_is_on_record() {
+        let (conn, config, entries) = two_repos();
+        for all in [false, true] {
+            let request = StatusRequest {
+                all,
+                ..Default::default()
+            };
+            let text = status_of(&conn, &config, &request, &entries);
+            assert!(!text.contains("Device suites"), "{text}");
+        }
+        // With a base on record that has nothing to do, only the heading and the count.
+        seed_base(&conn, "r2", "release/0.8", |_| {});
+        let text = status_of(&conn, &config, &StatusRequest::default(), &entries);
+        assert!(
+            text.ends_with(
+                "\nDevice suites on base branches:\n\
+                 1 base with nothing to do left out (--all shows them)\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_status_json_forms_list_every_base_or_only_the_current_ones() {
+        let (conn, config, entries) = two_repos_with_bases();
+        let every = ["alpha main", "alpha release/0.9", "beta release/0.8"];
+        for all in [false, true] {
+            let request = StatusRequest {
+                json: true,
+                all,
+                ..Default::default()
+            };
+            assert_eq!(
+                json_suite_bases(&conn, &config, &request, &entries).unwrap(),
+                every,
+                "all {all}"
+            );
+        }
+        let brief = StatusRequest {
+            json: true,
+            brief: true,
+            ..Default::default()
+        };
+        let open = request(&conn, &config, true, status_filter(&[], None, true));
+        for request in [&brief, &open] {
+            assert_eq!(
+                json_suite_bases(&conn, &config, request, &entries).unwrap(),
+                ["alpha main"]
+            );
+        }
+        // No current base: no key.
+        let (conn, config, entries) = two_repos();
+        seed_base(&conn, "r1", "release/0.9", |_| {});
+        let open = request(&conn, &config, true, status_filter(&[], None, true));
+        for request in [&brief, &open] {
+            assert_eq!(json_suite_bases(&conn, &config, request, &entries), None);
+        }
+    }
+
+    #[test]
+    fn repo_and_base_narrow_the_bases_of_the_status_text() {
+        let (conn, config, entries) = two_repos_with_bases();
+        let text_for = |filter| {
+            status_of(
+                &conn,
+                &config,
+                &request(&conn, &config, false, filter),
+                &entries,
+            )
+        };
+        let beta = text_for(status_filter(&["beta"], None, false));
+        assert!(!beta.contains("alpha main: "), "{beta}");
+        assert!(
+            beta.ends_with("\n1 base with nothing to do left out (--all shows them)\n"),
+            "{beta}"
+        );
+        let main = text_for(status_filter(&[], Some("main"), false));
+        assert!(main.contains("alpha main: "), "{main}");
+        assert!(!main.contains("left out (--all shows them)"), "{main}");
+
+        let all = StatusRequest {
+            all: true,
+            ..request(&conn, &config, false, status_filter(&["alpha"], None, false))
+        };
+        let alpha = status_of(&conn, &config, &all, &entries);
+        assert!(alpha.contains("alpha release/0.9: "), "{alpha}");
+        assert!(!alpha.contains("beta release/0.8"), "{alpha}");
     }
 }

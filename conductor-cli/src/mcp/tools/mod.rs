@@ -908,12 +908,16 @@ fn all_tools() -> Vec<Tool> {
              item only `ticket` (`<repo>#<n>`), `state` (as people read it: failed, sign-off, \
              waiting, not-ready, held, ...), `base_branch`, `pr`, `run_id`, `step`, `step_secs`, \
              `needs_person`, `reason` (one line, at most 120 characters) and `cost_usd`; use it \
-             when you only need the states.",
+             when you only need the states. Without `all`, `branch_suites` has only the current \
+             bases: those with an unfinished queue item, a run of their suites going on or \
+             starting again later (`run_id`, `retry_after`), or their merges held; the key is \
+             left out when there is none. `all: true` returns every base on record.",
             schema_typed(&[
                 (
                     "all",
                     "boolean",
-                    "Return finished (merged, closed, handed_off and cancelled) items too \
+                    "Return finished (merged, closed, handed_off and cancelled) items too, and \
+                     every base on record in `branch_suites`, not only the current ones \
                      (default false); not with `open` or `brief`",
                     false,
                 ),
