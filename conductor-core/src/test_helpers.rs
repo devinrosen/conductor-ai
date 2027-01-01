@@ -326,6 +326,33 @@ pub fn set_test_wf_run_repo(conn: &Connection, id: &str, repo_id: &str) {
     .unwrap();
 }
 
+/// Set when the run `id` started and when it ended, if it has.
+pub fn set_test_wf_run_times(conn: &Connection, id: &str, started: &str, ended: Option<&str>) {
+    conn.execute(
+        "UPDATE workflow_runs SET started_at = ?2, ended_at = ?3 WHERE id = ?1",
+        rusqlite::params![id, started, ended],
+    )
+    .unwrap();
+}
+
+/// Set when the step `id` ended.
+pub fn end_test_wf_step(conn: &Connection, id: &str, ended: &str) {
+    conn.execute(
+        "UPDATE workflow_run_steps SET ended_at = ?2 WHERE id = ?1",
+        [id, ended],
+    )
+    .unwrap();
+}
+
+/// Give the run `id` a snapshot of its workflow, which a resume needs.
+pub fn make_test_wf_run_resumable(conn: &Connection, id: &str) {
+    conn.execute(
+        "UPDATE workflow_runs SET definition_snapshot = '{}' WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+}
+
 /// Drop the `workflow_run_steps` table, so a read of the steps fails.
 pub fn drop_test_wf_run_steps(conn: &Connection) {
     conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE workflow_run_steps;")

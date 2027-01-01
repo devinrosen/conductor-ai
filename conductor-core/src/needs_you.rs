@@ -1,9 +1,10 @@
 //! What a person is asked to answer, across conductor (#3926, part 4 of #3922).
 //!
-//! [`needs_you`] gathers every person request [`collect_waits`] gives (run gates outside the
-//! queue, queue items, agent questions), oldest first, and adds to each what a client needs
-//! to show it ([`RequestAbout`]): the repo, ticket, workflow, run and PR. `GET /api/needs-you`
-//! returns it as is, and `conductor needs-you --json` prints the same JSON (#3927).
+//! [`needs_you`] gathers every person request [`collect_waits`] gives (run gates, script waits
+//! and failed runs outside the queue, queue items, agent questions, held branches), oldest
+//! first, and adds to each what a client needs to show it ([`RequestAbout`]): the repo, ticket,
+//! workflow, run and PR, and why the run failed. `GET /api/needs-you` returns it as is,
+//! and `conductor needs-you --json` prints the same JSON (#3927).
 //!
 //! It lives outside [`crate::waits`], which stays free of conductor types.
 
@@ -24,8 +25,8 @@ use crate::queue::{self, QueueItem, QueueItemSource};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::waits::{
-    collect_waits, try_collect_waits, AgentQuestionSource, GateSource, PersonRequest,
-    PersonRequestKind, ResourceWait, ScriptWaitSource, Subject, Wait, WaitSource,
+    collect_waits, try_collect_waits, ActionKind, AgentQuestionSource, FailedRunSource, GateSource,
+    PersonRequest, PersonRequestKind, ResourceWait, ScriptWaitSource, Subject, Wait, WaitSource,
 };
 use crate::workflow::ConductorWorkflowRun;
 use crate::worktree::{Worktree, WorktreeManager};
@@ -35,7 +36,8 @@ use crate::worktree::{Worktree, WorktreeManager};
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct NeedsYou {
     /// Oldest `since` first; requests with the same `since` keep source order (run gates,
-    /// queue items, agent questions). Claimed requests are included, with `request.claim` set.
+    /// queue items, agent questions, script waits, held branches, failed runs outside the queue).
+    /// Claimed requests are included, with `request.claim` set.
     pub requests: Vec<NeedsYouEntry>,
 }
 
@@ -87,7 +89,8 @@ pub enum AnswerTarget {
     },
     /// An agent run's pending question.
     Question(Box<FeedbackRequest>),
-    /// A queue item: the command that answers it, when its plan recommends one.
+    /// A queue item, a base branch or a failed run outside the queue (#4637): the command that
+    /// answers it, when there is one to recommend.
     Queue { command: Option<String> },
     /// Nothing in conductor answers it: a script waits for the person to do what `asks` says
     /// (#4616), and goes on by itself.
@@ -101,8 +104,9 @@ pub enum AnswerTarget {
 }
 
 /// What answers `request`: the agent run's pending question, the open gate of the run that
-/// asks (else the subject run), or a queue item's recommended command. A failed lookup is an
-/// `Err`, never `Gone`, so a caller can tell a database error from an answered request.
+/// asks (else the subject run), or the recommended command of a queue item or a failed run. A
+/// failed lookup is an `Err`, never `Gone`, so a caller can tell a database error from an
+/// answered request.
 pub fn answer_target(conn: &Connection, request: &PersonRequest) -> Result<AnswerTarget> {
     if request.kind == PersonRequestKind::ScriptWait {
         return Ok(AnswerTarget::Nothing {
@@ -125,6 +129,11 @@ pub fn answer_target(conn: &Connection, request: &PersonRequest) -> Result<Answe
                 None => AnswerTarget::Gone,
             },
         );
+    }
+    if let (PersonRequestKind::Failed, Subject::Run { id }) = (&request.kind, &request.subject) {
+        return Ok(AnswerTarget::Queue {
+            command: Some(failed_run_command(request, id)),
+        });
     }
     let gate_run = match (&request.asker, &request.subject) {
         (Some(Subject::Run { id }), _) | (None, Subject::Run { id }) => Some(id),
@@ -156,6 +165,18 @@ pub fn answer_target(conn: &Connection, request: &PersonRequest) -> Result<Answe
     }
 }
 
+/// The command that answers the failed run `run_id` (#4637): resume it, or take it off the list
+/// when it can't be resumed.
+fn failed_run_command(request: &PersonRequest, run_id: &str) -> String {
+    let resume = queue::RetryAction::Resume.as_str();
+    let resumes = request.actions.iter().any(|action| match &action.action {
+        ActionKind::Retry { options } => options.iter().any(|option| option == resume),
+        _ => false,
+    });
+    let verb = if resumes { "resume" } else { "dismiss" };
+    format!("conductor workflow {verb} {run_id}")
+}
+
 /// What a request is about. `request.subject` holds only a type and an id, so this carries
 /// what a client needs to show it. Every key is always present; one the server doesn't know
 /// is `null`.
@@ -178,6 +199,9 @@ pub struct RequestAbout {
     pub run_id: Option<String>,
     /// The PR: a queue item's, or a run's `pr_number` input.
     pub pr_number: Option<u64>,
+    /// Why the run in `run_id` failed, in one line. `null` when that run didn't fail, or gave no
+    /// reason.
+    pub run_error: Option<String>,
 }
 
 /// Every person request [`collect_waits`] gives, claimed ones included, each with what it is
@@ -197,8 +221,12 @@ pub fn needs_you(conn: &Connection, config: &Config) -> Result<NeedsYou> {
 
 /// The kind of every request [`needs_you`] lists, in its order, without looking up what each is
 /// about. Unlike [`needs_you`] it fails when any source fails, so a count is never too low.
-pub fn open_request_kinds(conn: &Connection, config: &Config) -> Result<Vec<PersonRequestKind>> {
-    Ok(read_open(conn, config, try_collect_waits)?
+pub fn open_request_kinds(
+    conn: &Connection,
+    config: &Config,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<PersonRequestKind>> {
+    Ok(read_open(conn, config, now, try_collect_waits)?
         .waits
         .into_iter()
         .filter_map(|(_, wait)| match wait {
@@ -213,7 +241,12 @@ type Collect = fn(&Connection, &[&dyn WaitSource]) -> Result<Vec<(Subject, Wait)
 
 /// The waits of every source a person's list is made of, resource waits included: the whole
 /// `queue status` read of the queue items.
-fn gather(conn: &Connection, config: &Config, collect: Collect) -> Result<Vec<(Subject, Wait)>> {
+fn gather(
+    conn: &Connection,
+    config: &Config,
+    now: chrono::DateTime<chrono::Utc>,
+    collect: Collect,
+) -> Result<Vec<(Subject, Wait)>> {
     let item_source = QueueItemSource::new(config);
     // This order is the tie-break order for requests with the same `since`.
     collect(
@@ -224,16 +257,18 @@ fn gather(conn: &Connection, config: &Config, collect: Collect) -> Result<Vec<(S
             &AgentQuestionSource,
             &ScriptWaitSource,
             &queue::branch_suites::HoldSource,
+            &FailedRunSource::new(now),
         ],
     )
 }
 
 /// [`gather`]'s person requests, without what only a resource wait needs: the queue items give
 /// only their requests ([`QueueItemSource::requests_only`]). `rows` are the queue's open items,
-/// which the gate source and the queue items source then don't read again.
+/// which the sources that compare with them then don't read again.
 fn gather_requests(
     conn: &Connection,
     config: &Config,
+    now: chrono::DateTime<chrono::Utc>,
     collect: Collect,
     rows: Option<&[Row]>,
     reasons: &RefCell<KnownGateReasons>,
@@ -241,6 +276,12 @@ fn gather_requests(
     let gate_source = OpenGateSource { rows };
     let script_source = OpenScriptWaitSource { rows };
     let item_source = QueueItemSource::requests_only(config, rows, reasons);
+    let failed_source = match rows {
+        Some(rows) => {
+            FailedRunSource::with_open_items(now, rows.iter().map(|row| &row.view).collect())
+        }
+        None => FailedRunSource::new(now),
+    };
     // The same order as `gather`'s.
     collect(
         conn,
@@ -250,6 +291,7 @@ fn gather_requests(
             &AgentQuestionSource,
             &script_source,
             &queue::branch_suites::HoldSource,
+            &failed_source,
         ],
     )
 }
@@ -267,10 +309,15 @@ struct Open {
 }
 
 /// The queue's open items, then [`gather_requests`] over them.
-fn read_open(conn: &Connection, config: &Config, collect: Collect) -> Result<Open> {
+fn read_open(
+    conn: &Connection,
+    config: &Config,
+    now: chrono::DateTime<chrono::Utc>,
+    collect: Collect,
+) -> Result<Open> {
     let rows = open_rows(conn);
     let reasons = RefCell::new(KnownGateReasons::new());
-    let waits = gather_requests(conn, config, collect, rows.as_deref(), &reasons)?;
+    let waits = gather_requests(conn, config, now, collect, rows.as_deref(), &reasons)?;
     Ok(Open {
         waits,
         live: items_of(rows),
@@ -363,7 +410,7 @@ pub fn needs_you_at(
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<NeedsYou> {
     let mode = current_mode(conn, &config.watch_modes(), now)?;
-    let open = read_open(conn, config, collect_waits)?;
+    let open = read_open(conn, config, now, collect_waits)?;
     Ok(entries_of(conn, config, &mode, open, now, alive).0)
 }
 
@@ -377,7 +424,7 @@ pub fn needs_you_and_resources_at(
 ) -> Result<(NeedsYou, Vec<ResourceWait>)> {
     let mode = current_mode(conn, &config.watch_modes(), now)?;
     let open = Open {
-        waits: gather(conn, config, collect_waits)?,
+        waits: gather(conn, config, now, collect_waits)?,
         ..Open::default()
     };
     Ok(entries_of(conn, config, &mode, open, now, alive))
@@ -404,7 +451,7 @@ pub fn try_needs_you_in_mode(
     now: chrono::DateTime<chrono::Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<NeedsYou> {
-    let open = read_open(conn, config, try_collect_waits)?;
+    let open = read_open(conn, config, now, try_collect_waits)?;
     Ok(entries_of(conn, config, mode, open, now, alive).0)
 }
 
@@ -498,7 +545,7 @@ pub fn agent_handling_by_item(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<HashMap<String, AgentHandling>> {
     let mode = current_mode(conn, &config.watch_modes(), now)?;
-    let mut open = read_open(conn, config, try_collect_waits)?;
+    let mut open = read_open(conn, config, now, try_collect_waits)?;
     let (requests, _) = split_waits(std::mem::take(&mut open.waits));
     let handlings = try_handlings(
         conn,
@@ -671,6 +718,8 @@ type Place = (Option<String>, Option<String>, Option<String>);
 struct AboutRows {
     items: HashMap<String, QueueItem>,
     runs: HashMap<String, ConductorWorkflowRun>,
+    /// Why each of `runs` that failed did.
+    run_errors: HashMap<String, String>,
     agent_runs: HashMap<String, AgentRun>,
     worktrees: HashMap<String, Worktree>,
     tickets: HashMap<String, Ticket>,
@@ -734,6 +783,8 @@ impl AboutRows {
             "workflow runs",
             crate::workflow::get_workflow_runs_unenriched(conn, &run_ids),
         );
+        let runs: Vec<&ConductorWorkflowRun> = rows.runs.values().collect();
+        rows.run_errors = batch("run errors", crate::workflow::run_errors(conn, &runs));
 
         let agent_ids =
             crate::db::unique_ids(wants.iter().filter_map(|(subject, _)| match subject {
@@ -873,6 +924,7 @@ impl AboutRows {
             .and_then(|id| self.runs.get(id))
             .map(|run| run.workflow_name.clone())
             .or_else(|| non_empty(item.workflow.clone()));
+        let run_error = run_id.as_deref().and_then(|id| self.run_error(id));
         RequestAbout {
             repo: non_empty(item.repo_slug.clone()),
             ticket: non_empty(item.ticket_source_id.clone()),
@@ -881,7 +933,13 @@ impl AboutRows {
             workflow,
             run_id,
             pr_number: item.pr_number.and_then(|n| u64::try_from(n).ok()),
+            run_error,
         }
+    }
+
+    /// Why the run `run_id` failed, when it did and gave a reason.
+    fn run_error(&self, run_id: &str) -> Option<String> {
+        self.run_errors.get(run_id).cloned()
     }
 
     /// A run's request is about the run, its ticket (the run's, else its worktree's) and its
@@ -895,6 +953,7 @@ impl AboutRows {
             return about;
         };
         about.workflow = non_empty(run.workflow_name.clone());
+        about.run_error = self.run_error(run_id);
         about.pr_number = run
             .inputs
             .get("pr_number")
@@ -1157,6 +1216,7 @@ mod tests {
                 workflow: Some("my-flow".into()),
                 run_id: Some("g1".into()),
                 pr_number: Some(42),
+                run_error: None,
             }
         );
         let failed = &got.requests[1].about;
@@ -1170,6 +1230,7 @@ mod tests {
                 workflow: Some("ticket-to-pr".into()),
                 run_id: Some("qrun".into()),
                 pr_number: Some(12),
+                run_error: None,
             }
         );
         let asked = &got.requests[2].about;
@@ -1183,6 +1244,7 @@ mod tests {
                 workflow: None,
                 run_id: None,
                 pr_number: None,
+                run_error: None,
             }
         );
     }
@@ -1234,10 +1296,11 @@ mod tests {
             .map(|e| e.request.kind)
             .collect();
         assert_eq!(listed.len(), 3);
-        assert_eq!(open_request_kinds(&conn, &config).unwrap(), listed);
+        let now = chrono::Utc::now();
+        assert_eq!(open_request_kinds(&conn, &config, now).unwrap(), listed);
         // A source that can't be read is an error, not a shorter list.
         conn.execute_batch("DROP TABLE feedback_requests").unwrap();
-        assert!(open_request_kinds(&conn, &config).is_err());
+        assert!(open_request_kinds(&conn, &config, now).is_err());
     }
 
     #[test]
@@ -1269,6 +1332,7 @@ mod tests {
             [
                 "pr_number",
                 "repo",
+                "run_error",
                 "run_id",
                 "ticket",
                 "title",
@@ -1650,7 +1714,7 @@ mod tests {
         assert!(listed(&conn, &config, PersonRequestKind::Question).is_empty());
         assert_eq!(PersonRequestKind::Permission.label(), "Permission");
         assert_eq!(
-            open_request_kinds(&conn, &config).unwrap(),
+            open_request_kinds(&conn, &config, chrono::Utc::now()).unwrap(),
             [PersonRequestKind::Permission]
         );
 
@@ -1846,6 +1910,266 @@ mod tests {
         assert_eq!(waits[0]["asks"], "Allow access in the dialog on this Mac");
     }
 
+    const FAILED_RUN: &str = "01JD0000000000000000000001";
+
+    /// 2026-12-29 18:00, six hours after [`failed_release`]'s run ended.
+    fn evening() -> chrono::DateTime<chrono::Utc> {
+        "2026-12-29T18:00:00Z".parse().unwrap()
+    }
+
+    /// The `release` run [`FAILED_RUN`] of repo `r1`, which failed at its step
+    /// `check-release-ready` and can be resumed, in `worktree` when given.
+    fn failed_release(worktree: Option<&str>) -> (Connection, Config) {
+        use crate::test_helpers::{
+            insert_test_wf_run, insert_test_wf_step, make_test_wf_run_resumable, place_test_wf_run,
+            set_test_wf_run_repo, set_test_wf_run_times,
+        };
+        let conn = setup_db();
+        insert_test_wf_run(&conn, FAILED_RUN, "release", "failed", Some("step failed"));
+        set_test_wf_run_times(
+            &conn,
+            FAILED_RUN,
+            "2026-12-29T11:00:00Z",
+            Some("2026-12-29T12:00:00Z"),
+        );
+        set_test_wf_run_repo(&conn, FAILED_RUN, "r1");
+        make_test_wf_run_resumable(&conn, FAILED_RUN);
+        if let Some(worktree) = worktree {
+            place_test_wf_run(&conn, FAILED_RUN, None, worktree);
+        }
+        insert_test_wf_step(
+            &conn,
+            "check",
+            FAILED_RUN,
+            "check-release-ready",
+            "script",
+            "failed",
+            1,
+            "2026-12-29T11:30:00Z",
+            None,
+            Some("release not ready: a PR is open\nagainst release/1.2.0"),
+        );
+        (conn, Config::default())
+    }
+
+    fn listed_in_the_evening(conn: &Connection, config: &Config) -> Vec<NeedsYouEntry> {
+        needs_you_at(conn, config, evening(), &|_| true)
+            .unwrap()
+            .requests
+    }
+
+    /// The example of #4637, field by field.
+    #[test]
+    fn a_failed_run_outside_the_queue_is_a_request_with_its_error() {
+        for worktree in [None, Some("w1")] {
+            let (conn, config) = failed_release(worktree);
+            let mut want = serde_json::json!({
+                "request": {
+                    "kind": "failed",
+                    "subject": {"type": "run", "id": FAILED_RUN},
+                    "asker": null,
+                    "asks": PersonRequestKind::Failed.asks(),
+                    "who": "person",
+                    "since": "2026-12-29T12:00:00Z",
+                    "actions": [
+                        {
+                            "action": "retry",
+                            "options": ["resume", "start_over"],
+                            "does": "Resumes the run from check-release-ready.",
+                        },
+                        {
+                            "action": "dismiss",
+                            "does": "Takes the run off this list. It stays in the history.",
+                        },
+                    ],
+                    "claim": null,
+                    "gate": null,
+                },
+                "about": {
+                    "repo": "test-repo",
+                    "ticket": null,
+                    "title": null,
+                    "url": null,
+                    "workflow": "release",
+                    "run_id": FAILED_RUN,
+                    "pr_number": null,
+                    "run_error": "release not ready: a PR is open against release/1.2.0",
+                },
+                "handling": {
+                    "in_agent_hands": false,
+                    "until": null,
+                    "left_by_agent": false,
+                    "reason": "outside_queue",
+                },
+            });
+            let got = listed_in_the_evening(&conn, &config);
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert_eq!(serde_json::to_value(&got[0]).unwrap(), want, "{worktree:?}");
+            assert!(matches!(
+                answer_target(&conn, &got[0].request).unwrap(),
+                AnswerTarget::Queue { command: Some(command) }
+                    if command == format!("conductor workflow resume {FAILED_RUN}")
+            ));
+
+            // Without a snapshot of its workflow the run can't be resumed.
+            conn.execute("UPDATE workflow_runs SET definition_snapshot = NULL", [])
+                .unwrap();
+            want["request"]["actions"][0] = serde_json::json!({
+                "action": "retry",
+                "options": ["start_over"],
+                "does": "Starts the workflow over with a new run.",
+            });
+            let got = listed_in_the_evening(&conn, &config);
+            assert_eq!(serde_json::to_value(&got[0]).unwrap(), want, "{worktree:?}");
+            assert!(matches!(
+                answer_target(&conn, &got[0].request).unwrap(),
+                AnswerTarget::Queue { command: Some(command) }
+                    if command == format!("conductor workflow dismiss {FAILED_RUN}")
+            ));
+        }
+    }
+
+    #[test]
+    fn run_error_is_null_unless_the_run_failed_with_a_reason() {
+        let (conn, config) = seeded();
+        // The failed item's run gave no reason.
+        let errors = |conn: &Connection| -> Vec<(String, serde_json::Value)> {
+            let got = serde_json::to_value(needs_you(conn, &config).unwrap()).unwrap();
+            got["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    let kind = entry["request"]["kind"].as_str().unwrap();
+                    (kind.to_string(), entry["about"]["run_error"].clone())
+                })
+                .collect()
+        };
+        let null = serde_json::Value::Null;
+        let want = |failed: serde_json::Value| {
+            vec![
+                ("gate".to_string(), null.clone()),
+                ("failed".to_string(), failed),
+                ("question".to_string(), null.clone()),
+            ]
+        };
+        assert_eq!(errors(&conn), want(null.clone()));
+
+        // An item whose run didn't fail has none, whatever that run recorded.
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'completed', error = 'old' WHERE id = 'qrun'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(errors(&conn), want(null.clone()));
+
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'failed', error = 'boom' WHERE id = 'qrun'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(errors(&conn), want("boom".into()));
+    }
+
+    #[test]
+    fn dismissing_a_failed_run_takes_it_off_the_list_and_undo_brings_it_back() {
+        let (conn, config) = failed_release(Some("w1"));
+        let before = listed_in_the_evening(&conn, &config);
+        assert_eq!(before.len(), 1);
+        crate::workflow::dismiss_run(&conn, FAILED_RUN, true).unwrap();
+        assert!(listed_in_the_evening(&conn, &config).is_empty());
+        crate::workflow::dismiss_run(&conn, FAILED_RUN, false).unwrap();
+        assert_eq!(listed_in_the_evening(&conn, &config), before);
+    }
+
+    /// `n` failed runs outside the queue, each with a child run whose step failed. Every other one
+    /// stopped after a gate a person rejected, in the child.
+    fn failed_trees(conn: &Connection, n: usize) {
+        use crate::test_helpers::{
+            insert_test_approval_gate, insert_test_wf_step, make_test_wf_run_resumable,
+            set_test_wf_run_times,
+        };
+        let started = "2026-12-29T11:30:00Z";
+        for i in 0..n {
+            let (root, child) = (format!("failed-{i}"), format!("failed-{i}-child"));
+            let status = if i % 2 == 0 { "failed" } else { "stopped" };
+            run(conn, &root, "release", status, None);
+            run(conn, &child, "check", status, Some(&root));
+            set_test_wf_run_times(conn, &root, started, Some("2026-12-29T12:00:00Z"));
+            make_test_wf_run_resumable(conn, &root);
+            insert_test_wf_step(
+                conn,
+                &format!("{root}-call"),
+                &root,
+                "workflow:check",
+                "workflow",
+                status,
+                1,
+                started,
+                Some(&child),
+                Some("child failed"),
+            );
+            if status == "stopped" {
+                insert_test_approval_gate(
+                    conn,
+                    &format!("{child}-gate"),
+                    &child,
+                    1,
+                    started,
+                    "completed",
+                    Some("devin"),
+                    None,
+                    None,
+                );
+            }
+            insert_test_wf_step(
+                conn,
+                &format!("{child}-step"),
+                &child,
+                "check",
+                "script",
+                status,
+                2,
+                started,
+                None,
+                Some("boom"),
+            );
+        }
+    }
+
+    #[test]
+    fn needs_you_statements_dont_grow_with_failed_runs() {
+        let counted_with = |n: usize| {
+            let (conn, config) = busy(5, 4);
+            failed_trees(&conn, n);
+            let sink = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (got, log) = crate::db::with_statement_log(|| {
+                crate::db::with_statement_sink(&sink, || {
+                    needs_you_at(&conn, &config, evening(), &|_| true)
+                })
+            });
+            let count = sink.load(std::sync::atomic::Ordering::Relaxed);
+            let failed = got
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|e| match &e.request.subject {
+                    Subject::Run { id } => id.starts_with("failed-"),
+                    _ => false,
+                })
+                .count();
+            (failed, count, crate::db::statement_report(&log))
+        };
+        let (few, few_count, few_report) = counted_with(2);
+        let (many, many_count, many_report) = counted_with(50);
+        // Those a person didn't reject.
+        assert_eq!((few, many), (1, 25));
+        assert_eq!(
+            few_count, many_count,
+            "with 2 failed runs:\n{few_report}\nwith 50:\n{many_report}"
+        );
+    }
+
     /// The list for `conn`, how many statements it ran, and those statements grouped.
     fn counted(conn: &Connection, config: &Config) -> (NeedsYou, u64, String) {
         let now = chrono::Utc::now();
@@ -1858,11 +2182,11 @@ mod tests {
     }
 
     #[test]
-    fn needs_you_runs_at_most_32_statements() {
+    fn needs_you_runs_at_most_34_statements() {
         let (conn, config) = busy(5, 8);
         let (got, count, report) = counted(&conn, &config);
         assert!(got.requests.len() >= 10, "{got:?}");
-        assert!(count <= 32, "{report}");
+        assert!(count <= 34, "{report}");
     }
 
     #[test]
@@ -1872,7 +2196,7 @@ mod tests {
         let (few_got, few_count, few_report) = counted(&few, &few_config);
         let (many_got, many_count, many_report) = counted(&many, &many_config);
         assert_eq!(few_got.requests.len(), many_got.requests.len());
-        assert!(many_count <= 32, "{many_report}");
+        assert!(many_count <= 34, "{many_report}");
         assert_eq!(
             few_count, many_count,
             "with 5 done items:\n{few_report}\nwith 50:\n{many_report}"
@@ -1888,7 +2212,7 @@ mod tests {
         // Each of them, the outside gate and the question.
         assert_eq!(few_got.requests.len(), 5 + 2, "{few_got:?}");
         assert_eq!(many_got.requests.len(), 50 + 2, "{many_got:?}");
-        assert!(many_count <= 32, "{many_report}");
+        assert!(many_count <= 34, "{many_report}");
         assert_eq!(
             few_count, many_count,
             "with 5 items that need a person:\n{few_report}\nwith 50:\n{many_report}"
@@ -1952,15 +2276,17 @@ mod tests {
         AgentManager::new(&conn)
             .request_feedback("step-agent", "Which way?", None)
             .unwrap();
+        // Failed runs outside the queue (#4637).
+        failed_trees(&conn, 4);
 
-        let now = chrono::Utc::now();
+        let now = evening();
         let alive = |_: u32| true;
         let got = needs_you_at(&conn, &config, now, &alive).unwrap();
 
         // Before: every source read on its own, the queue items with the whole `queue status`
         // read, and each request's handling and `about` read one at a time.
         let mode = current_mode(&conn, &config.watch_modes(), now).unwrap();
-        let waits = gather(&conn, &config, collect_waits).unwrap();
+        let waits = gather(&conn, &config, now, collect_waits).unwrap();
         let (people, _) = split_waits(waits);
         let requests = people
             .into_iter()

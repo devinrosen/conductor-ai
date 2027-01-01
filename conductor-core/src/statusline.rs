@@ -121,7 +121,7 @@ fn read_counts_at(
         queue,
         ..StatuslineCounts::default()
     };
-    for kind in open_request_kinds(conn, config)? {
+    for kind in open_request_kinds(conn, config, now)? {
         match kind.group() {
             PersonRequestGroup::Decide => counts.decide += 1,
             PersonRequestGroup::Answer => counts.answer += 1,
@@ -178,7 +178,9 @@ mod tests {
     use super::*;
     use crate::agent::AgentManager;
     use crate::queue::{self, ParkedFrom, PauseRequest};
-    use crate::test_helpers::{insert_test_agent_run, make_ticket, setup_db, t0};
+    use crate::test_helpers::{
+        insert_test_agent_run, make_ticket, set_test_wf_run_times, setup_db, t0,
+    };
     use crate::tickets::TicketSyncer;
     use crate::waits::test_support::{gate, run};
 
@@ -253,6 +255,13 @@ mod tests {
 
         let got = counts(&conn);
         assert_eq!((got.decide, got.answer, got.fix), (2, 1, 1));
+
+        // A run that failed outside the queue (#4637) is one to fix.
+        run(&conn, "release", "release", "failed", None);
+        let ended = t0().to_rfc3339();
+        set_test_wf_run_times(&conn, "release", &ended, Some(&ended));
+        let got = counts(&conn);
+        assert_eq!((got.decide, got.answer, got.fix), (2, 1, 2));
         // The runs wait at their gates: none of them is running.
         assert_eq!(got.running, 0);
     }

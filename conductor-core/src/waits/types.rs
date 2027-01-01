@@ -47,7 +47,7 @@ pub enum PersonRequestKind {
     Gate,
     /// A ticket isn't ready to start.
     NotReady,
-    /// The work failed and needs a decision.
+    /// The work failed and needs a decision: a queue item, or a run outside the queue (#4637).
     Failed,
     /// The ticket looks already fixed.
     AlreadyFixed,
@@ -557,6 +557,10 @@ pub enum ActionKind {
     AnswerOnTicket { url: String },
     /// Reply to an agent's question.
     Reply,
+    /// Take a failed run outside the queue off the list (#4637):
+    /// `POST /api/workflows/runs/{id}/dismiss`, or `conductor workflow dismiss <run>`. The run
+    /// stays in the history.
+    Dismiss,
 }
 
 /// Parse a stored timestamp: RFC 3339, or SQLite's `YYYY-MM-DD HH:MM:SS` taken as UTC. The
@@ -859,6 +863,10 @@ mod tests {
                 json!({"action": "answer_on_ticket", "url": "u", "does": "d"}),
             ),
             (ActionKind::Reply, json!({"action": "reply", "does": "d"})),
+            (
+                ActionKind::Dismiss,
+                json!({"action": "dismiss", "does": "d"}),
+            ),
         ];
         for (action, want) in actions {
             let a = RequestAction {

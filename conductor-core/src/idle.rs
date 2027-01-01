@@ -349,10 +349,13 @@ fn needs_you_state((entry, waiting): (&NeedsYouEntry, usize), live: &[QueueItem]
         Subject::QueueItem { id } => live.iter().find(|i| &i.id == id),
         _ => None,
     };
-    // A failed item says what failed, in place of the kind's general words.
-    let what = item
+    // A failed item or run says what failed, in place of the kind's general words.
+    let failure = match &request.subject {
+        Subject::Run { .. } => entry.about.run_error.as_deref(),
+        _ => item.and_then(|i| i.parked_reason.as_deref()),
+    };
+    let what = failure
         .filter(|_| request.kind == PersonRequestKind::Failed)
-        .and_then(|i| i.parked_reason.as_deref())
         .and_then(short_reason)
         .unwrap_or_else(|| request.kind.asks());
     let mut body = format!(
@@ -1064,6 +1067,25 @@ mod tests {
         assert_eq!(got.details["subject"], "test-repo#8");
         assert_eq!(got.details["waiting"], "0");
         assert_eq!(got.details["ticket_url"], "https://github.com/o/r/issues/8");
+    }
+
+    /// A run that failed outside the queue (#4637) names its error, as an item does.
+    #[test]
+    fn needs_you_names_a_failed_runs_error() {
+        let conn = setup_db();
+        crate::test_helpers::insert_test_wf_run(
+            &conn,
+            "r1",
+            "release",
+            "failed",
+            Some("release not ready"),
+        );
+        let ended = t0().to_rfc3339();
+        crate::test_helpers::set_test_wf_run_times(&conn, "r1", &ended, Some(&ended));
+        let got = state(&conn, None);
+        assert_eq!(got.reason, IdleReason::NeedsYou);
+        assert_eq!(got.body, "r1 failed: release not ready.");
+        assert_eq!(got.details["run_id"], "r1");
     }
 
     /// The key of the request's own `needs_you.waiting`, so Apple push can tell the idle alert

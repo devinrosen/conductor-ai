@@ -219,11 +219,11 @@ pub use report::{
     format_report, milestone_report, nothing_to_report, IdleStretch, PoolWaitTimes,
     PoolWaitsRecorded, QueueReport, ReportWaits, TicketTimes,
 };
-pub(crate) use retry::is_current_ticket_run;
 pub use retry::{
     default_retry_refusal, retry_plan, GhIssueCloser, HandStep, IssueCloser, RetryAction,
     RetryOption, RetryOutcome, RetryPlan, RetryRefusal, RetryRefusalReason, RetryRequest,
 };
+pub(crate) use retry::{is_current_ticket_run, resume_points};
 pub use run_ops::{
     local_person, pause_run, resume_run, resumed_by_runner, PauseError, PauseRefusal, ResumeError,
     ResumeOptions, ResumeRefusal, ResumeStart, ResumedRun, RunPause,
