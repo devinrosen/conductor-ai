@@ -287,7 +287,7 @@ The run continues on its own. If it belongs to a queue item and no queue slot is
 
 ## What needs you
 
-`conductor needs-you` lists every open request for a person, across repos, oldest first: gates on runs outside the queue, queue items at a gate, failed, held for sign-off, not ready or already fixed, and agent questions. Requests someone has claimed (a failed queue item marked with `conductor queue fixing`) are listed too, with the claim's note and end time. With nothing open it prints `Nothing needs you.`
+`conductor needs-you` lists every open request for a person, across repos, oldest first: gates on runs outside the queue, queue items at a gate, failed, held for sign-off, not ready or already fixed, agent questions, and Claude sessions that wait for a permission (`Permission`: answer it where the session runs). Requests someone has claimed (a failed queue item marked with `conductor queue fixing`) are listed too, with the claim's note and end time. With nothing open it prints `Nothing needs you.`
 
 ```bash
 conductor needs-you

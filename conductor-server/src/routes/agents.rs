@@ -338,6 +338,9 @@ pub struct SubmitFeedbackBody {
 }
 
 /// Answer an agent's pending question, which resumes the agent.
+///
+/// A Claude session's permission request is refused with a 409 `answered_in_session`, and
+/// nothing changes: only the session answers it.
 #[utoipa::path(
     post,
     path = "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
@@ -350,6 +353,7 @@ pub struct SubmitFeedbackBody {
         (status = 200, description = "Updated feedback request", body = FeedbackRequest),
         (status = 400, description = "The feedback request belongs to another worktree, or the body is not valid JSON", body = ErrorResponse),
         (status = 404, description = "Feedback request not found", body = ErrorResponse),
+        (status = 409, description = "The request is a Claude session's permission request, which only the session answers: `answered_in_session`. Nothing was changed.", body = ErrorResponse),
         (status = 415, description = "The request has no JSON `Content-Type`", body = ErrorResponse),
         (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = ErrorResponse),
         (status = 500, description = "The feedback request is no longer pending, or an internal error", body = ErrorResponse),
