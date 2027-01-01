@@ -70,7 +70,13 @@ async fn a_replaced_run_names_its_replacement_on_both_routes_and_is_not_resumed(
     let state = AppState::new(conn, Config::default(), path, 64);
 
     let expected = [("old", json!({"run_id": "new"})), ("new", Value::Null)];
-    let (status, list) = call(&state, "GET", "/api/workflows/runs?status=stopped,running", None).await;
+    let (status, list) = call(
+        &state,
+        "GET",
+        "/api/workflows/runs?status=stopped,running",
+        None,
+    )
+    .await;
     assert_eq!(status, 200, "{list}");
     for (id, replaced_by) in &expected {
         let listed = list.as_array().unwrap().iter().find(|r| r["id"] == *id);
