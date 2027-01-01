@@ -81,6 +81,7 @@ jobs:
               - 'pipeline/pr-ready-decision.schema.json'
               - '.conductor/scripts/pr_ready_types.py'
               - '.conductor/scripts/pr-ready-rules.py'
+              - '.conductor/pipeline.toml'
               - '.conductor/scripts/check-release-ready.sh'
               - '.conductor/scripts/merged-suites.sh'
               - 'scripts/check-test-leftovers.sh'
@@ -98,7 +99,8 @@ jobs:
             # pipeline::verify_run reads merged-suites.sh (#4403). conductor-core's settings_schema
             # test fails when the committed docs/schemas/ are out of date (#4425), and its
             # pipeline::pipeline_types test when the merge check's schemas or Python types are; a
-            # pipeline::pr_facts test reads the merge check's rules (#4126).
+            # pipeline::pr_facts test reads the merge check's rules (#4126), and a
+            # pipeline::queue_config test reads this repo's own pipeline.toml (#4803).
             base:
               - '.config/**'
               - 'rust-toolchain.toml'
@@ -121,6 +123,7 @@ jobs:
               - 'pipeline/pr-ready-decision.schema.json'
               - '.conductor/scripts/pr_ready_types.py'
               - '.conductor/scripts/pr-ready-rules.py'
+              - '.conductor/pipeline.toml'
               - '.github/workflows/ci.yml'
               - '.config/**'
               - 'rust-toolchain.toml'
