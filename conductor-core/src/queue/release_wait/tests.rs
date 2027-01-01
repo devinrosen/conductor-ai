@@ -434,17 +434,29 @@ fn run_of(workflow: &str, inputs: &[(&str, &str)]) -> runkon_flow::types::Workfl
 
 #[test]
 fn a_release_run_releases_its_version_input_or_else_its_base_branchs() {
-    let both = [("version", "1.19.1"), ("feature_base_branch", "release/2.0.0")];
-    assert_eq!(run_release_version(&run_of("release", &both)), Some("1.19.1"));
+    let both = [
+        ("version", "1.19.1"),
+        ("feature_base_branch", "release/2.0.0"),
+    ];
+    assert_eq!(
+        run_release_version(&run_of("release", &both)),
+        Some("1.19.1")
+    );
     let base = [("version", " "), ("feature_base_branch", "release/1.19.1")];
-    assert_eq!(run_release_version(&run_of("release", &base)), Some("1.19.1"));
+    assert_eq!(
+        run_release_version(&run_of("release", &base)),
+        Some("1.19.1")
+    );
     let main = [("feature_base_branch", "main")];
     assert_eq!(run_release_version(&run_of("release", &main)), None);
 }
 
 #[test]
 fn only_a_top_level_release_run_that_isnt_a_dry_run_releases_a_version() {
-    let inputs = [("version", "1.19.1"), ("feature_base_branch", "release/1.19.1")];
+    let inputs = [
+        ("version", "1.19.1"),
+        ("feature_base_branch", "release/1.19.1"),
+    ];
     assert_eq!(run_release_version(&run_of("ticket-to-pr", &inputs)), None);
     let mut dry = run_of("release", &inputs);
     dry.dry_run = true;

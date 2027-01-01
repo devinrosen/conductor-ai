@@ -812,7 +812,10 @@ mod worked_here {
             item.workflow_run_id = Some("run-1".into());
         });
         park_item(&conn, &id, "run failed", ParkedFrom::Run, None, None, None).unwrap();
-        assert_eq!(crate::queue::get_item(&conn, &id).unwrap().state, QueueState::Parked);
+        assert_eq!(
+            crate::queue::get_item(&conn, &id).unwrap().state,
+            QueueState::Parked
+        );
         assert_eq!(worked(&conn), [(1, true), (2, false)]);
     }
 
@@ -821,7 +824,10 @@ mod worked_here {
         let conn = two_milestones();
         let id = queue_ticket_1(&conn, |item| item.state = QueueState::Cancelled);
         let item = crate::queue::get_item(&conn, &id).unwrap();
-        assert_eq!((item.state, item.run_ids()), (QueueState::Cancelled, vec![]));
+        assert_eq!(
+            (item.state, item.run_ids()),
+            (QueueState::Cancelled, vec![])
+        );
         assert_eq!(worked(&conn), [(1, false), (2, false)]);
     }
 

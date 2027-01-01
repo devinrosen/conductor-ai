@@ -23,7 +23,9 @@ use axum::Router;
 use chrono::{DateTime, Utc};
 use conductor_core::config::Config;
 use conductor_core::db::{open_database, open_database_read_only, with_statement_sink};
-use conductor_core::milestones::test_support::{set_github, store_synced, SeedMilestone, SeedTicket};
+use conductor_core::milestones::test_support::{
+    set_github, store_synced, SeedMilestone, SeedTicket,
+};
 use conductor_core::milestones::MilestoneIssueState;
 use conductor_core::queue::pools::open_pools;
 use conductor_core::queue::step_pools::StepPools;

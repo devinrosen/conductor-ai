@@ -68,7 +68,12 @@ pub fn run_release_version(run: &runkon_flow::types::WorkflowRun) -> Option<&str
     {
         return None;
     }
-    let input = |name: &str| run.inputs.get(name).map(|v| v.trim()).filter(|v| !v.is_empty());
+    let input = |name: &str| {
+        run.inputs
+            .get(name)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+    };
     input("version").or_else(|| release_version(input("feature_base_branch")?))
 }
 

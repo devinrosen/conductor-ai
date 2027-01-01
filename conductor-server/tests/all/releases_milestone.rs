@@ -78,7 +78,10 @@ async fn the_run_list_one_run_and_the_live_event_give_the_same_releases_mileston
     for (id, milestone) in &expected {
         let listed = list.as_array().unwrap().iter().find(|r| r["id"] == *id);
         let listed = listed.unwrap_or_else(|| panic!("{id} isn't listed: {list}"));
-        assert_eq!(listed["releases_milestone"], *milestone, "the list: {listed}");
+        assert_eq!(
+            listed["releases_milestone"], *milestone,
+            "the list: {listed}"
+        );
 
         let one = call(&state, "GET", &format!("/api/workflows/runs/{id}")).await;
         assert_eq!(one["releases_milestone"], *milestone, "one run: {one}");

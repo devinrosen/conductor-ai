@@ -60,7 +60,9 @@ fn run(
 
 /// `releases_milestone` of the run `id` read alone, and in the list of runs when it is listed.
 fn released(conn: &Connection, id: &str) -> Option<ReleasedMilestone> {
-    let one = crate::workflow::get_workflow_run(conn, id).unwrap().unwrap();
+    let one = crate::workflow::get_workflow_run(conn, id)
+        .unwrap()
+        .unwrap();
     let listed = crate::workflow::list_all_workflow_runs(conn, 100).unwrap();
     if let Some(listed) = listed.iter().find(|r| r.id == id) {
         assert_eq!(listed.releases_milestone, one.releases_milestone, "{id}");
@@ -142,7 +144,14 @@ fn a_repo_without_milestones_releases_none() {
 #[test]
 fn each_run_of_a_list_gets_its_own_repos_milestone() {
     let conn = db();
-    let first = run(&conn, "release", "r1", false, None, &[("version", "1.19.1")]);
+    let first = run(
+        &conn,
+        "release",
+        "r1",
+        false,
+        None,
+        &[("version", "1.19.1")],
+    );
     let second = run(&conn, "release", "r1", false, None, &[("version", "2.0.0")]);
     let other = run(&conn, "release", "r2", false, None, &[("version", "2.0.0")]);
     let listed = crate::workflow::list_all_workflow_runs(&conn, 100).unwrap();
