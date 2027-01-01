@@ -55,7 +55,7 @@ fn run(
         .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect();
     crate::workflow::set_workflow_run_inputs(conn, &run.id, &inputs).unwrap();
-    run.id
+    run.id.clone()
 }
 
 /// `releases_milestone` of the run `id` read alone, and in the list of runs when it is listed.
