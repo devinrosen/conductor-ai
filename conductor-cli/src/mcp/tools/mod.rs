@@ -949,8 +949,9 @@ fn all_tools() -> Vec<Tool> {
             "conductor_queue_wait",
             "Block until the milestone queue needs a person, an item costs more than `cost_cap`, \
              a step takes longer than usual, the runner holds new starts for the usage limit or \
-             for disk space, or nothing is left to run. Reads the database, and writes only which \
-             slow and stalled steps and which usage and disk space holds it has reported. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
+             for disk space, nothing is left to run, or a release is ready to ship. Reads the \
+             database, and writes only which slow and stalled steps, which usage and disk space \
+             holds and which ready releases it has reported. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
              waits at a gate for a person), parked (an item failed, needs a sign-off or isn't \
              ready, with `cause` `not_ready` for a ticket its check held; one that only waits on \
              another doesn't count), nothing_to_run, stalled (a step is past its usual time \
@@ -972,11 +973,20 @@ fn all_tools() -> Vec<Tool> {
              agent step shows a sign of being stuck, such as no change to its worktree in \
              [agents] stuck_no_change_turns turns; the item's `stuck_sign` has the step and what \
              was seen; nothing was stopped, and each sign is returned once, whoever waits), \
+             release_ready (every issue of a release the queue watches is closed and the release \
+             hasn't shipped, by the runner's record of it; `releases` names it, with its \
+             `waiting` tickets; each release is returned once per set of issues, whoever waits, \
+             and again after an issue was added and closed; tell the owner, and never start the \
+             release without their yes), \
              runner_gone \
              (items are left \
              but no runner is running: conductor_queue_run) or timeout (call again). A gate goes \
              first, then a failed item, then over_cost, then a stalled or slow step, then stuck, \
-             then usage_hold, then branch_suites_failed, then disk_hold. `items` names every item \
+             then usage_hold, then branch_suites_failed, then disk_hold, and release_ready last, \
+             after nothing_to_run too: with nothing left to run the outcome is still \
+             nothing_to_run. Every result has `releases`: the releases of its repos that are \
+             ready to ship and haven't shipped, in the shape of conductor_queue_status's \
+             `runner.releases`, empty when there is none. `items` names every item \
              behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
              `run_id` (the run to look at or answer), `waiting_gate` and `retry` (what a retry of \
              a failed item can do, the recommended option first). For a gate call \
@@ -1038,7 +1048,7 @@ fn all_tools() -> Vec<Tool> {
                     "string_list",
                     "End the wait only on these events: gate, parked, stalled, slow, done, \
                      runner-gone, over-cost, usage-hold, disk-hold, branch-suites-failed, stuck, \
-                     as an \
+                     release-ready, as an \
                      array of strings or \
                      comma-separated (default: all of them). A timeout always ends the wait. \
                      Leaving out done can wait until the timeout once the queue is empty",

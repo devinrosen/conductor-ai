@@ -95,7 +95,8 @@ fn queue_status(
 }
 
 /// Block until the queue needs a person, has an item over `cost_cap`, is held for the usage limit,
-/// has nothing left to run or lost its runner, or `timeout_secs` passes, ending only on the events of `exit_on` when it is given (#4174), and not
+/// has nothing left to run or lost its runner, has a release ready to ship (#4748), or
+/// `timeout_secs` passes, ending only on the events of `exit_on` when it is given (#4174), and not
 /// for what the items of `ignore` need a person for now (#4302), nor for what the `cursor` given
 /// as `since` reported while it stays the same (#4517; an empty one counts as none). Returns the JSON
 /// `conductor queue wait --json` prints, plus a `note` when the timeout was capped.
@@ -2189,6 +2190,63 @@ mod tests {
         let msg = err_text(&refused);
         assert!(msg.contains("unknown event `bogus`"), "{msg}");
         assert!(msg.contains("runner-gone"), "{msg}");
+    }
+
+    /// With the items of the next release waiting for alpha's 0.30.0, which is ready, the wait
+    /// returns `release_ready` with the release in `releases` (#4748), once, and a wait whose
+    /// `exit_on` leaves the event out doesn't use up the report.
+    #[test]
+    fn wait_returns_release_ready_for_a_release_ready_to_ship() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        queue::seed_runner(
+            &c.conn,
+            std::process::id(),
+            "test",
+            chrono::Duration::hours(1),
+        );
+        queue::seed_ready_release(
+            &c.conn,
+            queue::release_wait::QueueRelease {
+                repo: "alpha".into(),
+                version: "0.30.0".into(),
+                state: "no release PR from release/0.30.0 into main yet".into(),
+                shipped: false,
+                ready: true,
+                open_issues: Vec::new(),
+                not_queued: Vec::new(),
+                waiting: vec!["alpha#1".into(), "alpha#2".into()],
+            },
+            "r1",
+            &["7"],
+        );
+        let wait = |call: Value| -> Value {
+            let result = tool_queue_wait(&c, &args(call), None);
+            serde_json::from_str(&text(&result)).unwrap()
+        };
+
+        let json = wait(json!({"repo": "alpha", "timeout_secs": 0, "exit_on": ["gate"]}));
+        assert_eq!(json["outcome"], "timeout");
+        assert_eq!(json["releases"][0]["version"], "0.30.0");
+
+        let json = wait(json!({"repo": "alpha", "timeout_secs": 0}));
+        assert_eq!(json["outcome"], "release_ready");
+        assert_eq!(json["remaining"], 2);
+        let release = &json["releases"][0];
+        assert_eq!(release["repo"], "alpha");
+        assert_eq!(release["version"], "0.30.0");
+        assert_eq!(release["ready"], true);
+        assert_eq!(release["shipped"], false);
+        assert_eq!(release["waiting"], json!(["alpha#1", "alpha#2"]));
+
+        assert_eq!(
+            wait(json!({"repo": "alpha", "timeout_secs": 0}))["outcome"],
+            "timeout"
+        );
     }
 
     /// `cost_cap` returns `over_cost` as `--cost-cap` does (#3998), as a number or a string.

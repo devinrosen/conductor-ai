@@ -38,6 +38,7 @@
       "nothing_to_ignore": [],
       "outcome": "nothing_to_run",
       "remaining": 0,
+      "releases": [],
       "repos": [
         "delta"
       ],
