@@ -42,6 +42,14 @@ fn first_command() -> String {
     )
 }
 
+/// The built `conductor`. Under a nextest archive (CI's split Test jobs) the compile-time path is
+/// the build job's and doesn't exist here: `NEXTEST_BIN_EXE_conductor` names the extracted copy.
+fn built_exe() -> std::path::PathBuf {
+    std::env::var_os("NEXTEST_BIN_EXE_conductor")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_conductor")))
+}
+
 /// A repo on `feat` off `main` whose test stage runs [`first_command`] and [`SECOND`]. The
 /// workflow and its script are on `main` too, so the change is only `src/x.c`.
 fn verify_checkout(checkout: &Path, pid: &Path) {
@@ -62,7 +70,7 @@ fn verify_checkout(checkout: &Path, pid: &Path) {
         &format!(
             "#!/bin/sh\necho $$ > '{pid}'\nexec '{conductor}' pipeline verify --stage test --base main --repo \"$PWD\"\n",
             pid = pid.display(),
-            conductor = env!("CARGO_BIN_EXE_conductor"),
+            conductor = built_exe().display(),
         ),
     );
     write_fixture(checkout, "src/x.c", "int x;\n");
