@@ -1125,7 +1125,7 @@ mod continue_fix {
         );
         let step = plan.hand_step.expect("a step by hand");
         assert!(
-            step.command.ends_with("push origin HEAD:feat/test"),
+            step.command.ends_with("push origin HEAD:'feat/test'"),
             "{}",
             step.command
         );
