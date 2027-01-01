@@ -3855,13 +3855,196 @@ fn after_release_without_a_release_to_go_into_or_of_an_unknown_release_is_refuse
         after_release: Some("0.29.9"),
         ..add_request(AddSource::Milestone("0.30.1"))
     };
-    assert!(refused(&unknown).contains("release 0.29.9 is unknown"));
+    let msg = refused(&unknown);
+    assert!(msg.contains("release 0.29.9 is unknown"), "{msg}");
+    assert!(
+        msg.contains("origin of alpha has neither release/0.29.9 nor tag v0.29.9")
+            && msg.contains("no unfinished item of alpha in the queue goes into release/0.29.9"),
+        "{msg}"
+    );
     let itself = AddRequest {
         after_release: Some("0.30.0"),
         ..add_request(AddSource::Milestone("0.30.0"))
     };
     assert!(refused(&itself).contains("is the release the tickets go into"));
     assert!(list_items(&f.conn).unwrap().is_empty());
+}
+
+/// Add `request` as [`add_on_origin`] does, and the releases origin was asked about.
+fn add_probing_origin(
+    f: &Fixture,
+    request: &AddRequest<'_>,
+    releases: &[&str],
+) -> (Result<AddReport>, Vec<String>) {
+    let asked = std::cell::RefCell::new(Vec::new());
+    let lookup = FakeLookup::default();
+    let release_known = |_: &Repo, v: &str| {
+        asked.borrow_mut().push(v.to_string());
+        Ok(releases.contains(&v))
+    };
+    let io = AddIo {
+        lookup: &lookup,
+        list_milestone: &|_, _| Ok(vec![make_ticket("5", "five"), make_ticket("6", "six")]),
+        fetch: &StubTicketFetch::default(),
+        branch_exists: &|_, _| Ok(false),
+        release_known: &release_known,
+    };
+    let report = add_to_queue(&f.conn, &f.config, request, &io);
+    (report, asked.into_inner())
+}
+
+/// A request to add alpha's tickets `specs` on `release/<target>`, waiting for `after`.
+fn chained<'a>(specs: &'a [String], target: &'a str, after: &'a str) -> AddRequest<'a> {
+    AddRequest {
+        base: Some(target),
+        after_release: Some(after),
+        ..add_request(AddSource::Tickets(specs))
+    }
+}
+
+#[test]
+fn a_release_the_queue_goes_into_is_taken_by_after_release() {
+    let f = Fixture::new();
+    for n in ["1", "2"] {
+        f.ticket("alpha", n);
+    }
+    // Origin knows only 0.1.0; 0.2.0's items wait for it.
+    let one = ["1".to_string()];
+    let (first, asked) =
+        add_probing_origin(&f, &chained(&one, "release/0.2.0", "0.1.0"), &["0.1.0"]);
+    first.unwrap();
+    assert_eq!(asked, ["0.1.0"]);
+
+    // Named tickets for 0.3.0 after 0.2.0: the queue knows 0.2.0, so origin isn't asked.
+    let two = ["2".to_string()];
+    let (report, asked) =
+        add_probing_origin(&f, &chained(&two, "release/0.3.0", "0.2.0"), &["0.1.0"]);
+    let report = report.unwrap();
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(report.added.len(), 1, "{report:?}");
+    assert_eq!(report.base_branch, "release/0.3.0");
+    assert_eq!(report.after_release.as_deref(), Some("0.2.0"));
+    assert_eq!(waits_for(&f, "alpha#2").as_deref(), Some("0.2.0"));
+
+    // A milestone 0.3.0 after 0.2.0, which lists tickets 5 and 6.
+    let milestone = AddRequest {
+        after_release: Some("0.2.0"),
+        ..add_request(AddSource::Milestone("0.3.0"))
+    };
+    let (report, asked) = add_probing_origin(&f, &milestone, &["0.1.0"]);
+    let report = report.unwrap();
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(report.added.len(), 2, "{report:?}");
+    assert_eq!(report.base_branch, "release/0.3.0");
+    for spec in ["alpha#5", "alpha#6"] {
+        assert_eq!(waits_for(&f, spec).as_deref(), Some("0.2.0"), "{spec}");
+    }
+    assert_eq!(list_items(&f.conn).unwrap().len(), 4);
+}
+
+/// The refusal of `request` where origin knows every release, with nothing added.
+fn refused_circle(f: &Fixture, request: &AddRequest<'_>) -> String {
+    let before = list_items(&f.conn).unwrap().len();
+    let all = ["0.1.0", "0.2.0", "0.3.0", "0.4.0"];
+    let (report, _) = add_probing_origin(f, request, &all);
+    let err = report.unwrap_err();
+    assert!(matches!(err, ConductorError::InvalidInput(_)), "{err}");
+    assert_eq!(list_items(&f.conn).unwrap().len(), before);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("releases can't wait for each other in a circle")
+            && msg.contains("nothing was added"),
+        "{msg}"
+    );
+    msg
+}
+
+#[test]
+fn a_circle_of_two_releases_is_refused_and_nothing_is_added() {
+    let f = Fixture::new();
+    for n in ["1", "2"] {
+        f.ticket("alpha", n);
+    }
+    let all = ["0.1.0", "0.2.0", "0.3.0"];
+    let one = ["1".to_string()];
+    let (report, _) = add_probing_origin(&f, &chained(&one, "release/0.3.0", "0.2.0"), &all);
+    report.unwrap();
+
+    let two = ["2".to_string()];
+    let msg = refused_circle(&f, &chained(&two, "release/0.2.0", "0.3.0"));
+    assert!(
+        msg.contains("release 0.2.0 would wait for 0.3.0, which waits for 0.2.0")
+            && msg.contains("(0.2.0 → 0.3.0 → 0.2.0)"),
+        "{msg}"
+    );
+    // A milestone is refused before it is listed.
+    let milestone = AddRequest {
+        after_release: Some("0.3.0"),
+        ..add_request(AddSource::Milestone("0.2.0"))
+    };
+    let msg = refused_circle(&f, &milestone);
+    assert!(msg.contains("(0.2.0 → 0.3.0 → 0.2.0)"), "{msg}");
+    assert_eq!(queued(&f.conn), ["alpha#1"]);
+}
+
+#[test]
+fn a_circle_of_three_releases_is_refused_and_nothing_is_added() {
+    let f = Fixture::new();
+    for n in ["1", "2", "3"] {
+        f.ticket("alpha", n);
+    }
+    let all = ["0.1.0", "0.2.0", "0.3.0", "0.4.0"];
+    let one = ["1".to_string()];
+    let (report, _) = add_probing_origin(&f, &chained(&one, "release/0.3.0", "0.2.0"), &all);
+    report.unwrap();
+    let two = ["2".to_string()];
+    let (report, _) = add_probing_origin(&f, &chained(&two, "release/0.4.0", "0.3.0"), &all);
+    report.unwrap();
+
+    let three = ["3".to_string()];
+    let msg = refused_circle(&f, &chained(&three, "release/0.2.0", "0.4.0"));
+    assert!(
+        msg.contains("release 0.2.0 would wait for 0.4.0, which waits for 0.3.0")
+            && msg.contains("(0.2.0 → 0.4.0 → 0.3.0 → 0.2.0)"),
+        "{msg}"
+    );
+    assert_eq!(queued(&f.conn), ["alpha#1", "alpha#2"]);
+}
+
+#[test]
+fn a_release_only_another_repos_or_only_finished_items_go_into_is_refused() {
+    let f = Fixture::new();
+    let five = f.ticket("beta", "5");
+    f.queue("beta", &[&five], "release/0.2.0");
+    let (one, two) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.ticket("alpha", "3");
+    let three = ["3".to_string()];
+    let request = chained(&three, "release/0.3.0", "0.2.0");
+    let refused = |f: &Fixture| {
+        let before = list_items(&f.conn).unwrap().len();
+        let (report, asked) = add_probing_origin(f, &request, &["0.1.0"]);
+        let err = report.unwrap_err();
+        assert!(matches!(err, ConductorError::InvalidInput(_)), "{err}");
+        assert_eq!(asked, ["0.2.0"]);
+        assert_eq!(list_items(&f.conn).unwrap().len(), before);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no unfinished item of alpha in the queue goes into release/0.2.0")
+                && msg.contains("release 0.2.0 is unknown")
+                && msg.contains("nothing was added"),
+            "{msg}"
+        );
+    };
+    // Only beta's item goes into release/0.2.0.
+    refused(&f);
+    // alpha's merged item doesn't count.
+    f.queue("alpha", &[&one], "release/0.2.0");
+    set_to(&f, "alpha#1", QueueState::Merged);
+    refused(&f);
+    // Nor does a closed one (a cancelled item isn't stored: runkon-queue has no such state).
+    f.queue("alpha", &[&two], "release/0.2.0");
+    set_to(&f, "alpha#2", QueueState::Closed);
+    refused(&f);
 }
 
 #[test]
