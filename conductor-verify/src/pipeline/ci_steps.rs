@@ -152,7 +152,9 @@ fn parts_problems(
         .iter()
         .find(|s| s.get("if").is_none() && text(s, "run").trim() == want);
     match command {
-        None => problems.push(format!("{pid} doesn't run `{want}` in a step without an `if`")),
+        None => problems.push(format!(
+            "{pid} doesn't run `{want}` in a step without an `if`"
+        )),
         Some(command) => {
             let env = |key: &str| command.get("env").map(|e| text(e, key).to_string());
             if check == BASE_TESTS && env("PIPELINE_BASE_FULL").as_deref() != Some("1") {
