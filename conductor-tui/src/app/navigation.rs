@@ -1960,12 +1960,20 @@ mod tests {
 
         let mut app = app_on_needs_you(view.rows);
         app.workflow_column_select();
-        assert!(matches!(app.state.modal, Modal::None), "{:?}", app.state.modal);
+        assert!(
+            matches!(app.state.modal, Modal::None),
+            "{:?}",
+            app.state.modal
+        );
         assert_eq!(app.state.status_message.as_deref(), Some(message));
 
         app.state.status_message = None;
         app.answer_needs_you_question();
-        assert!(matches!(app.state.modal, Modal::None), "{:?}", app.state.modal);
+        assert!(
+            matches!(app.state.modal, Modal::None),
+            "{:?}",
+            app.state.modal
+        );
         assert_eq!(app.state.status_message.as_deref(), Some(message));
         assert!(!message.contains("answered_in_session"));
     }

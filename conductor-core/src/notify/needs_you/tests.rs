@@ -756,11 +756,7 @@ fn a_session_permission_fires_waiting_and_done_with_the_kind_permission() {
     };
     crate::session::hook::apply_hook_event(
         &conn,
-        &crate::session::hook::HookEvent::from_payload(
-            &post,
-            env,
-            minutes(t0(), 2).to_rfc3339(),
-        ),
+        &crate::session::hook::HookEvent::from_payload(&post, env, minutes(t0(), 2).to_rfc3339()),
     )
     .unwrap();
     assert_eq!(

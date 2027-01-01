@@ -41,8 +41,11 @@ pub(crate) const PLACEHOLDER_PROMPT: &str = "(interactive session)";
 /// The tags of text Claude Code itself sends as a prompt (#4802). A prompt that starts with one
 /// is recorded as a prompt event, but doesn't become the run's `prompt`, which clients show as
 /// the session's title.
-pub(crate) const CLAUDE_CODE_PROMPT_TAGS: &[&str] =
-    &["system-reminder", "task-notification", "cross-session-message"];
+pub(crate) const CLAUDE_CODE_PROMPT_TAGS: &[&str] = &[
+    "system-reminder",
+    "task-notification",
+    "cross-session-message",
+];
 
 /// Whether `prompt`, after leading whitespace, starts with a tag of [`CLAUDE_CODE_PROMPT_TAGS`]:
 /// `<tag>` or `<tag ` with attributes.
@@ -998,7 +1001,11 @@ mod tests {
         ];
         for (text, at) in texts.iter().zip(times) {
             prompt(&conn, text, at);
-            assert_eq!(run_col(&conn, "prompt").as_deref(), Some("fix it"), "{text}");
+            assert_eq!(
+                run_col(&conn, "prompt").as_deref(),
+                Some("fix it"),
+                "{text}"
+            );
             assert_eq!(run_status(&conn), "running", "{text}");
         }
         let recorded: Vec<String> = events(&conn, "prompt").into_iter().map(|e| e.0).collect();
@@ -1010,7 +1017,10 @@ mod tests {
         let conn = setup_db();
         start(&conn);
         prompt(&conn, "  <system-reminder>note</system-reminder>", T1);
-        assert_eq!(run_col(&conn, "prompt").as_deref(), Some(PLACEHOLDER_PROMPT));
+        assert_eq!(
+            run_col(&conn, "prompt").as_deref(),
+            Some(PLACEHOLDER_PROMPT)
+        );
         assert_eq!(run_status(&conn), "running");
         prompt(&conn, "add a test", T2);
         assert_eq!(run_col(&conn, "prompt").as_deref(), Some("add a test"));

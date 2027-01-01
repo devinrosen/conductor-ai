@@ -520,7 +520,13 @@ mod tests {
 
         let (_f, conductor) = make_test_conductor();
         insert_test_repo(&conductor.conn, "r1", "test-repo", "/tmp/repo");
-        insert_test_worktree(&conductor.conn, "w1", "r1", "feat-test", "/tmp/ws/feat-test");
+        insert_test_worktree(
+            &conductor.conn,
+            "w1",
+            "r1",
+            "feat-test",
+            "/tmp/ws/feat-test",
+        );
         let (run_id, feedback_id) = make_session_permission_request(
             &conductor.conn,
             "s1",

@@ -156,11 +156,25 @@ pub(crate) fn first_questions_in_trees(
          GROUP BY t.root, q.request_id
          ORDER BY datetime(q.created_at), q.request_id"
     );
-    type Row = (String, String, String, Option<String>, Option<String>, String);
+    type Row = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+    );
     let roots_json = serde_json::json!(roots).to_string();
     let rows: Vec<Row> =
         crate::db::query_collect(conn, &sql, named_params! { ":roots": roots_json }, |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })?;
     for (root, agent_run_id, created_at, owner, owner_root, runtime) in rows {
         if out.contains_key(&root) {
@@ -288,7 +302,10 @@ mod tests {
         assert_eq!(r.asker, Some(agent(&run_id)));
         assert!(r.actions.is_empty());
         assert_eq!(r.since, "2027-01-01T18:02:11Z");
-        assert_eq!(feedback_request_kind("interactive"), PersonRequestKind::Permission);
+        assert_eq!(
+            feedback_request_kind("interactive"),
+            PersonRequestKind::Permission
+        );
         assert_eq!(feedback_request_kind("claude"), PersonRequestKind::Question);
     }
 

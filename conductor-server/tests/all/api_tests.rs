@@ -1010,7 +1010,10 @@ async fn respond_to_a_session_permission_is_refused() {
     assert_eq!(response, None);
     assert_eq!(run_status, "waiting_for_feedback");
     let (_, body) = get_json(format!("{}/api/needs-you", server.base)).await;
-    assert_eq!(body["requests"][0]["request"]["kind"], "permission", "{body}");
+    assert_eq!(
+        body["requests"][0]["request"]["kind"], "permission",
+        "{body}"
+    );
 }
 
 /// A plain text request leaves `options` and `timeout_secs` out.

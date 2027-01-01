@@ -694,9 +694,7 @@ impl App {
                         self.reload_needs_you();
                     }
                     // A Claude session's permission request: only the session answers it (#4802).
-                    Err(
-                        e @ conductor_core::error::ConductorError::AnsweredInSession { .. },
-                    ) => {
+                    Err(e @ conductor_core::error::ConductorError::AnsweredInSession { .. }) => {
                         self.state.status_message = Some(e.to_string());
                     }
                     Err(e) => {

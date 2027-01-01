@@ -1688,7 +1688,10 @@ mod tests {
             "/tmp/ws/feat-test",
             "2027-01-01T18:03:00Z",
         );
-        assert_eq!(listed(&conn, &config, PersonRequestKind::Permission).len(), 1);
+        assert_eq!(
+            listed(&conn, &config, PersonRequestKind::Permission).len(),
+            1
+        );
         let post = serde_json::json!({
             "hook_event_name": "PostToolUse",
             "session_id": "s2",
