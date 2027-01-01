@@ -114,11 +114,16 @@ _read_pr_checks() {
 #   checks that have an Actions job link and the runs of each name on it, and lets the script
 #   replace each by the newest run. Anything that can't be read leaves the entry as it is.
 _newest_of_cancelled() {
-  local repo="${1:-}" cancelled first sha name id runs_doc="{}" one resolved script err_file failed=""
+  local repo="${1:-}" cancelled first sha name id runs_doc="{}" one resolved script err_file py_err failed=""
   [ -n "${repo}" ] || repo='{owner}/{repo}'
   script=$(lib_path newest-check-run) || { echo "Note: newest-check-run was not found; a cancelled check counts as failed." >&2; return 0; }
-  cancelled=$(printf '%s' "${_PR_CHECKS}" | python3 -I -B "${script}" list 2>/dev/null) || return 0
-  [ -n "${cancelled}" ] || return 0
+  py_err=$(mktemp "${TMPDIR:-/tmp}/pr_checks_cancel_py.XXXXXX")
+  if ! cancelled=$(printf '%s' "${_PR_CHECKS}" | python3 -I -B "${script}" list 2>"${py_err}"); then
+    echo "Note: a cancelled check counts as failed, as gh lists it: newest-check-run list failed: $(head -c 200 "${py_err}" | tr '\r\n' '  ')" >&2
+    rm -f "${py_err}"
+    return 0
+  fi
+  [ -n "${cancelled}" ] || { rm -f "${py_err}"; return 0; }
   first="${cancelled%%$'\t'*}"
   err_file=$(mktemp "${TMPDIR:-/tmp}/pr_checks_cancel_err.XXXXXX")
   sha=$(gh_retry gh api "repos/${repo}/check-runs/${first}" 2>"${err_file}" \
@@ -134,10 +139,11 @@ _newest_of_cancelled() {
       }
     done <<< "${cancelled}"
     resolved=$(jq -cn --argjson c "${_PR_CHECKS}" --argjson r "${runs_doc}" '{checks: $c, runs: $r}' \
-      | python3 -I -B "${script}" resolve 2>/dev/null) && _PR_CHECKS="${resolved}"
+      | python3 -I -B "${script}" resolve 2>"${py_err}") && _PR_CHECKS="${resolved}" \
+      || failed="newest-check-run resolve failed: $(head -c 200 "${py_err}" | tr '\r\n' '  ')"
   fi
   gh_retry_relay_marker "${err_file}"
-  rm -f "${err_file}"
+  rm -f "${err_file}" "${py_err}"
   [ -z "${failed}" ] || echo "Note: a cancelled check counts as failed, as gh lists it: ${failed}" >&2
   return 0
 }

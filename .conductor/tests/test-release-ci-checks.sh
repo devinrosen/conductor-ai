@@ -349,6 +349,14 @@ checks
 assert_stop "\`Test\` was cancelled ($TEST_11)"
 assert_stderr_contains "Note: a cancelled check counts as failed"
 
+case_begin "a crash of newest-check-run.py is reported in the note, and the check stays failed (#4775)"
+setup
+cancelled_test completed success
+echo '{"check_runs": [{"name": "Test"}]}' > "$STUB_DIR/head_check_runs.json"
+checks
+assert_stop "\`Test\` was cancelled ($TEST_11)"
+assert_stderr_contains "newest-check-run resolve failed"
+
 case_begin "a check CI's report calls failed stops, whatever the PR's checks say"
 setup
 jobs "pipeline script tests" failure
