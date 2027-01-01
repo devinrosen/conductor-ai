@@ -1661,9 +1661,7 @@ impl QueueDriver {
         // removed or cancelled before its branch was cut, and those that wait for it stay
         // `pending` (#4742).
         let goes_into = snapshot.pairs().any(|(_, view)| {
-            view.repo_id == repo.id
-                && view.base_branch.trim() == base
-                && !view.state.is_finished()
+            view.repo_id == repo.id && view.base_branch.trim() == base && !view.state.is_finished()
         });
         if found.on_origin == Some(false) && !state.shipped() && !goes_into {
             watch.state = orphaned_text(version, &state.tag);

@@ -1154,7 +1154,9 @@ mod tests {
         let fetch = StubTicketFetch::default();
         let list = |_: &Repo, title: &str| -> conductor_core::error::Result<Vec<TicketInput>> {
             assert_eq!(title, "0.3.0");
-            Ok(vec![conductor_core::test_helpers::make_ticket("3", "three")])
+            Ok(vec![conductor_core::test_helpers::make_ticket(
+                "3", "three",
+            )])
         };
         let io = AddIo {
             lookup: &NothingMerged,

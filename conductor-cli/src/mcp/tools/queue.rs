@@ -1122,12 +1122,16 @@ mod tests {
         let add = |v: Value| -> Value {
             serde_json::from_str(&text(&queue_add_listing(&c, &args(v), &io))).unwrap()
         };
-        add(json!({"repo": "alpha", "tickets": ["1"], "base": "release/9.9.8",
-                   "after_release": "9.9.7", "check": false}));
+        add(
+            json!({"repo": "alpha", "tickets": ["1"], "base": "release/9.9.8",
+                   "after_release": "9.9.7", "check": false}),
+        );
 
         // Named tickets with a base.
-        let report = add(json!({"repo": "alpha", "tickets": ["2"], "base": "release/9.9.9",
-                                "after_release": "9.9.8", "check": false}));
+        let report = add(
+            json!({"repo": "alpha", "tickets": ["2"], "base": "release/9.9.9",
+                                "after_release": "9.9.8", "check": false}),
+        );
         assert_eq!(report["base_branch"], "release/9.9.9");
         assert_eq!(report["after_release"], "9.9.8");
         // A milestone.
