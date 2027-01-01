@@ -113,10 +113,11 @@ proof=""
 case "${RENDERED}" in
   "${PROOF_HEADING}"*"<!-- conductor:criteria-proof "*) proof="${RENDERED}" ;;
 esac
+warn_empty() { echo "WARNING: update-pr-smokes.sh: $1" >&2; echo "[]"; }
 render needs_person
 needs_new="[]"
 case "${RENDERED}" in
-  "${NEEDS_PERSON_HEADING}"*) needs_new=$(needs_person_from_body <<< "${RENDERED}") || needs_new="[]" ;;
+  "${NEEDS_PERSON_HEADING}"*) needs_new=$(needs_person_from_body <<< "${RENDERED}") || needs_new=$(warn_empty "could not read the needs-person section pr-body.sh rendered; its entries are not added") ;;
 esac
 
 # only_pr_head — with ONLY_PR_HEAD, exit 0 with the reason unless the record is of exactly the
@@ -249,14 +250,14 @@ if [ -n "${proof}" ]; then
 fi
 # This cycle's entries added to the body's (#4785); an unreadable marker in the body is replaced.
 if [ "${needs_new}" != "[]" ]; then
-  needs_old=$(needs_person_from_body <<< "${body}") || needs_old="[]"
+  needs_old=$(needs_person_from_body <<< "${body}") || needs_old=$(warn_empty "could not read the needs-person record in PR #${pr}'s body; replacing it")
   needs_all=$(needs_person_merge "${needs_old}" "${needs_new}")
   if [ "${needs_all}" = "${needs_old}" ]; then
     needs_same=1
   elif with_needs=$(measurements_splice "${new_body}" "$(needs_person_section "${needs_all}")" "${NEEDS_PERSON_HEADING}"); then
     new_body="${with_needs}"
     done_with "${NEEDS_PERSON_HEADING}"
-  fi
+  else echo "WARNING: update-pr-smokes.sh: could not put the needs-person section into the PR body" >&2; fi
 fi
 if [ -n "${verification}" ] && splice verification "${verification}" "the verification record"; then
   done_with "## Verification"

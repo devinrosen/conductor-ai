@@ -172,6 +172,15 @@ assert_eq "[$B]" "$(needs_person_from_body < "$stub/edited")" "the entries of a 
 order=$(grep -E '^## ' "$stub/edited" | tr '\n' '|')
 assert_eq "## Summary|## Needs a person|## Verification|" "$order" "section order"
 
+case_begin "update-pr-smokes: an unreadable needs-person record in the body is replaced, with a warning (#4785)"
+new_case
+bad=$'## Needs a person\n\n- old\n\n<!-- conductor:needs-person bm90anNvbg== -->\n\n'"${REST}"
+set_pr ".body = $(jq -Rs . <<< "${bad}")"
+run_smokes "[$(round_entry "[$B]")]"
+assert_exit 0
+assert_stderr_contains "could not read the needs-person record"
+assert_eq "[$B]" "$(needs_person_from_body < "$stub/edited")" "this cycle's entries replace the unreadable record"
+
 # --- text that tries to break out (#4785) ---
 
 case_begin "needs a person: a what or command with backticks, line breaks or HTML comments can't change the rest of the description or the prompt, and no script runs it"

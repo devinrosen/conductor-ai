@@ -3008,6 +3008,11 @@ merge gate (#4785).
   asks for it alone) has none at the first push; `update-pr-smokes.sh` adds a later round's
   entries. A repo's own briefs that never return the list keep working, with no section and no
   question. `lib-needs-person.sh` has the functions.
+- **Why shell and jq.** The entry model and the approval match are jq in `lib-needs-person.sh`, as
+  `lib-measurements.sh` does it, and not a `conductor pipeline` command or a Python module: the
+  scripts then work with the conductor a repo already has (a new subcommand would need a
+  `min_conductor` raise), and the logic is a few small functions over JSON that the scripts
+  already handle. The Rust side only reads the approval's effect (`asked_needs_person`).
 - **An older conductor** (before 0.54.0) doesn't read `asked_needs_person`: it still lets only a
   person answer a gate that also has a criterion for a person or only asks for a confirmation, but
   not one whose other reason is a withheld review or a test finding.
