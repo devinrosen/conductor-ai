@@ -267,6 +267,7 @@ fn the_document_has_the_documented_shape() {
                 "release_pr": false, "linked_issues": [],
             },
             "local_head": head,
+            "local_ahead": null,
             "verify_recipe": "present",
             "verify_recipe_path": RECIPE,
             "review": {
@@ -293,6 +294,79 @@ fn the_document_has_the_documented_shape() {
             "unreadable": [],
         })
     );
+}
+
+// --- the branch checked out ------------------------------------------------------------
+
+/// The commits of a branch that is ahead of the PR head are listed, oldest first (#4766).
+#[test]
+fn a_branch_ahead_of_the_pr_head_lists_the_commits_the_pr_lacks() {
+    let repo = Checkout::new();
+    let input = repo.input();
+    let first = repo.commit("fix.txt", "fix\n");
+    let second = repo.commit("fix.txt", "fix again\n");
+    let facts = repo.facts(&input);
+    assert_eq!(
+        facts.local_ahead,
+        Some(LocalAhead {
+            commits: vec![
+                LocalCommit {
+                    sha: first,
+                    subject: "change fix.txt".to_string()
+                },
+                LocalCommit {
+                    sha: second,
+                    subject: "change fix.txt".to_string()
+                },
+            ],
+            ahead: 2,
+            behind: 0,
+        })
+    );
+}
+
+/// A branch that diverged from the PR head counts the PR's commits it lacks too.
+#[test]
+fn a_diverged_branch_counts_both_sides() {
+    let repo = Checkout::new();
+    let input = repo.input();
+    repo.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    let mine = repo.commit("other.txt", "other\n");
+    let ahead = repo.facts(&input).local_ahead.unwrap();
+    assert_eq!((ahead.ahead, ahead.behind), (1, 1));
+    assert_eq!(ahead.commits.len(), 1);
+    assert_eq!(ahead.commits[0].sha, mine);
+}
+
+/// The same head has nothing to list, and a PR head git doesn't have can't be compared: neither
+/// is a gap.
+#[test]
+fn local_ahead_is_null_on_the_pr_head_and_when_git_cant_tell() {
+    let repo = Checkout::new();
+    let facts = repo.facts(&repo.input());
+    assert_eq!(facts.local_ahead, None);
+    assert_eq!(facts.unreadable, []);
+
+    let mut pr = repo.pr();
+    pr["headRefOid"] = json!("0123456789abcdef0123456789abcdef01234567");
+    let mut input = repo.input();
+    input.pr = answer(&pr);
+    let facts = repo.facts(&input);
+    assert_eq!(facts.local_ahead, None);
+    assert!(!names_of(&facts).contains(&"local_ahead"));
+}
+
+/// At most [`MAX_LOCAL_COMMITS`] commits are listed, and `ahead` counts them all.
+#[test]
+fn a_long_run_of_local_commits_is_cut_and_counted() {
+    let repo = Checkout::new();
+    let input = repo.input();
+    for n in 0..MAX_LOCAL_COMMITS + 2 {
+        repo.commit("fix.txt", &format!("{n}\n"));
+    }
+    let ahead = repo.facts(&input).local_ahead.unwrap();
+    assert_eq!(ahead.commits.len(), MAX_LOCAL_COMMITS);
+    assert_eq!(ahead.ahead as usize, MAX_LOCAL_COMMITS + 2);
 }
 
 #[test]

@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
@@ -153,11 +154,50 @@ def head_pushed(facts: PrFacts, pr: Pr) -> Optional[Outcome]:
         why = why_unread(facts, "local_head")
         return unreadable(f"could not read the commit checked out here: {why}")
     if local != pr["head"]:
-        return refuse(
-            f"local branch ({short(local)}) is not the PR head ({short(pr['head'])}); "
-            "pull or push first"
-        )
+        return refuse(head_not_pushed(facts, pr, local))
     return None
+
+
+def head_not_pushed(facts: PrFacts, pr: Pr, local: str) -> str:
+    """The refusal of a branch that isn't the PR head (#4766). With `local_ahead` it names the
+    commits the PR lacks and a next step that can succeed; without it (an older conductor, or git
+    couldn't tell) it is the old text. Every form keeps "is not the PR head": the queue reads it."""
+    head = short(pr["head"])
+    text = f"local branch ({short(local)}) is not the PR head ({head})"
+    ahead = facts.get("local_ahead")
+    if not ahead:
+        return f"{text}; pull or push first"
+    listed = ", ".join(f"{short(c['sha'])} {one_line(c['subject'])}" for c in ahead["commits"])
+    more = ahead["ahead"] - len(ahead["commits"])
+    if more > 0:
+        listed += f" and {more} more"
+    count = ahead["ahead"]
+    commits = f"{count} commit{'' if count == 1 else 's'}"
+    if ahead["behind"] > 0:
+        behind = ahead["behind"]
+        theirs = f"{behind} commit{'' if behind == 1 else 's'}"
+        if count == 0:
+            return (
+                f"{text}: it lacks {theirs} of PR #{pr['number']}; pull them "
+                f"(`git merge --ff-only {head}`) in the worktree, then retry"
+            )
+        return (
+            f"{text}: they diverged, the branch has {commits} the PR lacks ({listed}) and lacks "
+            f"{theirs} of PR #{pr['number']}; reset the worktree to the PR head "
+            f"(`git reset --hard {head}`), or rebase the commits on it by hand and push them, "
+            "then retry"
+        )
+    return (
+        f"{text}: it has {commits} that PR #{pr['number']} lacks ({listed}); push them "
+        f"(`git push origin HEAD:{shlex.quote(pr['head_branch'])}`) or drop them (`git reset --hard {head}`) "
+        "in the worktree, then retry"
+    )
+
+
+def one_line(text: str) -> str:
+    """A commit subject on one line, cut to a length a refusal can carry."""
+    text = " ".join(str(text).split())
+    return text if len(text) <= 80 else text[:80] + "…"
 
 
 # --- the review --------------------------------------------------------------------------

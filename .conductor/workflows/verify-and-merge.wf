@@ -1,4 +1,4 @@
-// Generated from template: verify-and-merge v2.1.0
+// Generated from template: verify-and-merge v2.2.0
 workflow verify-and-merge {
   meta {
     description = "Check a reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, then squash-merge"
@@ -26,6 +26,9 @@ workflow verify-and-merge {
     // (#4251), passed to prepare-merge, which first makes one fix for the note.
     person_note default = ""
     note_prompt default = ""
+    // The fix an earlier run committed and didn't push (#4766), passed to prepare-merge, which
+    // continues it before the checks. The milestone queue passes it with the merge again.
+    continue_fix default = ""
   }
 
   // Two parts since 2.0.0 (#4216). prepare-merge does everything that doesn't need the latest
@@ -44,6 +47,7 @@ workflow verify-and-merge {
       auto_fix        = "{{auto_fix}}"
       person_note     = "{{person_note}}"
       note_prompt     = "{{note_prompt}}"
+      continue_fix    = "{{continue_fix}}"
     }
   }
 

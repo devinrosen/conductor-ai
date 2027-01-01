@@ -445,17 +445,21 @@ fn next_of(entry: &StatusEntry, item: &QueueStatusItem, now: DateTime<Utc>) -> V
     let Some(plan) = &item.retry else {
         return Vec::new();
     };
-    plan.options
-        .iter()
-        .enumerate()
-        .filter_map(|(n, option)| {
-            Some(ShowCommand {
-                command: retry_command(&label, option, n == 0)?,
-                does: option.description.clone(),
-                recommended: n == 0,
-            })
+    // A retry that can't pass until a person pushes or drops the local commits (#4766) comes after
+    // that step, which is the one recommended.
+    let by_hand = plan.hand_step.as_ref().map(|step| ShowCommand {
+        command: step.command.clone(),
+        does: step.does.clone(),
+        recommended: true,
+    });
+    let retries = plan.options.iter().enumerate().filter_map(|(n, option)| {
+        Some(ShowCommand {
+            command: retry_command(&label, option, n == 0)?,
+            does: option.description.clone(),
+            recommended: n == 0 && plan.hand_step.is_none(),
         })
-        .collect()
+    });
+    by_hand.into_iter().chain(retries).collect()
 }
 
 /// Approve and reject the open `gate`.

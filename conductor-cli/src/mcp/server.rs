@@ -352,6 +352,8 @@ mod tests {
             Some(READ_TOOL_TIMEOUT)
         );
         assert_eq!(read_only_timeout("conductor_get_run"), None);
+        // It runs git in a parked merge item's worktree (#4766), which isn't a database wait.
+        assert_eq!(read_only_timeout("conductor_queue_show"), None);
         assert_eq!(read_only_timeout("conductor_queue_wait"), None);
         assert_eq!(read_only_timeout("conductor_run_workflow"), None);
         assert_eq!(read_only_timeout("conductor_create_worktree"), None);

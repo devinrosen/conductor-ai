@@ -97,6 +97,8 @@ conductor-core/src/queue/check.rs
 conductor-core/src/queue/commands.rs
 conductor-core/src/queue/cost.rs
 conductor-core/src/queue/gate_answer.rs
+conductor-core/src/queue/interrupted_fix.rs
+conductor-core/src/queue/interrupted_fix/tests.rs
 conductor-core/src/queue/item_wait.rs
 conductor-core/src/queue/outside.rs
 conductor-core/src/queue/outside/tests.rs

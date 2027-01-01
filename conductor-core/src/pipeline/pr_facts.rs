@@ -171,6 +171,12 @@ pub struct PrFacts {
     pub pr: Option<Pr>,
     /// The commit checked out.
     pub local_head: Option<String>,
+    /// How the branch checked out differs from the PR head (#4766), when they differ: the commits
+    /// the PR lacks and how many of the PR's the branch lacks. Null when they are the same, and
+    /// when git can't tell (the PR head isn't in the object store). Never a reason to refuse by
+    /// itself: it only says what the refusal of a head that isn't pushed names.
+    #[serde(default)]
+    pub local_ahead: Option<LocalAhead>,
     pub verify_recipe: Option<VerifyRecipe>,
     /// Where the repo's verify recipe belongs, from the root of the checkout.
     pub verify_recipe_path: String,
@@ -211,6 +217,51 @@ impl PrFacts {
     pub fn to_json(&self) -> String {
         to_jq_json(self)
     }
+}
+
+/// The commits on the branch checked out that the PR head doesn't have, and the other way round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LocalAhead {
+    /// The first of the commits the PR head doesn't have, oldest first: at most
+    /// [`MAX_LOCAL_COMMITS`]. `ahead` counts them all.
+    pub commits: Vec<LocalCommit>,
+    /// How many commits the branch has that the PR head doesn't.
+    pub ahead: u32,
+    /// How many commits the PR head has that the branch doesn't: more than 0 when they diverged.
+    pub behind: u32,
+}
+
+/// A commit, for a person to recognise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LocalCommit {
+    /// The full SHA.
+    pub sha: String,
+    /// The first line of its message.
+    pub subject: String,
+}
+
+/// The most commits [`LocalAhead::commits`] lists.
+pub const MAX_LOCAL_COMMITS: usize = 10;
+
+/// The commits in `range` (`a..b`) of `repo`, oldest first; `None` when git can't list them.
+/// The one place that lists commits for a person: the merge check and the queue both call it.
+pub fn commits_between(repo: &Path, range: &str) -> Option<Vec<LocalCommit>> {
+    let (code, out, _) =
+        super::device_on_base::git_run(repo, &["log", "--reverse", "--format=%H%x1f%s", range]);
+    if code != Some(0) {
+        return None;
+    }
+    Some(
+        out.lines()
+            .filter_map(|line| {
+                let (sha, subject) = line.split_once('\u{1f}')?;
+                Some(LocalCommit {
+                    sha: sha.to_string(),
+                    subject: subject.to_string(),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// A fact that is null because it couldn't be read.
@@ -458,6 +509,11 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
     let history = history.as_ref().map_err(Clone::clone);
 
     let local_head = gaps.known("local_head", history::local_head(repo));
+    // Only for a head that isn't pushed, and never a gap: without it the refusal has less to say.
+    let local_ahead = match (&local_head, &pr) {
+        (Some(local), Some(pr)) if *local != pr.head => history::local_ahead(repo, &pr.head),
+        _ => None,
+    };
     let verify_recipe = gaps.known(
         "verify_recipe",
         history::verify_recipe(repo, &input.recipe_path, &history),
@@ -586,6 +642,7 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
         facts: PrFacts {
             pr,
             local_head,
+            local_ahead,
             verify_recipe,
             verify_recipe_path: input.recipe_path.clone(),
             review,

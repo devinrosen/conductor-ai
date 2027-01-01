@@ -25,6 +25,8 @@
 //! A failure parks the item instead of ending it (#3497): [`parking`] shows every queued item
 //! downstream of a parked one as waiting behind it, and [`retry`] re-queues a parked item
 //! (resuming its run from a step, or starting over) and lets the dependents go back to `pending`.
+//! A merge again continues a fix that the last merge run committed and didn't push
+//! ([`interrupted_fix`], #4766).
 //!
 //! `parked` is the JSON value. People read "failed", "sign-off", "waiting", "already-fixed",
 //! "not-ready" or "held" instead ([`parking::park_kind`], #3848, #3891, #3920).
@@ -117,6 +119,7 @@ pub mod display;
 pub mod follow_up;
 pub(crate) mod gate_answer;
 pub mod hold;
+pub(crate) mod interrupted_fix;
 pub mod item_wait;
 pub mod ops;
 pub mod outside;
@@ -216,8 +219,8 @@ pub use report::{
 };
 pub(crate) use retry::is_current_ticket_run;
 pub use retry::{
-    default_retry_refusal, retry_plan, GhIssueCloser, IssueCloser, RetryAction, RetryOption,
-    RetryOutcome, RetryPlan, RetryRefusal, RetryRefusalReason, RetryRequest,
+    default_retry_refusal, retry_plan, GhIssueCloser, HandStep, IssueCloser, RetryAction,
+    RetryOption, RetryOutcome, RetryPlan, RetryRefusal, RetryRefusalReason, RetryRequest,
 };
 pub use run_ops::{
     local_person, pause_run, resume_run, resumed_by_runner, PauseError, PauseRefusal, ResumeError,
