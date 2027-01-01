@@ -11,7 +11,8 @@
 #   3. No PR is open into the host's release branch.
 #   4. Every issue of the library milestone, open or closed, blocks (GitHub's own blocked-by link)
 #      an issue of the host milestone; lib-paired-release.sh's paired_library_links reads it, for
-#      paired-start too. One labelled no-host-use, or named in ALLOW_UNVALIDATED, is exempt.
+#      paired-start too. One labelled no-host-use or umbrella, closed as not planned, or named
+#      in ALLOW_UNVALIDATED, is exempt.
 #      ALLOW_UNVALIDATED never excuses 2 or 3, and a number in it that isn't in the library
 #      milestone is a reason.
 # An open library issue is only a warning: the library's own release refuses it.
@@ -169,7 +170,7 @@ fi
 
 CONTEXT="${LIBRARY} ${LIBRARY_VERSION} pairs with ${HOST_VERSION}; no open issue in milestone ${HOST_VERSION}, no open PR into ${HOST_BRANCH}."
 [ -z "${paired}" ] || CONTEXT+=" Used: $(paired_join ', ' "${paired}")."
-[ -z "${no_host}" ] || CONTEXT+=" No host use (label no-host-use): $(paired_join ', ' "${no_host}")."
+[ -z "${no_host}" ] || CONTEXT+=" No host use: $(paired_join ', ' "${no_host}")."
 [ -z "${excused}" ] || CONTEXT+=" Released before a host uses it (allow_unvalidated): $(paired_join ', ' "${excused}")."
 if [ -n "${still_open}" ]; then
   echo "Warning: ${LIBRARY}'s milestone ${LIBRARY_VERSION} has open issues, which its own release will refuse: $(paired_join ', ' "${still_open}")" >&2
