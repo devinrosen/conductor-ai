@@ -301,8 +301,7 @@ impl Reporter {
     /// The feed is still the last command's: [`Reporter::command`] is called only at the start
     /// of `exec::run_watched`, so it is read before the next command replaces it.
     pub(super) fn last_quiet(&self) -> Option<Quiet> {
-        (self.quiet_after.is_some() && self.events_for_command)
-            .then(|| lock(&self.feed).quiet())
+        (self.quiet_after.is_some() && self.events_for_command).then(|| lock(&self.feed).quiet())
     }
 
     /// Warn once about `command`, which passed after running `ran`, if it ran long enough
