@@ -22,8 +22,10 @@ concurrency:
 # doesn't run it again. It comes right after the step that runs the check and has the same `if`,
 # so it is skipped whenever the check is skipped or fails. The passed-tests artifact (job Test)
 # says the same for the single tests. Two names are for the release workflow only and unknown to
-# verify: "cargo build --workspace" and "pipeline base tests" (#4368). conductor-verify's
-# pipeline::ci_steps tests check that every "ran:" step names what its job runs.
+# verify: "cargo build --workspace" and "pipeline base tests" (#4368). A suite run in parts
+# (#4772) has its "ran:" step in the job that decides for the parts, after the step that decides,
+# and with the parts' `if`. conductor-verify's pipeline::ci_steps tests check that every "ran:"
+# step names what its job, or its parts, run.
 # pipeline/README.md, "What CI already ran".
 #
 # Build caches (#4775): every Swatinem/rust-cache step here only reads (`save-if: false`), under a
@@ -523,51 +525,57 @@ jobs:
         if: needs.changes.outputs.workflows == 'true'
         run: echo "ran on this commit"
 
-  pipeline-scripts:
-    name: Pipeline Scripts
+  # The pipeline fixture suites (#4772): Pipeline Build builds the workspace once and hands the
+  # `conductor` binary to the parts, Pipeline Scripts (1/2, 2/2) and Pipeline Base (1/2, 2/2),
+  # which each run their part of a suite (`run.sh --part`) and build nothing. The jobs named
+  # Pipeline Scripts and Pipeline Base, the names the merge and release workflows read, pass only
+  # when the build and all their parts passed or were skipped, and carry the `ran:` steps.
+  pipeline-build:
+    name: Pipeline Build
     needs: [changes]
+    if: needs.changes.outputs.pipeline_scripts == 'true' || needs.changes.outputs.pipeline_base == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.pipeline_scripts == 'true'
       - name: Rust version
-        if: needs.changes.outputs.pipeline_scripts == 'true'
         run: rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: needs.changes.outputs.pipeline_scripts == 'true'
         with:
           shared-key: build
           save-if: false
-      # Every crate and binary builds, as the release needs it (#4368). Here, because this job
-      # builds most of it anyway and always runs on a release PR.
+      # Every crate and binary builds, as the release needs it (#4368). Here, because the parts
+      # need the `conductor` binary of it anyway and this job always runs on a release PR.
       - name: Build the workspace
-        if: needs.changes.outputs.pipeline_scripts == 'true'
         run: cargo build --workspace
       - name: "ran: cargo build --workspace"
-        if: needs.changes.outputs.pipeline_scripts == 'true'
         run: echo "ran on this commit"
       # vc_load (lib-verify-config.sh) parses .conductor/verify.toml with
-      # `conductor pipeline verify-config` (#3705); run.sh takes the binary from here.
-      - name: Build conductor
-        if: needs.changes.outputs.pipeline_scripts == 'true'
-        run: |
-          cargo build --bin conductor
-          echo "VERIFY_CONFIG_CONDUCTOR=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/debug/conductor" >> "$GITHUB_ENV"
-      # test-nextest-limit.sh runs the real nextest with .config/nextest.toml's limit (#4131).
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      # `conductor pipeline verify-config` (#3705); run.sh takes the binary from
+      # VERIFY_CONFIG_CONDUCTOR, which the parts set to this one.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tool: nextest@0.9.152
-        if: needs.changes.outputs.pipeline_scripts == 'true'
-      - name: nextest version
-        if: needs.changes.outputs.pipeline_scripts == 'true'
-        run: cargo nextest --version
-      - name: Ensure sqlite3
-        if: needs.changes.outputs.pipeline_scripts == 'true'
-        run: command -v sqlite3 || (sudo apt-get update -q && sudo apt-get install -y -q sqlite3)
-      # Python 3.9 is the oldest the merge check's rules run on (#4126).
+          name: pipeline-conductor
+          path: target/debug/conductor
+          retention-days: 1
+          if-no-files-found: error
+
+  pipeline-scripts-part:
+    name: Pipeline Scripts (${{ matrix.part }}/2)
+    needs: [changes, pipeline-build]
+    if: needs.changes.outputs.pipeline_scripts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/pipeline-part-setup
+      # Python 3.9 is the oldest the merge check's rules run on (#4126). Once, in part 1.
       - name: Check the types of the merge check's rules
-        if: needs.changes.outputs.pipeline_scripts == 'true'
+        if: matrix.part == 1
         run: |
           python3 -m venv "$RUNNER_TEMP/mypy"
           "$RUNNER_TEMP/mypy/bin/pip" install --quiet mypy==1.19.1
@@ -575,63 +583,80 @@ jobs:
             .conductor/scripts/pr-ready-rules.py .conductor/scripts/pr_ready_types.py .conductor/tests/pr_ready_rules_test.py
       # PIPELINE_BASE_FULL stays unset here: test-pipeline-base.sh runs its fast cases and skips
       # the nested standalone run of the packaged base's tests, which Pipeline Base runs (#4234).
-      - name: Run pipeline script tests (parallel, -j = nproc)
-        if: needs.changes.outputs.pipeline_scripts == 'true'
-        run: .conductor/tests/run.sh
-      - name: "ran: pipeline script tests"
-        if: needs.changes.outputs.pipeline_scripts == 'true'
-        run: echo "ran on this commit"
+      - name: Run part ${{ matrix.part }}/2 of the pipeline script tests (parallel, -j = nproc)
+        run: .conductor/tests/run.sh --part ${{ matrix.part }}/2
       - name: Fetch the released pipeline base (smoke of the action)
-        if: needs.changes.outputs.pipeline_scripts == 'true'
+        if: matrix.part == 1
         uses: ./.github/actions/fetch-pipeline-base
         with:
           version: 0.25.1
       - name: Check the fetched base
-        if: needs.changes.outputs.pipeline_scripts == 'true'
+        if: matrix.part == 1
         run: |
           test -f "$CONDUCTOR_PIPELINE_BASE/scripts/lib-path.sh"
           test -f "$CONDUCTOR_PIPELINE_BASE/pipeline-base.toml"
 
+  # Not a required check. Runs when a job it needs failed or was skipped, and fails then, but not
+  # in a run a newer push cancelled (#4775). Its `ran:` step has the parts' `if`, so it runs only
+  # when the parts ran, and after the verdict passed.
+  pipeline-scripts:
+    name: Pipeline Scripts
+    needs: [changes, pipeline-build, pipeline-scripts-part]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # A matrix job's result is failure when any part fails, cancelled when any part is
+      # cancelled, skipped when its `if` was false or the build failed, and success otherwise.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/pipeline-verdict
+        with:
+          changes: ${{ needs.changes.result }}
+          build: ${{ needs.pipeline-build.result }}
+          parts: ${{ needs.pipeline-scripts-part.result }}
+          suite: Pipeline Scripts
+      - name: "ran: pipeline script tests"
+        if: needs.changes.outputs.pipeline_scripts == 'true'
+        run: echo "ran on this commit"
+
   # The packaged pipeline base must pass its own fixture tests standalone: test-pipeline-base.sh
-  # with PIPELINE_BASE_FULL=1 runs the whole suite again, nested, from the extracted base (#4234).
-  # Not a required check, like Pipeline Scripts.
-  pipeline-base:
-    name: Pipeline Base
-    needs: [changes]
+  # with PIPELINE_BASE_FULL=1 runs the whole suite again, nested, from the extracted base (#4234),
+  # here in two parts through PIPELINE_BASE_PART (#4772). Each part also runs the file's fast
+  # cases, which take seconds.
+  pipeline-base-part:
+    name: Pipeline Base (${{ matrix.part }}/2)
+    needs: [changes, pipeline-build]
+    if: needs.changes.outputs.pipeline_base == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.pipeline_base == 'true'
-      - name: Rust version
-        if: needs.changes.outputs.pipeline_base == 'true'
-        run: rustc --version
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: needs.changes.outputs.pipeline_base == 'true'
-        with:
-          shared-key: build
-          save-if: false
-      # The nested suite needs the same tools as Pipeline Scripts.
-      - name: Build conductor
-        if: needs.changes.outputs.pipeline_base == 'true'
-        run: |
-          cargo build --bin conductor
-          echo "VERIFY_CONFIG_CONDUCTOR=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/debug/conductor" >> "$GITHUB_ENV"
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
-        with:
-          tool: nextest@0.9.152
-        if: needs.changes.outputs.pipeline_base == 'true'
-      - name: nextest version
-        if: needs.changes.outputs.pipeline_base == 'true'
-        run: cargo nextest --version
-      - name: Ensure sqlite3
-        if: needs.changes.outputs.pipeline_base == 'true'
-        run: command -v sqlite3 || (sudo apt-get update -q && sudo apt-get install -y -q sqlite3)
-      - name: Run test-pipeline-base.sh with the nested base suite
-        if: needs.changes.outputs.pipeline_base == 'true'
+      - uses: ./.github/actions/pipeline-part-setup
+      - name: Run test-pipeline-base.sh with part ${{ matrix.part }}/2 of the nested base suite
         env:
           PIPELINE_BASE_FULL: "1"
+          PIPELINE_BASE_PART: ${{ matrix.part }}/2
         run: .conductor/tests/run.sh test-pipeline-base.sh
+
+  # Not a required check, like Pipeline Scripts, and decided the same way.
+  pipeline-base:
+    name: Pipeline Base
+    needs: [changes, pipeline-build, pipeline-base-part]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/pipeline-verdict
+        with:
+          changes: ${{ needs.changes.result }}
+          build: ${{ needs.pipeline-build.result }}
+          parts: ${{ needs.pipeline-base-part.result }}
+          suite: Pipeline Base
       - name: "ran: pipeline base tests"
         if: needs.changes.outputs.pipeline_base == 'true'
         run: echo "ran on this commit"

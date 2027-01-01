@@ -4,10 +4,14 @@
 #   .conductor/tests/run.sh test-fmt-fix.sh    # named files only
 #   .conductor/tests/run.sh --repo DIR [files] # a downstream repo's own tests (DIR/.conductor/tests)
 #   .conductor/tests/run.sh -j 1               # one file at a time (-j N, -jN, --jobs N; or RUN_JOBS=N)
+#   .conductor/tests/run.sh --part 1/2         # part 1 of 2 of the files it would run otherwise
 # Options come before the files, in any order. The job count is -j, then RUN_JOBS, then the CPU
 # count; it is exported as RUN_JOBS, so a nested run.sh (test-pipeline-base.sh) runs as wide.
 # Output is printed per file in file order as soon as that file and every one before it finished,
 # so the log reads the same at any -j.
+# With --part I/N (#4772) the files it would run are dealt into N parts one at a time in start
+# order (SLOW_FIRST first, then file order), and part I runs: each file is in exactly one part,
+# and the deal depends only on the file list, never on -j. A run without --part is whole.
 # With --repo, CONDUCTOR_PIPELINE_BASE is this run.sh's own .conductor and CONDUCTOR_PIPELINE_REPO is
 # DIR/.conductor, so repo tests load lib.sh from the base and repo scripts load base libraries
 # through lib_path.
@@ -16,7 +20,7 @@
 set -uo pipefail
 
 usage() {
-  echo "usage: run.sh [--repo DIR] [-j N] [test files]" >&2
+  echo "usage: run.sh [--repo DIR] [-j N] [--part I/N] [test files]" >&2
   exit 2
 }
 # valid_jobs N — N is a positive integer (no sign, no leading zero).
@@ -30,6 +34,8 @@ OWN_CONDUCTOR_DIR="$REPO_ROOT/.conductor"
 repo_mode=0
 repo_arg=""
 jobs_arg=""
+part_i=""
+part_n=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --repo)
@@ -47,6 +53,15 @@ while [ "$#" -gt 0 ]; do
       jobs_arg=${1#-j}
       valid_jobs "$jobs_arg" || usage
       shift
+      ;;
+    --part)
+      [ "$#" -ge 2 ] || usage
+      case "$2" in */*) ;; *) usage ;; esac
+      part_i=${2%%/*} part_n=${2#*/}
+      valid_jobs "$part_i" || usage
+      valid_jobs "$part_n" || usage
+      [ "$part_i" -le "$part_n" ] || usage
+      shift 2
       ;;
     --)
       shift
@@ -250,12 +265,61 @@ else
   files=("$TESTS_DIR"/test-*.sh)
 fi
 
+# The slowest files start first, so they don't trail at the end of a parallel run. Add a file
+# here when it takes much longer than the rest; a name the run doesn't include is skipped.
+SLOW_FIRST="test-pipeline-base.sh test-verify.sh test-verify-and-merge-post-verification.sh
+  test-verify-and-merge-ready.sh test-verify-and-merge-merge-gate.sh test-verify-and-merge-prepared.sh
+  test-submit-review.sh test-smoke-workflows.sh test-release-finish.sh"
+
+# start_order — set order to the indexes of files in start order: the SLOW_FIRST files the run
+# includes, in SLOW_FIRST order, then the rest in file order.
+start_order() {
+  local s f i
+  local taken=()
+  order=()
+  for s in $SLOW_FIRST; do
+    i=0
+    for f in ${files[@]+"${files[@]}"}; do
+      if [ -z "${taken[$i]:-}" ] && [ "$(basename "$f")" = "$s" ]; then
+        order+=("$i")
+        taken[$i]=1
+      fi
+      i=$((i + 1))
+    done
+  done
+  i=0
+  for f in ${files[@]+"${files[@]}"}; do
+    [ -n "${taken[$i]:-}" ] || order+=("$i")
+    i=$((i + 1))
+  done
+}
+
+# --part I/N: deal the files round-robin in start order and keep part I's, in file order.
+if [ -n "$part_n" ]; then
+  start_order
+  keep=()
+  r=0
+  for i in ${order[@]+"${order[@]}"}; do
+    [ $((r % part_n)) -eq $((part_i - 1)) ] && keep[$i]=1
+    r=$((r + 1))
+  done
+  all=${#files[@]}
+  part_files=()
+  i=0
+  for f in ${files[@]+"${files[@]}"}; do
+    [ -n "${keep[$i]:-}" ] && part_files+=("$f")
+    i=$((i + 1))
+  done
+  files=(${part_files[@]+"${part_files[@]}"})
+  echo "part $part_i/$part_n: ${#files[@]} of $all test files"
+fi
+
 # Scripts that read the conductor database (verify's schema tripwire, lib-branch-home.sh) must
 # never see the real ~/.conductor (#3469). Each file's empty home means "no database"; a case
 # that needs one sets CONDUCTOR_HOME itself.
 mkdir -p "$RUN_TMP/slots"
 i=0
-for f in "${files[@]}"; do
+for f in ${files[@]+"${files[@]}"}; do
   [ -f "$f" ] && mkdir -p "$RUN_TMP/slots/$i/home" "$RUN_TMP/slots/$i/tmp"
   i=$((i + 1))
 done
@@ -269,33 +333,11 @@ run_one() {
   echo "$rc" >"$d/rc.tmp" && mv "$d/rc.tmp" "$d/rc"
 }
 
-# The slowest files start first, so they don't trail at the end of a parallel run. Add a file
-# here when it takes much longer than the rest; a name the run doesn't include is skipped.
-SLOW_FIRST="test-pipeline-base.sh test-verify.sh test-verify-and-merge-post-verification.sh
-  test-verify-and-merge-ready.sh test-verify-and-merge-merge-gate.sh test-verify-and-merge-prepared.sh
-  test-submit-review.sh test-smoke-workflows.sh test-release-finish.sh"
-
 # The pool, for -j > 1: a background scheduler starts files in start order while fewer than
 # $jobs run, polling with kill -0 (bash 3.2 has no wait -n). On TERM it stops the files it is
 # running with every process under them (kill_tree).
 if [ "$jobs" -gt 1 ]; then
-  order=()
-  taken=()
-  for s in $SLOW_FIRST; do
-    i=0
-    for f in "${files[@]}"; do
-      if [ -z "${taken[$i]:-}" ] && [ "$(basename "$f")" = "$s" ]; then
-        order+=("$i")
-        taken[$i]=1
-      fi
-      i=$((i + 1))
-    done
-  done
-  i=0
-  for f in "${files[@]}"; do
-    [ -n "${taken[$i]:-}" ] || order+=("$i")
-    i=$((i + 1))
-  done
+  start_order
   (
     live=()
     kill_live() {
@@ -304,7 +346,7 @@ if [ "$jobs" -gt 1 ]; then
     }
     trap kill_live TERM
     trap - EXIT INT
-    for i in "${order[@]}"; do
+    for i in ${order[@]+"${order[@]}"}; do
       f=${files[$i]}
       [ -f "$f" ] || continue
       while :; do
@@ -327,7 +369,7 @@ fi
 total_failed=0
 total_passed=0
 i=0
-for f in "${files[@]}"; do
+for f in ${files[@]+"${files[@]}"}; do
   if [ ! -f "$f" ]; then
     echo "FAIL  $f: no such test file"
     total_failed=$((total_failed + 1))
@@ -394,7 +436,7 @@ report_maybe_leaks() {
 # named with the file; then anything else in the run dir.
 leaks=""
 i=0
-for f in "${files[@]}"; do
+for f in ${files[@]+"${files[@]}"}; do
   d="$RUN_TMP/slots/$i"
   if [ -d "$d" ]; then
     while IFS= read -r e; do

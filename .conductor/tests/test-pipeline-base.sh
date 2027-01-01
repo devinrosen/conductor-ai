@@ -4,12 +4,53 @@
 # test exercises an excluded path). These cases always run and take seconds.
 # The nested case, which runs the extracted base's own fixture tests (the base must pass its
 # tests standalone), runs only when PIPELINE_BASE_FULL is exactly 1: the Pipeline Base CI job
-# and the release suite step set it. Otherwise it prints a SKIP line. Excluded from the base
-# itself (pipeline/base.toml).
+# and the release suite step set it. Otherwise it prints a SKIP line. With PIPELINE_BASE_PART=I/N
+# as well, the nested run is `run.sh --part I/N`, part I of N of the base's tests (#4772: CI runs
+# the nested suite in parts); without it the nested run is whole. Excluded from the base itself
+# (pipeline/base.toml).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
 PACKAGE="$REPO_ROOT/scripts/release/package-base.sh"
+
+# nested_base_run DIR — run the fixture tests of the base extracted at DIR, part
+# $PIPELINE_BASE_PART of them when that is set, else all. Both variables are unset for the nested
+# run: the base leaves this file out today, and must never recurse.
+nested_base_run() {
+  local part=()
+  [ -n "${PIPELINE_BASE_PART:-}" ] && part=(--part "$PIPELINE_BASE_PART")
+  env -u PIPELINE_BASE_FULL -u PIPELINE_BASE_PART bash "$1/.conductor/tests/run.sh" ${part[@]+"${part[@]}"}
+}
+
+# stub_base — a dir whose .conductor/tests/run.sh prints its arguments and whether
+# PIPELINE_BASE_FULL and PIPELINE_BASE_PART are set; print its path.
+stub_base() {
+  local d
+  d=$(scratch_dir)
+  mkdir -p "$d/.conductor/tests"
+  cat > "$d/.conductor/tests/run.sh" <<'EOF2'
+#!/usr/bin/env bash
+echo "args:[$*] full:[${PIPELINE_BASE_FULL+set}] part:[${PIPELINE_BASE_PART+set}]"
+EOF2
+  echo "$d"
+}
+
+case_begin "PIPELINE_BASE_PART reaches the nested run as --part, and neither variable does"
+stub=$(stub_base)
+STDOUT=$(PIPELINE_BASE_FULL=1 PIPELINE_BASE_PART=2/2 nested_base_run "$stub" 2>&1)
+assert_eq "args:[--part 2/2] full:[] part:[]" "$STDOUT" "the nested run"
+
+case_begin "without PIPELINE_BASE_PART the nested run is whole"
+stub=$(stub_base)
+for v in unset empty; do
+  if [ "$v" = unset ]; then
+    # In its own subshell: the Pipeline Base (I/N) jobs set it for this whole file.
+    STDOUT=$(unset PIPELINE_BASE_PART; PIPELINE_BASE_FULL=1 nested_base_run "$stub" 2>&1)
+  else
+    STDOUT=$(PIPELINE_BASE_FULL=1 PIPELINE_BASE_PART= nested_base_run "$stub" 2>&1)
+  fi
+  assert_eq "args:[] full:[] part:[]" "$STDOUT" "the nested run with PIPELINE_BASE_PART $v"
+done
 
 run_package() {
   local errf
@@ -224,16 +265,16 @@ carriers=$(grep -rlF "One function for each action" "$ex/.conductor")
 assert_eq "" "$carriers" "base files with the rule's name"
 case_end
 
-# The whole fixture suite again, nested: about 10 minutes in CI. It runs only with
-# PIPELINE_BASE_FULL=1 (the Pipeline Base CI job, the release suite step); the static check of
-# kept tests' references below covers the common failure on every run.
+# The whole fixture suite again, nested: about 10 minutes on one runner. It runs only with
+# PIPELINE_BASE_FULL=1 (the Pipeline Base (I/N) CI jobs, each with its PIPELINE_BASE_PART, and the
+# release suite step, whole); the static check of kept tests' references below covers the common
+# failure on every run.
 if [ "${PIPELINE_BASE_FULL:-}" = "1" ]; then
   case_begin "the real base passes its own fixture tests standalone"
   if [ ! -x "$ex/.conductor/tests/run.sh" ]; then
     fail "the base has no runnable tests/run.sh"
   else
-    # Unset for the nested run: the base leaves this file out today, and must never recurse.
-    base_out=$(env -u PIPELINE_BASE_FULL bash "$ex/.conductor/tests/run.sh" 2>&1)
+    base_out=$(nested_base_run "$ex" 2>&1)
     base_rc=$?
     if [ "$base_rc" -ne 0 ]; then
       fail "the extracted base's tests failed (exit $base_rc): $(printf '%s\n' "$base_out" | grep -E '^(FAIL|  )' | head -20)"
