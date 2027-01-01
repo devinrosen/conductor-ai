@@ -569,7 +569,7 @@ fn a_prepare_again_park_from_before_the_upgrade_is_prepared_with_its_reason() {
 
 /// What the host holds item `n`'s ticket run for at the start of a poll now, as the runner records
 /// it for `queue status`: `None` when it lets the run start.
-fn start_hold(f: &Fixture, n: usize) -> Option<String> {
+pub(super) fn start_hold(f: &Fixture, n: usize) -> Option<String> {
     let now = f.now.get();
     f.host.begin_poll(&f.conn, now).unwrap();
     let phases = f.host.phases();

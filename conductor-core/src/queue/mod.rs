@@ -623,6 +623,14 @@ pub struct ItemSendBack {
 }
 
 impl QueueItem {
+    /// Whether the item, once it starts, continues its run instead of starting one (#4792): it
+    /// is `ready` and still has its ticket run, as after a plain retry or `queue retry
+    /// --from-step`. The runner resumes that run ([`runkon::mapping`]'s `not_started`). A retry
+    /// that starts over forgets the run, and an item that never ran has none.
+    pub fn continues_run(&self) -> bool {
+        self.state == QueueState::Ready && self.workflow_run_id.is_some()
+    }
+
     /// Whether its merge may start as far as holds go ([`hold::may_finish`], #3933).
     pub fn may_finish(&self) -> bool {
         hold::may_finish(self.hold.is_some(), self.hold_ended.is_some())

@@ -540,14 +540,17 @@ pub(super) fn merge_ahead_where<'a>(
 
 /// The merge a `ready` `item` waits for before it starts: [`merge_ahead_where`], unless its
 /// repo has `[repos.<slug>] start_during_merges = true`. Then it starts from the base as it is,
-/// and `ticket-to-pr` merges the newer base before its verify (#4188).
+/// and `ticket-to-pr` merges the newer base before its verify (#4188). An item that continues
+/// its run ([`QueueItem::continues_run`]) waits for no merge either (#4792): it has its worktree
+/// already, and like an item that never stopped, it gets the new base when its own merge is
+/// prepared, and a PR of it that conflicts with one ahead waits before it prepares (#4587).
 pub(super) fn start_held_by_merge<'a>(
     config: &Config,
     items: &'a [QueueItem],
     item: &QueueItem,
     at_gate: impl Fn(&str) -> bool,
 ) -> Option<&'a QueueItem> {
-    if config.start_during_merges(&item.repo_slug) {
+    if config.start_during_merges(&item.repo_slug) || item.continues_run() {
         return None;
     }
     merge_ahead_where(items, item, at_gate)
