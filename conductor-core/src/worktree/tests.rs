@@ -4450,7 +4450,12 @@ fn test_cleanup_removes_release_worktree_after_release_pr_merges() {
 /// the registered checkout.
 fn push_then_delete_release_branch(rel: &ReleaseWorktree) {
     git(
-        &["push", "-q", "origin", &format!("HEAD:refs/heads/{REL_BASE}")],
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("HEAD:refs/heads/{REL_BASE}"),
+        ],
         &rel.wt_path,
     );
     git(&["push", "-q", "origin", "--delete", REL_BASE], &rel.local);
