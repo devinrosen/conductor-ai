@@ -50,6 +50,7 @@ use runkon_queue::{
 };
 use rusqlite::Connection;
 
+use super::branch_builds::BranchBuilds;
 use super::host::{host_error, send_back_reason, ConductorQueueHost, Snapshot};
 use super::item::{ConductorItem, FinishedRun, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
 use super::mapping::{
@@ -146,7 +147,7 @@ impl ConductorQueueHost {
 
     /// Park `id` as failed in its phase with `reason`, after `change` to conductor's data. Not
     /// when it parked or finished meanwhile.
-    fn park_failed(
+    pub(super) fn park_failed(
         &self,
         id: &ItemId,
         run_id: Option<&str>,
@@ -366,6 +367,8 @@ pub struct QueueDriver {
     /// resolves the base and may download it, so a result, a failure too, is reused for
     /// [`MIN_CONDUCTOR_REREAD`].
     min_conductor_read: HashMap<(String, String), (DateTime<Utc>, Option<BaseNeeds>)>,
+    /// The build of conductor of each base branch (#4752).
+    branch_builds: BranchBuilds,
 }
 
 impl QueueDriver {
@@ -396,6 +399,7 @@ impl QueueDriver {
             ready_keys: Vec::new(),
             needs_conductor: Vec::new(),
             min_conductor_read: HashMap::new(),
+            branch_builds: BranchBuilds::default(),
         }
     }
 
@@ -448,7 +452,7 @@ impl QueueDriver {
         }
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 15] = [
+        let before: [(&str, Pass); 16] = [
             ("checking the free disk space", Self::check_disk),
             (
                 "looking for merges made outside the queue",
@@ -496,6 +500,10 @@ impl QueueDriver {
             (
                 "watching the releases the items wait for",
                 Self::watch_releases,
+            ),
+            (
+                "building conductor from the base branches",
+                Self::watch_branch_builds,
             ),
         ];
         for (what, pass) in before {
@@ -1439,6 +1447,21 @@ impl QueueDriver {
         Ok(())
     }
 
+    /// Keep a build of conductor of each base branch whose repo builds its own (#4752):
+    /// [`BranchBuilds::watch`].
+    fn watch_branch_builds(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        for note in self.branch_builds.watch(&host, conn, now)? {
+            report.note(note);
+        }
+        Ok(())
+    }
+
     /// Watch the releases that the items wait for or target (#3819), at most once every
     /// [`READINESS_EVERY`]; then find the branches whose pipeline base needs a newer conductor.
     /// What it finds goes to the host, whose start check holds the items by it, and to the notes
@@ -2111,6 +2134,9 @@ impl QueueDriver {
             // Its checks fetch the new base: the next read of the head only records it, and
             // queues no second round (#4218).
             self.remote_bases.remove(&lane_key(item));
+            // The branch may need a new build of conductor before its next item starts (#4752).
+            self.branch_builds
+                .merged_into(&item.repo_id, &item.base_branch);
             if let Err(e) = crate::milestones::request_sync(conn, &item.repo_id) {
                 tracing::warn!(
                     "queue: asking for a milestone sync after {} merged: {e}",

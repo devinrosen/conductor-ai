@@ -383,6 +383,7 @@ mod tests {
             model: None,
             runtime: None,
             conductor_bin_dir: None,
+            branch_build: None,
             event_sinks: vec![],
             db_path: Some(db_path.clone()),
             shutdown: None,

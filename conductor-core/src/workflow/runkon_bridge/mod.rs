@@ -206,6 +206,7 @@ pub(super) fn with_rk_item_providers(
 /// - the conductor binary directory and any extra plugin directories on `PATH`
 /// - a `GH_TOKEN` resolved from a per-step `as = "..."` (or workflow-level
 ///   default bot) when the named bot is configured under `[github.apps.<name>]`
+/// - `CONDUCTOR_BRANCH_BUILD`, the queue's build of the run's base branch (#4752)
 ///
 /// `config` is wrapped in an `Arc` so the provider can stay alive past the
 /// caller's stack frame and resolve a fresh installation token per script
@@ -215,13 +216,12 @@ pub(super) fn build_rk_script_env_provider(
     extra_plugin_dirs: Vec<String>,
     config: Arc<crate::config::Config>,
     owner: Option<String>,
+    branch_build: Option<std::path::PathBuf>,
 ) -> Arc<dyn runkon_flow::traits::script_env_provider::ScriptEnvProvider> {
-    Arc::new(ConductorScriptEnvProvider::new(
-        conductor_bin_dir,
-        extra_plugin_dirs,
-        config,
-        owner,
-    ))
+    Arc::new(
+        ConductorScriptEnvProvider::new(conductor_bin_dir, extra_plugin_dirs, config, owner)
+            .with_branch_build(branch_build),
+    )
 }
 
 #[cfg(test)]

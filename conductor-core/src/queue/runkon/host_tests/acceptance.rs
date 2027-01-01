@@ -623,7 +623,13 @@ impl QueueLauncher for Engines {
         Ok(run)
     }
 
-    fn start_run(&self, _: &Connection, run_id: &str, start: &RunStart) -> Result<()> {
+    fn start_run(
+        &self,
+        _: &Connection,
+        run_id: &str,
+        start: &RunStart,
+        _: Option<&std::path::Path>,
+    ) -> Result<()> {
         let lost = {
             let mut state = self.state();
             state.started.push(run_id.to_string());
@@ -643,7 +649,13 @@ impl QueueLauncher for Engines {
         Ok(())
     }
 
-    fn resume_run(&self, conn: &Connection, run_id: &str, resume: &RunResume) -> Result<()> {
+    fn resume_run(
+        &self,
+        conn: &Connection,
+        run_id: &str,
+        resume: &RunResume,
+        _: Option<&std::path::Path>,
+    ) -> Result<()> {
         let slow = {
             let mut state = self.state();
             if state.refuse_resumes {

@@ -105,6 +105,7 @@ pub mod already_fixed;
 pub mod answer;
 pub mod assignments;
 pub mod base_check;
+pub mod branch_build;
 pub mod branch_suites;
 mod change;
 pub mod check;

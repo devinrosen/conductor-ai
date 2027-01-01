@@ -207,11 +207,18 @@ impl QueueLauncher for NoLauncher {
         _: &Connection,
         _: &str,
         _: &super::super::runkon::launcher::RunStart,
+        _: Option<&std::path::Path>,
     ) -> Result<()> {
         unreachable!("the server starts no run")
     }
 
-    fn resume_run(&self, _: &Connection, _: &str, _: &RunResume) -> Result<()> {
+    fn resume_run(
+        &self,
+        _: &Connection,
+        _: &str,
+        _: &RunResume,
+        _: Option<&std::path::Path>,
+    ) -> Result<()> {
         unreachable!("no run waits")
     }
 
