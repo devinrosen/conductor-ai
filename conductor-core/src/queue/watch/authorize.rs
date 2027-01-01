@@ -209,9 +209,9 @@ pub fn decide(
                 format!("this gate is a person's: {}{also}", why.phrase())
             }
             AgentAction::Gate(_) => {
-                "this gate is a person's (a release's gate, a criterion only a person can check, a \
-                 gate that only asks for a confirmation, or one whose kind isn't plan, \
-                 review_stop, pipeline or removed_tests)"
+                "this gate is a person's (a release's gate, a criterion only a person can check, an \
+                 entry an agent says needs a person, a gate that only asks for a confirmation, \
+                 or one whose kind isn't plan, review_stop, pipeline or removed_tests)"
                     .to_string()
             }
             _ => format!("`{command}` is a person's"),
@@ -846,6 +846,47 @@ mod tests {
             r.message
         );
         assert!(r.message.contains("`night`"), "{}", r.message);
+    }
+
+    #[test]
+    fn a_gate_with_an_entry_an_agent_says_needs_a_person_is_refused_and_says_so() {
+        use crate::waits::gate_kind::PersonGate;
+        let action = AgentAction::Gate(GateAsk {
+            kinds: [GateKind::Pipeline].into_iter().collect(),
+            persons: Some(PersonGate::NeedsPerson(1)),
+        });
+        let r = decide(
+            &action,
+            "night",
+            &Limits::night(),
+            Some("r"),
+            &night_policy(),
+        )
+        .unwrap_err();
+        assert_eq!((r.by, r.key.as_str()), (RefusedBy::Person, "person"));
+        assert!(
+            r.message.contains(
+                "this gate is a person's: it has 1 entry an agent says needs a person (it also \
+                 asks for pipeline)"
+            ),
+            "{}",
+            r.message
+        );
+        let general = decide(
+            &AgentAction::Gate(GateAsk::default()),
+            "night",
+            &Limits::night(),
+            Some("r"),
+            &night_policy(),
+        )
+        .unwrap_err();
+        assert!(
+            general
+                .message
+                .contains("an entry an agent says needs a person"),
+            "{}",
+            general.message
+        );
     }
 
     #[test]

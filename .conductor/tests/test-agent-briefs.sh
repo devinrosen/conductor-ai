@@ -371,4 +371,23 @@ for brief in implement.md implement-ticket.md; do
     'never a copy or an excerpt of a test file'
 done
 
+# What an agent says needs a person (#4785): the change-report has the optional list, and every brief
+# a workflow calls with that report says when to use it.
+case_begin "every brief that returns the change report says when to use needs_person, and the schema has the optional list (#4785)"
+SCHEMA="$AGENTS/../schemas/change-report.yaml"
+awk '/^  needs_person\?:/ { on = 1; next } on && /^  [^ ]/ { on = 0 } on { print }' "$SCHEMA" > "$TEST_TMP/needs-person-field"
+grep -E '^    type: array$' "$TEST_TMP/needs-person-field" >/dev/null || fail "change-report.yaml has no optional needs_person list"
+grep -E '^      what:$' "$TEST_TMP/needs-person-field" >/dev/null || fail "needs_person has no required what"
+grep -E '^      command\?:$' "$TEST_TMP/needs-person-field" >/dev/null || fail "needs_person has no optional command"
+grep -F 'never run' "$TEST_TMP/needs-person-field" >/dev/null || fail "the schema doesn't say the command is never run"
+briefs=$(awk '
+  match($0, /^[[:space:]]*call [a-z0-9-]+/) { name = $0; sub(/^[[:space:]]*call /, "", name); sub(/[^a-z0-9-].*$/, "", name) }
+  /output *= *"change-report"/ { print name }' "$AGENTS/../workflows"/*.wf | sort -u)
+[ -n "$briefs" ] || fail "no workflow calls an agent with output = \"change-report\""
+for name in $briefs; do
+  [ -f "$AGENTS/$name.md" ] || { fail "no brief $name.md for a change-report call"; continue; }
+  check_phrases "$AGENTS/$name.md" '`needs_person`' 'outside your worktree' "couldn't undo" 'only the owner can do' \
+    'Not for doubts about the code, open questions or what you didn'"'"'t test' 'only shown, never run'
+done
+
 finish

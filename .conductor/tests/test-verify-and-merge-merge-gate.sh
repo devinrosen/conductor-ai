@@ -337,6 +337,85 @@ for h in "" 1111111111111111111111111111111111111111; do
   assert_stderr_contains "the last check of the PR was for head 0123456"
 done
 
+# --- what an agent says needs a person (#4785) ---
+
+source "$SCRIPTS/lib-needs-person.sh" || exit 1
+NP_A='{"what":"Delete the branch release/0.22.2 on GitHub. I pushed it by mistake, and a repository rule refuses my delete.","command":"git push origin --delete release/0.22.2"}'
+NP_B='{"what":"Rotate the deploy key of the staging server."}'
+# with_needs CONTEXTS ENTRIES — CONTEXTS with a needs-person step's output after them.
+with_needs() {
+  jq -c --arg entries "$2" '. + [{step: "needs-person", iteration: 0, context: "x", markers: [],
+    structured_output: ({markers: [], needs_person: $entries, needs_person_pr: "7", context: "x"} | tojson)}]' <<< "$1"
+}
+NP_PROMPT="**An agent says these need a person:**
+- Delete the branch release/0.22.2 on GitHub. I pushed it by mistake, and a repository rule refuses my delete.
+  \`git push origin --delete release/0.22.2\`
+- Rotate the deploy key of the staging server.
+
+Approve when they are dealt with, or can wait."
+NP_APPROVE="**Approve** to squash-merge. **Reject** to leave the PR open, with your note as the reason. Your answer and note are posted on the PR, next to the full verification report."
+
+case_begin "merge-gate: entries an agent says need a person ask and appear in the prompt (#4785)"
+run_gate "$(with_needs "$(contexts "$(report "$(criterion pass)")")" "[$NP_A,$NP_B]")"
+assert_exit 0
+assert_marker ask_person
+assert_eq "$NP_PROMPT
+
+$NP_APPROVE" "$(gate_prompt)" "the prompt"
+assert_jq '.asked_person == "true" and .shown_criteria == "[]" and .asked_sign_off == "false"'
+assert_jq ".asked_needs_person | fromjson == [$NP_A, $NP_B]"
+assert_context_contains "2 entries an agent says need a person"
+run_gate "$(with_needs "$(contexts "$(report "$(criterion pass)")")" "[$NP_B]")"
+assert_context_contains "1 entry an agent says needs a person"
+
+case_begin "merge-gate: entries and a criterion that needs a person share one gate, the criteria first (#4785)"
+run_gate "$(with_needs "$(contexts "$(report "$(criterion needs_person "c1" "open it on a phone")")")" "[$NP_A,$NP_B]")" DEVICE_ON_BASE_NOTE="dev note"
+assert_exit 0
+assert_marker ask_person
+assert_eq "PR #7 passed its checks, but 1 acceptance criterion needs a person to check before the merge:
+
+1. **Criterion:** c1  
+   **Check:** open it on a phone
+
+$NP_PROMPT
+
+**Device suites:** dev note.
+
+$NP_APPROVE" "$(gate_prompt)" "the prompt"
+assert_jq '.shown_criteria | fromjson == ["c1"]'
+assert_jq '.asked_needs_person | fromjson | length == 2'
+assert_context_contains "1 criterion needs a check, and 2 entries an agent says need a person"
+
+case_begin "merge-gate: without entries the prompt is as today (#4785)"
+ctx=$(contexts "$(report "$(criterion needs_person "c1" "open it on a phone")" "$(criterion pass "c2" "e")")")
+# The prompt of merge-gate.sh before #4785, for this report.
+today="PR #7 passed its checks, but 1 acceptance criterion needs a person to check before the merge:
+
+1. **Criterion:** c1  
+   **Check:** open it on a phone
+
+**Device suites:** dev note.
+
+$NP_APPROVE"
+for c in "$ctx" "$(with_needs "$ctx" "[]")"; do
+  run_gate "$c" DEVICE_ON_BASE_NOTE="dev note"
+  assert_exit 0
+  assert_eq "$today" "$(gate_prompt)" "the prompt"
+  assert_jq '.asked_needs_person == "[]"'
+  assert_context_contains "Asking a person before the merge: 1 criterion needs a check."
+done
+run_gate "$(with_needs "$(contexts "$(report "$(criterion pass)")")" "[]")"
+assert_no_markers
+assert_jq '.merge_gate_prompt == "" and .asked_person == "false" and .asked_needs_person == "[]"'
+
+case_begin "merge-gate: an unreadable needs-person entry fails (#4785)"
+for entries in "not json" '{"what":"x"}' ""; do
+  run_gate "$(with_needs "$(contexts "$(report "$(criterion pass)")")" "$entries")"
+  assert_exit 1
+  assert_stderr_contains "could not read what an agent says needs a person"
+  assert_no_stop_marker
+done
+
 # --- record-gate-answer.sh (#3778) ---
 
 # as_existing ASSOC — the comment just posted becomes the PR's only comment, by that author.
@@ -508,6 +587,27 @@ run_answer rejected "not yet" ASKED_SIGN_OFF=
 assert_exit 1
 assert_stop_marker
 assert_stderr_contains "rejected at human_review: not yet"
+
+case_begin "record-gate-answer: an approval lists the entries an agent says need a person and records them; a rejection doesn't (#4785)"
+new_case
+run_answer approved "done" ASKED_NEEDS_PERSON="[$NP_A,$NP_B]"
+assert_exit 0
+assert_comment_has "Approved as dealt with or able to wait, at \`${head:0:7}\`"
+assert_comment_has "- Delete the branch release/0.22.2 on GitHub."
+assert_comment_has "  \`git push origin --delete release/0.22.2\`"
+assert_eq "$(jq -c --argjson a "$NP_A" --argjson b "$NP_B" -n "[\$a, \$b] | map(.what)" | jq -c "${NEEDS_PERSON_JQ_DEFS}"'map(np_key)')" \
+  "$(jq -cRs "${NEEDS_PERSON_JQ_DEFS}"'np_approved_keys' < "$stub/comment")" "the keys the comment records"
+run_answer rejected "not yet" ASKED_NEEDS_PERSON="[$NP_A]"
+assert_comment_lacks "conductor:needs-person-approved"
+assert_comment_lacks "Approved as dealt with"
+run_answer approved "ok"
+assert_exit 0
+assert_comment_lacks "conductor:needs-person-approved"
+run_answer approved "ok" ASKED_NEEDS_PERSON='not a list'
+assert_exit 1
+assert_stderr_contains "could not read what an agent says needs a person"
+run_answer rejected "no" ASKED_NEEDS_PERSON='not a list'
+assert_stop_marker
 
 case_begin "record-gate-answer: a rejection posts the note and refuses with it"
 new_case
