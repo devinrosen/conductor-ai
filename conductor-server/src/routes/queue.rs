@@ -77,7 +77,7 @@ pub struct QueueReportQuery {
     path = "/api/queue/milestone-report",
     params(QueueReportQuery),
     responses(
-        (status = 200, description = "The report. `waits_ms.pool` is null, not 0, unless `pool_waits_recorded` is `all`", body = QueueReport),
+        (status = 200, description = "The report. `waits_ms.pool` is null, not 0, unless `pool_waits_recorded` is `all`, and so is `pool_waits`, each ticket's own waits by pool added up", body = QueueReport),
         (status = 400, description = "`milestone` or `repo` is missing or the milestone is empty, or there is an unknown parameter", body = ErrorResponse),
         (status = 404, description = "No repo has this slug, or the queue has no item and no run for the milestone", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
@@ -87,8 +87,9 @@ pub struct QueueReportQuery {
 /// Show how long a milestone took and where the time went.
 ///
 /// How long its runs were going, working and waiting, the stretches with nothing running and why,
-/// each ticket's times, and the chain of tickets that set the end. Read from the database alone.
-/// Same as `conductor queue milestone-report --json`.
+/// each ticket's times, and the chain of tickets that set the end. `pool_waits` says which pools the
+/// tickets waited for: each ticket's own waits, added up for the milestone, so two tickets that
+/// wait at once both count. Read from the database alone. Same as `conductor queue milestone-report --json`.
 pub async fn get_queue_milestone_report(
     State(state): State<AppState>,
     Query(query): Query<QueueReportQuery>,
@@ -157,8 +158,9 @@ pub struct QueueTrendsQuery {
 /// A finished milestone is a `release/<milestone>` base with a ticket the queue merged and no item
 /// that is queued, running, merging or parked. For each one: `wall_ms`, `pool_waits_recorded` and
 /// the chain as in `/api/queue/milestone-report`, and totals (not averages) over its merged
-/// tickets of the cost, of each part of their time and of each step. For each merged ticket, its
-/// cost, its top-level runs and its time by part.
+/// tickets of the cost, of each part of their time, of each step and of the waits by pool
+/// (`pool_waits`). For each merged ticket, its cost, its top-level runs, its time by part and its
+/// `pool_waits`, the same as the report's ticket.
 ///
 /// The parts differ from the report's waits. The report counts a wait only while nothing else of
 /// the milestone works; here each ticket counts its own time, so two tickets that wait at the same

@@ -1135,8 +1135,9 @@ runs are the ticket, prepare and merge runs, with all the runs below them:
 | `active_ms` | `running_ms` less the time in which the runs only waited |
 | `waits_ms` | The waits by kind: `gate` (a person), `pool` (a pool place), `external` (an outside source, such as CI), `usage` (a usage limit) and `stopped` (from the end of a failed or stopped run until it was resumed) |
 | `pool_waits_recorded` | `all`, `some` or `none` of the runs had their pool waits recorded |
+| `pool_waits` | Which pools the tickets waited for: `pool`, `waited_ms` and `longest_ms` for each, each ticket's own waits added up (see **Pools** below) |
 | `idle` | The stretches with nothing running: `from`, `to`, `label` and `item`, the ticket the label names |
-| `tickets` | `ticket`, `queued_at`, `started_at` (its first run), `merged_at` (the end of its merge run) and `working_ms`, in queue order |
+| `tickets` | `ticket`, `queued_at`, `started_at` (its first run), `merged_at` (the end of its merge run), `working_ms` and `pool_waits` (its own, see **Pools** below), in queue order |
 | `chain` | The tickets that set the end, first to last |
 
 - **Waits.** A wait in one run doesn't count while a step of another run works. The kinds can overlap:
@@ -1146,6 +1147,23 @@ runs are the ticket, prepare and merge runs, with all the runs below them:
   runs started before the database was upgraded, `waits_ms.pool` is `null` and the text says
   `not recorded`; it is never shown as 0. Those runs' `active_ms` and `working_ms` still contain the
   time they waited for a place.
+- **Pools** (`pool_waits`, #4681). `pool` is the pool's key, as in `/api/pools`. On a ticket,
+  `waited_ms` is how long its runs, child runs included, waited for that pool: overlapping waits
+  count once, time in which a step of the same ticket worked doesn't count, and neither does the
+  time the pool was held for a usage limit. `longest_ms` is the longest single wait, less its
+  usage-hold time. On the milestone, `waited_ms` is the sum over its tickets and `longest_ms` the
+  longest of them, so two tickets that wait at once both count: it can be more than
+  `waits_ms.pool`, and than `wall_ms`. The list has the longest `waited_ms` first, then by name, and
+  no pool whose waits took none of the ticket's time. It is `[]` when nothing waited, and `null`
+  unless the pool waits were recorded for all of the runs: the milestone's (`pool_waits_recorded`
+  is `all`), or the ticket's own. Under "Waits" the text shows the milestone's figures, and nothing
+  when the list is `[]` or `null`:
+
+  ```
+  Pools (each ticket's own waits, added up):
+    compute                4h00m, longest 58m00s
+    agent                  13m00s, longest 5m00s
+  ```
 - **A ticket's times.** `queued_at` is `null` for a ticket that left the queue. `merged_at` is `null`
   when the queue didn't merge its PR: it was closed as fixed, merged by a person, or isn't done.
 - **The chain** goes back from the ticket merged last. Each step takes, of the tickets that block it
@@ -1210,8 +1228,8 @@ item doesn't hold it back. The milestones are listed by their last merge, newest
 | `first_queued_at`, `last_merged_at` | When its first ticket was queued (or started, when that is earlier) and when its last merge ended |
 | `wall_ms`, `pool_waits_recorded`, `chain` | As in the report |
 | `merged_tickets` | How many of its tickets the queue merged |
-| `totals` | Over its merged tickets: `cost_usd`, `parts_ms` and `steps_ms`. Totals, not averages: divide by `merged_tickets` |
-| `tickets` | Each merged ticket, in queue order: `ticket` (its number), `title`, `url`, `cost_usd`, `run_ids` (its top-level runs), `parts_ms` and `kind` |
+| `totals` | Over its merged tickets: `cost_usd`, `parts_ms`, `steps_ms` and `pool_waits`. Totals, not averages: divide by `merged_tickets` |
+| `tickets` | Each merged ticket, in queue order: `ticket` (its number), `title`, `url`, `cost_usd`, `run_ids` (its top-level runs), `parts_ms`, `kind` and `pool_waits` |
 
 A ticket's `kind` is `bug`, `feature` or `upkeep` by [the table of kinds](#the-kind-of-a-ticket),
 from its labels or Jira issue type as they are now, also for figures that were kept: a label changed
@@ -1246,6 +1264,12 @@ on its own, over its own runs. So two tickets that wait for a pool at the same t
 wait in full, and the milestone's `totals.parts_ms.pool` is their sum. With several tickets going
 side by side, the report can show a few minutes of pool waits where the tickets waited for hours
 each.
+
+**Which pools they waited for** (`pool_waits`). A ticket's list is the report's for the same ticket
+(see **Pools** in the report), and `totals.pool_waits` adds up those of the merged tickets as
+`totals.parts_ms.pool` does: the sum of `waited_ms` and the longest `longest_ms` for each pool. It is
+`null` unless `pool_waits_recorded` is `all`. Figures kept before the field was added are worked out
+again.
 
 **Which script steps are `tests` and `ci`** is one table, by step name
 (`conductor-core/src/queue/trends/steps.rs`). The role decides first: only a script step is classed

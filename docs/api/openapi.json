@@ -3444,6 +3444,16 @@
             "$ref": "#/components/schemas/TimeParts",
             "description": "The time of the tickets by part."
           },
+          "pool_waits": {
+            "description": "How long the tickets waited for each pool: each ticket's `pool_waits` added up, and the\nlongest wait of any of them, as the report's `pool_waits` but over the merged tickets. Two\ntickets that wait at once both count, so this can be more than the milestone's length.\nThe longest `waited_ms` first, then by name; `null` unless `pool_waits_recorded` is `all`.",
+            "items": {
+              "$ref": "#/components/schemas/PoolWaitTimes"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "steps_ms": {
             "additionalProperties": {
               "format": "int64",
@@ -5230,6 +5240,31 @@
         ],
         "type": "object"
       },
+      "PoolWaitTimes": {
+        "description": "How long runs waited for one pool, less the time the pool was held for a usage limit.",
+        "properties": {
+          "longest_ms": {
+            "description": "The longest single wait of one run.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "pool": {
+            "description": "The pool's key, as in `/api/pools`.",
+            "type": "string"
+          },
+          "waited_ms": {
+            "description": "How long they waited for it. For a ticket, overlapping waits count once, and not while a\nstep of the ticket worked; for a milestone, the sum over its tickets.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pool",
+          "waited_ms",
+          "longest_ms"
+        ],
+        "type": "object"
+      },
       "PoolWaitsRecorded": {
         "description": "Which of a milestone's runs started after conductor began to record waits for a pool place.\n\nA client must accept a value it doesn't know.",
         "enum": [
@@ -5579,6 +5614,16 @@
           "milestone": {
             "description": "The milestone, whose tickets target `release/<milestone>`.",
             "type": "string"
+          },
+          "pool_waits": {
+            "description": "How long the tickets waited for each pool: each ticket's own `pool_waits` added up, and the\nlongest wait of any of them. Two tickets that wait at once both count, so this can be more\nthan `waits_ms.pool` and than `wall_ms`. The longest `waited_ms` first, then by name;\n`null` unless `pool_waits_recorded` is `all`.",
+            "items": {
+              "$ref": "#/components/schemas/PoolWaitTimes"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "pool_waits_recorded": {
             "$ref": "#/components/schemas/PoolWaitsRecorded",
@@ -9320,6 +9365,16 @@
               "null"
             ]
           },
+          "pool_waits": {
+            "description": "How long its runs, their child runs included, waited for each pool. Overlapping waits\ncount once, and not while a step of the ticket worked; `longest_ms` is the longest single\nwait. The longest `waited_ms` first, then by name; `null` unless its pool waits were\nrecorded for all of its runs.",
+            "items": {
+              "$ref": "#/components/schemas/PoolWaitTimes"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "queued_at": {
             "description": "When it was queued (RFC 3339); `null` for a ticket that left the queue.",
             "type": [
@@ -9372,6 +9427,16 @@
           "parts_ms": {
             "$ref": "#/components/schemas/TimeParts",
             "description": "Its time by part."
+          },
+          "pool_waits": {
+            "description": "How long its runs waited for each pool, as the report's ticket says: overlapping waits\ncount once, and not while a step of the ticket worked; `null` unless its pool waits were\nrecorded for all of its runs.",
+            "items": {
+              "$ref": "#/components/schemas/PoolWaitTimes"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "run_ids": {
             "description": "Its top-level runs, oldest first: those the report counts for it, so a run that stopped or\nwas replaced is among them.",
@@ -12508,7 +12573,7 @@
     },
     "/api/queue/milestone-report": {
       "get": {
-        "description": "How long its runs were going, working and waiting, the stretches with nothing running and why,\neach ticket's times, and the chain of tickets that set the end. Read from the database alone.\nSame as `conductor queue milestone-report --json`.",
+        "description": "How long its runs were going, working and waiting, the stretches with nothing running and why,\neach ticket's times, and the chain of tickets that set the end. `pool_waits` says which pools the\ntickets waited for: each ticket's own waits, added up for the milestone, so two tickets that\nwait at once both count. Read from the database alone. Same as `conductor queue milestone-report --json`.",
         "operationId": "get_queue_milestone_report",
         "parameters": [
           {
@@ -12539,7 +12604,7 @@
                 }
               }
             },
-            "description": "The report. `waits_ms.pool` is null, not 0, unless `pool_waits_recorded` is `all`"
+            "description": "The report. `waits_ms.pool` is null, not 0, unless `pool_waits_recorded` is `all`, and so is `pool_waits`, each ticket's own waits by pool added up"
           },
           "400": {
             "content": {
@@ -13739,7 +13804,7 @@
     },
     "/api/queue/trends": {
       "get": {
-        "description": "A finished milestone is a `release/<milestone>` base with a ticket the queue merged and no item\nthat is queued, running, merging or parked. For each one: `wall_ms`, `pool_waits_recorded` and\nthe chain as in `/api/queue/milestone-report`, and totals (not averages) over its merged\ntickets of the cost, of each part of their time and of each step. For each merged ticket, its\ncost, its top-level runs and its time by part.\n\nThe parts differ from the report's waits. The report counts a wait only while nothing else of\nthe milestone works; here each ticket counts its own time, so two tickets that wait at the same\ntime each count their wait. Each moment of a ticket counts once, for the first part that\napplies: `agent`, `tests`, `ci`, `pool`, `person`, `other`. Usage-limit waits and the time a\nfailed run lay stopped aren't parts.\n\nRead from the database; a finished milestone's figures are kept, and worked out again when it\ngets a new item or run. There is no event of its own: ask again on `queue_changed`.",
+        "description": "A finished milestone is a `release/<milestone>` base with a ticket the queue merged and no item\nthat is queued, running, merging or parked. For each one: `wall_ms`, `pool_waits_recorded` and\nthe chain as in `/api/queue/milestone-report`, and totals (not averages) over its merged\ntickets of the cost, of each part of their time, of each step and of the waits by pool\n(`pool_waits`). For each merged ticket, its cost, its top-level runs, its time by part and its\n`pool_waits`, the same as the report's ticket.\n\nThe parts differ from the report's waits. The report counts a wait only while nothing else of\nthe milestone works; here each ticket counts its own time, so two tickets that wait at the same\ntime each count their wait. Each moment of a ticket counts once, for the first part that\napplies: `agent`, `tests`, `ci`, `pool`, `person`, `other`. Usage-limit waits and the time a\nfailed run lay stopped aren't parts.\n\nRead from the database; a finished milestone's figures are kept, and worked out again when it\ngets a new item or run. There is no event of its own: ask again on `queue_changed`.",
         "operationId": "get_queue_trends",
         "parameters": [
           {

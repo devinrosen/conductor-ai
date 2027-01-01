@@ -228,9 +228,13 @@ JSON (--json), with every length in milliseconds and null for an absent value:
   waits_ms             waits by kind, which can overlap: gate (a person), pool, external (CI),
                        usage (a usage limit), stopped (a failed run until its resume)
   pool_waits_recorded  all, some or none; waits_ms.pool is null unless all
+  pool_waits           by pool, the longest waited_ms first: pool, waited_ms, longest_ms;
+                       each ticket's own waits added up, so more than waits_ms.pool when
+                       tickets wait side by side; [] when none waited; null unless all
   active_ms            running_ms less the time in which the runs only waited
   idle                 stretches with nothing running: from, to, label, item (the ticket)
-  tickets              ticket, queued_at, started_at, merged_at, working_ms
+  tickets              ticket, queued_at, started_at, merged_at, working_ms, pool_waits
+                       (its own runs' waits by pool; null unless recorded for all of them)
   chain                the tickets that set the end, first to last
 ```
 
