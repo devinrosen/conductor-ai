@@ -572,26 +572,7 @@ jobs:
         part: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Some tests run the real toolchain on scratch crates (rustfmt, cargo).
-      - name: Rust version
-        run: rustc --version
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: pipeline-conductor
-          path: ${{ runner.temp }}/bin
-      # The download loses the executable bit.
-      - name: Take the conductor binary of Pipeline Build
-        run: |
-          chmod +x "$RUNNER_TEMP/bin/conductor"
-          echo "VERIFY_CONFIG_CONDUCTOR=$RUNNER_TEMP/bin/conductor" >> "$GITHUB_ENV"
-      # test-nextest-limit.sh runs the real nextest with .config/nextest.toml's limit (#4131).
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
-        with:
-          tool: nextest@0.9.152
-      - name: nextest version
-        run: cargo nextest --version
-      - name: Ensure sqlite3
-        run: command -v sqlite3 || (sudo apt-get update -q && sudo apt-get install -y -q sqlite3)
+      - uses: ./.github/actions/pipeline-part-setup
       # Python 3.9 is the oldest the merge check's rules run on (#4126). Once, in part 1.
       - name: Check the types of the merge check's rules
         if: matrix.part == 1
@@ -627,17 +608,13 @@ jobs:
     steps:
       # A matrix job's result is failure when any part fails, cancelled when any part is
       # cancelled, skipped when its `if` was false or the build failed, and success otherwise.
-      - name: The build and both parts passed or were skipped
-        env:
-          CHANGES: ${{ needs.changes.result }}
-          BUILD: ${{ needs.pipeline-build.result }}
-          PARTS: ${{ needs.pipeline-scripts-part.result }}
-        run: |
-          echo "Detect Changes: $CHANGES, Pipeline Build: $BUILD, Pipeline Scripts (1/2, 2/2): $PARTS"
-          ok() { [ "$1" = success ] || [ "$1" = skipped ]; }
-          [ "$CHANGES" = success ] || { echo "Detect Changes did not succeed"; exit 1; }
-          ok "$BUILD" || { echo "Pipeline Build failed or was cancelled"; exit 1; }
-          ok "$PARTS" || { echo "a part failed or was cancelled"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/pipeline-verdict
+        with:
+          changes: ${{ needs.changes.result }}
+          build: ${{ needs.pipeline-build.result }}
+          parts: ${{ needs.pipeline-scripts-part.result }}
+          suite: Pipeline Scripts
       - name: "ran: pipeline script tests"
         if: needs.changes.outputs.pipeline_scripts == 'true'
         run: echo "ran on this commit"
@@ -658,24 +635,7 @@ jobs:
         part: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The nested suite needs the same tools as Pipeline Scripts.
-      - name: Rust version
-        run: rustc --version
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: pipeline-conductor
-          path: ${{ runner.temp }}/bin
-      - name: Take the conductor binary of Pipeline Build
-        run: |
-          chmod +x "$RUNNER_TEMP/bin/conductor"
-          echo "VERIFY_CONFIG_CONDUCTOR=$RUNNER_TEMP/bin/conductor" >> "$GITHUB_ENV"
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
-        with:
-          tool: nextest@0.9.152
-      - name: nextest version
-        run: cargo nextest --version
-      - name: Ensure sqlite3
-        run: command -v sqlite3 || (sudo apt-get update -q && sudo apt-get install -y -q sqlite3)
+      - uses: ./.github/actions/pipeline-part-setup
       - name: Run test-pipeline-base.sh with part ${{ matrix.part }}/2 of the nested base suite
         env:
           PIPELINE_BASE_FULL: "1"
@@ -690,17 +650,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: The build and both parts passed or were skipped
-        env:
-          CHANGES: ${{ needs.changes.result }}
-          BUILD: ${{ needs.pipeline-build.result }}
-          PARTS: ${{ needs.pipeline-base-part.result }}
-        run: |
-          echo "Detect Changes: $CHANGES, Pipeline Build: $BUILD, Pipeline Base (1/2, 2/2): $PARTS"
-          ok() { [ "$1" = success ] || [ "$1" = skipped ]; }
-          [ "$CHANGES" = success ] || { echo "Detect Changes did not succeed"; exit 1; }
-          ok "$BUILD" || { echo "Pipeline Build failed or was cancelled"; exit 1; }
-          ok "$PARTS" || { echo "a part failed or was cancelled"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/pipeline-verdict
+        with:
+          changes: ${{ needs.changes.result }}
+          build: ${{ needs.pipeline-build.result }}
+          parts: ${{ needs.pipeline-base-part.result }}
+          suite: Pipeline Base
       - name: "ran: pipeline base tests"
         if: needs.changes.outputs.pipeline_base == 'true'
         run: echo "ran on this commit"

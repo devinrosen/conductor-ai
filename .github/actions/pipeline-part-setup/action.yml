@@ -1,0 +1,32 @@
+name: Pipeline part setup
+description: >
+  The setup of a part of a pipeline fixture suite (Pipeline Scripts, Pipeline Base; #4772): take
+  the `conductor` binary of Pipeline Build and install the tools the suites need. Run it after
+  checkout.
+runs:
+  using: composite
+  steps:
+    # Some tests run the real toolchain on scratch crates (rustfmt, cargo).
+    - name: Rust version
+      shell: bash
+      run: rustc --version
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: pipeline-conductor
+        path: ${{ runner.temp }}/bin
+    # The download loses the executable bit. run.sh takes the binary from VERIFY_CONFIG_CONDUCTOR.
+    - name: Take the conductor binary of Pipeline Build
+      shell: bash
+      run: |
+        chmod +x "$RUNNER_TEMP/bin/conductor"
+        echo "VERIFY_CONFIG_CONDUCTOR=$RUNNER_TEMP/bin/conductor" >> "$GITHUB_ENV"
+    # test-nextest-limit.sh runs the real nextest with .config/nextest.toml's limit (#4131).
+    - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      with:
+        tool: nextest@0.9.152
+    - name: nextest version
+      shell: bash
+      run: cargo nextest --version
+    - name: Ensure sqlite3
+      shell: bash
+      run: command -v sqlite3 || (sudo apt-get update -q && sudo apt-get install -y -q sqlite3)

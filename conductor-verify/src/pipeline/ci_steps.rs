@@ -98,7 +98,9 @@ fn parts_job<'a>(ci: &'a Value, job: &Value) -> Option<(String, &'a Value)> {
     })
 }
 
-const OK_FN: &str = r#"ok() { [ "$1" = success ] || [ "$1" = skipped ]; }"#;
+/// The composite action that decides Pipeline Scripts and Pipeline Base. It owns the rule that
+/// Detect Changes must have succeeded and the build and the parts passed or were skipped.
+const VERDICT_ACTION: &str = "./.github/actions/pipeline-verdict";
 
 /// What is wrong with the `ran:` step `steps[i]` of `check`, in job `job`, that decides for the
 /// parts job `pid`.
@@ -181,31 +183,21 @@ fn parts_problems(
     if verdict.get("if").is_some() {
         problems.push("the step before it has an `if`".to_string());
     }
-    let run = text(verdict, "run");
+    if text(verdict, "uses") != VERDICT_ACTION {
+        problems.push(format!("the step before it doesn't use {VERDICT_ACTION}"));
+        return problems;
+    }
     for n in &waits_for {
         let result = format!("${{{{ needs.{n}.result }}}}");
-        let var = verdict
-            .get("env")
-            .and_then(Value::as_mapping)
-            .and_then(|e| {
-                e.iter()
-                    .find(|(_, v)| v.as_str() == Some(result.as_str()))
-                    .and_then(|(k, _)| k.as_str())
-            });
-        let Some(var) = var else {
-            problems.push(format!("the step before it doesn't read the result of {n}"));
-            continue;
+        let input = match n.as_str() {
+            "changes" => "changes",
+            n if n == pid => "parts",
+            _ => "build",
         };
-        // Detect Changes must have succeeded; the others may also have been skipped.
-        let success = format!(r#"[ "${var}" = success ] ||"#);
-        let ok = format!(r#"ok "${var}" ||"#);
-        let checked = if n == "changes" {
-            run.contains(&success)
-        } else {
-            run.contains(&success) || (run.contains(OK_FN) && run.contains(&ok))
-        };
-        if !checked {
-            problems.push(format!("the step before it doesn't check ${var}"));
+        if verdict.get("with").map_or("", |w| text(w, input)) != result {
+            problems.push(format!(
+                "the step before it doesn't read the result of {n} as `{input}`"
+            ));
         }
     }
     if [job, parts, verdict, step]
@@ -394,18 +386,19 @@ fn a_ran_step_that_doesnt_match_its_job_is_found() {
 }
 
 /// `ci` with the value at `path` of job `id` set to the YAML `value`, or removed when it is `None`.
-/// A key `run~<text>` picks, from a list of steps, the one whose `run` contains `<text>`.
+/// A key `<field>~<text>` (`run~`, `uses~`) picks, from a list of steps, the one whose `<field>`
+/// contains `<text>`.
 fn with_job(ci: &Value, id: &str, path: &[&str], value: Option<&str>) -> Value {
     let mut ci = ci.clone();
     let mut at = ci.get_mut("jobs").and_then(|j| j.get_mut(id)).unwrap();
     let (last, path) = path.split_last().unwrap();
     for key in path {
-        at = match key.strip_prefix("run~") {
-            Some(run) => at
+        at = match key.split_once('~') {
+            Some((field, want)) => at
                 .as_sequence_mut()
                 .unwrap()
                 .iter_mut()
-                .find(|s| text(s, "run").contains(run))
+                .find(|s| text(s, field).contains(want))
                 .unwrap(),
             None => at.get_mut(*key).unwrap(),
         };
@@ -433,7 +426,7 @@ fn the_pipeline_parts_cover_their_suite_and_their_job_waits_for_them() {
     assert_eq!(ran_steps_of(&ci, &cfg).1, Vec::<String>::new());
     let scripts_run = "run~.conductor/tests/run.sh --part";
     let base_run = "run~.conductor/tests/run.sh test-pipeline-base.sh";
-    let scripts_verdict_run = "run~ok \"$PARTS\" ||";
+    let scripts_verdict = "uses~pipeline-verdict";
     let cases: [(&str, &[&str], Option<&str>, &str); 12] = [
         // A part missing from the matrix, and one more than the command says.
         (
@@ -483,15 +476,15 @@ fn the_pipeline_parts_cover_their_suite_and_their_job_waits_for_them() {
         // The verdict doesn't read or check a part's result.
         (
             "pipeline-scripts",
-            &["steps", scripts_verdict_run, "env", "PARTS"],
+            &["steps", scripts_verdict, "with", "parts"],
             None,
-            "doesn't read the result of pipeline-scripts-part",
+            "doesn't read the result of pipeline-scripts-part as `parts`",
         ),
         (
             "pipeline-scripts",
-            &["steps", scripts_verdict_run, "run"],
-            Some("\"echo\""),
-            "doesn't check $PARTS",
+            &["steps", scripts_verdict, "uses"],
+            Some("./.github/actions/pipeline-verdict-other"),
+            "doesn't use ./.github/actions/pipeline-verdict",
         ),
         // Skipped, so passed, in a run a newer push cancelled.
         ("pipeline-base", &["if"], None, "not `${{ !cancelled() }}`"),
