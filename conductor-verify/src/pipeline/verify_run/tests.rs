@@ -3176,7 +3176,10 @@ fn near_scratch(top: &str, rule_check: bool) -> Scratch {
     sc.write(".conductor/scripts/a.sh", "echo a\n");
     sc.write(".conductor/scripts/helper.sh", "echo h\n");
     sc.write(".conductor/tests/test-a.sh", "bash \"$SCRIPTS/a.sh\"\n");
-    sc.write(".conductor/tests/test-a-more.sh", "bash \"$SCRIPTS/a.sh\"\n");
+    sc.write(
+        ".conductor/tests/test-a-more.sh",
+        "bash \"$SCRIPTS/a.sh\"\n",
+    );
     sc.write(
         ".conductor/tests/test-b.sh",
         "bash \"$SCRIPTS/a.sh\"\nbash \"$SCRIPTS/helper.sh\"\n",
@@ -3295,8 +3298,15 @@ fn without_the_setting_before_pr_changes_nothing() {
             "{top}"
         );
         let c = check(&r, "pipeline script tests");
-        assert!(c.summary.starts_with("passed: 1, failed: 0; 3 of "), "{}", c.summary);
-        assert!(sc.record(Stage::Test).memo.is_some(), "{top}: the pass is kept");
+        assert!(
+            c.summary.starts_with("passed: 1, failed: 0; 3 of "),
+            "{}",
+            c.summary
+        );
+        assert!(
+            sc.record(Stage::Test).memo.is_some(),
+            "{top}: the pass is kept"
+        );
         // A later run on the same commit skips the stage, as before.
         run_test_stage(&sc, true);
         assert_eq!(script_runs(&sc).len(), 1, "{top}");
@@ -3308,10 +3318,7 @@ fn with_the_setting_a_verify_without_before_pr_runs_every_affected_file() {
     let sc = near_scratch(NEAR, true);
     change(&sc, ".conductor/scripts/a.sh");
     let r = run_test_stage(&sc, false);
-    assert_eq!(
-        script_runs(&sc),
-        s(&["test-a-more.sh test-a.sh test-b.sh"])
-    );
+    assert_eq!(script_runs(&sc), s(&["test-a-more.sh test-a.sh test-b.sh"]));
     assert_eq!(check(&r, "pipeline script tests").status, "pass");
     assert!(sc.record(Stage::Test).memo.is_some());
 }

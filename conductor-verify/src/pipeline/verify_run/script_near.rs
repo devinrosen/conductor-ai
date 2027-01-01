@@ -182,7 +182,11 @@ mod tests {
         assert_eq!(
             near_of(
                 &[".conductor/scripts/pr_ready.py"],
-                &["test-pr_ready.sh", "test-pr_ready-rules.sh", "test-other.sh"]
+                &[
+                    "test-pr_ready.sh",
+                    "test-pr_ready-rules.sh",
+                    "test-other.sh"
+                ]
             ),
             with_rules(&["test-pr_ready.sh", "test-pr_ready-rules.sh"])
         );
@@ -193,7 +197,11 @@ mod tests {
         assert_eq!(
             near_of(
                 &[".conductor/scripts/lib-gh-retry.sh"],
-                &["test-lib-gh-retry.sh", "test-push-and-pr.sh", "test-verify.sh"]
+                &[
+                    "test-lib-gh-retry.sh",
+                    "test-push-and-pr.sh",
+                    "test-verify.sh"
+                ]
             ),
             with_rules(&["test-lib-gh-retry.sh"])
         );

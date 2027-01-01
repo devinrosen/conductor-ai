@@ -1438,7 +1438,9 @@ fn script_tests_before_pr_is_affected_unless_near_in_either_mode() {
     for rest in ["crates = [\"a\"]", "[commands]\nbuild = \"make\""] {
         let c = ok(&format!("script_tests_before_pr = \"near\"\n{rest}"));
         assert_eq!(c.script_tests_before_pr, ScriptTestsBeforePr::Near);
-        assert!(c.to_shell().contains("\nVC_SCRIPT_TESTS_BEFORE_PR='near'\n"));
+        assert!(c
+            .to_shell()
+            .contains("\nVC_SCRIPT_TESTS_BEFORE_PR='near'\n"));
         assert_eq!(
             serde_json::to_value(&c).unwrap()["script_tests_before_pr"],
             "near"

@@ -2114,7 +2114,10 @@ impl Run<'_> {
             Some((files, left)) => {
                 self.ran_near = true;
                 if files.is_empty() {
-                    rec.skip(script_near::NAME, &format!("no near files; {left} left to CI"));
+                    rec.skip(
+                        script_near::NAME,
+                        &format!("no near files; {left} left to CI"),
+                    );
                     return;
                 }
                 let n = files.len();

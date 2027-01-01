@@ -1326,10 +1326,7 @@ pub fn handle_verify(
 ) -> Result<i32> {
     let stage: Option<pipeline::Stage> = stage.map(Into::into);
     if before_pr
-        && (summary
-            || defer
-            || device_on_base
-            || stage.is_some_and(|s| s != pipeline::Stage::Test))
+        && (summary || defer || device_on_base || stage.is_some_and(|s| s != pipeline::Stage::Test))
     {
         eprintln!(
             "`pipeline verify --before-pr` goes only with all stages or --stage test, and not \
