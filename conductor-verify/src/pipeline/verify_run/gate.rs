@@ -9,7 +9,8 @@
 //!
 //! After verify's record and before CI's results comes what an earlier step ran and passed on
 //! this commit (#4706, [`super::kept_checks`]), with the same scope ([`scope_of`]) and the same
-//! deciding files. [`Run::settle`] keeps the passes of a finished stage there.
+//! deciding files. [`Run::settle`] keeps the passes of a finished stage there. A `ran:` step CI
+//! failed goes before both (#4780).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -149,6 +150,11 @@ fn plural(n: usize) -> &'static str {
     }
 }
 
+/// The summary of a check whose `ran:` step CI's `job` failed.
+pub(super) fn ci_failed(job: &str) -> String {
+    format!("{} failed it on this commit", job_name(job))
+}
+
 pub(super) fn job_name(job: &str) -> String {
     if job.is_empty() {
         "CI".to_string()
@@ -268,7 +274,7 @@ impl Run<'_> {
             Some(g) => g.evidence.verdict(name, self.same_scope(&g.narrow, name)),
         };
         let kept = match verdict {
-            Verdict::Verified => None,
+            Verdict::Verified | Verdict::CiFailed(_) => None,
             _ => self.kept(name),
         };
         let Some(g) = self.gate.as_mut() else {
@@ -291,7 +297,7 @@ impl Run<'_> {
                 Gated::Pass
             }
             Verdict::CiFailed(CiCheck { job, url, .. }) => {
-                let why = format!("{} failed it on this commit", job_name(&job));
+                let why = ci_failed(&job);
                 g.note(name, ci_source(&job, &url), &why);
                 rec.fail(name, &why, 0, &format!("See {url}"), &[]);
                 Gated::Fail

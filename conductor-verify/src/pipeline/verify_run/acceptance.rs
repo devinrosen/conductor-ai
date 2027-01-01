@@ -17,6 +17,10 @@
 //! - It stops at the first stage that fails. The later checks the evidence doesn't cover are
 //!   reported as `not_run`.
 //! - With `list` nothing runs: `left` names the checks that would.
+//! - A `ran:` step CI failed on this commit fails its check, also when verify or an earlier step
+//!   passed it (#4780). One for a name that isn't among the checks (a name verify doesn't have,
+//!   such as `pipeline base tests`) is added to the `checks` part as a failed check of stage
+//!   `ci`, with CI's job and link.
 //! - With `proof_tests` it also says, for each test the PR lists as the proof of a criterion,
 //!   whether it exists and passed on this commit ([`proof_tests`](super::proof_tests), #4365).
 //!   Each part answers from its own checks. That never changes the checks' result.
@@ -28,7 +32,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use super::evidence::Evidence;
-use super::gate::{Gate, Source};
+use super::gate::{ci_failed, Gate, Source};
 use super::host::VerifyHost;
 use super::kept_checks::{Keeper, RanIn};
 use super::memo::{deciders, DeciderInputs};
@@ -281,6 +285,37 @@ fn collect(
     out
 }
 
+/// A failed check for each `ran:` step CI failed whose name isn't among `checks` (#4780).
+fn ci_only_failures(
+    run: &Run<'_>,
+    checks: &[AcceptanceCheck],
+    head: &str,
+) -> Vec<AcceptanceCheck> {
+    let Some(gate) = run.gate.as_ref() else {
+        return Vec::new();
+    };
+    gate.evidence
+        .ci_failures()
+        .filter(|(name, _)| !checks.iter().any(|c| &c.name == *name))
+        .map(|(name, ci)| AcceptanceCheck {
+            name: name.clone(),
+            stage: "ci".to_string(),
+            status: "fail".to_string(),
+            summary: ci_failed(&ci.job),
+            reason: format!("CI's `ran: {name}` step failed on this commit"),
+            commit: head.to_string(),
+            source: "ci".to_string(),
+            step: String::new(),
+            run_id: String::new(),
+            job: ci.job.clone(),
+            url: ci.url.clone(),
+            tests: Vec::new(),
+            detail: format!("See {}", ci.url),
+            seconds: 0,
+        })
+        .collect()
+}
+
 /// The checks earlier steps passed on `head` (#4706); `None` when the tree isn't clean or there is
 /// no git dir.
 fn keeper(opts: &AcceptanceOptions, head: &str) -> Option<Keeper> {
@@ -424,6 +459,10 @@ pub(super) fn run_acceptance_with(
         if device_left.is_empty() || rec.failed() {
             checks.extend(listed.into_iter().filter(|c| c.status != "left"));
         }
+    }
+    if opts.part == Part::Checks {
+        let failed_in_ci = ci_only_failures(&run, &checks, &head);
+        checks.extend(failed_in_ci);
     }
     let proof_tests = match opts.proof_tests.as_deref().filter(|_| !opts.list) {
         None => Vec::new(),

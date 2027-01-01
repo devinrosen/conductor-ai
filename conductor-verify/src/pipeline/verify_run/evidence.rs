@@ -15,6 +15,10 @@
 //! `verified` and `ci` are null when there is nothing to go by, and the notes say why. Whatever
 //! can't be read counts as absent: a check then runs on the machine. `pipeline verify` never uses
 //! evidence.
+//!
+//! A `ran: <check>` step CI failed on the commit fails the check, also when verify passed it
+//! here, and also for a name verify doesn't have (#4780): the repo declared that CI's result for
+//! it counts. A skipped, cancelled or unfinished step changes nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -187,9 +191,26 @@ impl Evidence {
         }
     }
 
+    /// The `ran:` steps CI failed on this commit, by check name; none without a CI report.
+    pub fn ci_failures(&self) -> impl Iterator<Item = (&String, &CiCheck)> {
+        self.ci
+            .iter()
+            .flat_map(|c| c.checks.iter())
+            .filter(|(_, c)| c.result == CiResult::Fail)
+    }
+
     /// What the evidence says about `check`, any but the nextest ones, whose tests are compared
-    /// one by one. verify's record comes first: with it, CI isn't asked.
+    /// one by one. A failure in CI comes first (#4780), then verify's record: with a pass in it,
+    /// CI's pass or an unfinished step doesn't matter.
     pub fn verdict(&self, check: &str, same_scope: bool) -> Verdict {
+        if let Some(failed) = self
+            .ci
+            .as_ref()
+            .and_then(|c| c.checks.get(check))
+            .filter(|c| c.result == CiResult::Fail)
+        {
+            return Verdict::CiFailed(failed.clone());
+        }
         let Some(verify) = self.not_verified(check, same_scope) else {
             return Verdict::Verified;
         };
@@ -303,6 +324,21 @@ mod tests {
             "no record; CI has no `ran: renamed` step on this commit"
         );
         assert!(e.ci_tests().unwrap_err().contains("no list"));
+    }
+
+    #[test]
+    fn a_failure_in_ci_goes_before_verifys_record_and_an_unfinished_step_doesnt() {
+        let step = |r: &str| serde_json::json!({"result": r, "job": "J", "url": "https://x"});
+        let e = load(serde_json::json!({"head": HEAD, "verified": ["a", "b", "c", "d"],
+            "ci": {"checks": {"a": step("fail"), "b": step("pending"), "c": step("not_run"),
+                              "d": step("pass"), "pipeline base tests": step("fail")}}}));
+        assert!(matches!(e.verdict("a", true), Verdict::CiFailed(c) if c.url == "https://x"));
+        assert_eq!(e.verdict("b", true), Verdict::Verified);
+        assert_eq!(e.verdict("c", true), Verdict::Verified);
+        assert_eq!(e.verdict("d", true), Verdict::Verified);
+        let failed: Vec<&String> = e.ci_failures().map(|(n, _)| n).collect();
+        assert_eq!(failed, ["a", "pipeline base tests"]);
+        assert_eq!(Evidence::none("x").ci_failures().count(), 0);
     }
 
     #[test]
