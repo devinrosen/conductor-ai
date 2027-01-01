@@ -617,7 +617,9 @@ if [ -n "$_CASE_TEXT" ]; then
   if git rev-parse --git-dir >/dev/null 2>&1; then
     die "--case: its empty folder $TEST_TMP/cwd is inside a git repo"
   fi
+  # set -T: bash 3.2 (macOS) doesn't pass the trap on to a `( … )` with extdebug alone.
   shopt -s extdebug
+  set -T
   # The trap's last status decides: not 0 skips the command. `break` runs here, in the loop's scope.
   trap 'if [ "${_CASE_SKIP:-0}" = 1 ]; then _case_debug "${#BASH_SOURCE[@]}" "$LINENO"; case $? in 0) true ;; 1) false ;; *) break 2>/dev/null; false ;; esac; fi' DEBUG
 fi
