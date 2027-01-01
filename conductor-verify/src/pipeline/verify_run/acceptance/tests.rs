@@ -209,6 +209,67 @@ fn a_failure_in_ci_fails_without_a_run_and_lists_the_rest() {
 }
 
 #[test]
+fn a_failure_in_ci_fails_a_check_verify_passed_here() {
+    let c = Case::new();
+    let all = json!([c.lint, c.test, c.device]);
+    let fail = json!({"result": "fail", "job": "Lint", "url": "https://ci/2"});
+    let e = c.evidence(all, json!({"checks": {(c.lint.as_str()): fail}}));
+    let r = c.run(Part::Checks, Some(e));
+    assert!(!r.passed);
+    assert_eq!(c.ran(), (0, 0, 0));
+    let k = check(&r, &c.lint);
+    assert_eq!((k.status.as_str(), k.source.as_str()), ("fail", "ci"));
+    assert_eq!((k.job.as_str(), k.url.as_str()), ("Lint", "https://ci/2"));
+    assert_eq!(k.summary, "CI job `Lint` failed it on this commit");
+}
+
+#[test]
+fn an_unfinished_or_skipped_step_in_ci_leaves_verifys_pass() {
+    let c = Case::new();
+    let all = json!([c.lint, c.test, c.device]);
+    let step = |r: &str| json!({"result": r, "job": "Checks", "url": "https://ci/1"});
+    let e = c.evidence(
+        all,
+        json!({"checks": {(c.lint.as_str()): step("pending"), (c.test.as_str()): step("not_run")}}),
+    );
+    let r = c.run(Part::Checks, Some(e));
+    assert!(r.passed);
+    assert_eq!(c.ran(), (0, 0, 0));
+    for name in [&c.lint, &c.test] {
+        assert_eq!(check(&r, name).source, "verify");
+    }
+}
+
+#[test]
+fn a_failure_in_ci_of_a_name_verify_doesnt_have_is_a_failed_check() {
+    let c = Case::new();
+    let all = json!([c.lint, c.test, c.device]);
+    let fail = json!({"result": "fail", "job": "Pipeline Base", "url": "https://ci/3"});
+    let e = c.evidence(all, json!({"checks": {"pipeline base tests": fail}}));
+    for list in [false, true] {
+        let r = result(&c.sc, Part::Checks, None, Some(e.clone()), list);
+        assert!(!r.passed, "list {list}");
+        let k = check(&r, "pipeline base tests");
+        assert_eq!(
+            (k.status.as_str(), k.source.as_str(), k.stage.as_str()),
+            ("fail", "ci", "ci")
+        );
+        assert_eq!(
+            (k.job.as_str(), k.url.as_str()),
+            ("Pipeline Base", "https://ci/3")
+        );
+        assert_eq!(k.commit, c.sc.head());
+        assert!(k.detail.contains("https://ci/3"));
+        assert!(r.left.is_empty(), "{:?}", r.left);
+        assert_eq!(check(&r, &c.lint).source, "verify");
+    }
+    assert_eq!(c.ran(), (0, 0, 0));
+    let r = c.run(Part::Device, Some(e));
+    assert!(r.passed, "the device part doesn't add it again");
+    assert!(r.checks.iter().all(|k| k.name != "pipeline base tests"));
+}
+
+#[test]
 fn a_failing_check_gives_its_output() {
     let c = Case::new();
     std::fs::write(&c.sc.fail_flag, "").unwrap();
@@ -547,6 +608,22 @@ fn verifys_record_goes_before_an_earlier_step_and_that_before_ci() {
     assert_eq!(check(&r, &c.lint).source, "verify");
     assert_eq!(check(&r, &c.test).source, "earlier_step");
     assert_eq!(c.ran(), (1, 1, 0));
+}
+
+#[test]
+fn a_failure_in_ci_goes_before_an_earlier_steps_pass() {
+    let c = Case::new();
+    step(&c, Part::Checks, "approval-checks");
+    let fail = json!({"result": "fail", "job": "Checks", "url": "https://ci/1"});
+    let e = c.evidence(Value::Null, json!({"checks": {(c.lint.as_str()): fail}}));
+    let r = done(
+        in_step(options(&c.sc, Part::Checks), "acceptance-checks"),
+        Some(e),
+    );
+    assert!(!r.passed);
+    let k = check(&r, &c.lint);
+    assert_eq!((k.status.as_str(), k.source.as_str()), ("fail", "ci"));
+    assert_eq!(c.ran(), (1, 1, 0), "nothing ran again");
 }
 
 #[test]

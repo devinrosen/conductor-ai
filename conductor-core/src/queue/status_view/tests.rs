@@ -458,3 +458,129 @@ fn keep_drops_finished_items_in_brief_and_counts_them() {
     assert_eq!(full.keep(&mut entries), 0);
     assert_eq!(entries.len(), all.len());
 }
+
+/// alpha's main held and beta's release/1.0 with a run going on, both current, and alpha's
+/// release/1.0 with nothing to do.
+fn bases_on_record(conn: &Connection) {
+    queue::seed_passed_base(conn, "r1", "main", |s| {
+        s.held_at = Some("2026-06-01T12:00:00Z".into())
+    });
+    queue::seed_passed_base(conn, "r1", "release/1.0", |_| {});
+    queue::seed_passed_base(conn, "r2", "release/1.0", |s| s.run_id = Some("run".into()));
+}
+
+fn view_of(conn: &Connection, config: &Config, f: StatusFilter, brief: bool) -> StatusView {
+    StatusView {
+        filter: f.resolve(conn, config).unwrap(),
+        brief,
+        count_hidden: false,
+    }
+}
+
+#[test]
+fn brief_and_open_json_list_only_the_current_bases() {
+    let (conn, config) = repos();
+    bases_on_record(&conn);
+    let runner = RunnerStatus::default();
+    for (open, brief) in [(false, true), (true, false), (true, true)] {
+        let view = view_of(&conn, &config, filter(&[], None, open), brief);
+        assert_eq!(view.suites_shown(), SuitesShown::Current);
+        let json = parts_json(&conn, &view, mixed(), &runner);
+        assert_eq!(
+            queue::suite_bases(&json).unwrap(),
+            ["alpha main", "beta release/1.0"],
+            "open {open}, brief {brief}"
+        );
+    }
+}
+
+#[test]
+fn brief_and_open_json_have_no_branch_suites_key_when_no_base_is_current() {
+    let (conn, config) = repos();
+    queue::seed_passed_base(&conn, "r1", "release/1.0", |_| {});
+    queue::seed_passed_base(&conn, "r2", "release/0.9", |_| {});
+    let runner = RunnerStatus::default();
+    for (open, brief) in [(false, true), (true, false)] {
+        let view = view_of(&conn, &config, filter(&[], None, open), brief);
+        let json = parts_json(&conn, &view, mixed(), &runner);
+        assert!(json.get("branch_suites").is_none(), "{json}");
+    }
+    // The full JSON still lists both.
+    let json = parts_json(&conn, &StatusView::default(), mixed(), &runner);
+    assert_eq!(
+        queue::suite_bases(&json).unwrap(),
+        ["alpha release/1.0", "beta release/0.9"]
+    );
+}
+
+#[test]
+fn the_full_json_lists_every_base_with_the_same_fields_as_before() {
+    let (conn, _) = repos();
+    bases_on_record(&conn);
+    let runner = RunnerStatus::default();
+    let view = StatusView::default();
+    assert_eq!(view.suites_shown(), SuitesShown::All);
+    let json = parts_json(&conn, &view, mixed(), &runner);
+    let mut before = status_json_with(
+        &mixed(),
+        &runner,
+        &WatchModeStatus::off(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    branch_suites::add_to_status_json(&conn, &mut before).unwrap();
+    assert_eq!(json, before);
+    assert_eq!(
+        json["branch_suites"],
+        serde_json::to_value(branch_suites::status_rows(&conn).unwrap()).unwrap()
+    );
+    assert_eq!(
+        queue::suite_bases(&json).unwrap(),
+        ["alpha main", "alpha release/1.0", "beta release/1.0"]
+    );
+}
+
+#[test]
+fn repo_and_base_narrow_the_bases_in_each_form() {
+    let (conn, config) = repos();
+    bases_on_record(&conn);
+    let runner = RunnerStatus::default();
+    let bases = |f: StatusFilter, brief: bool| {
+        let view = view_of(&conn, &config, f, brief);
+        queue::suite_bases(&parts_json(&conn, &view, mixed(), &runner))
+    };
+    // Every base: the full JSON.
+    assert_eq!(
+        bases(filter(&["alpha"], None, false), false).unwrap(),
+        ["alpha main", "alpha release/1.0"]
+    );
+    assert_eq!(
+        bases(filter(&[], Some("release/1.0"), false), false).unwrap(),
+        ["alpha release/1.0", "beta release/1.0"]
+    );
+    // Only the current ones: brief and open.
+    for (open, brief) in [(false, true), (true, false)] {
+        assert_eq!(
+            bases(filter(&["alpha"], None, open), brief).unwrap(),
+            ["alpha main"]
+        );
+        assert_eq!(
+            bases(filter(&[], Some("release/1.0"), open), brief).unwrap(),
+            ["beta release/1.0"]
+        );
+        assert_eq!(
+            bases(filter(&["alpha"], Some("release/1.0"), open), brief),
+            None
+        );
+    }
+    // The text form's rows and count follow the scope too.
+    let scoped = filter(&["alpha"], None, false)
+        .resolve(&conn, &config)
+        .unwrap();
+    let rows = scoped.suite_rows(&conn, SuitesShown::Current).unwrap();
+    assert_eq!(rows.rows.len(), 1);
+    assert_eq!(rows.left_out, 1);
+    let rows = scoped.suite_rows(&conn, SuitesShown::All).unwrap();
+    assert_eq!(rows.rows.len(), 2);
+    assert_eq!(rows.left_out, 0);
+}

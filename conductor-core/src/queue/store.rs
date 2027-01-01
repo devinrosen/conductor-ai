@@ -616,6 +616,18 @@ pub(crate) fn unfinished_ticket_numbers(
         .collect())
 }
 
+/// `(repo ID, base branch)` of each queue item that isn't finished: a base with one is current
+/// in `queue status` (#4782).
+pub(crate) fn unfinished_bases(
+    conn: &Connection,
+) -> Result<std::collections::HashSet<(String, String)>> {
+    Ok(list_live_items(conn)?
+        .into_iter()
+        .filter(|item| !item.state.is_finished())
+        .map(|item| (item.repo_id, item.base_branch))
+        .collect())
+}
+
 /// `(repo ID, ticket number)` of each ticket with a queue item that has started
 /// ([`QueueItem::has_started`]), finished items included, for a milestone's `worked_here`
 /// (#4716). A ticket whose source ID isn't a number is left out. Only the items of the tickets
