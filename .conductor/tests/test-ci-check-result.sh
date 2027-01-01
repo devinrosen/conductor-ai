@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ci-check-result.sh against a stub gh: a CI check's result for one commit, and a path-filtered
-# job that reported success without running its step (#3684).
+# job that reported success without running its step (#3684). Of two runs of a check or workflow on
+# the commit, the newest counts, so a cancelled older one doesn't (#4775).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -126,6 +127,36 @@ assert_stdout_contains "result=pass"
 assert_stdout_contains "job/50"
 assert_eq "yes" "$(grep "actions/jobs/50" "$stub/calls" >/dev/null && echo yes || echo no)" "reads the newest run's job"
 
+# run_of ID STATUS CONCLUSION — a check run of Pipeline Scripts on the sha.
+run_of() {
+  jq -nc --argjson id "$1" --arg s "$2" --arg c "$3" '{id: $id, name: "Pipeline Scripts", status: $s,
+    conclusion: (if $c == "" then null else $c end), html_url: "https://github.com/o/r/actions/runs/\($id)/job/\($id)"}'
+}
+
+case_begin "a check cancelled on the sha's older run and passed on its newer one is passed (#4775)"
+new_case
+runs "[$(run_of 40 completed cancelled),$(run_of 41 completed success)]"
+run_ccr "$SHA" "Pipeline Scripts"
+assert_exit 0
+assert_stdout_contains "result=pass"
+assert_stdout_contains "job/41"
+
+case_begin "a check cancelled on the sha's older run and pending on its newer one is pending (#4775)"
+new_case
+runs "[$(run_of 40 completed cancelled),$(run_of 41 queued "")]"
+run_ccr "$SHA" "Pipeline Scripts"
+assert_exit 3
+assert_stdout_contains "result=pending"
+assert_stdout_contains "job/41"
+
+case_begin "a check whose newest run on the sha was cancelled is failed, as today (#4775)"
+new_case
+runs "[$(run_of 41 completed cancelled),$(run_of 40 completed success)]"
+run_ccr "$SHA" "Pipeline Scripts"
+assert_exit 1
+assert_stdout_contains "result=fail"
+assert_stdout_contains "job/41"
+
 case_begin "a check run of another name is ignored"
 new_case
 runs "[{\"id\":42,\"name\":\"Pipeline Scripts (other)\",\"status\":\"completed\",\"conclusion\":\"success\",\"html_url\":\"$URL\"}]"
@@ -247,6 +278,39 @@ job 101 A completed '[["c","success"],["ran: one","success"]]'
 job 102 A completed '[["c","failure"],["ran: one","skipped"]]'
 run_report
 report_jq '.runs == 1 and .checks.one.result == "fail"'
+
+# two_runs STATUS — two runs of workflow 1 on the commit: 101, finished, and the newer 102 with STATUS.
+two_runs() {
+  actions completed "$1"
+  jq -c '.workflow_runs[].workflow_id = 1' "$stub/actions.json" > "$stub/tmp" && mv "$stub/tmp" "$stub/actions.json"
+}
+
+case_begin "--report: a job cancelled in the older run and passed in the newer one is passed (#4775)"
+new_case
+two_runs completed
+job 101 A completed '[["c","cancelled"],["ran: one","skipped"]]'
+job 102 A completed '[["c","success"],["ran: one","success"]]'
+run_report
+assert_exit 0
+report_jq '.runs == 1 and .complete and .checks.one.result == "pass" and .checks.one.url == "https://ci/job/A"'
+
+case_begin "--report: a job cancelled in the older run and still running in the newer one is pending (#4775)"
+new_case
+two_runs in_progress
+job 101 A completed '[["c","cancelled"],["ran: one","skipped"]]'
+job 102 A in_progress '[["c",null],["ran: one",null]]'
+run_report
+assert_exit 0
+report_jq '.runs == 1 and .complete == false and .checks.one.result == "pending"'
+
+case_begin "--report: a job cancelled in the newest run doesn't count as run, as today (#4775)"
+new_case
+two_runs completed
+job 101 A completed '[["c","success"],["ran: one","success"]]'
+job 102 A completed '[["c","cancelled"],["ran: one","skipped"]]'
+run_report
+assert_exit 0
+report_jq '.runs == 1 and .checks.one.result == "not_run"'
 
 case_begin "--report: the test lists and the base commit are read from the artifacts"
 new_case

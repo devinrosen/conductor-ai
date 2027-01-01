@@ -19,6 +19,9 @@
 # pending until WAIT_TIMEOUT, which ends as still running, never green. When the rules can't be
 # read it warns once and waits only for the required checks gh reports.
 #
+# Only the checks of the PR's head count, and a cancelled check that a newer run of the same commit
+# replaced counts as that newer run (read_required_checks in lib-pr-checks.sh, #4775).
+#
 # When no check is reported and none is named, and the PR's base branch says `[ci] runs_on_prs =
 # false` in .conductor/pipeline.toml (the repo's PRs run no CI, #3812; pr_runs_no_ci in
 # lib-pr-checks.sh), it doesn't wait out EMPTY_GRACE. Reported and named checks always count.

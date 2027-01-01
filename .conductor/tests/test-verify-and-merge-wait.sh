@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # wait-for-pr-checks.sh end to end against the stub gh of lib-verify-and-merge.sh: its wait for
 # the required checks, checks that aren't required (#4105), its progress lines (#4329), ON_FAIL=report
-# (#4216), the base branch's required contexts from its rules (#4269) and a PR that starts to
-# conflict with its base (#4628). The rerun of a check that failed on an infrastructure error is
-# in test-ci-rerun.sh.
+# (#4216), the base branch's required contexts from its rules (#4269), a PR that starts to
+# conflict with its base (#4628) and a cancelled check that a newer run of the head replaced
+# (#4775). The rerun of a check that failed on an infrastructure error is in test-ci-rerun.sh.
 #
 # Scripts: .conductor/scripts/wait-for-pr-checks.sh, .conductor/scripts/check-pr-ready.sh.
 # Split from test-verify-and-merge.sh (#4696); the stub gh and the helpers these files share are in
@@ -313,6 +313,53 @@ seq 1 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"fail"}]' 1
 run_wait REQUIRED_CHECKS="Clippy,Test"
 assert_exit 1
 assert_stderr_contains "required check failing on ${head:0:7}: Test"
+
+# cancelled_then [STATUS CONCLUSION] — Test is listed as cancelled (check run 11, of the head), and
+# the head has a newer run 12 of it with STATUS and CONCLUSION, or none without them (#4775).
+TEST_11="https://github.com/o/r/actions/runs/5/job/11"
+TEST_12="https://github.com/o/r/actions/runs/6/job/12"
+cancelled_then() {
+  seq 0 "[{\"name\":\"Clippy\",\"bucket\":\"pass\"},{\"name\":\"Test\",\"bucket\":\"cancel\",\"link\":\"$TEST_11\"}]" 1
+  jq -n --arg l11 "$TEST_11" --arg l12 "$TEST_12" --arg s "${1:-}" --arg c "${2:-}" '{check_runs: (
+    [{id: 11, name: "Test", status: "completed", conclusion: "cancelled", html_url: $l11}]
+    + (if $s == "" then [] else [{id: 12, name: "Test", status: $s,
+         conclusion: (if $c == "" then null else $c end), html_url: $l12}] end))}' \
+    > "$stub/head_check_runs.json"
+}
+
+case_begin "wait: a check cancelled on the head's older run and passed on its newer one is passed (#4775)"
+new_case
+cancelled_then completed success
+run_wait REQUIRED_CHECKS="Clippy,Test"
+assert_exit 0
+assert_marker checks_green
+grep -q "/commits/$head/check-runs?check_name=Test&" "$stub/check_runs.calls" \
+  || fail "the head's runs of Test weren't read: $(cat "$stub/check_runs.calls" 2>/dev/null)"
+
+case_begin "wait: a check cancelled on the head's older run and pending on its newer one is pending (#4775)"
+new_case
+cancelled_then queued ""
+run_wait REQUIRED_CHECKS="Clippy,Test" WAIT_TIMEOUT=0
+assert_exit 1
+assert_stderr_contains "required checks still running on ${head:0:7} after"
+assert_stderr_contains "Test"
+case "$STDERR" in *"failing"*) fail "a pending newer run read as failing: $STDERR" ;; esac
+
+case_begin "wait: a check whose newest run on the head was cancelled is failed, as today (#4775)"
+new_case
+cancelled_then
+run_wait REQUIRED_CHECKS="Clippy,Test"
+assert_exit 1
+assert_stderr_contains "required check failing on ${head:0:7}: Test"
+
+case_begin "wait: a cancelled check whose commit can't be read stays failed, with a note (#4775)"
+new_case
+cancelled_then completed success
+touch "$stub/check_run_fail"
+run_wait REQUIRED_CHECKS="Clippy,Test"
+assert_exit 1
+assert_stderr_contains "required check failing on ${head:0:7}: Test"
+assert_stderr_contains "Note: a cancelled check counts as failed"
 
 case_begin "wait: a required name not yet reported keeps waiting, then passes"
 new_case

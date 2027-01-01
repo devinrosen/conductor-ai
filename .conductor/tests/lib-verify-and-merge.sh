@@ -48,6 +48,10 @@
 #                 attempts 1 and 2 and every job's log (lib-ci-rerun.sh, #4304; without run.json
 #                 the calls fail). actions.calls written: one line per such call
 #   reruns        written: the arguments of each `gh run rerun`, which moves run.json to attempt 2
+#   check_run.json  `gh api repos/R/check-runs/ID`, a cancelled check run (default: that ID on the
+#                 PR's head); check_run_fail makes it fail. head_check_runs.json
+#                 `gh api repos/R/commits/SHA/check-runs?...`, the commit's runs of a name (default
+#                 none). check_runs.calls written: one line per either call (lib-pr-checks.sh, #4775)
 #   closed        written: one line per `gh issue close`
 #   norepo        written: one line per call (but `repo view`, and a `gh api` whose path names
 #                 the repo) that came without --repo
@@ -147,6 +151,16 @@ case "$1 $2" in
   "api --allow-escape-sequences") echo "$*" >> "$d/actions.calls"; cat "$d/job.log"; exit $? ;;
   "api repos/"*)
     case "$2" in
+      */commits/*/check-runs"?"*)
+        echo "$2" >> "$d/check_runs.calls"
+        if [ -f "$d/head_check_runs.json" ]; then cat "$d/head_check_runs.json"; else echo '{"check_runs":[]}'; fi
+        exit 0 ;;
+      */check-runs/[0-9]|*/check-runs/[0-9]*[0-9])
+        echo "$2" >> "$d/check_runs.calls"
+        [ -f "$d/check_run_fail" ] && { echo "gh stub: HTTP 502 check run" >&2; exit 1; }
+        if [ -f "$d/check_run.json" ]; then cat "$d/check_run.json"
+        else jq -nc --arg id "${2##*/}" --arg h "$(jq -r '.headRefOid' "$d/pr.json")" '{id: ($id | tonumber), head_sha: $h}'; fi
+        exit 0 ;;
       */actions/runs/*|*/check-runs/*)
         echo "$*" >> "$d/actions.calls"
         case "$2" in

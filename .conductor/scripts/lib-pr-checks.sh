@@ -15,11 +15,20 @@
 #   CHECKS_RAW, CHECKS_RAW_ERROR and CHECKS_RAW_EXIT are gh's stdout, stderr and exit status as
 #   they were. An answer that is empty or cut off gives an empty CHECKS too, and only they tell it
 #   from "no checks" (#4126).
+#   A check gh lists as cancelled counts as the newest run of that check on its commit (#4775):
+#   gh pr checks reads the PR's head only, so a run of an older commit never counts, but it keeps
+#   one run per name by startedAt, and a queued run has none, so after a close and reopen the
+#   cancelled older run of the same commit wins over its newer one. For an entry with bucket
+#   cancel and an Actions job link, the check run's commit is read (repos/R/check-runs/ID), then
+#   that commit's runs of the name (repos/R/commits/SHA/check-runs?check_name=...). When one has a
+#   higher ID, its bucket and link replace the entry's, mapped as gh maps them. A cancelled check
+#   with no newer run, or a lookup that fails (one Note on stderr), stays cancel: failed.
 #
 # read_all_checks PR_NUMBER [REPO]
 #   Reads every check, required or not (#4105). Sets ALL_CHECKS to a JSON array of
 #   {name, bucket, link} and returns 0, or returns 1 with the reason in ALL_CHECKS_ERROR, by the
-#   same rules as read_required_checks, whose variables it leaves alone.
+#   same rules as read_required_checks, whose variables it leaves alone. A cancelled check is read
+#   as in read_required_checks.
 #
 # pr_runs_no_ci BASE_BRANCH
 #   Returns 0 only when .conductor/pipeline.toml on origin/BASE_BRANCH says that the repo's
@@ -96,6 +105,47 @@ _read_pr_checks() {
     fi
   fi
   rm -f "${err_file}"
+  _newest_of_cancelled "${repo}"
+  return 0
+}
+
+# _newest_of_cancelled REPO
+#   Replaces each cancelled entry of _PR_CHECKS that has an Actions job link by the newest run of
+#   its name on its commit, when that is a newer one (read_required_checks, #4775). The job ID in
+#   the link is the check run's ID. Anything that can't be read leaves the entry as it is.
+_newest_of_cancelled() {
+  local repo="${1:-}" cancelled first sha name id runs newest err_file failed=""
+  [ -n "${repo}" ] || repo='{owner}/{repo}'
+  cancelled=$(printf '%s' "${_PR_CHECKS}" | jq -r '.[] | select(.bucket == "cancel")
+    | (.link // "" | capture("/actions/runs/[0-9]+/job/(?<id>[0-9]+)")?) as $m
+    | select($m != null) | "\($m.id)\t\(.name)"' 2>/dev/null) || return 0
+  [ -n "${cancelled}" ] || return 0
+  first="${cancelled%%$'\t'*}"
+  err_file=$(mktemp "${TMPDIR:-/tmp}/pr_checks_cancel_err.XXXXXX")
+  sha=$(gh_retry gh api "repos/${repo}/check-runs/${first}" 2>"${err_file}" \
+    | jq -r '.head_sha // empty' 2>/dev/null) || sha=""
+  if [ -z "${sha}" ]; then
+    failed="could not read the commit of check run ${first}: $(head -c 200 "${err_file}" | tr '\r\n' '  ')"
+  else
+    while IFS=$'\t' read -r id name; do
+      runs=$(gh_retry gh api "repos/${repo}/commits/${sha}/check-runs?check_name=$(jq -rn --arg n "${name}" '$n | @uri')&filter=all&per_page=100" 2>"${err_file}") \
+        && newest=$(printf '%s' "${runs}" | jq -ce --argjson id "${id}" '
+          (.check_runs | max_by(.id)) as $r | if $r == null or $r.id <= $id then {} else
+          {link: $r.html_url, bucket: (if $r.status != "completed" then "pending"
+            else {success: "pass", skipped: "skipping", neutral: "skipping", cancelled: "cancel",
+                  stale: "pending"}[$r.conclusion // ""] // "fail" end)} end' 2>/dev/null) || {
+        failed="could not read the runs of ${name} on ${sha}: $(head -c 200 "${err_file}" | tr '\r\n' '  ')"
+        continue
+      }
+      [ "${newest}" != "{}" ] || continue
+      runs=$(printf '%s' "${_PR_CHECKS}" | jq -c --arg name "${name}" --arg id "${id}" --argjson n "${newest}" '
+        map(if .name == $name and .bucket == "cancel" and ((.link // "") | test("/job/\($id)$")) then . + $n else . end)') \
+        && _PR_CHECKS="${runs}"
+    done <<< "${cancelled}"
+  fi
+  gh_retry_relay_marker "${err_file}"
+  rm -f "${err_file}"
+  [ -z "${failed}" ] || echo "Note: a cancelled check counts as failed, as gh lists it: ${failed}" >&2
   return 0
 }
 

@@ -15,6 +15,9 @@ BIN=$(scratch_dir)
 #   rules            the contexts the default branch's rules require, one per line
 #   jobs.json        the jobs of CI's one run; no_report makes the list of runs fail
 #   lists/           the passed-tests artifact (none without the folder)
+#   check_run.json   `api repos/o/r/check-runs/ID`, the cancelled check run (the call fails without it)
+#   head_check_runs.json  `api repos/o/r/commits/SHA/check-runs?...`, its commit's runs of the name
+#                    (lib-pr-checks.sh reads a cancelled check as its newest run, #4775)
 cat > "$BIN/gh" <<'STUB'
 #!/usr/bin/env bash
 d="$STUB_DIR"
@@ -35,6 +38,12 @@ case "$*" in
   "api repos/o/r/actions/runs/5/artifacts"*)
     if [ -d "$d/lists" ]; then echo '{"artifacts": [{"id": 1, "name": "passed-tests", "expired": false}]}'; else echo '{"artifacts": []}'; fi ;;
   "run download 5 -R o/r -n passed-tests -D "*) cp "$d/lists/"* "$9/" ;;
+  "api repos/o/r/check-runs/"[0-9]*)
+    [ -f "$d/check_run.json" ] || { echo "gh stub: HTTP 404 not found" >&2; exit 1; }
+    cat "$d/check_run.json" ;;
+  "api repos/o/r/commits/"*"/check-runs?"*)
+    [ -f "$d/head_check_runs.json" ] || { echo "gh stub: HTTP 404 not found" >&2; exit 1; }
+    cat "$d/head_check_runs.json" ;;
   *) echo "gh stub: unexpected call: $*" >&2; exit 1 ;;
 esac
 STUB
@@ -292,6 +301,53 @@ for bucket in fail cancel; do
   assert_eq "" "$(cat "$STUB_DIR/local")" "local commands"
   assert_not_edited
 done
+
+# cancelled_test [STATUS CONCLUSION] — Test is listed as cancelled (check run 11 of the release
+# commit); the commit has a newer run 12 with STATUS and CONCLUSION, or none without them (#4775).
+TEST_11="https://github.com/o/r/actions/runs/5/job/11"
+TEST_12="https://github.com/o/r/actions/runs/6/job/12"
+cancelled_test() {
+  local listed
+  listed=$(jq -nc --arg l "$TEST_11" '{name: "Test", bucket: "cancel", link: $l}')
+  echo "[$listed]" > "$STUB_DIR/required.json"
+  echo "[$listed, {\"name\": \"Pipeline Base\", \"bucket\": \"pass\", \"link\": \"https://ci/base\"}]" > "$STUB_DIR/all.json"
+  jq -n --arg h "$HEAD" '{id: 11, head_sha: $h}' > "$STUB_DIR/check_run.json"
+  jq -n --arg l11 "$TEST_11" --arg l12 "$TEST_12" --arg s "${1:-}" --arg c "${2:-}" '{check_runs: (
+    [{id: 11, name: "Test", status: "completed", conclusion: "cancelled", html_url: $l11}]
+    + (if $s == "" then [] else [{id: 12, name: "Test", status: $s,
+         conclusion: (if $c == "" then null else $c end), html_url: $l12}] end))}' \
+    > "$STUB_DIR/head_check_runs.json"
+}
+
+case_begin "a check cancelled on the head's older run and passed on its newer one is passed (#4775)"
+setup
+cancelled_test completed success
+checks
+assert_exit 0
+case "$STDERR" in *"was cancelled"*|*"haven't finished"*) fail "the newer run didn't count: $STDERR" ;; esac
+grep -q "check-runs?check_name=Test&" "$STUB_DIR/gh_calls" || fail "the commit's runs weren't read: $(cat "$STUB_DIR/gh_calls")"
+
+case_begin "a check cancelled on the head's older run and pending on its newer one is pending (#4775)"
+setup
+cancelled_test queued ""
+checks
+assert_stop "haven't finished" "\`Test\` ($TEST_12)"
+assert_eq "" "$(cat "$STUB_DIR/local")" "local commands"
+
+case_begin "a check whose newest run on the head was cancelled is failed, as today (#4775)"
+setup
+cancelled_test
+checks
+assert_stop "\`Test\` was cancelled ($TEST_11)"
+assert_eq "" "$(cat "$STUB_DIR/local")" "local commands"
+
+case_begin "a cancelled check whose runs can't be looked up stays failed, with a note (#4775)"
+setup
+cancelled_test completed success
+rm "$STUB_DIR/check_run.json"
+checks
+assert_stop "\`Test\` was cancelled ($TEST_11)"
+assert_stderr_contains "Note: a cancelled check counts as failed"
 
 case_begin "a check CI's report calls failed stops, whatever the PR's checks say"
 setup

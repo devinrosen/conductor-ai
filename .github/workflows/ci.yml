@@ -10,6 +10,13 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# One run per PR (#4775): a new push cancels the PR's run that is still going. release.yml and
+# close-linked-issues.yml have no concurrency, so a release is never cancelled half-way;
+# pipeline::ci_steps checks both.
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 # What CI already ran (#4364): a step named "ran: <check>" says that the check of
 # `conductor pipeline verify` with that name ran and passed on this commit, so the merge workflow
 # doesn't run it again. It comes right after the step that runs the check and has the same `if`,
@@ -18,6 +25,10 @@ env:
 # verify: "cargo build --workspace" and "pipeline base tests" (#4368). conductor-verify's
 # pipeline::ci_steps tests check that every "ran:" step names what its job runs.
 # pipeline/README.md, "What CI already ran".
+#
+# Build caches (#4775): every Swatinem/rust-cache step here only reads (`save-if: false`), under a
+# `shared-key` that build-cache.yml saves on a push to main and release/**. A PR's own cache would
+# be its alone. docs/development.md, "CI and branch rules".
 jobs:
   changes:
     name: Detect Changes
@@ -72,12 +83,16 @@ jobs:
               - '.conductor/scripts/merged-suites.sh'
               - 'scripts/check-test-leftovers.sh'
               - '.github/workflows/ci.yml'
+              - '.github/workflows/build-cache.yml'
+              - '.github/workflows/release.yml'
+              - '.github/workflows/close-linked-issues.yml'
             # Each crate filter has the folders of the workspace crates its crate depends on, so a
             # change in conductor-base tests all of them (#4709; pipeline::ci_steps checks it).
             # .config/nextest.toml sets every test's time limit and rust-toolchain.toml the Rust
             # they are built with, so each crate filter has both. A conductor-core test compares
             # their versions with this file (#4370), so `core` has ci.yml too.
-            # conductor-verify's pipeline::ci_steps tests read ci.yml too (#4364), and one of its
+            # conductor-verify's pipeline::ci_steps tests read ci.yml too (#4364), and build-cache.yml,
+            # release.yml and close-linked-issues.yml (#4775), and one of its
             # pipeline::verify_run reads merged-suites.sh (#4403). conductor-core's settings_schema
             # test fails when the committed docs/schemas/ are out of date (#4425), and its
             # pipeline::pipeline_types test when the merge check's schemas or Python types are; a
@@ -90,6 +105,9 @@ jobs:
             verify:
               - '.conductor/scripts/merged-suites.sh'
               - '.github/workflows/ci.yml'
+              - '.github/workflows/build-cache.yml'
+              - '.github/workflows/release.yml'
+              - '.github/workflows/close-linked-issues.yml'
               - '.config/**'
               - 'rust-toolchain.toml'
               - 'conductor-verify/**'
@@ -231,6 +249,9 @@ jobs:
         run: rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.rust == 'true'
+        with:
+          shared-key: clippy
+          save-if: false
       - run: cargo clippy --workspace --all-targets -- -D warnings
         if: needs.changes.outputs.rust == 'true'
       - name: "ran: cargo clippy -p conductor-base"
@@ -273,6 +294,9 @@ jobs:
         run: rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.rust == 'true'
+        with:
+          shared-key: test
+          save-if: false
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: nextest@0.9.152
@@ -429,7 +453,9 @@ jobs:
   test:
     name: Test
     needs: [changes, test-build, test-partition, query-plans]
-    if: always()
+    # Runs when a job it needs failed or was skipped, and fails then (its last step), but not in a
+    # run a newer push cancelled (#4775).
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -487,6 +513,9 @@ jobs:
         run: rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.workflows == 'true'
+        with:
+          shared-key: build
+          save-if: false
       - name: Validate workflows
         if: needs.changes.outputs.workflows == 'true'
         run: cargo run --bin conductor -- workflow validate --all --templates --path .
@@ -507,6 +536,9 @@ jobs:
         run: rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.pipeline_scripts == 'true'
+        with:
+          shared-key: build
+          save-if: false
       # Every crate and binary builds, as the release needs it (#4368). Here, because this job
       # builds most of it anyway and always runs on a release PR.
       - name: Build the workspace
@@ -576,6 +608,9 @@ jobs:
         run: rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.pipeline_base == 'true'
+        with:
+          shared-key: build
+          save-if: false
       # The nested suite needs the same tools as Pipeline Scripts.
       - name: Build conductor
         if: needs.changes.outputs.pipeline_base == 'true'
@@ -630,6 +665,9 @@ jobs:
       - name: Rust version
         run: rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: build
+          save-if: false
       - run: cargo run --bin gen-schema-diagram
       - name: Fail if diagram is out of date
         run: |
