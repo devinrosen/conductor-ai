@@ -24,12 +24,13 @@ paths = [
 
 # What an agent may do with this repo's queue items, at most, in any watch mode (#3999). Read from
 # the registered checkout, so a PR can't widen its own item's policy. The values are those of the
-# built-in `night` mode; `conductor queue watch-mode` picks the mode in force.
+# built-in `night` mode, except the cap: that mode's is $20, and the lower one applies, so a machine
+# raises its own in config.toml too. `conductor queue watch-mode` picks the mode in force.
 [queue.agent]
 answer_holds = true
 answer_gates = ["plan", "review_stop", "pipeline", "removed_tests"]
 retry = true
-cost_cap_usd = 20
+cost_cap_usd = 30
 # The old names of `fixes` (#4629). 0.51.0 is the first that reads the new name, and the conductor
 # that runs a release reads this file after the release commit, so the rename waits for 0.52.0.
 fixes = { attempts = 1, longest = "1h" }
