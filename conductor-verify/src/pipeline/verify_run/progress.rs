@@ -21,7 +21,14 @@
 //! command's own progress, as a valid progress line is, and the newer of the two wins by time;
 //! a wait is written to the step's file at once. When the command ends with a wait still open,
 //! [`Reporter::end_events`] clears it. A problem with an event is a warning, never a failure.
+//!
+//! Quiet commands (#4619): the feed also records whether the command progressed and whether it
+//! printed an invalid progress line. In plain verify in a script step
+//! ([`Reporter::watch_quiet_from_env`]), the runner asks for that after a repo command passed
+//! ([`Reporter::last_quiet`]) and warns once a command about one that ran long without progress
+//! ([`Reporter::warn_quiet`], [`super::quiet`]).
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -36,6 +43,7 @@ const END_POLLS: usize = 1024;
 
 use super::echo::{Echo, EchoFeed, HEADER_PREFIX};
 use super::events::{CommandEvents, Relay};
+use super::quiet::{quiet_after_in, quiet_warning, Quiet};
 use super::readers::clean_line;
 
 /// The least time between two lines, except before a check's first.
@@ -97,9 +105,27 @@ pub(super) struct Feed {
     /// nextest printed its summary: it then prints the failures again with their old counters,
     /// which are ignored until the next run starts.
     recap: bool,
+    /// It printed a progress line that isn't valid (#4619).
+    invalid_line: bool,
+    /// It reported a `progress` event, valid or not (#4619).
+    reported: bool,
 }
 
 impl Feed {
+    /// The command reported how far it is: its own valid line, a `progress` event or nextest's
+    /// counter. A wait never reaches the feed, so it doesn't count (#4619).
+    pub(super) fn progressed(&self) -> bool {
+        self.own.is_some() || self.count.is_some() || self.reported
+    }
+
+    /// What the feed says about the command's progress, for the quiet-command warning.
+    pub(super) fn quiet(&self) -> Quiet {
+        Quiet {
+            progressed: self.progressed(),
+            invalid_line: self.invalid_line,
+        }
+    }
+
     /// A `progress` event of the command, reported at `at` (#4760): the same line as a valid
     /// progress line of its own. It counts as output for the repeat of an unchanged line.
     pub(super) fn event(
@@ -110,6 +136,7 @@ impl Feed {
         at: DateTime<Utc>,
     ) {
         self.printed = true;
+        self.reported = true;
         let mut progress = serde_json::json!({ "doing": doing });
         if let Some(done) = done {
             progress["done"] = done.into();
@@ -136,6 +163,8 @@ impl Feed {
         if line.starts_with(PROGRESS_MARKER.as_bytes()) {
             if is_progress_line(line) {
                 self.set_own(line.to_vec(), Utc::now());
+            } else {
+                self.invalid_line = true;
             }
             return;
         }
@@ -221,6 +250,13 @@ pub(super) struct Reporter {
     warnings: Vec<String>,
     /// The step's events file, in a script step (#4760).
     relay: Option<Relay>,
+    /// How long a repo command may run without progress before it is warned about (#4619);
+    /// `None` when verify doesn't judge it.
+    quiet_after: Option<Duration>,
+    /// The commands already warned about as quiet: one warning a command.
+    quiet_warned: HashSet<String>,
+    /// The current command got an events file, so a `progress` event of it would be seen.
+    events_for_command: bool,
 }
 
 impl Reporter {
@@ -235,6 +271,52 @@ impl Reporter {
             echo,
             warnings: Vec::new(),
             relay: None,
+            quiet_after: None,
+            quiet_warned: HashSet::new(),
+            events_for_command: false,
+        }
+    }
+
+    /// The reporter, warning about the repo commands that ran long without progress when
+    /// verify runs in a script step: `RUNKON_EVENT` set and the step's events file there
+    /// (#4619). Only plain verify calls it.
+    pub(super) fn watch_quiet_from_env(mut self) -> Reporter {
+        self.quiet_after = quiet_after_in(
+            std::env::var_os(runkon_events::EVENT_COMMAND_VAR).as_deref(),
+            self.relay.is_some(),
+        );
+        self
+    }
+
+    /// The reporter, warning about a repo command without progress that ran `after` or longer.
+    /// No test reads the process's environment.
+    #[cfg(test)]
+    pub(super) fn with_quiet_after(mut self, after: Duration) -> Reporter {
+        self.quiet_after = Some(after);
+        self
+    }
+
+    /// What the last command showed about its progress; `None` when verify doesn't judge it,
+    /// or when the command had no events file, so a `progress` event of it couldn't be seen.
+    /// The feed is still the last command's: [`Reporter::command`] is called only at the start
+    /// of `exec::run_watched`, so it is read before the next command replaces it.
+    pub(super) fn last_quiet(&self) -> Option<Quiet> {
+        (self.quiet_after.is_some() && self.events_for_command)
+            .then(|| lock(&self.feed).quiet())
+    }
+
+    /// Warn once about `command`, which passed after running `ran`, if it ran long enough
+    /// without progress ([`quiet_warning`]).
+    pub(super) fn warn_quiet(&mut self, command: &str, ran: Duration, quiet: &Quiet) {
+        let Some(after) = self.quiet_after else {
+            return;
+        };
+        if self.quiet_warned.contains(command) {
+            return;
+        }
+        if let Some(msg) = quiet_warning(command, ran, quiet, after) {
+            self.warn(&msg);
+            self.quiet_warned.insert(command.to_string());
         }
     }
 
@@ -338,6 +420,7 @@ impl Reporter {
     /// The feed of the check's next command.
     pub(super) fn command(&mut self) -> Arc<Mutex<Feed>> {
         self.feed = Arc::default();
+        self.events_for_command = false;
         Arc::clone(&self.feed)
     }
 
@@ -346,7 +429,10 @@ impl Reporter {
     pub(super) fn command_events(&mut self, log: &std::path::Path) -> Option<CommandEvents> {
         let format = self.relay.as_ref()?.format().to_string();
         match CommandEvents::create(log, &format) {
-            Ok(events) => Some(events),
+            Ok(events) => {
+                self.events_for_command = true;
+                Some(events)
+            }
             Err(e) => {
                 self.warn(&format!(
                     "verify: {}: {e}; the command runs without events",

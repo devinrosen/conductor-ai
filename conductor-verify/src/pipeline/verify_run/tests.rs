@@ -2424,12 +2424,19 @@ const EV: &str = r#"ev() { printf '{"at":"%s",%s}\n' "$(date -u +%Y-%m-%dT%H:%M:
 /// reporter `progress`: the scratch repo, whose parent holds the files the commands leave, and
 /// the outcome.
 fn verify_cmds(cmds: &[String], progress: Reporter) -> (Scratch, VerifyOutcome) {
-    let sc = Scratch::new();
+    verify_toml(&test_cmds(cmds), progress)
+}
+
+/// The verify.toml whose `[commands] test` is `cmds` (TOML literal strings).
+fn test_cmds(cmds: &[String]) -> String {
     let list: Vec<String> = cmds.iter().map(|c| format!("'''{c}'''")).collect();
-    sc.write(
-        ".conductor/verify.toml",
-        &format!("[commands]\ntest = [{}]\n", list.join(", ")),
-    );
+    format!("[commands]\ntest = [{}]\n", list.join(", "))
+}
+
+/// [`verify_cmds`] with the verify.toml `toml`: a test stage of a change to `src/x.c`.
+fn verify_toml(toml: &str, progress: Reporter) -> (Scratch, VerifyOutcome) {
+    let sc = Scratch::new();
+    sc.write(".conductor/verify.toml", toml);
     sc.write("src/x.c", "int x = 1;\n");
     sc.commit("commands");
     let opts = VerifyOptions {
@@ -2790,6 +2797,165 @@ fn an_events_file_that_cant_be_made_is_a_warning_and_the_command_runs_without_on
             && copied.contains("the command runs without events"),
         "{copied}"
     );
+}
+
+// --- quiet commands (#4619) ------------------------------------------------------------------
+
+/// The text of the quiet-command warning, after the command and its time.
+const NEVER_SAID: &str = "never said what it was doing";
+
+/// verify with the verify.toml `toml` in a script step: a step file, and the reporter judging
+/// quiet commands from no time on when `judge` (what `RUNKON_EVENT` turns on), else not.
+fn run_quiet(toml: &str, judge: bool) -> EventsRun {
+    let d = tempfile::tempdir().unwrap();
+    let (mut progress, lines, copy) = echoing();
+    progress = progress.with_relay(runkon_events::Channel::new(
+        &d.path().join("step.jsonl"),
+        runkon_events::JSONL_1,
+    ));
+    if judge {
+        progress = progress.with_quiet_after(Duration::ZERO);
+    }
+    let (sc, outcome) = verify_toml(toml, progress);
+    let lines = lines.take().lines().map(str::to_string).collect();
+    EventsRun {
+        sc,
+        outcome,
+        lines,
+        copy: copy.take(),
+    }
+}
+
+impl EventsRun {
+    /// Verify's warnings about quiet commands, where it printed them first.
+    fn quiet_warnings(&self) -> Vec<&str> {
+        self.copy_once()
+            .lines()
+            .filter(|l| l.starts_with("WARNING: ") && l.contains(NEVER_SAID))
+            .collect()
+    }
+}
+
+#[test]
+fn a_command_without_progress_is_warned_about_once_by_name() {
+    let run = run_quiet(&test_cmds(&["true".to_string()]), true);
+    assert!(run.result().passed, "{}", run.result().context);
+    assert_eq!(
+        run.quiet_warnings(),
+        ["WARNING: true ran 0s and never said what it was doing: see \"Progress\" in pipeline/README.md"],
+        "{}",
+        run.copy
+    );
+    // Again at the end of the log, with verify's other warnings.
+    let again = run.copy.split(WARNINGS_AGAIN).nth(1).unwrap_or_default();
+    assert!(again.contains(NEVER_SAID), "{}", run.copy);
+}
+
+#[test]
+fn a_valid_own_line_nextests_counter_or_a_progress_event_is_progress_and_a_wait_isnt() {
+    let own = r#"echo '<<<PROGRESS>>> {"doing":"UI tests","done":1,"total":3}'"#;
+    let counter = "echo '        PASS [   0.010s] (   1/3) krate tests::t1'";
+    let event = format!(r#"{EV}ev '"kind":"progress","doing":"UI tests"'"#);
+    let invalid = r#"echo '<<<PROGRESS>>> {"done":1}'"#;
+    let wait = format!(r#"{EV}ev '"kind":"wait_person","message":"a"'; ev '"kind":"wait_clear"'"#);
+    let cases = [
+        (own.to_string(), None),
+        (counter.to_string(), None),
+        (event, None),
+        (
+            invalid.to_string(),
+            Some("(it printed a progress line that isn't valid)"),
+        ),
+        (wait, Some("never said what it was doing: see")),
+    ];
+    for (cmd, warned) in cases {
+        let run = run_quiet(&test_cmds(std::slice::from_ref(&cmd)), true);
+        assert!(run.result().passed, "{cmd}: {}", run.result().context);
+        let warnings = run.quiet_warnings();
+        match warned {
+            None => assert_eq!(warnings, Vec::<&str>::new(), "{cmd}"),
+            Some(text) => {
+                assert_eq!(warnings.len(), 1, "{cmd}: {}", run.copy);
+                assert!(warnings[0].contains(text), "{cmd}: {}", run.copy);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_warning_changes_no_result() {
+    let toml = test_cmds(&["echo hello".to_string(), "echo bye; exit 1".to_string()]);
+    let with = run_quiet(&toml, true);
+    let without = run_quiet(&toml, false);
+    assert_eq!(with.quiet_warnings().len(), 1, "{}", with.copy);
+    assert!(
+        with.quiet_warnings()[0].contains("echo hello ran"),
+        "{}",
+        with.copy
+    );
+    assert_eq!(
+        without.quiet_warnings(),
+        Vec::<&str>::new(),
+        "{}",
+        without.copy
+    );
+    let (w, wo) = (with.result(), without.result());
+    assert!(!wo.passed);
+    assert_eq!(
+        (&w.markers, w.passed, w.failure_count, &w.failures),
+        (&wo.markers, wo.passed, wo.failure_count, &wo.failures)
+    );
+    assert_eq!(exit_code(&with.outcome), exit_code(&without.outcome));
+}
+
+#[test]
+fn a_failed_or_timed_out_command_gives_no_warning() {
+    for toml in [
+        test_cmds(&["exit 1".to_string()]),
+        "[commands]\ntest = [{ run = \"sleep 30\", timeout = 1 }]\n".to_string(),
+    ] {
+        let run = run_quiet(&toml, true);
+        assert!(!run.result().passed, "{toml}: {}", run.result().context);
+        assert_eq!(
+            run.quiet_warnings(),
+            Vec::<&str>::new(),
+            "{toml}: {}",
+            run.copy
+        );
+    }
+}
+
+#[test]
+fn a_suite_with_repeat_3_gives_one_warning() {
+    let toml = format!(
+        "{}\n[[test_when]]\npaths = [\"src/\"]\nrun = \"echo once >> ../runs\"\nrepeat = 3\n",
+        test_cmds(&["true".to_string()])
+    );
+    let run = run_quiet(&toml, true);
+    assert!(run.result().passed, "{}", run.result().context);
+    assert_eq!(
+        std::fs::read_to_string(run.left("runs")).unwrap(),
+        "once\nonce\nonce\n"
+    );
+    let suite: Vec<&str> = run
+        .quiet_warnings()
+        .into_iter()
+        .filter(|w| w.contains("echo once >> ../runs ran"))
+        .collect();
+    assert_eq!(suite.len(), 1, "{}", run.copy);
+}
+
+#[test]
+fn without_runkon_event_no_command_is_warned_about() {
+    // What `watch_quiet_from_env` gives without `RUNKON_EVENT` (see `quiet_after_in`): a
+    // reporter that doesn't judge, though the step's file is there.
+    let toml = format!(
+        "{}\n[[test_when]]\npaths = [\"src/\"]\nrun = \"true\"\n",
+        test_cmds(&["true".to_string()])
+    );
+    let run = run_quiet(&toml, false);
+    assert!(run.result().passed, "{}", run.result().context);
+    assert_eq!(run.quiet_warnings(), Vec::<&str>::new(), "{}", run.copy);
 }
 
 // --- suites an earlier step of the run passed (#4410) ----------------------------------------
