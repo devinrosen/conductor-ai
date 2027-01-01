@@ -8494,7 +8494,12 @@ fn queue_wait_release_ready() {
     th::insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-wait-alpha");
     queue::insert_item(&conn, "r1", "51");
     queue::insert_item(&conn, "r1", "52");
-    queue::seed_runner(&conn, std::process::id(), "test", chrono::Duration::hours(1));
+    queue::seed_runner(
+        &conn,
+        std::process::id(),
+        "test",
+        chrono::Duration::hours(1),
+    );
     let ready = |members: &[&str]| {
         queue::seed_ready_release(
             &conn,
@@ -8533,7 +8538,10 @@ fn queue_wait_release_ready() {
     assert_eq!(release["version"], "1.4.0");
     assert_eq!(release["ready"], true);
     assert_eq!(release["shipped"], false);
-    assert_eq!(release["waiting"], serde_json::json!(["alpha#51", "alpha#52"]));
+    assert_eq!(
+        release["waiting"],
+        serde_json::json!(["alpha#51", "alpha#52"])
+    );
 
     // Reported once: the next wait times out, and still lists it.
     let json = wait(&[], 2);
