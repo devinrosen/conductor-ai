@@ -404,4 +404,74 @@ $MSECTION
 
 Closes #5" "$STDOUT" "above Closes"
 
+# --- ## Needs a person (#4785) ----------------------------------------------------------------
+source "$SCRIPTS/lib-needs-person.sh" || exit 1
+NPA='{"what":"Delete the branch release/0.22.2 on GitHub. I pushed it by mistake, and a repository rule refuses my delete.","command":"git push origin --delete release/0.22.2"}'
+NPB='{"what":"Rotate the deploy key of the staging server."}'
+# needs JSON — a change report with that needs_person list.
+needs() { jq -nc --argjson n "$1" '{context: "x", needs_person: $n}'; }
+NP_A_LINES='- Delete the branch release/0.22.2 on GitHub. I pushed it by mistake, and a repository rule refuses my delete.
+  `git push origin --delete release/0.22.2`'
+NP_B_LINE='- Rotate the deploy key of the staging server.'
+
+case_begin "needs a person: no entry, or an empty list, leaves the section out (#4785)"
+for report in '{"context":"x"}' "$(needs '[]')"; do
+  ctx=$(contexts "$(entry plan x "$PLAN")" "$(entry implement 'Changed the builder.' "$report")" "$(entry verify PASS "$VERIFY_PASS")")
+  body "$ctx"
+  assert_exit 0
+  assert_eq "" "$STDERR" "stderr"
+  assert_stdout_not_contains "## Needs a person"
+  assert_stdout_not_contains "conductor:needs-person"
+  body "$ctx" PR_BODY_SECTION=needs_person
+  assert_exit 0
+  assert_eq "" "$STDOUT" "the section alone"
+done
+
+case_begin "needs a person: one entry with a command and one without, each as the ticket shows it (#4785)"
+ctx=$(contexts "$(entry plan x "$PLAN")" "$(entry implement 'Changed the builder.' "$(needs "[$NPA,$NPB]")")" "$(entry verify PASS "$VERIFY_PASS")")
+body "$ctx" PR_BODY_SECTION=needs_person
+assert_exit 0
+assert_eq "## Needs a person
+
+$NP_A_LINES
+$NP_B_LINE
+<!-- conductor:needs-person $(jq -rn --argjson a "$NPA" --argjson b "$NPB" '[$a, $b] | tojson | @base64') -->" "$STDOUT" "the section"
+assert_eq "[$NPA,$NPB]" "$(needs_person_from_body <<< "$STDOUT")" "the entries read back"
+body "$ctx"
+assert_exit 0
+order=$(printf '%s\n' "$STDOUT" | grep -E '^## ' | tr '\n' '|')
+assert_eq "## Summary|## Implementation|## Needs a person|## Verification|## Risks and open questions|" "$order" "section order"
+
+case_begin "needs a person: the entries of two rounds are listed together, the first round's first (#4785)"
+ctx=$(contexts "$(entry plan x "$PLAN")" "$(entry implement 'Changed the builder.' "$(needs "[$NPA]")")" \
+  "$(entry verify FAIL '{"passed":false}')" "$(entry fix-verify x "$(needs "[$NPB]")")" "$(entry verify PASS "$VERIFY_PASS")")
+body "$ctx" PR_BODY_SECTION=needs_person
+assert_exit 0
+assert_eq "## Needs a person
+
+$NP_A_LINES
+$NP_B_LINE" "$(sed '$d' <<< "$STDOUT")" "the section"
+
+case_begin "needs a person: the same entry twice is listed once (#4785)"
+again=$(jq -c '.what = "  delete the branch   release/0.22.2 on github. I pushed it by mistake, and a repository rule refuses my delete" | .command = "other"' <<< "$NPA")
+ctx=$(contexts "$(entry implement 'Changed the builder.' "$(needs "[$NPA,$NPA]")")" "$(entry address-reviews x "$(needs "[$again,$NPB]")")")
+body "$ctx" PR_BODY_SECTION=needs_person
+assert_exit 0
+assert_eq "## Needs a person
+
+$NP_A_LINES
+$NP_B_LINE" "$(sed '$d' <<< "$STDOUT")" "the section"
+assert_eq 2 "$(grep -c '^- ' <<< "$STDOUT" | tr -d ' ')" "entries"
+body 'not json' PR_BODY_SECTION=needs_person
+assert_exit_nonzero
+assert_stderr_contains "not a JSON array"
+
+case_begin "needs a person: the section goes before ## Measurements, which keeps its place (#4785)"
+ctx=$(contexts "$(entry plan x "$MPLAN")" "$(entry implement 'Changed the builder.' "$(jq -c --argjson n "[$NPB]" '. + {needs_person: $n}' <<< "$(took "$MTAKEN")")")" "$(entry verify PASS "$VERIFY_PASS")")
+body "$ctx"
+assert_exit 0
+order=$(printf '%s\n' "$STDOUT" | grep -E '^## ' | tr '\n' '|')
+assert_eq "## Summary|## Implementation|## Needs a person|## Measurements|## Verification|## Risks and open questions|" "$order" "section order"
+assert_stdout_contains "$MSECTION"
+
 finish

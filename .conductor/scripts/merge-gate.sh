@@ -6,7 +6,8 @@
 # (#3846), when a criterion of the verification report needs a person, when the fixing agent
 # couldn't show whether a failed criterion holds (#4171), when the review of the head is blocked
 # only by findings a person can decide on (removed or flipped tests, #4301, and findings accepted
-# before a file they are about changed, #4520), or when the run was started with confirm=true: one gate covers them all (the workflow language has no `or`, so a script
+# before a file they are about changed, #4520), when an agent says something needs a person and
+# nobody approved it yet (#4785), or when the run was started with confirm=true: one gate covers them all (the workflow language has no `or`, so a script
 # combines them). It runs after post-verification, which refuses an incomplete report and a
 # failed one that gets no fix. Pure: no gh or git.
 #
@@ -22,6 +23,12 @@
 # Those findings are the last check-pr-ready.sh result's in PRIOR_CONTEXTS: the last entry
 # with sign_off_findings, for HEAD_SHA. They aren't an env var, because a run with an older
 # workflow definition would then pass none and merge without asking. No such entry means none.
+#
+# What an agent says needs a person (#4785) is the last needs-person.sh entry's needs_person in
+# PRIOR_CONTEXTS: the entries of the PR's `## Needs a person` that no trusted approval covers. They
+# make the gate ask, and the prompt lists each, with its command as inline code (shown, never run),
+# after the criteria (lib-needs-person.sh's np_prompt). No such entry (an older workflow
+# definition) means none; one whose list can't be read fails.
 #
 # Env:
 #   PRIOR_CONTEXTS  the engine's prior_contexts JSON array. The report is the latest
@@ -56,7 +63,9 @@
 # record-gate-answer.sh's approval comment and the second check), asked_findings (the
 # findings the prompt lists, as a JSON array in a string, "[]" without any; one accepted before
 # has `kind: "accepted_finding"`), and the ask_person
-# marker when asking. With findings it also records what `conductor pipeline
+# marker when asking, and asked_needs_person (the entries an agent says need a person the prompt
+# lists, as a JSON array in a string, "[]" without any: for record-gate-answer.sh's approval
+# comment, and for conductor, which lets only a person answer such a gate). With findings it also records what `conductor pipeline
 # review-acceptance` reads when the gate was approved, as iterate-pr's review stop does:
 # review_stop_pr, review_stop_head, review_stop_review_id, review_stop_incomplete,
 # review_stop_findings and review_stop_sign_offs (lib-findings.sh); their empty values otherwise.
@@ -80,6 +89,8 @@ source "$(lib_path lib-findings.sh)"
 source "$(lib_path lib-gate-findings.sh)"
 # shellcheck source=lib-env-value.sh
 source "$(lib_path lib-env-value.sh)"
+# shellcheck source=lib-needs-person.sh
+source "$(lib_path lib-needs-person.sh)"
 
 # An error, not a refusal: no FLOW_STOP marker, so the run shows as failed.
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
@@ -136,6 +147,17 @@ if [ "$(jq '.findings | length' <<< "${SIGN_OFF}")" -gt 0 ] || [ -n "${SIGN_OFF_
     || fail "the last check of the PR was for head ${SIGN_OFF_HEAD:0:7}, not ${HEAD_SHA:0:7}, so what to ask about its findings isn't known; nothing was merged"
 fi
 
+# NEEDS: the entries no person approved yet (header).
+NEEDS=$(jq -ce "${NEEDS_PERSON_JQ_DEFS}"'
+  [ .[] | objects | select(.step == "needs-person") ] | last
+  | if . == null then [] else
+      [ .structured_output, .context ] | map(strings | try fromjson catch empty | objects) | first // {}
+      | .needs_person | if type == "string" then fromjson else . end
+      | if type == "array" then np_clean | np_unique else error("no list") end
+    end
+' <<< "${PRIOR_CONTEXTS:-}" 2>/dev/null) \
+  || fail "could not read what an agent says needs a person on the PR; nothing was merged"
+
 UNREADABLE="could not read a verified report from verify-acceptance to decide whether a person must check something; nothing was merged"
 REPORT=$(jq -ce "${CRITERIA_JQ_DEFS}"'
   [ .[] | select(crit_report_entry) ] | last
@@ -173,8 +195,10 @@ fi
 # File names come from the PR as well: each is one line of inline code, without backticks.
 OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson withheld "${REVIEW_WITHHELD}" \
   --argjson files "${FILES}" --arg url "${URL}" --arg sha "${HEAD_SHA:-}" --argjson unv "${UNVERIFIED}" \
-  --argjson so "${SIGN_OFF}" --argjson norecord "${NO_REVIEW_RECORD}" --arg devnote "${DEVICE_NOTE}" --arg earlier "${EARLIER}" "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}${GATE_FINDINGS_JQ_DEFS}"'
-  ($devnote | crit_line(1000)) as $dev
+  --argjson so "${SIGN_OFF}" --argjson norecord "${NO_REVIEW_RECORD}" --arg devnote "${DEVICE_NOTE}" --arg earlier "${EARLIER}" --argjson needs "${NEEDS}" \
+  "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}${GATE_FINDINGS_JQ_DEFS}${NEEDS_PERSON_JQ_DEFS}"'
+  ($needs | length) as $entries
+  | ($devnote | crit_line(1000)) as $dev
   | (if $dev == "" then [] else [ "**Device suites:** \($dev).", "" ] end) as $device
   | [ .criteria[] | select(crit_status == "needs_person") ] as $ask
   | ($ask | length) as $count
@@ -219,7 +243,7 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
         review_stop_incomplete: "false", review_stop_findings: [ $asked[] | del(.kind) ],
         review_stop_sign_offs: [ $asked[] | select(is_accepted_before | not) ]}
      end) as $record
-  | if $withheld or $count > 0 or $unv != null or $asking > 0 then
+  | if $withheld or $count > 0 or $unv != null or $asking > 0 or $entries > 0 then
       { markers: ["ask_person"],
         asked_person: "true",
         asked_sign_off: ($withheld | tostring),
@@ -230,7 +254,8 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
                (if $tests > 0 then "\($tests) removed or flipped test \(if $tests == 1 then "finding needs" else "findings need" end) a decision" else empty end),
                (if $again > 0 then "\($again) finding(s) accepted before, in code that changed since, need a decision" else empty end),
                (if $unv != null then "1 criterion could not be shown either way" else empty end),
-               (if $count > 0 then "\($count) \(if $count == 1 then "criterion needs" else "criteria need" end) a check" else empty end) ]
+               (if $count > 0 then "\($count) \(if $count == 1 then "criterion needs" else "criteria need" end) a check" else empty end),
+               (if $entries > 0 then "\($entries) \(if $entries == 1 then "entry an agent says needs" else "entries an agent says need" end) a person" else empty end) ]
              | join(", and ")) + "."),
         merge_gate_prompt: (
           $sign_off
@@ -247,6 +272,7 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
                                 elif $cut then $how + " (the full text is in the report on the PR)"
                                 else $how end)",
                 "" ]
+          + ($needs | np_prompt)
           + $device
           + [ "**Approve** to squash-merge. **Reject** to leave the PR open, with your note as the reason. "
               + "Your answer and note are posted on the PR, next to the full verification report."
@@ -267,7 +293,7 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
     else
       { markers: [], asked_person: "false", asked_sign_off: "false", shown_criteria: "[]", accepted_unverified: "[]", context: "No criterion needs a person; \(if $earlier == "" then "merging" else "\($earlier). Merging" end) without a gate.", merge_gate_prompt: "" }
     end
-  | . + {asked_findings: ($asked | tojson), sign_off_pr: (if $withheld then $n else "" end), sign_off_head: (if $withheld then $sha else "" end)} + $record
+  | . + {asked_findings: ($asked | tojson), asked_needs_person: ($needs | tojson), sign_off_pr: (if $withheld then $n else "" end), sign_off_head: (if $withheld then $sha else "" end)} + $record
 ' <<< "${REPORT}") || fail "could not build the gate prompt; nothing was merged"
 
 printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "${OUTPUT}"
