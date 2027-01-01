@@ -67,7 +67,12 @@ A conductor milestone that uses unreleased runkon work is paired with the runkon
 
 - **The `Pairs with` line.** The conductor milestone's description says `Pairs with runkon X.Y.Z-alpha`, with exactly that wording and the whole version. Without it both checks refuse.
 - **Every runkon issue is used.** Each issue in the runkon milestone, open or closed, blocks an issue in the paired conductor milestone, with GitHub's own "blocked by" link (step 2 above). An issue nobody here uses gets a conductor ticket that uses it, or moves to a later runkon milestone.
-- **`no-host-use`** is the label, on the runkon issue, for one that changes no published crate (CI, docs, release scripts). It needs no conductor issue.
+- **Issues that need no conductor issue.** Both checks let three kinds of runkon issue through without a link, and name each in their result with the reason:
+  - one labelled **`no-host-use`**: it changes no published crate (CI, docs, release scripts);
+  - one labelled **`umbrella`**: it has no code of its own, and its parts are checked themselves. It stays open until the release, so it can't be linked (the queue would hold any ticket it blocks), and it is still listed among the open issues that runkon's own release refuses;
+  - one **closed as not planned**: nothing of it ships.
+
+  An issue closed as completed needs a conductor issue as any other does.
 - **Starting it** is the `paired-start` workflow, once both milestones and their links are set up and before any ticket that needs runkon's branch is queued: `conductor worktree create conductor-ai chore-paired-start-X.Y.Z --from main`, then `conductor workflow run paired-start conductor-ai chore-paired-start-X.Y.Z --input library_version=<runkon version> --input host_version=X.Y.Z`. It refuses while a runkon issue blocks no conductor issue, so a conductor ticket that needs runkon's branch can't start without it. What it does, and the steps by hand as the fallback: [Building on an unreleased runkon](development.md#building-on-an-unreleased-runkon).
 - **`allow_unvalidated`** is an input of `paired-release`: the numbers of runkon issues a person lets through this once, for example `--input allow_unvalidated="12 13"`. It excuses only those. An open issue in the conductor milestone, or an open PR into its release branch, still refuses the release.
 

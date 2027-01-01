@@ -183,7 +183,7 @@ conductor workflow run paired-start conductor-ai chore-paired-start-<host versio
 
 Scripts do every step, and an agent runs only when something breaks:
 
-1. **Check**, read-only: both milestones are open, conductor's says `Pairs with runkon X.Y.Z-alpha`, every issue of runkon's milestone blocks a conductor issue of it or is labelled `no-host-use` (the check `paired-release` makes too), and `main` has no `[patch.crates-io]`. It lists every reason before it refuses.
+1. **Check**, read-only: both milestones are open, conductor's says `Pairs with runkon X.Y.Z-alpha`, every issue of runkon's milestone blocks a conductor issue of it or needs no host (labelled `no-host-use` or `umbrella`, or closed as not planned) (the check `paired-release` makes too), and `main` has no `[patch.crates-io]`. It lists every reason before it refuses.
 2. **Branches:** `release/X.Y.Z-alpha` in runkon and `release/<host version>` in conductor, from `main`, when missing. The worktree's base becomes conductor's release branch.
 3. **Switch:** the `[patch.crates-io]` section and `runkon-test-support` on the branch, as below. `Cargo.lock` is edited by hand, because `cargo update -p` for runkon's crates also moves unrelated ones (`windows-sys` and `socket2` for 0.45.0): only the `runkon-*` entries change, and `cargo metadata --locked` must accept the result. A package a runkon crate on the branch newly needs may be added; any other change refuses.
 4. **Compile:** `cargo clippy --workspace --all-targets --locked -- -D warnings`, in the `compute` pool, with a scratch `CONDUCTOR_HOME` and `CONDUCTOR_DB_PATH` unset. `--all-targets` builds the tests too, so changed runkon types show up in one round.
