@@ -9,7 +9,12 @@
 //!
 //! Every time is working time: the waits that `run_figures` leaves out of a run's working time
 //! (for a person, a pool place, an outside source, a usage limit or a resume) don't count, neither
-//! in the past runs nor in the time the live run has spent so far.
+//! in the past runs nor in the time the live run has spent so far. The one exception is the usual
+//! time of a step ([`WorkflowHistory::step_estimates`]): it counts the step's own waits for an
+//! outside source, such as a step's wait for CI, because that wait is what the step does.
+//!
+//! The history of a run is that of its workflow in its own repo: another repo's times say nothing
+//! about it.
 //!
 //! All functions are pure (no DB, no async) — callers fetch data and pass it in.
 
@@ -72,7 +77,10 @@ const DURATION_RUN_LIMIT: usize = 15;
 #[derive(Debug, Clone, Default)]
 pub struct WorkflowHistory {
     timelines: Vec<CompletedRunTimeline>,
+    /// From each step's [`TimelineStep::duration_ms`].
     step_estimates: StepEstimates,
+    /// From each step's working time, for the time left in a run.
+    working_step_estimates: StepEstimates,
     run_durations_ms: Vec<i64>,
 }
 
@@ -88,18 +96,22 @@ pub struct RunEstimate {
 impl WorkflowHistory {
     /// Build the history from completed runs, newest first.
     pub fn from_timelines(timelines: Vec<CompletedRunTimeline>) -> Self {
-        let mut step_durations: HashMap<String, Vec<i64>> = HashMap::new();
-        for step in timelines.iter().flat_map(|run| &run.steps) {
-            let duration = step.ended_ms - step.started_ms;
-            if duration > 0 {
-                step_durations
-                    .entry(step.step_name.clone())
-                    .or_default()
-                    .push(duration);
+        let estimates = |duration: fn(&TimelineStep) -> i64| {
+            let mut step_durations: HashMap<String, Vec<i64>> = HashMap::new();
+            for step in timelines.iter().flat_map(|run| &run.steps) {
+                let duration = duration(step);
+                if duration > 0 {
+                    step_durations
+                        .entry(step.step_name.clone())
+                        .or_default()
+                        .push(duration);
+                }
             }
-        }
+            estimate_all_steps(&step_durations)
+        };
         Self {
-            step_estimates: estimate_all_steps(&step_durations),
+            step_estimates: estimates(|step| step.duration_ms),
+            working_step_estimates: estimates(|step| step.ended_ms - step.started_ms),
             run_durations_ms: timelines
                 .iter()
                 .take(DURATION_RUN_LIMIT)
@@ -115,13 +127,15 @@ impl WorkflowHistory {
         &self.timelines
     }
 
-    /// Per-step estimates from these runs.
+    /// Per-step estimates from these runs: the usual time from a step's start to its end, with
+    /// its own waits for an outside source and without other waits.
     pub fn step_estimates(&self) -> &StepEstimates {
         &self.step_estimates
     }
 
     /// Estimate the whole duration and the time left of a run that has recorded `steps` and waited
-    /// during `waits` ([`load_run_waits`](super::load_run_waits)).
+    /// during `waits` ([`load_run_waits`](super::load_run_waits)). Both leave every wait out, the
+    /// past runs' waits for an outside source too.
     pub fn estimate_run(
         &self,
         steps: &[WorkflowRunStep],
@@ -133,7 +147,7 @@ impl WorkflowHistory {
         let remaining = run_remaining_estimate(
             steps,
             &self.timelines,
-            &self.step_estimates,
+            &self.working_step_estimates,
             whole_run.as_ref(),
             started_at,
             waits,
@@ -162,6 +176,10 @@ pub struct TimelineStep {
     pub step_name: String,
     pub started_ms: i64,
     pub ended_ms: i64,
+    /// The time from the step's start to its end, with its own waits for an outside source and
+    /// without other waits. A step that waited for CI took that long, though its working time is
+    /// next to nothing.
+    pub duration_ms: i64,
 }
 
 // ── Workflow-level estimation (v1) ───────────────────────────────────
@@ -821,6 +839,7 @@ mod tests {
                     step_name: name.to_string(),
                     started_ms: start * MIN,
                     ended_ms: end * MIN,
+                    duration_ms: (end - start) * MIN,
                 })
                 .collect(),
         }
@@ -953,6 +972,31 @@ mod tests {
         let whole = est.whole_run.unwrap();
         assert_eq!((whole.point_ms, whole.high_ms), (10 * MIN, 10 * MIN));
         assert_eq!(est.remaining.unwrap().remaining_ms, 0);
+    }
+
+    #[test]
+    fn test_history_step_estimates_count_the_steps_duration_and_the_time_left_its_working_time() {
+        // `checks` works a minute and waits nine more for CI.
+        let mut run = timeline(12, &[("plan", 0, 1), ("checks", 1, 2), ("merge", 2, 12)]);
+        run.steps[1].duration_ms = 10 * MIN;
+        let history = WorkflowHistory::from_timelines(vec![run; 3]);
+
+        assert_eq!(history.step_estimates()["checks"].point_ms, 10 * MIN);
+        assert_eq!(history.working_step_estimates["checks"].point_ms, MIN);
+
+        // The running step is new, so no past run gives the time left: it falls back to the
+        // recorded steps' estimate, with the working time of the pending `checks`.
+        let steps = vec![
+            make_named_step("new-step", WorkflowStepStatus::Running, Some(&ago(0))),
+            make_named_step("checks", WorkflowStepStatus::Pending, None),
+        ];
+        let est = history.estimate_run(&steps, None, "not-a-timestamp", &[]);
+        assert_eq!(est.remaining.unwrap().remaining_ms, MIN);
+        assert_eq!(
+            est.whole_run.unwrap().point_ms,
+            12 * MIN,
+            "the run's working time"
+        );
     }
 
     #[test]

@@ -4361,7 +4361,7 @@ fn test_load_workflow_history_counts_only_completed_runs() {
     let conn = setup_db();
     seed_estimation_history(&conn);
 
-    let history = crate::workflow::load_workflow_history(&conn, "est-wf").unwrap();
+    let history = crate::workflow::load_workflow_history(&conn, None, "est-wf").unwrap();
     let est = history.estimate_run(&[], None, "2024-01-03T00:00:00Z", &[]);
     // The median of the 10- and 20-minute runs is the lower one.
     assert_eq!(est.whole_run.unwrap().point_ms, 600_000);
@@ -4409,7 +4409,7 @@ fn minutes_left_after_plan(conn: &rusqlite::Connection, workflow: &str) -> i64 {
         started_at: Some(minute(0)),
         ..Default::default()
     };
-    let history = crate::workflow::load_workflow_history(conn, workflow).unwrap();
+    let history = crate::workflow::load_workflow_history(conn, None, workflow).unwrap();
     let est = history.estimate_run(&[plan], None, &minute(0), &[]);
     est.remaining.unwrap().remaining_ms / 60_000
 }
@@ -4418,6 +4418,7 @@ fn minutes_left_after_plan(conn: &rusqlite::Connection, workflow: &str) -> i64 {
 fn an_external_wait_is_left_out_of_the_usual_times_and_the_time_left() {
     let conn = setup_db();
     let run = seed_past_run(&conn, "ext-wf", &[("plan", 0, 5), ("verify", 5, 45)]);
+    // The wait has no `step_id`, so it is no step's own: it stays out of `verify`'s usual time.
     conn.execute(
         "INSERT INTO workflow_run_waits (id, run_id, kind, detail, started_at, ended_at) \
          VALUES ('w', ?1, 'external', 'ci', ?2, ?3)",
@@ -4425,7 +4426,7 @@ fn an_external_wait_is_left_out_of_the_usual_times_and_the_time_left() {
     )
     .unwrap();
 
-    let history = crate::workflow::load_workflow_history(&conn, "ext-wf").unwrap();
+    let history = crate::workflow::load_workflow_history(&conn, None, "ext-wf").unwrap();
     assert_eq!(history.step_estimates()["verify"].point_ms, 10 * 60_000);
     assert_eq!(history.step_estimates()["plan"].point_ms, 5 * 60_000);
     let est = history.estimate_run(&[], None, &minute(0), &[]);
@@ -4451,10 +4452,159 @@ fn an_hour_at_a_person_gate_does_not_change_the_time_left() {
 
     assert_eq!(minutes_left_after_plan(&conn, "plain-wf"), 10);
     assert_eq!(minutes_left_after_plan(&conn, "gated-wf"), 10);
-    let history = crate::workflow::load_workflow_history(&conn, "gated-wf").unwrap();
+    let history = crate::workflow::load_workflow_history(&conn, None, "gated-wf").unwrap();
     let mut names: Vec<&String> = history.step_estimates().keys().collect();
     names.sort();
     assert_eq!(names, ["implement", "plan"], "a gate has no working time");
+}
+
+/// A row of `workflow_run_waits` of `kind` in `run` from minute `from` to `to`, recorded against
+/// the step `step_id`, as runkon's store writes one.
+fn step_wait(
+    conn: &rusqlite::Connection,
+    run: &str,
+    step_id: Option<&str>,
+    kind: &str,
+    from: i64,
+    to: i64,
+) {
+    conn.execute(
+        "INSERT INTO workflow_run_waits (id, run_id, step_id, kind, detail, started_at, ended_at) \
+         VALUES (?1, ?2, ?3, ?4, 'wait', ?5, ?6)",
+        rusqlite::params![crate::new_id(), run, step_id, kind, minute(from), minute(to)],
+    )
+    .unwrap();
+}
+
+/// The row id of the step at `position` of a run from [`seed_past_run`].
+fn step_id_of(run: &str, position: i64) -> String {
+    format!("{run}-{position}")
+}
+
+/// Three past runs of `ci-wf` whose `wait-for-checks` spent all its 10 minutes (600 s) waiting
+/// for CI in the `external` pool.
+fn seed_runs_that_waited_for_ci(conn: &rusqlite::Connection) {
+    for _ in 0..3 {
+        let run = seed_past_run(
+            conn,
+            "ci-wf",
+            &[("plan", 0, 5), ("wait-for-checks", 5, 15), ("merge", 15, 17)],
+        );
+        step_wait(conn, &run, Some(&step_id_of(&run, 1)), "external", 5, 15);
+    }
+}
+
+#[test]
+fn a_steps_own_external_wait_counts_in_its_usual_time() {
+    let conn = setup_db();
+    seed_runs_that_waited_for_ci(&conn);
+
+    let history = crate::workflow::load_workflow_history(&conn, None, "ci-wf").unwrap();
+    assert_eq!(
+        history.step_estimates()["wait-for-checks"].point_ms,
+        600_000,
+        "the step's 600 s of waiting for CI"
+    );
+    assert_eq!(history.step_estimates()["plan"].point_ms, 5 * 60_000);
+    assert_eq!(history.step_estimates()["merge"].point_ms, 2 * 60_000);
+}
+
+#[test]
+fn the_time_left_and_the_whole_run_leave_a_steps_external_wait_out() {
+    let conn = setup_db();
+    seed_runs_that_waited_for_ci(&conn);
+
+    let history = crate::workflow::load_workflow_history(&conn, None, "ci-wf").unwrap();
+    let est = history.estimate_run(&[], None, &minute(0), &[]);
+    assert_eq!(
+        est.whole_run.unwrap().point_ms,
+        7 * 60_000,
+        "17 minutes less the 10 of waiting"
+    );
+    assert_eq!(minutes_left_after_plan(&conn, "ci-wf"), 2, "only `merge` works");
+}
+
+#[test]
+fn waits_for_a_pool_place_or_a_person_stay_out_of_a_steps_usual_time() {
+    let conn = setup_db();
+    // `implement` waits 10 of its 20 minutes for a pool place that runkon records against it.
+    let pooled = seed_past_run(&conn, "pool-wf", &[("plan", 0, 5), ("implement", 5, 25)]);
+    step_wait(&conn, &pooled, Some(&step_id_of(&pooled, 1)), "pool", 5, 15);
+    // `review` runs beside a gate at which a person answers after 50 of its 60 minutes.
+    let gated = seed_past_run(
+        &conn,
+        "person-wf",
+        &[("plan", 0, 5), ("approve", 10, 60), ("review", 5, 65)],
+    );
+    conn.execute(
+        "UPDATE workflow_run_steps SET role = 'gate', gate_type = 'human_approval' \
+         WHERE workflow_run_id = ?1 AND step_name = 'approve'",
+        [&gated],
+    )
+    .unwrap();
+
+    let pool = crate::workflow::load_workflow_history(&conn, None, "pool-wf").unwrap();
+    assert_eq!(pool.step_estimates()["implement"].point_ms, 10 * 60_000);
+    let person = crate::workflow::load_workflow_history(&conn, None, "person-wf").unwrap();
+    assert_eq!(person.step_estimates()["review"].point_ms, 10 * 60_000);
+    assert!(!person.step_estimates().contains_key("approve"));
+}
+
+/// A completed run of `release` in `repo` whose one step `wait-for-checks` took `secs` seconds.
+fn seed_release_run(conn: &rusqlite::Connection, repo: &str, secs: i64) {
+    let id = create_named_worktree_run(conn, "w1", "release").id.clone();
+    conn.execute(
+        "UPDATE workflow_runs SET repo_id = ?2 WHERE id = ?1",
+        rusqlite::params![id, repo],
+    )
+    .unwrap();
+    let end = format!("2024-01-01T00:{:02}:{:02}Z", secs / 60, secs % 60);
+    set_run_times(conn, &id, "completed", &minute(0), Some(&end));
+    let start = minute(0);
+    insert_timed_step(conn, &id, "wait-for-checks", 0, "completed", Some(&start), Some(&end));
+}
+
+#[test]
+fn each_repo_has_its_own_history_of_a_workflow() {
+    let conn = setup_db();
+    crate::test_helpers::insert_test_repo(&conn, "r2", "ci-repo", "/tmp/ci-repo");
+    crate::test_helpers::insert_test_repo(&conn, "r3", "new-repo", "/tmp/new-repo");
+    for _ in 0..3 {
+        seed_release_run(&conn, "r1", 3);
+        seed_release_run(&conn, "r2", 600);
+    }
+
+    let keys = [
+        (Some("r1"), "release"),
+        (Some("r2"), "release"),
+        (Some("r3"), "release"),
+    ];
+    let loaded = crate::workflow::load_workflow_histories(&conn, &keys, &[]).unwrap();
+    let of = |repo: &str| &loaded.histories[&(Some(repo.to_string()), "release".to_string())];
+    let usual = |repo: &str| of(repo).step_estimates()["wait-for-checks"].point_ms;
+    assert_eq!(usual("r1"), 3_000);
+    assert_eq!(usual("r2"), 600_000);
+    assert!(of("r3").step_estimates().is_empty());
+    assert!(of("r3").timelines().is_empty());
+    let whole = |repo: &str| {
+        of(repo)
+            .estimate_run(&[], None, &minute(0), &[])
+            .whole_run
+            .map(|e| e.point_ms)
+    };
+    assert_eq!(whole("r1"), Some(3_000));
+    assert_eq!(whole("r2"), Some(600_000));
+    assert_eq!(whole("r3"), None, "no other repo's times");
+
+    let one = crate::workflow::load_workflow_history(&conn, Some("r2"), "release").unwrap();
+    assert_eq!(one.timelines(), of("r2").timelines());
+    assert!(
+        crate::workflow::load_workflow_history(&conn, None, "release")
+            .unwrap()
+            .timelines()
+            .is_empty(),
+        "runs without a repo have their own history"
+    );
 }
 
 #[test]
@@ -4495,8 +4645,10 @@ fn test_completed_run_timelines_offsets_and_order() {
         step_name: name.to_string(),
         started_ms,
         ended_ms,
+        duration_ms: ended_ms - started_ms,
     };
-    let timelines = crate::workflow::get_completed_run_timelines(&conn, "est-wf", 10).unwrap();
+    let timelines =
+        crate::workflow::get_completed_run_timelines(&conn, None, "est-wf", 10).unwrap();
     assert_eq!(
         timelines,
         vec![
@@ -4514,7 +4666,7 @@ fn test_completed_run_timelines_offsets_and_order() {
         ]
     );
     assert!(
-        crate::workflow::get_completed_run_timelines(&conn, "other-wf", 10)
+        crate::workflow::get_completed_run_timelines(&conn, None, "other-wf", 10)
             .unwrap()
             .is_empty()
     );
@@ -4554,18 +4706,16 @@ fn load_workflow_histories_match_each_workflows_own_history() {
     .unwrap();
 
     let names = ["est-wf", "many-wf", "no-wf"];
-    let loaded = crate::workflow::load_workflow_histories(&conn, &names, &[live.as_str()]).unwrap();
+    let keys: [(Option<&str>, &str); 3] = names.map(|name| (None, name));
+    let loaded = crate::workflow::load_workflow_histories(&conn, &keys, &[live.as_str()]).unwrap();
     assert_eq!(loaded.histories.len(), names.len());
+    let of = |name: &str| &loaded.histories[&(None, name.to_string())];
     for name in names {
-        let one = crate::workflow::load_workflow_history(&conn, name).unwrap();
-        assert_eq!(
-            loaded.histories[name].timelines(),
-            one.timelines(),
-            "{name}"
-        );
+        let one = crate::workflow::load_workflow_history(&conn, None, name).unwrap();
+        assert_eq!(of(name).timelines(), one.timelines(), "{name}");
     }
-    assert_eq!(loaded.histories["many-wf"].timelines().len(), limit);
-    assert!(loaded.histories["no-wf"].timelines().is_empty());
+    assert_eq!(of("many-wf").timelines().len(), limit);
+    assert!(of("no-wf").timelines().is_empty());
     let waits =
         crate::workflow::load_run_waits(&conn, &[live.as_str()], chrono::Utc::now()).unwrap();
     assert_eq!(loaded.waits, waits);

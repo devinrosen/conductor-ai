@@ -39,6 +39,7 @@ const TIMING_ROUNDS: u32 = 10;
 
 struct PastRun {
     id: String,
+    repo: Option<String>,
     workflow: String,
     started: DateTime<Utc>,
     steps: Vec<WorkflowRunStep>,
@@ -86,25 +87,26 @@ fn database_copy() -> PathBuf {
 }
 
 fn past_runs(conn: &Connection) -> Vec<PastRun> {
-    let rows: Vec<(String, String, String)> = query_collect(
+    let rows: Vec<(String, Option<String>, String, String)> = query_collect(
         conn,
-        "SELECT id, workflow_name, started_at FROM ( \
-           SELECT id, workflow_name, started_at, ended_at, ROW_NUMBER() OVER ( \
-             PARTITION BY workflow_name ORDER BY datetime(ended_at) DESC, id) AS n \
+        "SELECT id, repo_id, workflow_name, started_at FROM ( \
+           SELECT id, repo_id, workflow_name, started_at, ended_at, ROW_NUMBER() OVER ( \
+             PARTITION BY repo_id, workflow_name ORDER BY datetime(ended_at) DESC, id) AS n \
            FROM workflow_runs \
            WHERE status = 'completed' AND dry_run = 0 AND ended_at IS NOT NULL) \
-         WHERE n <= ?1 ORDER BY workflow_name, n",
+         WHERE n <= ?1 ORDER BY repo_id, workflow_name, n",
         [RUNS_PER_WORKFLOW],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )
     .unwrap();
     rows.into_iter()
-        .filter_map(|(id, workflow, started)| {
+        .filter_map(|(id, repo, workflow, started)| {
             let steps = get_steps_for_runs(conn, &[&id]).unwrap().remove(&id);
             Some(PastRun {
                 started: time(Some(&started))?,
                 steps: steps.unwrap_or_default(),
                 id,
+                repo,
                 workflow,
             })
         })
@@ -157,9 +159,10 @@ fn delay_at(
 }
 
 fn print_usual_times_and_time_left(conn: &Connection, runs: &[PastRun]) {
-    for of_workflow in runs.chunk_by(|a, b| a.workflow == b.workflow) {
+    for of_workflow in runs.chunk_by(|a, b| (&a.repo, &a.workflow) == (&b.repo, &b.workflow)) {
         let workflow = &of_workflow[0].workflow;
-        let history = load_workflow_history(conn, workflow).unwrap();
+        let history =
+            load_workflow_history(conn, of_workflow[0].repo.as_deref(), workflow).unwrap();
         let mut usual: Vec<_> = history.step_estimates().iter().collect();
         usual.sort_by_key(|(name, _)| *name);
         for (name, e) in usual {
@@ -274,11 +277,14 @@ fn stats_snapshot() {
     print_ranks(&conn, &runs);
     print_limits_and_slow_steps(&conn, &runs);
 
-    let mut workflows: Vec<&str> = runs.iter().map(|run| run.workflow.as_str()).collect();
+    let mut workflows: Vec<(Option<&str>, &str)> = runs
+        .iter()
+        .map(|run| (run.repo.as_deref(), run.workflow.as_str()))
+        .collect();
     workflows.dedup();
     print_timing(&format!("history of {} workflows", workflows.len()), || {
-        for workflow in &workflows {
-            load_workflow_history(&conn, workflow).unwrap();
+        for (repo, workflow) in &workflows {
+            load_workflow_history(&conn, *repo, workflow).unwrap();
         }
     });
     let history = WorkflowHistory::default();
