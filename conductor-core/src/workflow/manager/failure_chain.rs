@@ -13,9 +13,15 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::text_util::cap_with_suffix;
-use crate::workflow::{FailedOrStopped, WorkflowRun, WorkflowRunStep, WorkflowStepStatus};
+use crate::workflow::{
+    ConductorWorkflowRun, FailedOrStopped, WorkflowRun, WorkflowRunStatus, WorkflowRunStep,
+    WorkflowStepStatus,
+};
 
-use super::queries::{get_last_failed_steps, get_workflow_run_unenriched};
+use super::queries::{
+    get_last_failed_steps, get_steps_for_runs, get_workflow_run_unenriched,
+    get_workflow_runs_unenriched,
+};
 
 /// Maximum number of levels followed before the walk stops.
 const MAX_DEPTH: usize = 8;
@@ -66,13 +72,13 @@ fn one_line(text: &str) -> String {
     cap_with_suffix(&joined, MAX_ERROR_LEN, "…")
 }
 
+/// The error `step` recorded, in one line: its `step_error`, else its `result_text`.
+fn recorded_error(step: &WorkflowRunStep) -> Option<String> {
+    first_nonempty([step.step_error.as_deref(), step.result_text.as_deref()]).map(one_line)
+}
+
 fn step_error_text(step: &WorkflowRunStep) -> String {
-    step.step_error
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or(step.result_text.as_deref().filter(|s| !s.trim().is_empty()))
-        .map(one_line)
-        .unwrap_or_else(|| NO_ERROR.to_string())
+    recorded_error(step).unwrap_or_else(|| NO_ERROR.to_string())
 }
 
 /// Follow the last failed or stopped step of `run_id` and, through `call workflow` steps, of
@@ -323,6 +329,43 @@ pub fn run_stop_reason(conn: &Connection, run_id: &str) -> Option<String> {
 /// their failure chains together (#4495). A run without a reason isn't in the map. A failed
 /// lookup is logged and gives no reasons.
 pub(crate) fn run_stop_reasons(conn: &Connection, run_ids: &[String]) -> HashMap<String, String> {
+    let ends = match chain_ends(conn, run_ids) {
+        Ok(ends) => ends,
+        Err(e) => {
+            tracing::warn!(error = %e, "stop reason lookup failed");
+            return HashMap::new();
+        }
+    };
+    ends.into_iter()
+        .filter_map(|(id, end)| {
+            let reason = end.stopping_step().and_then(step_stop_reason)?;
+            Some((id, reason))
+        })
+        .collect()
+}
+
+/// Where the walk down from a run ended.
+#[derive(Debug, Default)]
+struct ChainEnd {
+    /// The deepest failed or stopped step the walk found.
+    step: Option<WorkflowRunStep>,
+    /// The run below `step` that the walk ended in, when that run has no failed or stopped step.
+    stepless_run: Option<String>,
+}
+
+impl ChainEnd {
+    /// The step that ended the run. `None` when the walk ended in a run without one, or at a
+    /// `call workflow` step it couldn't follow.
+    fn stopping_step(&self) -> Option<&WorkflowRunStep> {
+        self.step
+            .as_ref()
+            .filter(|step| self.stepless_run.is_none() && !is_workflow_call_step(step))
+    }
+}
+
+/// The [`ChainEnd`] of each of the runs `run_ids`, by run ID, with one query for each level of
+/// their failure chains together.
+fn chain_ends(conn: &Connection, run_ids: &[String]) -> Result<HashMap<String, ChainEnd>> {
     // One walk for each run: two walks of one run would look its step up once in a level.
     let mut unique = HashSet::new();
     let run_ids: Vec<String> = run_ids
@@ -330,29 +373,144 @@ pub(crate) fn run_stop_reasons(conn: &Connection, run_ids: &[String]) -> HashMap
         .filter(|id| unique.insert(id.as_str()))
         .cloned()
         .collect();
-    if run_ids.is_empty() {
-        return HashMap::new();
-    }
-    let mut leaves: Vec<Option<WorkflowRunStep>> = vec![None; run_ids.len()];
+    let mut ends: Vec<ChainEnd> = run_ids.iter().map(|_| ChainEnd::default()).collect();
     let mut seen = vec![HashSet::new(); run_ids.len()];
-    let walked = descend_many(conn, run_ids.to_vec(), &mut seen, |i, _, step| {
-        leaves[i] = step.cloned();
+    descend_many(conn, run_ids.clone(), &mut seen, |i, run_id, step| {
+        match step {
+            Some(step) => ends[i].step = Some(step.clone()),
+            None => ends[i].stepless_run = Some(run_id.to_string()),
+        }
         Ok(())
-    });
-    if let Err(e) = walked {
-        tracing::warn!(error = %e, "stop reason lookup failed");
-        return HashMap::new();
-    }
-    run_ids
+    })?;
+    Ok(run_ids.into_iter().zip(ends).collect())
+}
+
+/// Why each of `runs` failed, in one line, by run ID (#4637). A run that didn't fail, stop or need
+/// a resume isn't in the map, nor is one that gave no reason.
+///
+/// A stopped run gives its own error, else the reason of the step that stopped it; a failed one
+/// the error of the deepest step that failed (or of the child run that ended without one), else
+/// its own; one that needs a resume its own. The failure chains are walked together, so the number
+/// of queries depends on their depth and not on the number of runs.
+pub(crate) fn run_errors(
+    conn: &Connection,
+    runs: &[&ConductorWorkflowRun],
+) -> Result<HashMap<String, String>> {
+    let chained: Vec<String> = runs
         .iter()
-        .zip(leaves)
-        .filter_map(|(id, leaf)| {
-            let reason = leaf
-                .filter(|step| !is_workflow_call_step(step))
-                .and_then(|step| step_stop_reason(&step))?;
-            Some((id.clone(), reason))
+        .filter(|run| match run.status {
+            WorkflowRunStatus::Failed => true,
+            WorkflowRunStatus::Stopped => first_nonempty([run.error.as_deref()]).is_none(),
+            _ => false,
         })
-        .collect()
+        .map(|run| run.id.clone())
+        .collect();
+    let ends = chain_ends(conn, &chained)?;
+    // The child runs that ended without a failed step, such as a cancelled one. A chain that ends
+    // in the run itself needs no read: that run is here.
+    let children: Vec<&str> = ends
+        .iter()
+        .filter_map(|(id, end)| end.stepless_run.as_deref().filter(|run| run != id))
+        .collect();
+    let children = get_workflow_runs_unenriched(conn, &children)?;
+    let error_below = |run: &ConductorWorkflowRun| -> Option<String> {
+        let end = ends.get(&run.id)?;
+        end.stepless_run
+            .as_ref()
+            .and_then(|id| children.get(id))
+            .and_then(own_error)
+            .or_else(|| {
+                let step = end.step.as_ref()?;
+                // The bare default of a stop without a reason is none.
+                match step.status {
+                    WorkflowStepStatus::Stopped => recorded_error(step),
+                    _ => step_stop_reason(step).or_else(|| recorded_error(step)),
+                }
+            })
+    };
+    Ok(runs
+        .iter()
+        .filter_map(|run| {
+            let error = match run.status {
+                WorkflowRunStatus::Failed => error_below(run).or_else(|| own_error(run)),
+                WorkflowRunStatus::Stopped => first_nonempty([run.error.as_deref()])
+                    .map(one_line)
+                    .or_else(|| error_below(run)),
+                WorkflowRunStatus::NeedsResume => own_error(run),
+                _ => None,
+            }?;
+            Some((run.id.clone(), error))
+        })
+        .collect())
+}
+
+/// The error a run itself recorded, in one line: its `error`, else its `result_summary`.
+fn own_error(run: &ConductorWorkflowRun) -> Option<String> {
+    first_nonempty([run.error.as_deref(), run.result_summary.as_deref()]).map(one_line)
+}
+
+/// Which of the runs `run_ids` ended because a person rejected a gate (#4637). Either the step
+/// that ended the run is that gate, or it is a deliberate stop right after one: with
+/// `on_reject = continue` the gate completes, and a script records the rejection and stops the
+/// run. A run that did other work after the rejection and failed there isn't one.
+///
+/// Read from the steps, never from the text of an error, in one query more than the walk of the
+/// failure chains takes.
+pub(crate) fn runs_stopped_by_a_rejection(
+    conn: &Connection,
+    run_ids: &[String],
+) -> Result<HashSet<String>> {
+    let ends = chain_ends(conn, run_ids)?;
+    let mut rejected = HashSet::new();
+    // The runs a step other than a gate stopped on purpose, with that step.
+    let mut stopped: Vec<(&String, &WorkflowRunStep)> = Vec::new();
+    for (id, end) in &ends {
+        let Some(step) = end.stopping_step() else {
+            continue;
+        };
+        if step.gate_type.is_some() {
+            if person_who_answered(step).is_some() {
+                rejected.insert(id.clone());
+            }
+        } else if step_stop_reason(step).is_some() {
+            stopped.push((id, step));
+        }
+    }
+    let of_runs = crate::db::unique_ids(stopped.iter().map(|(_, s)| s.workflow_run_id.as_str()));
+    let steps = get_steps_for_runs(conn, &of_runs)?;
+    fn order(s: &WorkflowRunStep) -> (Option<String>, i64) {
+        (s.started_at.clone(), s.position)
+    }
+    for (id, step) in stopped {
+        let before = steps
+            .get(&step.workflow_run_id)
+            .into_iter()
+            .flatten()
+            .filter(|s| s.status != WorkflowStepStatus::Skipped && s.id != step.id)
+            .filter(|s| order(s) <= order(step))
+            .max_by_key(|s| order(s));
+        if before.is_some_and(is_continued_rejection) {
+            rejected.insert(id.clone());
+        }
+    }
+    Ok(rejected)
+}
+
+/// Whether `step` is a gate with `on_reject = continue` that a person rejected: it completed, and
+/// only an approval has a `gate_approved_at`.
+fn is_continued_rejection(step: &WorkflowRunStep) -> bool {
+    step.gate_type.is_some()
+        && step.status == WorkflowStepStatus::Completed
+        && step.gate_approved_at.is_none()
+        && person_who_answered(step).is_some()
+}
+
+/// The person who answered the gate `step`. `None` for one a resolver decided, which records
+/// `gate_resolver:<type>`, and for one nobody answered.
+fn person_who_answered(step: &WorkflowRunStep) -> Option<&str> {
+    step.gate_approved_by
+        .as_deref()
+        .filter(|by| !by.starts_with(runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX))
 }
 
 fn find_stop_reason(conn: &Connection, run_id: &str) -> Result<Option<String>> {
@@ -381,10 +539,7 @@ fn step_stop_reason(step: &WorkflowRunStep) -> Option<String> {
         // rejection is a stop: a resolver deciding the gate (`pr_checks` on red CI,
         // `pr_approval` with changes requested) records `gate_resolver:<type>` and the
         // run stays failed.
-        let rejecter = step.gate_approved_by.as_deref()?;
-        if rejecter.starts_with(runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX) {
-            return None;
-        }
+        person_who_answered(step)?;
         let feedback = step
             .gate_feedback
             .as_deref()
@@ -1457,5 +1612,78 @@ mod tests {
             get_run(&conn, "r1").refused.map(|r| r.reason).as_deref(),
             Some("QA merges it")
         );
+    }
+
+    /// Why each run failed (#4637): the deepest step's error, else the run's own; nothing for a run
+    /// that didn't fail, or gave no reason.
+    #[test]
+    fn run_errors_give_the_deepest_reason_of_each_failed_run() {
+        let conn = setup();
+        let call = |run: &str, child: &str| {
+            insert_step(
+                &conn,
+                &format!("{run}-call"),
+                run,
+                "workflow:verify",
+                "workflow",
+                0,
+                "2026-01-01T00:00:01Z",
+                Some(child),
+                Some("child failed"),
+            );
+        };
+        insert_run(&conn, "deep", "wf", "failed", Some("own"));
+        call("deep", "deep-child");
+        insert_run(&conn, "deep-child", "verify", "failed", None);
+        insert_step(
+            &conn,
+            "leaf",
+            "deep-child",
+            "tests",
+            "script",
+            0,
+            "2026-01-01T00:00:02Z",
+            None,
+            Some("2 tests\n  failed"),
+        );
+        // The child ended without a failed step.
+        insert_run(&conn, "childless", "wf", "failed", Some("own"));
+        call("childless", "cancelled-child");
+        insert_run(
+            &conn,
+            "cancelled-child",
+            "verify",
+            "cancelled",
+            Some("stopped by hand"),
+        );
+        insert_run(&conn, "stepless", "wf", "failed", Some("lost its engine"));
+        insert_run(&conn, "stopped", "wf", "stopped", Some("not released"));
+        insert_run(&conn, "resume", "wf", "needs_resume", Some("interrupted"));
+        insert_run(&conn, "silent", "wf", "failed", None);
+        insert_run(&conn, "done", "wf", "completed", Some("old"));
+
+        let ids = [
+            "deep",
+            "childless",
+            "stepless",
+            "stopped",
+            "resume",
+            "silent",
+            "done",
+        ];
+        let runs: Vec<_> = ids.iter().map(|id| get_run(&conn, id)).collect();
+        let refs: Vec<&ConductorWorkflowRun> = runs.iter().collect();
+        let got = run_errors(&conn, &refs).unwrap();
+        let want = HashMap::from(
+            [
+                ("deep", "2 tests failed"),
+                ("childless", "stopped by hand"),
+                ("stepless", "lost its engine"),
+                ("stopped", "not released"),
+                ("resume", "interrupted"),
+            ]
+            .map(|(id, error)| (id.to_string(), error.to_string())),
+        );
+        assert_eq!(got, want);
     }
 }

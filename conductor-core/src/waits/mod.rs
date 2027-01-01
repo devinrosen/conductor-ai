@@ -9,7 +9,8 @@
 //! list, person requests oldest first. [`classify_gate`] is the one mapping from a waiting
 //! gate to its kind. [`GateSource`] reports the gates on runs outside the queue that wait for
 //! a person, [`ScriptWaitSource`] their script steps that wait for one (#4616),
-//! [`AgentQuestionSource`] the questions agents asked, and
+//! [`AgentQuestionSource`] the questions agents asked, [`FailedRunSource`] the runs outside the
+//! queue that failed and that nobody has dealt with (#4637), and
 //! `person_request_for_run` (test-only since #4495) what a person is asked about one run.
 //!
 //! Resource waits (#3929): [`admission_hold`] and [`run_usage_limit`] are the usage rules that
@@ -17,7 +18,7 @@
 //! `crate::queue::RunPage` works out what holds one run, from the queue lanes.
 //!
 //! The types use plain strings for ids and times. The pieces that read the queue or a run
-//! (`usage_hold`'s two rules, `run_request`, the gate and question sources) depend on other
+//! (`usage_hold`'s two rules, `run_request`, the gate, question and failed run sources) depend on other
 //! conductor types, so only `types`, `gate_kind` and `source` are candidates to move into a
 //! runkon crate.
 //!
@@ -26,6 +27,7 @@
 //! one function that sets it from the request's kind, with every kind `Person` for now.
 
 mod agent_question;
+mod failed_run;
 pub(crate) mod gate_kind;
 mod run_gate;
 #[cfg(test)]
@@ -38,6 +40,7 @@ mod who;
 
 pub(crate) use agent_question::first_questions_in_trees;
 pub use agent_question::AgentQuestionSource;
+pub use failed_run::FailedRunSource;
 pub use gate_kind::{
     classify_gate, classify_waiting_gate, person_kind_of_gate, GateFacts, GateWait,
 };

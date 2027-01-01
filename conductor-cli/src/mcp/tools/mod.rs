@@ -1926,7 +1926,9 @@ fn all_tools() -> Vec<Tool> {
             "conductor_needs_you",
             "Every open request for a person to answer, across repos, oldest first: gates on \
              runs outside the queue, queue items at a gate, failed, held for sign-off, not \
-             ready or already fixed, agent questions, and running script steps that wait for a \
+             ready or already fixed, agent questions, runs outside the queue that failed, \
+             stopped or need a resume in the last 2 days and that nobody has dealt with (kind \
+             `failed`, subject `run`), and running script steps that wait for a \
              person (kind `script_wait`, whose `asks` is the script's message and which has no \
              actions: tell the owner; the script goes on once they have done it). Claimed \
              requests are included, with \
@@ -1934,11 +1936,14 @@ fn all_tools() -> Vec<Tool> {
              who, since, actions, claim, gate; `gate` has the `run_id` and `step_id` of the gate \
              that asks, null when none does; `who` is who may act: person, agent or either, \
              always person today) and `about` (repo, ticket, title, url, workflow, run_id, \
-             pr_number). Same JSON as `conductor needs-you --json` and `GET /api/needs-you`. \
+             pr_number, run_error: why the run in `run_id` failed, null when it didn't). Same \
+             JSON as `conductor needs-you --json` and `GET /api/needs-you`. \
              Answer a request with `conductor_approve_gate` / `conductor_reject_gate` (with \
              `gate`'s `run_id` and `step_id`, or a queue item's `ticket` and the `step_id`), \
              `conductor_queue_approve`, `conductor_queue_retry` or \
-             `conductor_submit_agent_feedback`.",
+             `conductor_submit_agent_feedback`; a failed run outside the queue with \
+             `conductor_resume_run` (when its `retry` action has the option `resume`), \
+             `conductor_run_workflow` or `conductor_dismiss_run`, which takes it off this list.",
             schema(&[]),
         ),
         Tool::new(

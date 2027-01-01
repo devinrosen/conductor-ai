@@ -1778,6 +1778,7 @@ mod tests {
                     "workflow",
                     "run_id",
                     "pr_number",
+                    "run_error",
                 ],
             ),
             ("Claim", &["by", "note", "since", "until"]),

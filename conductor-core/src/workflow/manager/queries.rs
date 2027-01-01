@@ -523,6 +523,65 @@ pub(crate) fn failed_root_runs_since(
     )
 }
 
+/// A top-level run that failed, stopped or needs a resume, as [`recent_failed_root_runs`] finds it.
+#[derive(Debug, Clone)]
+pub(crate) struct RecentFailedRun {
+    /// The run, unenriched: `stop_reason` and `refused` aren't set.
+    pub run: ConductorWorkflowRun,
+    /// Whether the queue started it. False for a run from before conductor kept that.
+    pub by_queue: bool,
+    /// When it failed, as stored: its end. A run that needs a resume has no end, so its newest
+    /// step's end, else its start.
+    pub failed_at: String,
+}
+
+/// The top-level runs that failed, stopped or need a resume at or after `since` (RFC 3339), and
+/// that nobody has dealt with since (#4637): not dismissed, and no newer top-level run in the same
+/// worktree, whatever that one's status. A run without a worktree has no newer run. Dry runs and
+/// runs of the workflow `except` are left out. In one query, by ID.
+pub(crate) fn recent_failed_root_runs(
+    conn: &Connection,
+    since: &str,
+    except: &str,
+) -> Result<Vec<RecentFailedRun>> {
+    const FAILED_AT: &str = "COALESCE(workflow_runs.ended_at, \
+         CASE WHEN workflow_runs.status = 'needs_resume' THEN COALESCE( \
+           (SELECT s.ended_at FROM workflow_run_steps s \
+            WHERE s.workflow_run_id = workflow_runs.id AND s.ended_at IS NOT NULL \
+            ORDER BY julianday(s.ended_at) DESC LIMIT 1), \
+           workflow_runs.started_at) END)";
+    query_collect(
+        conn,
+        // The unary `+` keeps SQLite off the parent index, which every top-level run matches: the
+        // runs are found by status, and the newer ones by worktree.
+        &format!(
+            "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA}, \
+                    started_by = 'queue' AS by_queue, {FAILED_AT} AS failed_at \
+             FROM workflow_runs \
+             WHERE workflow_runs.status IN ('failed', 'stopped', 'needs_resume') \
+               AND +{root} AND {NOT_DRY_RUN} AND {NOT_DISMISSED} \
+               AND workflow_runs.workflow_name != :except \
+               AND julianday({FAILED_AT}) >= julianday(:since) \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM workflow_runs newer \
+                 WHERE newer.worktree_id = workflow_runs.worktree_id \
+                   AND +newer.parent_workflow_run_id IS NULL AND newer.dry_run = 0 \
+                   AND (julianday(newer.started_at), newer.id) \
+                     > (julianday(workflow_runs.started_at), workflow_runs.id)) \
+             ORDER BY workflow_runs.id",
+            root = top_level_predicate!(),
+        ),
+        named_params! { ":since": since, ":except": except },
+        |row| {
+            Ok(RecentFailedRun {
+                run: row_to_conductor_run(row)?,
+                by_queue: row.get::<_, Option<bool>>("by_queue")?.unwrap_or(false),
+                failed_at: row.get("failed_at")?,
+            })
+        },
+    )
+}
+
 /// List child workflow runs for a given parent run, ordered by start time.
 pub fn list_child_workflow_runs(
     conn: &Connection,

@@ -8,6 +8,7 @@
             "answer_on_ticket": "#/components/schemas/ActionKindAnswerOnTicket",
             "approve": "#/components/schemas/ActionKindApprove",
             "close_as_fixed": "#/components/schemas/ActionKindCloseAsFixed",
+            "dismiss": "#/components/schemas/ActionKindDismiss",
             "reject": "#/components/schemas/ActionKindReject",
             "reply": "#/components/schemas/ActionKindReply",
             "retry": "#/components/schemas/ActionKindRetry",
@@ -36,6 +37,9 @@
           },
           {
             "$ref": "#/components/schemas/ActionKindReply"
+          },
+          {
+            "$ref": "#/components/schemas/ActionKindDismiss"
           }
         ]
       },
@@ -79,6 +83,21 @@
           "action": {
             "enum": [
               "close_as_fixed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "ActionKindDismiss": {
+        "description": "Take a failed run outside the queue off the list (#4637):\n`POST /api/workflows/runs/{id}/dismiss`, or `conductor workflow dismiss <run>`. The run\nstays in the history.",
+        "properties": {
+          "action": {
+            "enum": [
+              "dismiss"
             ],
             "type": "string"
           }
@@ -3581,7 +3600,7 @@
         "description": "Every open person request, oldest first.",
         "properties": {
           "requests": {
-            "description": "Oldest `since` first; requests with the same `since` keep source order (run gates,\nqueue items, agent questions). Claimed requests are included, with `request.claim` set.",
+            "description": "Oldest `since` first; requests with the same `since` keep source order (run gates,\nqueue items, agent questions, script waits, held branches, failed runs outside the queue).\nClaimed requests are included, with `request.claim` set.",
             "items": {
               "$ref": "#/components/schemas/NeedsYouEntry"
             },
@@ -4329,7 +4348,7 @@
         "type": "object"
       },
       "PersonRequestKindFailed": {
-        "description": "The work failed and needs a decision.",
+        "description": "The work failed and needs a decision: a queue item, or a run outside the queue (#4637).",
         "properties": {
           "kind": {
             "enum": [
@@ -7293,6 +7312,13 @@
           },
           "repo": {
             "description": "The repo's slug.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_error": {
+            "description": "Why the run in `run_id` failed, in one line. `null` when that run didn't fail, or gave no\nreason.",
             "type": [
               "string",
               "null"
@@ -11389,7 +11415,7 @@
     },
     "/api/needs-you": {
       "get": {
-        "description": "The same requests the wait model collects: gates on runs outside the queue that wait for a\nperson, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or\nalready fixed) and agent questions. Requests with the same `since` keep that order.\nClaimed requests are included, with `request.claim` set. Each `about` field is `null` when\nthe server doesn't know it. `handling` says whether an agent is handling the request, and\nuntil when (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. A request in an\nagent's hands stays in the list. The route reads the database only. The `queue_changed`,\n`workflow_gate_waiting` and `feedback_requested` events on `/api/events` say when to fetch\nit again.",
+        "description": "The same requests the wait model collects: gates on runs outside the queue that wait for a\nperson, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or\nalready fixed), agent questions, and runs outside the queue that failed. Requests with the\nsame `since` keep that order.\n\nA failed run outside the queue has the kind `failed` and a `run` subject. It is a top-level run\nthat failed, stopped or needs a resume and ended in the last 2 days. It isn't listed when a\nnewer top-level run exists in its worktree (whatever that run's status), when it was dismissed,\nwhen a person rejected its gate, when it refused on purpose or waits for a usage reset, or when\nit belongs to an open queue item or a base branch's device suites. Its action `dismiss` is\n`POST /api/workflows/runs/{id}/dismiss`. `about.run_error` says why the run in `about.run_id`\nfailed, for every request.\n\nClaimed requests are included, with `request.claim` set. Each `about` field is `null` when\nthe server doesn't know it. `handling` says whether an agent is handling the request, and\nuntil when (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. A request in an\nagent's hands stays in the list. The route reads the database only. The `queue_changed`,\n`workflow_gate_waiting` and `feedback_requested` events on `/api/events` say when to fetch\nit again.",
         "operationId": "get_needs_you",
         "responses": {
           "200": {

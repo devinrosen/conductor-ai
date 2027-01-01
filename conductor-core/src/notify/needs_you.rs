@@ -12,6 +12,9 @@
 //!
 //! A request whose claim lasts (a `queue fixing` mark) needs no person yet, so it waits.
 //!
+//! A run that failed outside the queue (#4637) fires neither event and isn't in a summary's count:
+//! `workflow_run.failed` tells of it.
+//!
 //! `needs_you_notices` (migration 119) holds each request told of. Its row is claimed by one
 //! process only, so a request fires once with several conductor processes and after a restart. A
 //! request told of that is no longer listed fires `needs_you.done` once, from the process that
@@ -121,12 +124,19 @@ pub(crate) fn sample_entry(ticket_url: &str, run_id: &str) -> NeedsYouEntry {
             workflow: Some("ticket-to-pr".into()),
             run_id: Some(run_id.to_string()),
             pr_number: None,
+            run_error: None,
         },
         handling: AgentHandling {
             left_by_agent: true,
             ..AgentHandling::persons(HandlingReason::TimedOut)
         },
     }
+}
+
+/// Whether `entry` is a run that failed outside the queue, which `workflow_run.failed` tells of.
+fn is_failed_run(entry: &NeedsYouEntry) -> bool {
+    entry.request.kind == PersonRequestKind::Failed
+        && matches!(entry.request.subject, Subject::Run { .. })
 }
 
 fn rfc3339(at: DateTime<Utc>) -> String {
@@ -629,7 +639,8 @@ impl NeedsYouNotifier {
         alive: &dyn Fn(u32) -> bool,
     ) -> Result<Vec<NeedsYouFired>> {
         let mode = current_mode(conn, &config.watch_modes(), now)?;
-        let needs = try_needs_you_in_mode(conn, config, &mode, now, alive)?;
+        let mut needs = try_needs_you_in_mode(conn, config, &mode, now, alive)?;
+        needs.requests.retain(|entry| !is_failed_run(entry));
         let web_url = config.notifications.web_url.clone().unwrap_or_default();
         let fire = |event: &Event, key: &str, event_type: &str| {
             hooks
