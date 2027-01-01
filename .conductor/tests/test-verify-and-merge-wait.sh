@@ -314,6 +314,51 @@ run_wait REQUIRED_CHECKS="Clippy,Test"
 assert_exit 1
 assert_stderr_contains "required check failing on ${head:0:7}: Test"
 
+# event_stub — $stub/event, a RUNKON_EVENT that writes each call's arguments as a line to
+# $stub/events (#4616).
+event_stub() {
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/events"\n' "$stub" > "$stub/event"
+  chmod +x "$stub/event"
+}
+
+case_begin "wait: reports its quiet wait with its timeout first, and clears it at the end on a pass (#4616)"
+new_case
+event_stub
+seq 0 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' 8
+seq 1 "$ALL_PASS"
+run_wait REQUIRED_CHECKS="Clippy,Test" RUNKON_EVENT="$stub/event"
+assert_exit 0
+assert_marker checks_green
+assert_eq "wait quiet CI checks --until 5s" "$(head -n 1 "$stub/events")" "first event"
+assert_eq "wait clear" "$(tail -n 1 "$stub/events")" "last event"
+assert_eq "2" "$(wc -l < "$stub/events" | tr -d ' ')" "events"
+
+case_begin "wait: clears its quiet wait at the end on a fail too (#4616)"
+new_case
+event_stub
+seq 0 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"fail"}]' 1
+run_wait REQUIRED_CHECKS="Clippy,Test" RUNKON_EVENT="$stub/event"
+assert_exit 1
+assert_stderr_contains "required check failing on ${head:0:7}: Test"
+assert_eq "wait quiet CI checks --until 5s" "$(head -n 1 "$stub/events")" "first event"
+assert_eq "wait clear" "$(tail -n 1 "$stub/events")" "last event"
+
+case_begin "wait: works as before without RUNKON_EVENT, and with one that fails (#4616)"
+new_case
+seq 0 "$ALL_PASS"
+run_wait REQUIRED_CHECKS="Clippy,Test" RUNKON_EVENT=
+assert_exit 0
+assert_marker checks_green
+rm -f "$stub/checks.n"
+run_wait REQUIRED_CHECKS="Clippy,Test" RUNKON_EVENT=false
+assert_exit 0
+assert_marker checks_green
+rm -f "$stub/checks.n"
+run_wait REQUIRED_CHECKS="Clippy,Test" RUNKON_EVENT="$stub/no-such-command"
+assert_exit 0
+assert_marker checks_green
+case "$STDERR" in *no-such-command*) fail "the missing command was reported: $STDERR" ;; esac
+
 # cancelled_then [STATUS CONCLUSION] — Test is listed as cancelled (check run 11, of the head), and
 # the head has a newer run 12 of it with STATUS and CONCLUSION, or none without them (#4775).
 TEST_11="https://github.com/o/r/actions/runs/5/job/11"

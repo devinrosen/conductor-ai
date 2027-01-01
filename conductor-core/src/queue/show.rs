@@ -88,6 +88,18 @@ pub enum ShowWaits {
         /// Whether an agent may answer it now, and why not; as the item's `agent_may`.
         agent_may: Option<super::watch::AgentMay>,
     },
+    /// A script step of its run waits for a person (#4616), such as for a dialog on the machine.
+    /// Nothing in conductor answers it: the script goes on once the person has done it.
+    ScriptWait {
+        /// `Script waits for you`.
+        label: String,
+        /// What the script asks, in its words.
+        message: String,
+        /// The run of the script's step.
+        run_id: Option<String>,
+        /// When the wait started.
+        since: String,
+    },
     /// It waits for other tickets: its blockers, the item a `retry --after` or a merge hold
     /// waits for, or an earlier release.
     Blockers {
@@ -229,6 +241,21 @@ fn waits_of(conn: &Connection, entry: &StatusEntry, item: &QueueStatusItem) -> O
             prompt: gate.prompt.clone(),
             waiting_since: gate.waiting_since.clone(),
             agent_may: gate.agent_may.clone(),
+        });
+    }
+    if let Some(request) = entry
+        .person_request
+        .as_ref()
+        .filter(|r| r.kind == crate::waits::PersonRequestKind::ScriptWait)
+    {
+        return Some(ShowWaits::ScriptWait {
+            label: request.kind.label().to_string(),
+            message: request.asks.clone(),
+            run_id: match &request.asker {
+                Some(crate::waits::Subject::Run { id }) => Some(id.clone()),
+                _ => None,
+            },
+            since: request.since.clone(),
         });
     }
     if !item.waiting_on.is_empty()
@@ -655,6 +682,21 @@ fn waits_section(out: &mut String, waits: &ShowWaits) {
             if let Some(release) = release {
                 out.push_str(&format!("  - {release}\n"));
             }
+        }
+        ShowWaits::ScriptWait {
+            label,
+            message,
+            run_id,
+            since,
+        } => {
+            out.push_str(&format!("Waits for: you. {label}, since {since}\n"));
+            out.push_str(&format!("  Message: {message}\n"));
+            if let Some(run) = run_id {
+                out.push_str(&format!("  Run: {run}\n"));
+            }
+            out.push_str(
+                "  Nothing in conductor answers it: the script goes on once you have done it.\n",
+            );
         }
         ShowWaits::Other { detail } => out.push_str(&format!("Waits for: {detail}\n")),
     }

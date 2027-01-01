@@ -4248,7 +4248,8 @@
             "question": "#/components/schemas/PersonRequestKindQuestion",
             "release": "#/components/schemas/PersonRequestKindRelease",
             "review_pushback": "#/components/schemas/PersonRequestKindReviewPushback",
-            "review_stopped": "#/components/schemas/PersonRequestKindReviewStopped"
+            "review_stopped": "#/components/schemas/PersonRequestKindReviewStopped",
+            "script_wait": "#/components/schemas/PersonRequestKindScriptWait"
           },
           "propertyName": "kind"
         },
@@ -4291,6 +4292,9 @@
           },
           {
             "$ref": "#/components/schemas/PersonRequestKindBranchSuitesFailed"
+          },
+          {
+            "$ref": "#/components/schemas/PersonRequestKindScriptWait"
           }
         ]
       },
@@ -4492,6 +4496,21 @@
           "kind": {
             "enum": [
               "review_stopped"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "PersonRequestKindScriptWait": {
+        "description": "A running script step says it waits for a person (#4616), such as for a system dialog on\nthe machine. `asks` is the script's message. Nothing in conductor answers it, so it has no\nactions; it ends when the script clears the wait, or the step ends.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "script_wait"
             ],
             "type": "string"
           }
@@ -5854,7 +5873,7 @@
             "type": "integer"
           },
           "last_change_at": {
-            "description": "When the step last made progress: an agent's event or a line in its log, or the last output\nof a script that reported progress. `null` for any other script.",
+            "description": "When the step last made progress: an agent's event or a line in its log, or the last\nprogress of a script that reported progress, not before the `until` of a quiet wait that\npassed. `null` for any other script.",
             "type": [
               "string",
               "null"
@@ -5870,7 +5889,7 @@
           },
           "level": {
             "$ref": "#/components/schemas/DelayLevel",
-            "description": "`slow` is past its limit. `stalled` is a step that has also made no progress for\n`[queue] stall_floor_minutes`: an agent without an event or a line in its log, or a script\nthat reported progress and printed nothing since. A script that never reported progress is\nonly ever `slow`."
+            "description": "`slow` is past its limit. `stalled` is a step that has also made no progress for\n`[queue] stall_floor_minutes`: an agent without an event or a line in its log, or a script\nthat reported progress and no new progress since, whatever it printed. A script that never\nreported progress is only ever `slow`, and so is one that waits quietly before its `until`.\nOne that waits for a person is not delayed while it waits (#4616)."
           },
           "limit_secs": {
             "description": "The time from which it counts as slow.",
@@ -6417,6 +6436,17 @@
           "run_id": {
             "description": "The run that has the step (a child's, maybe).",
             "type": "string"
+          },
+          "script_wait": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScriptWait"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the script says it waits for (#4616): a `person`, with the `message` of what to do,\nor `quiet`, with what it waits for and the `until` it expects, if it knows. `since_at` is\nwhen the wait started. `null` when it doesn't wait, and for an agent. A client must accept\na `kind` it doesn't know."
           },
           "started_at": {
             "type": "string"

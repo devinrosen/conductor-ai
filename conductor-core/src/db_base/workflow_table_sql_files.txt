@@ -90,6 +90,7 @@ conductor-core/src/db_base/query_plan/tests.rs
 conductor-core/src/idle.rs
 conductor-core/src/needs_you.rs
 conductor-core/src/notify/anomalies.rs
+conductor-core/src/notify/needs_you/tests.rs
 conductor-core/src/queue/already_fixed.rs
 conductor-core/src/queue/branch_suites.rs
 conductor-core/src/queue/branch_suites/tests.rs
@@ -149,6 +150,7 @@ conductor-core/src/usage/waiter.rs
 conductor-core/src/waits/agent_question.rs
 conductor-core/src/waits/gate_kind.rs
 conductor-core/src/waits/run_gate.rs
+conductor-core/src/waits/script_wait.rs
 conductor-core/src/waits/usage_hold.rs
 conductor-core/src/workflow/constants.rs
 conductor-core/src/workflow/coordinator.rs
@@ -175,6 +177,7 @@ conductor-core/src/workflow/run_figures.rs
 conductor-core/src/workflow/run_stats.rs
 conductor-core/src/workflow/runkon_bridge/action_executor_adapter.rs
 conductor-core/src/workflow/runkon_bridge/child_workflow_runner.rs
+conductor-core/src/workflow/script_wait.rs
 conductor-core/src/workflow/smoke.rs
 conductor-core/src/workflow/stats_snapshot.rs
 conductor-core/src/workflow/step_attempts.rs

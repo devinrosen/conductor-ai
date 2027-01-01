@@ -142,6 +142,11 @@ impl RunContext for WorktreeRunContext {
             None => &self.fallback,
         }
     }
+
+    /// The `runkon-event` command of this build (#4616), when the binary set one up.
+    fn event_command(&self) -> Option<PathBuf> {
+        crate::workflow::event_command::event_command()
+    }
 }
 
 #[cfg(test)]

@@ -957,9 +957,10 @@ fn state_label(e: &StatusEntry, now: DateTime<Utc>) -> (&'static str, Style) {
     // sign-off red. Anything else only waits or is in progress.
     let style = if let Some(reason) = e.needs_person_reason() {
         match reason {
-            NeedsPerson::Gate | NeedsPerson::AlreadyFixed | NeedsPerson::NotReady => {
-                color::WAITING_FOR_PERSON
-            }
+            NeedsPerson::Gate
+            | NeedsPerson::AlreadyFixed
+            | NeedsPerson::NotReady
+            | NeedsPerson::ScriptWait => color::WAITING_FOR_PERSON,
             NeedsPerson::Failure | NeedsPerson::SignOff => color::ATTENTION,
         }
     } else if shown == QueueState::Ready.as_str() {

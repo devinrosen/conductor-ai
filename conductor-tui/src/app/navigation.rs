@@ -323,6 +323,10 @@ impl App {
             crate::state::NeedsYouTarget::Failed(why) => {
                 self.state.status_message = Some(why);
             }
+            // A script waits for the person to do something on the machine (#4616).
+            crate::state::NeedsYouTarget::Answer(AnswerTarget::Nothing { asks }) => {
+                self.state.status_message = Some(format!("A script waits for you: {asks}"));
+            }
             crate::state::NeedsYouTarget::Answer(AnswerTarget::Gone) => {
                 self.state.status_message = Some("Already answered — refreshing".to_string());
                 self.reload_needs_you();

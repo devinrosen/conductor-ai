@@ -8706,6 +8706,112 @@ fn queue_wait_release_ready() {
         ));
 }
 
+/// A queue item whose script says that it waits for a person ends `queue wait` with
+/// `script_waiting`, exit 14, after a gate and a failed item; `--exit-on` without `script-wait`
+/// leaves it out (#4616).
+#[test]
+fn queue_wait_script_waiting() {
+    use conductor_core::{queue, test_helpers as th};
+    let home = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-wait-alpha");
+    th::insert_test_wf_run(&conn, "run1", "ticket-to-pr", "waiting", None);
+    th::insert_test_wf_run(&conn, "run2", "ticket-to-pr", "running", None);
+    // Live engines drive the runs, so nothing reaps them.
+    conn.execute(
+        "UPDATE workflow_runs SET lease_until = datetime('now', '+1 hour')",
+        [],
+    )
+    .unwrap();
+    th::insert_test_wf_step(
+        &conn,
+        "step1",
+        "run1",
+        "human_review",
+        "gate",
+        "waiting",
+        0,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    );
+    th::insert_test_wf_step(
+        &conn,
+        "step2",
+        "run2",
+        "verify",
+        "script",
+        "running",
+        0,
+        &chrono::Utc::now().to_rfc3339(),
+        None,
+        None,
+    );
+    let message = "Allow access in the dialog on this Mac";
+    let wait = serde_json::json!({
+        "kind": "person", "message": message, "since_at": "2026-01-01T00:03:00Z"
+    });
+    conn.execute(
+        "UPDATE workflow_run_steps SET script_wait = ?1 WHERE id = 'step2'",
+        [wait.to_string()],
+    )
+    .unwrap();
+    let (gated, busy) = th::seed_full_queue(&conn, "r1", "run1");
+    queue::set_run(&conn, &busy, "run2").unwrap();
+    queue::set_state(&conn, &busy, queue::QueueState::Running, None).unwrap();
+    let wait = |extra: &[&str], code: i32| -> serde_json::Value {
+        let out = conductor_cmd(home.path())
+            .args(["queue", "wait", "--json", "--timeout", "0"])
+            .args(extra)
+            .assert()
+            .code(code)
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+    let causes = |json: &serde_json::Value| -> Vec<String> {
+        json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| format!("{}:{}", i["ticket"].as_str().unwrap(), i["cause"]))
+            .collect()
+    };
+
+    let json = wait(&[], 4);
+    assert_eq!(json["outcome"], "gate_waiting");
+    assert!(
+        causes(&json).contains(&"902:\"script_wait\"".to_string()),
+        "{json}"
+    );
+
+    let (reason, from) = ("failed at verify: boom", queue::ParkedFrom::Run);
+    queue::park_item(&conn, &gated, reason, from, None, None, None).unwrap();
+    assert_eq!(wait(&[], 5)["outcome"], "parked");
+
+    queue::set_state(&conn, &gated, queue::QueueState::Merged, None).unwrap();
+    let json = wait(&[], 14);
+    assert_eq!(json["outcome"], "script_waiting");
+    let item = &json["items"][0];
+    assert_eq!(item["ticket"], "902");
+    assert_eq!(item["cause"], "script_wait");
+    assert_eq!(item["run_id"], "run2");
+    assert_eq!(item["script_wait"]["message"], message);
+    assert_eq!(item["script_wait"]["step_id"], "step2");
+
+    let json = wait(&["--exit-on", "gate,parked,stalled,done"], 2);
+    assert_eq!(json["outcome"], "timeout");
+    assert_eq!(json["remaining"], 1);
+
+    conductor_cmd(home.path())
+        .args(["queue", "wait", "--timeout", "0"])
+        .assert()
+        .code(14)
+        .stdout(predicate::str::contains("script waits for you: alpha#902"))
+        .stdout(predicate::str::contains(message));
+}
+
 /// `queue wait` exits with the documented code for each outcome, and `--json` names the items
 /// behind it (#3794).
 #[test]

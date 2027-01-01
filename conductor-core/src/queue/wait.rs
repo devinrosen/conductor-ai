@@ -5,7 +5,8 @@
 //! One loop ([`wait_for_queue`]) backs both `conductor queue wait` and the
 //! `conductor_queue_wait` MCP tool. Each poll classifies one snapshot with [`evaluate`], in
 //! this order: a gate waits for a person, an item failed or needs a sign-off (outcome and cause
-//! `parked`), nothing is left to run, an item is over the cost cap (`over_cost`, #3998), a step is
+//! `parked`), a script step waits for a person (`script_waiting`, cause `script_wait`, #4616),
+//! nothing is left to run, an item is over the cost cap (`over_cost`, #3998), a step is
 //! stalled or slow, an agent step shows a sign of being stuck (`stuck`, #4090), the runner holds
 //! new starts for the usage limit (`usage_hold`, #3998), the
 //! runner holds new work for disk space (`disk_hold`, #4449), the runner is gone, a release is
@@ -36,6 +37,12 @@
 //! sign-off items, which always need a person.) A gate counts while it is open, whatever the item's state says: a
 //! `merging` item can wait at one, and a `gated` item whose gate was just answered doesn't need
 //! a person any more.
+//!
+//! A script that waits for a person (#4616) asks for something nothing in conductor answers, such
+//! as a system dialog on the machine. Nothing is recorded of it, so, like an unanswered gate, it
+//! ends each wait until the script clears it or its step ends. Its item stays `running` and left
+//! to run. `--ignore` and `--since` tell one wait from the next by its step and when it started,
+//! so a new message ends the wait again.
 //!
 //! An item marked as being fixed (#3877) needs no person and counts as left to run, so the
 //! wait doesn't end while the fix is under way; once the mark runs out it is failed and the wait
@@ -142,6 +149,9 @@ pub enum QueueWaitOutcome {
     /// (#4748), by the runner's record of it. Returned once per release and set of issues,
     /// whoever waits. A person starts the release.
     ReleaseReady,
+    /// A running script step waits for a person (#4616), such as for a system dialog. The step
+    /// keeps running; nothing in conductor answers it. Returned by each wait until it is over.
+    ScriptWaiting,
     /// A running step is past its usual time (#4003): `stalled` or `slow`.
     #[serde(untagged)]
     Delayed(DelayLevel),
@@ -165,6 +175,7 @@ impl QueueWaitOutcome {
             Self::BranchSuitesFailed => 11,
             Self::Stuck => 12,
             Self::ReleaseReady => 13,
+            Self::ScriptWaiting => 14,
         }
     }
 
@@ -182,6 +193,7 @@ impl QueueWaitOutcome {
             Self::BranchSuitesFailed => "branch_suites_failed",
             Self::Stuck => "stuck",
             Self::ReleaseReady => "release_ready",
+            Self::ScriptWaiting => "script_waiting",
         }
     }
 }
@@ -216,10 +228,12 @@ pub enum QueueWaitEvent {
     Stuck,
     /// [`QueueWaitOutcome::ReleaseReady`].
     ReleaseReady,
+    /// [`QueueWaitOutcome::ScriptWaiting`].
+    ScriptWait,
 }
 
 impl QueueWaitEvent {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Gate,
         Self::Parked,
         Self::Stalled,
@@ -232,6 +246,7 @@ impl QueueWaitEvent {
         Self::BranchSuitesFailed,
         Self::Stuck,
         Self::ReleaseReady,
+        Self::ScriptWait,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -248,6 +263,7 @@ impl QueueWaitEvent {
             Self::BranchSuitesFailed => "branch-suites-failed",
             Self::Stuck => "stuck",
             Self::ReleaseReady => "release-ready",
+            Self::ScriptWait => "script-wait",
         }
     }
 
@@ -391,12 +407,23 @@ pub enum QueueWaitCause {
     OverCost,
     /// An agent step of its run shows a sign of being stuck (#4090).
     Stuck,
+    /// A script step of its run waits for a person (#4616). The item stays `running`.
+    ScriptWait,
     /// A step of its run is past its usual time (#4003): `stalled` or `slow`.
     #[serde(untagged)]
     Delayed(DelayLevel),
 }
 
 impl QueueWaitCause {
+    /// Whether this cause needs a person: an open gate, a parked or not-ready item, or a script
+    /// that waits for one.
+    pub fn needs_person(self) -> bool {
+        matches!(
+            self,
+            Self::Gate | Self::Parked | Self::NotReady | Self::ScriptWait
+        )
+    }
+
     /// Why `item` belongs in a summary at `now`, from its person `request` (#3924), or `None`
     /// when it doesn't. A request that needs a person gives [`Self::Gate`] (from an open gate,
     /// `from_gate`), [`Self::NotReady`] or [`Self::Parked`]. Otherwise an item left to run, or
@@ -416,6 +443,7 @@ impl QueueWaitCause {
                     Self::Parked
                 }
                 NeedsPerson::NotReady => Self::NotReady,
+                NeedsPerson::ScriptWait => Self::ScriptWait,
             });
         }
         if owed_by_runner(item, now) {
@@ -474,6 +502,9 @@ pub struct QueueWaitItem {
     pub delayed_step: Option<StepDelay>,
     /// The returned stuck sign, for [`QueueWaitCause::Stuck`] (#4090).
     pub stuck_sign: Option<StuckSignSeen>,
+    /// The script step that waits for a person, for [`QueueWaitCause::ScriptWait`] (#4616): the
+    /// oldest, when several do.
+    pub script_wait: Option<crate::workflow::PersonScriptWait>,
     /// It still needs a person only for what the wait was told to ignore (#4302), so it isn't
     /// behind the outcome.
     pub ignored: bool,
@@ -511,6 +542,9 @@ impl QueueWaitItem {
         }
         if let Some(sign) = &self.stuck_sign {
             return Some(&sign.run_id);
+        }
+        if let Some(wait) = &self.script_wait {
+            return Some(&wait.run_id);
         }
         if let Some(gate) = &self.waiting_gate {
             return Some(&gate.run_id);
@@ -676,6 +710,7 @@ fn evaluate(
             person_request: request,
             gate_reasons: _,
             run_status,
+            script_wait,
         } = facts.remove(&item.id).unwrap_or_default();
         // A paused run (#3911) waits for its resume: its item is idle, and a gate it waits at
         // asks nobody until then.
@@ -690,6 +725,7 @@ fn evaluate(
                 waiting_for_slot,
                 delayed_step: None,
                 stuck_sign: None,
+                script_wait: None,
                 ignored: false,
                 seen: false,
                 cost_usd: None,
@@ -698,10 +734,7 @@ fn evaluate(
             continue;
         }
         let cause = QueueWaitCause::of(request.as_ref(), waiting_gate.is_some(), &item, now);
-        let needs_person = matches!(
-            cause,
-            Some(QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady)
-        );
+        let needs_person = cause.is_some_and(QueueWaitCause::needs_person);
         let ignored = set_aside(
             ignores.check(conn, &item, waiting_gate.as_ref(), now)?,
             needs_person,
@@ -728,10 +761,16 @@ fn evaluate(
         let Some(cause) = cause else {
             continue;
         };
-        let cause = if cause == QueueWaitCause::LeftToRun && held(&item) {
-            QueueWaitCause::Paused
-        } else {
-            cause
+        let cause = match cause {
+            QueueWaitCause::LeftToRun if held(&item) => QueueWaitCause::Paused,
+            // A script wait that `exit_on` leaves out is at work as any running item: its steps
+            // and its cost count (#4616).
+            QueueWaitCause::ScriptWait
+                if !on(QueueWaitEvent::ScriptWait) && !ignored && !seen_item =>
+            {
+                QueueWaitCause::LeftToRun
+            }
+            cause => cause,
         };
         let list = match cause {
             _ if ignored => &mut ignored_items,
@@ -740,19 +779,14 @@ fn evaluate(
             QueueWaitCause::Parked | QueueWaitCause::NotReady if !on(QueueWaitEvent::Parked) => {
                 continue
             }
-            QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady => {
-                &mut need_person
-            }
-            // `QueueWaitCause::of` gives none of the last three: see `claim_delays`.
-            QueueWaitCause::Dependency
-            | QueueWaitCause::LeftToRun
-            | QueueWaitCause::Paused
-            | QueueWaitCause::RunPaused
-            | QueueWaitCause::Delayed(_)
-            | QueueWaitCause::Stuck
-            | QueueWaitCause::OverCost => &mut others,
+            c if c.needs_person() => &mut need_person,
+            // The rest: `QueueWaitCause::of` gives none of `Paused`, `RunPaused` and `Delayed`;
+            // see `claim_delays`.
+            _ => &mut others,
         };
         let waiting_after = waiting_after(conn, &item);
+        // Its script wait, for an item listed for it.
+        let script_wait = script_wait.filter(|_| cause == QueueWaitCause::ScriptWait);
         list.push(QueueWaitItem {
             item,
             cause,
@@ -763,6 +797,7 @@ fn evaluate(
             waiting_for_slot,
             delayed_step: None,
             stuck_sign: None,
+            script_wait,
             ignored,
             seen: seen_item,
             cost_usd: None,
@@ -828,11 +863,13 @@ fn evaluate(
     }
 
     let (outcome, items) = if !need_person.is_empty() {
-        let gated = need_person.iter().any(|i| i.cause == QueueWaitCause::Gate);
-        let outcome = if gated {
+        let has = |cause: QueueWaitCause| need_person.iter().any(|i| i.cause == cause);
+        let outcome = if has(QueueWaitCause::Gate) {
             QueueWaitOutcome::GateWaiting
-        } else {
+        } else if has(QueueWaitCause::Parked) || has(QueueWaitCause::NotReady) {
             QueueWaitOutcome::Parked
+        } else {
+            QueueWaitOutcome::ScriptWaiting
         };
         (Some(outcome), need_person)
     } else if remaining == 0 {
@@ -1212,9 +1249,7 @@ fn wait_with(
                 .chain(&evaluation.ignored)
             {
                 match w.cause {
-                    QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady => {
-                        cursor.note_item(conn, &seen, w, now)?
-                    }
+                    c if c.needs_person() => cursor.note_item(conn, &seen, w, now)?,
                     QueueWaitCause::OverCost => {
                         if let Some(cap) = opts.cost_cap {
                             cursor.note_cost(&w.item, cap);
@@ -1400,6 +1435,10 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
             if let (Some(sign), Some(fields)) = (&w.stuck_sign, item.as_object_mut()) {
                 fields.insert("stuck_sign".to_string(), json!(sign));
             }
+            // The script wait (#4616), only on an item listed for one.
+            if let (Some(wait), Some(fields)) = (&w.script_wait, item.as_object_mut()) {
+                fields.insert("script_wait".to_string(), json!(wait));
+            }
             item
         })
         .collect();
@@ -1471,6 +1510,20 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
             }
             (QueueWaitCause::Dependency, _) => {
                 out.push_str(&format!("waiting: {label}: {reason}\n"));
+            }
+            (QueueWaitCause::ScriptWait, _) => {
+                // It always has its wait.
+                if let Some(wait) = &w.script_wait {
+                    out.push_str(&format!(
+                        "script waits for you: {label} ({}): {}\n{run}  step: {} (step ID: \
+                         {})\n  next: tell the owner; nothing to run, the script goes on once it \
+                         is done\n",
+                        w.item.state,
+                        crate::workflow::script_wait_message(&wait.message),
+                        wait.step_name,
+                        wait.step_id,
+                    ));
+                }
             }
             (QueueWaitCause::Paused, _) => {
                 out.push_str(&format!(
@@ -1654,6 +1707,23 @@ fn release_line(ready: &ReadyRelease) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn needs_person_is_the_gate_parked_not_ready_and_script_wait_causes() {
+        use super::QueueWaitCause as C;
+        for c in [C::Gate, C::Parked, C::NotReady, C::ScriptWait] {
+            assert!(c.needs_person(), "{c:?}");
+        }
+        for c in [
+            C::Dependency,
+            C::LeftToRun,
+            C::Paused,
+            C::Stuck,
+            C::OverCost,
+        ] {
+            assert!(!c.needs_person(), "{c:?}");
+        }
+    }
+
     use crate::queue::list_items;
     use crate::test_helpers::queue_fixture::check;
     use runkon_pool::PoolKey;
@@ -1824,6 +1894,7 @@ mod tests {
             (QueueWaitOutcome::BranchSuitesFailed, 11),
             (QueueWaitOutcome::Stuck, 12),
             (QueueWaitOutcome::ReleaseReady, 13),
+            (QueueWaitOutcome::ScriptWaiting, 14),
         ];
         for (outcome, code) in codes {
             assert_eq!(outcome.exit_code(), code);
@@ -4280,10 +4351,14 @@ mod tests {
             QueueWaitEvent::parse_list(&["disk-hold".into()]).unwrap(),
             [QueueWaitEvent::DiskHold]
         );
-        assert_eq!(QueueWaitEvent::ALL.len(), 12);
+        assert_eq!(QueueWaitEvent::ALL.len(), 13);
         assert_eq!(
             QueueWaitEvent::parse_list(&["release-ready".into()]).unwrap(),
             [QueueWaitEvent::ReleaseReady]
+        );
+        assert_eq!(
+            QueueWaitEvent::parse_list(&["script-wait".into()]).unwrap(),
+            [QueueWaitEvent::ScriptWait]
         );
         assert_eq!(QueueWaitOptions::default().cost_cap, None);
     }
@@ -4870,6 +4945,145 @@ mod tests {
         assert_eq!(
             format_queue_wait_progress(&one),
             "1 queue item left to run (waited 2m)"
+        );
+    }
+
+    /// Give `spec` a running ticket run `run` whose script step says that it waits for a person
+    /// with `message` since `since` (#4616).
+    fn script_waits(f: &Fixture, spec: &str, run: &str, message: &str, since: &str) {
+        working(f, spec, run, "script", 1);
+        set_script_wait(f, run, message, since);
+    }
+
+    /// The script step of `run` waits for a person with `message` since `since`: a new wait when
+    /// either is new.
+    fn set_script_wait(f: &Fixture, run: &str, message: &str, since: &str) {
+        let wait = json!({"kind": "person", "message": message, "since_at": since});
+        f.conn
+            .execute(
+                "UPDATE workflow_run_steps SET script_wait = ?1 WHERE id = ?2",
+                [wait.to_string(), format!("{run}-step")],
+            )
+            .unwrap();
+    }
+
+    const ALLOW: &str = "Allow access in the dialog on this Mac";
+
+    #[test]
+    fn a_script_that_waits_for_a_person_ends_the_wait_with_script_waiting() {
+        let f = Fixture::new();
+        script_waits(&f, "alpha#1", "run1", ALLOW, "2026-01-01T00:00:00Z");
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::ScriptWaiting);
+        assert_eq!(s.outcome.exit_code(), 14);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::ScriptWait)]
+        );
+        let wait = s.items[0].script_wait.as_ref().expect("its script wait");
+        assert_eq!(
+            (
+                wait.message.as_str(),
+                wait.step_id.as_str(),
+                wait.run_id.as_str()
+            ),
+            (ALLOW, "run1-step", "run1")
+        );
+        let json = wait_json(&s);
+        assert_eq!(json["outcome"], "script_waiting");
+        assert_eq!(json["items"][0]["script_wait"]["message"], ALLOW);
+        assert_eq!(json["items"][0]["script_wait"]["step_name"], "verify");
+        let text = format_queue_wait(&s);
+        assert!(text.contains("script waits for you: alpha#1"), "{text}");
+        assert!(text.contains(ALLOW), "{text}");
+        assert!(text.contains("step ID: run1-step"), "{text}");
+
+        // Once the script clears it, the item is at work again.
+        f.conn
+            .execute("UPDATE workflow_run_steps SET script_wait = NULL", [])
+            .unwrap();
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+    }
+
+    #[test]
+    fn a_gate_and_a_failed_item_go_before_a_script_wait() {
+        let f = Fixture::new();
+        script_waits(&f, "alpha#1", "run1", ALLOW, "2026-01-01T00:00:00Z");
+        f.gate("alpha#2", "run2", "human_approval", false);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert!(causes(&s).contains(&("alpha#1".to_string(), QueueWaitCause::ScriptWait)));
+
+        f.set(QueueState::Merged, &["alpha#2"]);
+        f.park("alpha#3", ParkedFrom::Run, None);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert!(causes(&s).contains(&("alpha#1".to_string(), QueueWaitCause::ScriptWait)));
+
+        f.set(QueueState::Merged, &["alpha#3"]);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::ScriptWaiting);
+    }
+
+    #[test]
+    fn exit_on_without_script_wait_keeps_waiting_and_counts_the_item_at_work() {
+        let f = Fixture::new();
+        script_waits(&f, "alpha#1", "run1", ALLOW, "2026-01-01T00:00:00Z");
+        let s = wait_for(&f, &NOT_SLOW);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert!(s.items.is_empty(), "{:?}", causes(&s));
+        assert_eq!(s.remaining, 4, "the waiting item is left to run");
+
+        let s = wait_for(&f, &[QueueWaitEvent::ScriptWait]);
+        assert_eq!(s.outcome, QueueWaitOutcome::ScriptWaiting);
+    }
+
+    #[test]
+    fn an_ignored_script_wait_doesnt_end_the_wait_but_a_new_one_of_the_item_does() {
+        let f = Fixture::new();
+        script_waits(&f, "alpha#1", "run1", ALLOW, "2026-01-01T00:00:00Z");
+        goes_on_past_the_ignored_item(&f, QueueWaitCause::ScriptWait);
+
+        f.set(QueueState::Merged, &["alpha#2"]);
+        let s = wait_ignoring_through(&f, &["alpha#1"], || {
+            set_script_wait(&f, "run1", "Touch the key", "2026-01-01T00:05:00Z");
+        });
+        assert_eq!(s.outcome, QueueWaitOutcome::ScriptWaiting);
+        assert_eq!(
+            listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::ScriptWait, false)]
+        );
+        assert_eq!(
+            s.items[0].script_wait.as_ref().map(|w| w.message.as_str()),
+            Some("Touch the key")
+        );
+    }
+
+    #[test]
+    fn a_wait_with_the_cursor_doesnt_end_for_the_script_wait_it_reported_but_for_a_new_message() {
+        let f = Fixture::new();
+        script_waits(&f, "alpha#1", "run1", ALLOW, "2026-01-01T00:00:00Z");
+        let first = f.wait(&[]);
+        assert_eq!(first.outcome, QueueWaitOutcome::ScriptWaiting);
+
+        let s = wait_since(&f, &first.cursor);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::ScriptWait, true)]
+        );
+
+        let (s, polls) = wait_through(&f, since(&first.cursor), || {
+            set_script_wait(&f, "run1", "Touch the key", "2026-01-01T00:05:00Z");
+        });
+        assert!(
+            polls > 0,
+            "the seen script wait ended the wait: {:?}",
+            s.items
+        );
+        assert_eq!(s.outcome, QueueWaitOutcome::ScriptWaiting);
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::ScriptWait, false)]
         );
     }
 }

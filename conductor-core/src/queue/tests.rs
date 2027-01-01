@@ -2818,6 +2818,7 @@ fn an_item_shows_its_running_step() {
             "started_at": started,
             "progress": null,
             "last_output_at": null,
+            "script_wait": null,
         })
     );
     assert!(shown["display"]["detail"].is_null(), "{shown}");

@@ -512,7 +512,8 @@ fn all_tools() -> Vec<Tool> {
              A running agent step also shows the command it is running and for how long, its \
              latest text update, the elapsed time with the share spent in commands, and, when the \
              agent echoes `[PROGRESS]` lines, a provisional count. A running script step that reports \
-             progress shows it, with the time of its last output. \
+             progress shows it, with the time of its last output, and one that says it waits \
+             shows what for (`waits for you: <message>` or `waits quietly for <what>`). \
              A stopped run shows its stop_reason, or `refused: <reason>` for a run a recipe \
              refused on purpose, which can't be resumed. \
              For richer detail including the conversation log tail (last 20 messages from \
@@ -805,17 +806,20 @@ fn all_tools() -> Vec<Tool> {
              counted in `finished_hidden`; `all: true` returns every item. \
              `running_step` is the step at work in the item's run, or null, with the `progress` a \
              script reports (`doing`, and maybe `done` of `total`) and its `last_output_at`; both \
-             are for display only. \
+             are for display only. Its `script_wait` is what the script says it waits for, or \
+             null: a `person` wait has the `message` of what the person must do, a `quiet` one \
+             what it waits for and maybe the `until` it expects. \
              `delayed_step` is a step of the item's run that takes longer than usual (`level` \
-             `slow`) or also makes no progress (`stalled`: an agent, or a script that reported \
-             progress and then went silent), with the reason in `description`. \
+             `slow`) or also makes no progress (`stalled`: an agent, or a script whose reported \
+             progress stands still), with the reason in `description`. \
              `stuck_signs`, left out when there is none, lists the signs that an agent step of \
              the item's runs is stuck (`sign` `no_change`: no change to its worktree in \
              [agents] stuck_no_change_turns turns), with the step and what was seen in \
              `detail`; a sign only warns. \
              `needs_person` is true when the item's run or merge waits at a gate a person has \
-             to answer, it failed, it needs a sign-off, or its run found it already fixed, and \
-             false otherwise: an answered gate \
+             to answer, it failed, it needs a sign-off, its run found it already fixed, or a \
+             script of its run waits for a person (`running_step.script_wait`), and false \
+             otherwise: an answered gate \
              (whose item keeps state `gated` while it waits for a slot), a gate conductor \
              decides itself (`pr_checks`, `quality_gate`) and an item waiting behind another. \
              Use it to decide whether to involve a person. \
@@ -982,11 +986,16 @@ fn all_tools() -> Vec<Tool> {
              hasn't shipped, by the runner's record of it; `releases` names it, with its \
              `waiting` tickets; each release is returned once per set of issues, whoever waits, \
              and again after an issue was added and closed; tell the owner, and never start the \
-             release without their yes), \
+             release without their yes), script_waiting (a running script step waits for a \
+             person, such as for a dialog on the machine; the item's `cause` is `script_wait` and \
+             its `script_wait` has the `message`, the step and `since_at`; the item stays \
+             `running`, and nothing in conductor answers it: tell the owner the message, and \
+             never start the step again because of it; every wait returns it until the script \
+             clears it or its step ends, and a new message is a new wait), \
              runner_gone \
              (items are left \
              but no runner is running: conductor_queue_run) or timeout (call again). A gate goes \
-             first, then a failed item, then over_cost, then a stalled or slow step, then stuck, \
+             first, then a failed item, then script_waiting, then over_cost, then a stalled or slow step, then stuck, \
              then usage_hold, then branch_suites_failed, then disk_hold, and release_ready last, \
              after nothing_to_run too: with nothing left to run the outcome is still \
              nothing_to_run. Every result has `releases`: the releases of its repos that are \
@@ -1017,12 +1026,13 @@ fn all_tools() -> Vec<Tool> {
              `--exit-on` does: e.g. [\"gate\",\"parked\",\"stalled\",\"done\"] waits through a \
              slow step without using up its report. Pass `ignore` with the tickets of items that \
              wait for their owner, as `--ignore` does: what each needs a person for now (its open \
-             gate, failure, sign-off or ready-check hold) doesn't end the wait, anything else it \
+             gate, failure, sign-off, ready-check hold or the wait of a script of its run) \
+             doesn't end the wait, anything else it \
              needs later does. `items` lists the ignored ones that still wait with `ignored` \
              true, after those behind the outcome, and `nothing_to_ignore` names the ones that \
              needed nobody. Every result has a `cursor`: pass it as `since` to the next call, \
              as `--since` does, so that what it reported (the same gate, failure, ready-check \
-             hold, item over the cap or held base branch) doesn't end that wait, while anything \
+             hold, script wait, item over the cap or held base branch) doesn't end that wait, while anything \
              that changed since ends it at once. Those items are listed after the new ones with \
              `seen` true and don't count as left to run; unlike `ignore`, they stay in your \
              hands. Prefer this over polling \
@@ -1053,7 +1063,7 @@ fn all_tools() -> Vec<Tool> {
                     "string_list",
                     "End the wait only on these events: gate, parked, stalled, slow, done, \
                      runner-gone, over-cost, usage-hold, disk-hold, branch-suites-failed, stuck, \
-                     release-ready, as an \
+                     release-ready, script-wait, as an \
                      array of strings or \
                      comma-separated (default: all of them). A timeout always ends the wait. \
                      Leaving out done can wait until the timeout once the queue is empty",
@@ -1916,7 +1926,10 @@ fn all_tools() -> Vec<Tool> {
             "conductor_needs_you",
             "Every open request for a person to answer, across repos, oldest first: gates on \
              runs outside the queue, queue items at a gate, failed, held for sign-off, not \
-             ready or already fixed, and agent questions. Claimed requests are included, with \
+             ready or already fixed, agent questions, and running script steps that wait for a \
+             person (kind `script_wait`, whose `asks` is the script's message and which has no \
+             actions: tell the owner; the script goes on once they have done it). Claimed \
+             requests are included, with \
              `request.claim` set. Each entry has the `request` (kind, subject, asker, asks, \
              who, since, actions, claim, gate; `gate` has the `run_id` and `step_id` of the gate \
              that asks, null when none does; `who` is who may act: person, agent or either, \

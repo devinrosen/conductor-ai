@@ -8,7 +8,8 @@
 //! Sources implement [`WaitSource`], and [`collect_waits`] gathers their waits into one
 //! list, person requests oldest first. [`classify_gate`] is the one mapping from a waiting
 //! gate to its kind. [`GateSource`] reports the gates on runs outside the queue that wait for
-//! a person, [`AgentQuestionSource`] the questions agents asked, and
+//! a person, [`ScriptWaitSource`] their script steps that wait for one (#4616),
+//! [`AgentQuestionSource`] the questions agents asked, and
 //! `person_request_for_run` (test-only since #4495) what a person is asked about one run.
 //!
 //! Resource waits (#3929): [`admission_hold`] and [`run_usage_limit`] are the usage rules that
@@ -29,6 +30,7 @@ pub(crate) mod gate_kind;
 mod run_gate;
 #[cfg(test)]
 mod run_request;
+mod script_wait;
 mod source;
 mod types;
 mod usage_hold;
@@ -46,6 +48,8 @@ pub use run_gate::GateSource;
 pub(crate) use run_gate::{gate_waits, root_run_id, root_run_ids};
 #[cfg(test)]
 pub use run_request::{person_request_for_run, person_request_for_run_with};
+pub use script_wait::ScriptWaitSource;
+pub(crate) use script_wait::{script_wait_request, script_waits_outside};
 pub use source::{collect_waits, try_collect_waits, WaitSource};
 pub(crate) use types::named_pool;
 pub use types::{
