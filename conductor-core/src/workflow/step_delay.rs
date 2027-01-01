@@ -230,6 +230,16 @@ const LIMIT_TTL_MINUTES: i64 = 5;
 /// The repo ID, workflow and step name that a limit is worked out for.
 type LimitKey = (Option<String>, String, String);
 
+/// A step past its limit, with its root, its working time in ms, its limit and when it last
+/// could have changed.
+type PastStep<'a> = (
+    &'a str,
+    &'a RunningStep,
+    i64,
+    StepLimit,
+    Option<DateTime<Utc>>,
+);
+
 /// The limits worked out so far, each with when. A caller that polls keeps one, so that a step's
 /// history isn't read on every poll.
 #[derive(Debug, Default)]
@@ -287,7 +297,7 @@ impl<'a> StepDelays<'a> {
         )?;
         // The steps past their limit, by root, each with when it last could have changed.
         // `None` for a script that is only ever slow for now.
-        let mut past: Vec<(&str, &RunningStep, i64, StepLimit, Option<DateTime<Utc>>)> = Vec::new();
+        let mut past: Vec<PastStep> = Vec::new();
         // Roots in a fixed order, so that the limits are read in the same order every time.
         let mut roots: Vec<&String> = steps_by_root.keys().collect();
         roots.sort_unstable();

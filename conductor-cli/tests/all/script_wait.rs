@@ -143,7 +143,9 @@ fn a_script_that_waits_for_a_person_says_so_through_runkon_event() {
     // The script clears it: gone from the step and from what needs a person.
     std::fs::write(&go, "").unwrap();
     wait_for("the wait is cleared", START_TIMEOUT, || {
-        Some(()).filter(|_| shown_step(home.path(), &run_id)["script_wait"].is_null())
+        shown_step(home.path(), &run_id)["script_wait"]
+            .is_null()
+            .then_some(())
     });
     let text = stdout_of(home.path(), &["workflow", "run-show", &run_id]);
     assert!(!text.contains("waits for you"), "{text}");
