@@ -49,4 +49,35 @@ mod tests {
         assert_eq!(got["requests"].as_array().unwrap().len(), 1);
         assert_eq!(got["requests"][0]["request"]["kind"], "question");
     }
+
+    #[test]
+    fn a_session_permission_request_is_a_permission_with_no_actions() {
+        use conductor_core::test_helpers::{
+            insert_test_repo, insert_test_worktree, make_session_permission_request,
+        };
+        let (_f, conductor) = make_test_conductor();
+        insert_test_repo(&conductor.conn, "r1", "test-repo", "/tmp/repo");
+        insert_test_worktree(&conductor.conn, "w1", "r1", "feat-test", "/tmp/ws/feat-test");
+        let (run_id, _) = make_session_permission_request(
+            &conductor.conn,
+            "s1",
+            "/tmp/ws/feat-test",
+            "2027-01-01T18:02:11Z",
+        );
+        let got = tool_json(&conductor);
+        assert_eq!(
+            got["requests"][0]["request"],
+            json!({
+                "kind": "permission",
+                "asks": "A Claude session waits for a permission: answer it where the session runs.",
+                "who": "person",
+                "subject": { "type": "agent_run", "id": run_id },
+                "asker": { "type": "agent_run", "id": run_id },
+                "since": "2027-01-01T18:02:11Z",
+                "actions": [],
+                "claim": null,
+                "gate": null,
+            })
+        );
+    }
 }

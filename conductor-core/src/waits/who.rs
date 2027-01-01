@@ -27,6 +27,8 @@ pub fn who_may_act(kind: &PersonRequestKind) -> Eligible {
         BranchSuitesFailed => Eligible::Person,
         // Only a person at the machine can do what the script waits for (#4616).
         ScriptWait => Eligible::Person,
+        // Only the person at the Claude session can allow its tool (#4802).
+        Permission => Eligible::Person,
     }
 }
 
@@ -63,7 +65,7 @@ mod tests {
     fn every_kind_is_classified_and_person_today() {
         let kinds = every_kind();
         let names: std::collections::HashSet<_> = kinds.iter().map(|k| k.as_str()).collect();
-        assert_eq!(names.len(), 14, "every kind is in the list");
+        assert_eq!(names.len(), 15, "every kind is in the list");
         for kind in kinds {
             assert_eq!(who_may_act(&kind), Eligible::Person, "{kind:?}");
             assert_eq!(request(kind.clone()).who(), Eligible::Person, "{kind:?}");

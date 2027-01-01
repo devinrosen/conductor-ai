@@ -2,7 +2,7 @@ use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
-use crate::mcp::helpers::{get_arg, get_bool_arg, pagination_hint, tool_err, tool_ok};
+use crate::mcp::helpers::{core_err, get_arg, get_bool_arg, pagination_hint, tool_err, tool_ok};
 
 pub(super) fn tool_list_agent_runs(
     conductor: &Conductor,
@@ -197,7 +197,7 @@ pub(super) fn tool_submit_agent_feedback(
             "Feedback submitted for run {run_id}. Agent has been resumed.\n\
              [{type_hint}]{options_hint}"
         )),
-        Err(e) => tool_err(e),
+        Err(e) => core_err(&e),
     }
 }
 
@@ -509,5 +509,45 @@ mod tests {
         let mgr2 = AgentManager::new(&conn2);
         let updated = mgr2.get_run(&run.id).expect("query").expect("run exists");
         assert_eq!(updated.status, AgentRunStatus::Running);
+    }
+
+    #[test]
+    fn submitting_to_a_session_permission_is_refused_with_answered_in_session() {
+        use conductor_core::agent::{AgentManager, AgentRunStatus, FeedbackStatus};
+        use conductor_core::test_helpers::{
+            insert_test_repo, insert_test_worktree, make_session_permission_request,
+        };
+
+        let (_f, conductor) = make_test_conductor();
+        insert_test_repo(&conductor.conn, "r1", "test-repo", "/tmp/repo");
+        insert_test_worktree(&conductor.conn, "w1", "r1", "feat-test", "/tmp/ws/feat-test");
+        let (run_id, feedback_id) = make_session_permission_request(
+            &conductor.conn,
+            "s1",
+            "/tmp/ws/feat-test",
+            "2027-01-01T18:02:11Z",
+        );
+
+        let mut args = serde_json::Map::new();
+        args.insert("run_id".to_string(), Value::String(run_id.clone()));
+        args.insert("feedback".to_string(), Value::String("yes".to_string()));
+        let result = tool_submit_agent_feedback(&conductor, &args);
+        assert_eq!(result.is_error, Some(true));
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert_eq!(
+            text,
+            "answered_in_session: This is a Claude session's permission request: answer it \
+             where the session runs. Dismiss it if the session no longer waits."
+        );
+
+        let mgr = AgentManager::new(&conductor.conn);
+        let fb = mgr.get_feedback(&feedback_id).unwrap().unwrap();
+        assert_eq!(fb.status, FeedbackStatus::Pending);
+        assert_eq!(fb.response, None);
+        let run = mgr.get_run(&run_id).unwrap().unwrap();
+        assert_eq!(run.status, AgentRunStatus::WaitingForFeedback);
     }
 }

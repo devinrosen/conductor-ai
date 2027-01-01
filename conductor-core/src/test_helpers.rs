@@ -1266,6 +1266,55 @@ pub fn ensure_agent_log_dir() -> std::path::PathBuf {
     dir
 }
 
+/// A Claude session's permission request, made as the session hook makes it (#4802): a
+/// SessionStart of session `session_id` in the worktree at `cwd`, then a PermissionRequest for
+/// `Bash` received at `since`. Returns the session's agent run ID and the feedback request's ID.
+pub fn make_session_permission_request(
+    conn: &Connection,
+    session_id: &str,
+    cwd: &str,
+    since: &str,
+) -> (String, String) {
+    use crate::session::hook::{apply_hook_event, HookEnv, HookEvent, HookOutcome};
+    let hook = |name: &str, extra: serde_json::Value, at: &str| {
+        let mut v = serde_json::json!({
+            "hook_event_name": name,
+            "session_id": session_id,
+            "cwd": cwd,
+        });
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        let env = HookEnv {
+            attended: true,
+            claude_pid: None,
+            tmux_pane: None,
+        };
+        match apply_hook_event(conn, &HookEvent::from_payload(&v, env, at.to_string())).unwrap() {
+            HookOutcome::Applied { run_id } => run_id,
+            HookOutcome::Ignored(why) => panic!("the hook ignored {name}: {why}"),
+        }
+    };
+    hook(
+        "SessionStart",
+        serde_json::json!({"source": "startup"}),
+        since,
+    );
+    let run_id = hook(
+        "PermissionRequest",
+        serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "rm -rf x"}}),
+        since,
+    );
+    let feedback_id = conn
+        .query_row(
+            "SELECT id FROM feedback_requests WHERE run_id = ?1 AND status = 'pending'",
+            [&run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    (run_id, feedback_id)
+}
+
 /// Create `<home>/conductor.db` with repo `r1`/`hook-repo` and an active
 /// worktree `w1`/`hook-wt` at `/tmp/ws/hook-wt` (session-hook test fixture).
 pub fn seed_hook_db(home: &std::path::Path) -> Connection {

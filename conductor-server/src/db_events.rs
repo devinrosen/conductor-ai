@@ -29,7 +29,7 @@ use conductor_core::notify::{
 use conductor_core::queue::assignments::{list_assignments, Assignment};
 use conductor_core::queue::step_pools::unpooled_keys_now;
 use conductor_core::queue::{self, outside, ItemFilter, QueueStatus};
-use conductor_core::waits::{person_kind_of_gate, PersonRequestKind};
+use conductor_core::waits::{feedback_request_kind, person_kind_of_gate, PersonRequestKind};
 use conductor_core::workflow::StepLimits;
 use rusqlite::Connection;
 
@@ -149,22 +149,30 @@ impl DbEventDetector {
             |r| r.id.as_str(),
             |r| Some(r.created_at.as_str()),
             |req| {
-                let worktree_id = match mgr.get_run(&req.run_id) {
-                    Ok(run) => run.and_then(|r| r.worktree_id).unwrap_or_default(),
+                // A run that can't be read gives a question's kind: the event still goes out.
+                let (worktree_id, kind) = match mgr.get_run(&req.run_id) {
+                    Ok(run) => (
+                        run.as_ref()
+                            .and_then(|r| r.worktree_id.clone())
+                            .unwrap_or_default(),
+                        run.as_ref()
+                            .map(|r| feedback_request_kind(&r.runtime))
+                            .unwrap_or(PersonRequestKind::Question),
+                    ),
                     Err(e) => {
                         tracing::warn!(
                             run_id = %req.run_id,
                             feedback_id = %req.id,
                             "failed to resolve worktree for feedback request: {e}"
                         );
-                        String::new()
+                        (String::new(), PersonRequestKind::Question)
                     }
                 };
                 ConductorEvent::FeedbackRequested {
                     run_id: req.run_id.clone(),
                     worktree_id,
                     feedback_id: req.id.clone(),
-                    kind: PersonRequestKind::Question.as_str().to_string(),
+                    kind: kind.as_str().to_string(),
                 }
             },
             &mut events,
@@ -448,6 +456,34 @@ mod tests {
             other => panic!("unexpected event {other:?}"),
         }
         assert!(d.poll(&conn, t0()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_session_permission_request_emits_the_kind_permission() {
+        let (_tmp, conn) = open();
+        let (run_id, feedback_id) = conductor_core::test_helpers::make_session_permission_request(
+            &conn,
+            "s1",
+            "/tmp/ws/feat-test",
+            T0,
+        );
+        let mut d = DbEventDetector::default();
+        let evs = d.poll(&conn, t0()).unwrap();
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        match &evs[0] {
+            ConductorEvent::FeedbackRequested {
+                run_id: r,
+                worktree_id,
+                feedback_id: f,
+                kind,
+            } => {
+                assert_eq!(r, &run_id);
+                assert_eq!(worktree_id, "w1");
+                assert_eq!(f, &feedback_id);
+                assert_eq!(kind, "permission");
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
     }
 
     #[test]

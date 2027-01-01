@@ -719,3 +719,55 @@ fn a_script_wait_is_the_persons_at_once_also_when_agents_may_answer_gates() {
     assert!(!entry.handling.in_agent_hands, "{:?}", entry.handling);
     script_wait_events(&conn, &config, t0());
 }
+
+#[test]
+fn a_session_permission_fires_waiting_and_done_with_the_kind_permission() {
+    let conn = setup_db();
+    let config = config(None);
+    let (run_id, _) = crate::test_helpers::make_session_permission_request(
+        &conn,
+        "s1",
+        "/tmp/ws/feat-test",
+        &t0().to_rfc3339(),
+    );
+    let key = format!("question|{run_id}");
+    let store = Arc::new(RecordingStore::default());
+    let mut n = notifier();
+    assert_eq!(
+        poll(&mut n, &conn, &config, &store, minutes(t0(), 1)),
+        [waiting(&key, false)]
+    );
+    assert_eq!(open_kind(&conn), "permission");
+    let open = open_notices(&conn).unwrap();
+    assert_eq!(open[0].fields["kind"], "permission");
+    assert_eq!(open[0].fields["key"], key);
+
+    // The person allows the tool where the session runs, and the hook closes the request.
+    let post = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "s1",
+        "cwd": "/tmp/ws/feat-test",
+        "tool_name": "Bash",
+    });
+    let env = crate::session::hook::HookEnv {
+        attended: true,
+        claude_pid: None,
+        tmux_pane: None,
+    };
+    crate::session::hook::apply_hook_event(
+        &conn,
+        &crate::session::hook::HookEvent::from_payload(
+            &post,
+            env,
+            minutes(t0(), 2).to_rfc3339(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        poll(&mut n, &conn, &config, &store, minutes(t0(), 3)),
+        [done(&key, false)]
+    );
+    let done_notices = done_notices_since(&conn, t0()).unwrap();
+    assert_eq!(done_notices.len(), 1);
+    assert_eq!(done_notices[0].kind, "permission");
+}

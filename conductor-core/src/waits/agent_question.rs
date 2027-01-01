@@ -4,6 +4,11 @@
 //! `waiting_for_feedback`. The agent run is the `asker`. The subject is the root of the
 //! workflow run tree the agent run works for, when it is a workflow step's agent, else the
 //! agent run itself.
+//!
+//! The same rows are also a Claude session's permission requests (#4802): a pending request of
+//! a run whose runtime is `interactive` is one, because only the session hook makes requests for
+//! those runs. [`feedback_request_kind`] is that rule, and the source gives such a request as a
+//! [`PersonRequestKind::Permission`], with no actions.
 
 use std::collections::HashMap;
 
@@ -16,7 +21,19 @@ use super::run_gate::roots_of;
 use super::source::WaitSource;
 use super::types::{ActionKind, PersonRequest, PersonRequestKind, RequestAction, Subject, Wait};
 
-/// Every pending agent question, as a [`PersonRequestKind::Question`] request.
+/// The kind of a pending feedback request of a run whose runtime is `runtime`: a Claude
+/// session's permission request for an interactive run, which only the session hook asks
+/// for, else an agent's question (#4802). The one place the rule is written.
+pub fn feedback_request_kind(runtime: &str) -> PersonRequestKind {
+    if runtime == crate::agent::INTERACTIVE_RUNTIME {
+        PersonRequestKind::Permission
+    } else {
+        PersonRequestKind::Question
+    }
+}
+
+/// Every pending agent question, as a [`PersonRequestKind::Question`] request, and every
+/// Claude session's permission request, as a [`PersonRequestKind::Permission`] one.
 pub struct AgentQuestionSource;
 
 impl WaitSource for AgentQuestionSource {
@@ -39,14 +56,15 @@ pub(super) fn pending_questions(
                   WHERE ws.child_run_id = a.id \
                   ORDER BY datetime(ws.started_at) DESC, ws.rowid DESC LIMIT 1)";
     let base = format!(
-        "SELECT a.id, f.created_at, {owner}
+        "SELECT a.id, f.created_at, {owner}, a.runtime
          FROM feedback_requests f
          JOIN agent_runs a ON a.id = f.run_id
          WHERE f.status = 'pending' AND a.status = 'waiting_for_feedback'"
     );
-    type Row = (String, String, Option<String>);
-    let map =
-        |r: &rusqlite::Row<'_>| -> rusqlite::Result<Row> { Ok((r.get(0)?, r.get(1)?, r.get(2)?)) };
+    type Row = (String, String, Option<String>, String);
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    };
     let rows: Vec<Row> = match tree_root {
         None => {
             let sql = format!("{base} ORDER BY datetime(f.created_at), f.id");
@@ -67,12 +85,12 @@ pub(super) fn pending_questions(
     // The roots of every owner, in one query.
     let owners: Vec<&str> = rows
         .iter()
-        .filter_map(|(_, _, owner)| owner.as_deref())
+        .filter_map(|(_, _, owner, _)| owner.as_deref())
         .collect();
     let roots = roots_of(conn, &owners)?;
     Ok(rows
         .into_iter()
-        .map(|(agent_run_id, created_at, owner)| {
+        .map(|(agent_run_id, created_at, owner, runtime)| {
             let subject = match owner {
                 Some(run_id) => Subject::Run {
                     id: roots.get(&run_id).cloned().unwrap_or(run_id),
@@ -81,7 +99,12 @@ pub(super) fn pending_questions(
                     id: agent_run_id.clone(),
                 },
             };
-            question(subject, agent_run_id, created_at)
+            request_for(
+                feedback_request_kind(&runtime),
+                subject,
+                agent_run_id,
+                created_at,
+            )
         })
         .collect())
 }
@@ -100,11 +123,12 @@ pub(crate) fn first_questions_in_trees(
     // The owner as in `pending_questions`, and the root of its tree as `root_run_id` finds it.
     let sql = format!(
         "{ROOTS_TREE_CTE},
-         asked(agent_run_id, created_at, request_id, owner) AS (
+         asked(agent_run_id, created_at, request_id, owner, runtime) AS (
            SELECT a.id, f.created_at, f.id,
                   (SELECT ws.workflow_run_id FROM workflow_run_steps ws
                    WHERE ws.child_run_id = a.id
-                   ORDER BY datetime(ws.started_at) DESC, ws.rowid DESC LIMIT 1)
+                   ORDER BY datetime(ws.started_at) DESC, ws.rowid DESC LIMIT 1),
+                  a.runtime
            FROM feedback_requests f
            JOIN agent_runs a ON a.id = f.run_id
            WHERE f.status = 'pending' AND a.status = 'waiting_for_feedback'
@@ -124,7 +148,7 @@ pub(crate) fn first_questions_in_trees(
              FROM up
            ) WHERE n = 1
          )
-         SELECT t.root, q.agent_run_id, q.created_at, q.owner, o.root
+         SELECT t.root, q.agent_run_id, q.created_at, q.owner, o.root, q.runtime
          FROM (SELECT DISTINCT root, id FROM tree) t
          JOIN workflow_run_steps ws ON ws.workflow_run_id = t.id
          JOIN asked q ON q.agent_run_id = ws.child_run_id
@@ -132,13 +156,13 @@ pub(crate) fn first_questions_in_trees(
          GROUP BY t.root, q.request_id
          ORDER BY datetime(q.created_at), q.request_id"
     );
-    type Row = (String, String, String, Option<String>, Option<String>);
+    type Row = (String, String, String, Option<String>, Option<String>, String);
     let roots_json = serde_json::json!(roots).to_string();
     let rows: Vec<Row> =
         crate::db::query_collect(conn, &sql, named_params! { ":roots": roots_json }, |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?;
-    for (root, agent_run_id, created_at, owner, owner_root) in rows {
+    for (root, agent_run_id, created_at, owner, owner_root, runtime) in rows {
         if out.contains_key(&root) {
             continue;
         }
@@ -150,21 +174,40 @@ pub(crate) fn first_questions_in_trees(
                 id: agent_run_id.clone(),
             },
         };
-        out.insert(root, question(subject, agent_run_id, created_at));
+        out.insert(
+            root,
+            request_for(
+                feedback_request_kind(&runtime),
+                subject,
+                agent_run_id,
+                created_at,
+            ),
+        );
     }
     Ok(out)
 }
 
-fn question(subject: Subject, agent_run_id: String, since: String) -> PersonRequest {
-    let actions = vec![RequestAction {
-        action: ActionKind::Reply,
-        does: format!(
-            "Replies to the agent's question, and the agent goes on: \
-             `conductor_submit_agent_feedback` with run_id `{agent_run_id}`."
-        ),
-    }];
+/// The request of a pending feedback request of `kind`, asked by `agent_run_id`. A question can
+/// be replied to; nothing in conductor answers a session's permission request, so it has no
+/// actions.
+fn request_for(
+    kind: PersonRequestKind,
+    subject: Subject,
+    agent_run_id: String,
+    since: String,
+) -> PersonRequest {
+    let actions = match kind {
+        PersonRequestKind::Permission => vec![],
+        _ => vec![RequestAction {
+            action: ActionKind::Reply,
+            does: format!(
+                "Replies to the agent's question, and the agent goes on: \
+                 `conductor_submit_agent_feedback` with run_id `{agent_run_id}`."
+            ),
+        }],
+    };
     PersonRequest::new(
-        PersonRequestKind::Question,
+        kind,
         subject,
         Some(Subject::AgentRun { id: agent_run_id }),
         since,
@@ -222,6 +265,31 @@ mod tests {
         assert_eq!(r.actions.len(), 1);
         assert_eq!(r.actions[0].action, ActionKind::Reply);
         assert!(!r.since.is_empty());
+    }
+
+    #[test]
+    fn a_sessions_pending_request_is_a_permission_with_no_actions() {
+        let conn = setup_db();
+        let (run_id, _) = crate::test_helpers::make_session_permission_request(
+            &conn,
+            "s1",
+            "/tmp/ws/feat-test",
+            "2027-01-01T18:02:11Z",
+        );
+        let got = requests(&conn);
+        assert_eq!(got.len(), 1);
+        let r = &got[0];
+        assert_eq!(r.kind, PersonRequestKind::Permission);
+        assert_eq!(
+            r.asks,
+            "A Claude session waits for a permission: answer it where the session runs."
+        );
+        assert_eq!(r.subject, agent(&run_id));
+        assert_eq!(r.asker, Some(agent(&run_id)));
+        assert!(r.actions.is_empty());
+        assert_eq!(r.since, "2027-01-01T18:02:11Z");
+        assert_eq!(feedback_request_kind("interactive"), PersonRequestKind::Permission);
+        assert_eq!(feedback_request_kind("claude"), PersonRequestKind::Question);
     }
 
     #[test]

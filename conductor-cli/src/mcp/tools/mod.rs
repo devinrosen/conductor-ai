@@ -1928,8 +1928,9 @@ fn all_tools() -> Vec<Tool> {
              runs outside the queue, queue items at a gate, failed, held for sign-off, not \
              ready or already fixed, agent questions, and running script steps that wait for a \
              person (kind `script_wait`, whose `asks` is the script's message and which has no \
-             actions: tell the owner; the script goes on once they have done it). Claimed \
-             requests are included, with \
+             actions: tell the owner; the script goes on once they have done it), and Claude \
+             sessions' permission requests (kind `permission`, with no actions: it is answered \
+             in the session, not in conductor). Claimed requests are included, with \
              `request.claim` set. Each entry has the `request` (kind, subject, asker, asks, \
              who, since, actions, claim, gate; `gate` has the `run_id` and `step_id` of the gate \
              that asks, null when none does; `who` is who may act: person, agent or either, \
@@ -2012,7 +2013,9 @@ fn all_tools() -> Vec<Tool> {
             "conductor_submit_agent_feedback",
             "Submit feedback to an agent run that is waiting for input \
              (status: waiting_for_feedback). Finds the pending feedback request \
-             for the given run_id and delivers the response, resuming the agent.",
+             for the given run_id and delivers the response, resuming the agent. \
+             An interactive Claude session's permission request is refused with \
+             `answered_in_session`, and nothing changes: it is answered where the session runs.",
             schema(&[
                 ("run_id", "Agent run ID that is waiting for feedback", true),
                 ("feedback", "The feedback or answer to deliver to the agent", true),
