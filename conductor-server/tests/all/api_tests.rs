@@ -628,6 +628,8 @@ const STEP_KEYS: &[&str] = &[
     "script_file",
     "script_layer",
     "failure_cause",
+    "script_wait",
+    "progress_at",
 ];
 
 /// Assert that `value` is an object with exactly the keys in `groups`.

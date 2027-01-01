@@ -6450,13 +6450,19 @@ mod tests {
         set_version(&conn, 111);
         run(&conn).expect("112 must tolerate what is there");
         assert_schema_112(&conn);
-        // Migration 117 runs again too, and quotes the name of the column it keeps from
+        // Migration 117 runs again too, and quotes the names of the columns it keeps from
         // runkon-flow's own migration.
         let schema_again: Vec<_> = schema_after
             .into_iter()
             .map(|(name, sql)| {
                 let sql = if name == "workflow_run_steps" {
-                    sql.map(|s| s.replace(", failure_cause TEXT", ", \"failure_cause\" TEXT"))
+                    sql.map(|s| {
+                        ["failure_cause", "script_wait", "progress_at"]
+                            .iter()
+                            .fold(s, |s, c| {
+                                s.replace(&format!(", {c} TEXT"), &format!(", \"{c}\" TEXT"))
+                            })
+                    })
                 } else {
                     sql
                 };
