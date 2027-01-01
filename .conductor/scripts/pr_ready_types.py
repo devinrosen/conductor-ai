@@ -127,6 +127,9 @@ DataState = Literal["readable", "unreadable", "missing"]
 class _DecisionOptional(TypedDict, total=False):
     # What the merge gate asks a person.
     ask: List[Ask]
+    # The review blocks with findings an agent may fix, and the merge gate asks a person about none
+    # of them: prepare-merge runs its one iterate-pr round (#4655). Left out when false.
+    fix_round: bool
     # The review that follows. `review_again` needs one. With `bring_in_base`, null means that
     # accepted findings still cover the merged head.
     review: Optional[NextReview]
@@ -274,6 +277,8 @@ class Reason(TypedDict):
 
 # The step's inputs, which the document repeats.
 class Request(TypedDict):
+    # An agent resolved a conflict with the base in this run: an earlier run's sign-off of the
+    # review pipeline's changes doesn't count.
     after_conflict: bool
     # The merge gate is over: nobody can be asked any more.
     after_gate: bool

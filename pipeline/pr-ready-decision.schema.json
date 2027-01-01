@@ -303,6 +303,10 @@
     "decision": {
       "$ref": "#/definitions/DecisionKind"
     },
+    "fix_round": {
+      "description": "The review blocks with findings an agent may fix, and the merge gate asks a person about none\nof them: prepare-merge runs its one iterate-pr round (#4655). Left out when false.",
+      "type": "boolean"
+    },
     "reasons": {
       "description": "The first one is what a person reads as the reason; the others are notes.",
       "items": {

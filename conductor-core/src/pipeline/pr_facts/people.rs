@@ -58,8 +58,8 @@ impl<T> Answer<T> {
 
 const NO_DATABASE: &str = "there is no conductor database";
 const UNKNOWN_RUN: &str = "the run that asks is not in the database or has no registered repo";
-const AFTER_CONFLICT: &str = "after a conflict an agent resolved, the review on the resolved head \
-    must be All Clear; earlier acceptances don't count. Run iterate-pr to fix or answer the findings";
+const AFTER_CONFLICT: &str =
+    "one given before an agent resolved the conflict with the base doesn't cover the resolution";
 const NOTHING_TO_ASK_WITH: &str =
     "no acceptance can be looked up without a workflow run ID and the reviewed commit";
 const NOT_POSTED: &str =
@@ -79,20 +79,16 @@ enum RepoOfRun<'a> {
 impl Asked<'_> {
     /// A person's acceptance of the blocking findings of the standing review. It counts only when
     /// it was posted on the PR and the gate showed every one of them (#3853). An incomplete review
-    /// can't be accepted, and no acceptance covers what an agent made of a conflict (#4210).
+    /// can't be accepted.
     pub(super) fn acceptance(
         &self,
         standing: &Standing,
         review: &Review,
-        after_conflict: bool,
     ) -> Result<Answer<Acceptance>, String> {
         if review.overall_approved || review.incomplete {
             return Ok(Answer::NotAsked);
         }
         let no = |reason: &str| Ok(Answer::No(reason.to_string()));
-        if after_conflict {
-            return no(AFTER_CONFLICT);
-        }
         let commit = review.commit.as_deref().filter(|c| c.len() == 40);
         let (Some(run_id), Some(commit)) = (self.run_id, commit) else {
             return no(NOTHING_TO_ASK_WITH);
@@ -132,10 +128,14 @@ impl Asked<'_> {
     }
 
     /// A person's sign-off of the PR's withheld review in an earlier `prepare-merge` run (#4649).
-    pub(super) fn sign_off(&self) -> Result<Answer<WithheldSignOff>, String> {
+    /// None covers what an agent made of a conflict in this run.
+    pub(super) fn sign_off(&self, after_conflict: bool) -> Result<Answer<WithheldSignOff>, String> {
         let Some(run_id) = self.run_id else {
             return Ok(Answer::NotAsked);
         };
+        if after_conflict {
+            return Ok(Answer::No(AFTER_CONFLICT.to_string()));
+        }
         let (conn, repo_id) = match self.repo(run_id)? {
             RepoOfRun::Known(conn, repo_id) => (conn, repo_id),
             RepoOfRun::Missing(why) => return Ok(Answer::No(why.to_string())),

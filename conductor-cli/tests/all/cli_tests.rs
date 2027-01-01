@@ -4641,7 +4641,6 @@ fn pr_facts_input(head: &str, run_id: Option<&str>) -> serde_json::Value {
         "pipeline_file_pattern": "^\\.conductor/",
         "ticket": "42",
         "run_id": run_id,
-        "shown_run_id": null,
         "signed_off_sha": null,
         "request": {
             "signed_off": false, "confirm": false, "ask_sign_off": false, "after_gate": false, "auto_rereview": false,

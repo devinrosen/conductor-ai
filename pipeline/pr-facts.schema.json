@@ -475,6 +475,7 @@
       "description": "The step's inputs, which the document repeats.",
       "properties": {
         "after_conflict": {
+          "description": "An agent resolved a conflict with the base in this run: an earlier run's sign-off of the\nreview pipeline's changes doesn't count.",
           "type": "boolean"
         },
         "after_gate": {

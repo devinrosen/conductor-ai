@@ -1122,6 +1122,9 @@ run_ready WAIT_FOR_CHECKS=false ASK_SIGN_OFF=true AFTER_GATE=true SIGNED_OFF_SHA
 assert_exit 0
 assert_marker pr_ready
 assert_jq '.earlier_signed_off_sha == "" and .earlier_signed_off_run == ""'
+# After an agent resolved a conflict in this run it isn't looked for (#4655).
+run_ws POST_CONFLICT=true
+ws_asks "one given before an agent resolved the conflict"
 
 case_begin "earlier sign-off: the same head prepared again doesn't ask either, and every result carries the fields (#4649)"
 ws_case

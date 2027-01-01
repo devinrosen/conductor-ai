@@ -105,6 +105,34 @@ fn a_change_that_was_reverted_ends_nothing() {
     is_held(&repo.state(CACHE, "allocates"));
 }
 
+/// A merge of a branch that conflicts with this one in `file`, resolved with a text of its own.
+fn merge_resolved_in(repo: &Repo, file: &str) {
+    let git = |args: &[&str]| git_fixture(repo.dir.path(), args);
+    git(&["branch", "base"]);
+    repo.commit(file, "ours\n");
+    git(&["checkout", "-q", "base"]);
+    let theirs = repo.commit(file, "theirs\n");
+    git(&["checkout", "-q", "-"]);
+    // Both parents are recorded and the tree is the resolution, whatever git makes of the conflict.
+    git(&["merge", "-q", "--no-commit", "-s", "ours", &theirs]);
+    repo.commit(file, "both\n");
+    git(&["rev-parse", "--verify", "-q", "HEAD^2"]);
+}
+
+#[test]
+fn a_conflict_resolved_in_another_file_ends_nothing() {
+    let repo = Repo::new();
+    merge_resolved_in(&repo, NOTES);
+    is_held(&repo.state(CACHE, "allocates"));
+}
+
+#[test]
+fn a_conflict_resolved_in_its_file_ends_it() {
+    let repo = Repo::new();
+    merge_resolved_in(&repo, CACHE);
+    has_ended(&repo.state(CACHE, "allocates"), &[CACHE]);
+}
+
 #[test]
 fn a_deleted_or_renamed_file_ends_it() {
     let repo = Repo::new();
