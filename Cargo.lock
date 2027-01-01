@@ -625,6 +625,7 @@ dependencies = [
  "conductor-base",
  "libc",
  "regex-lite",
+ "runkon-events",
  "runkon-flow",
  "rusqlite",
  "schemars",

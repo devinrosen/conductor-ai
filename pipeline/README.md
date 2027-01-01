@@ -3635,8 +3635,27 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
   stdout stays the one FLOW_OUTPUT block. There is a line with the check's name when a check
   starts, and while a command prints nextest's counter (`PASS [ 0.1s] ( 43/740) …`) the line has
   that count. No other test runner's output is read. A repo's own command (`[commands]`,
-  `[[test_when]]`, `run.sh`) reports its progress with a line of its own, on stdout or stderr,
-  with the marker at the very start of the line:
+  `[[test_when]]`, `run.sh`) reports its progress, and that it waits, with [the event
+  command](../docs/workflow/language.md#script) in `RUNKON_EVENT` (conductor 0.54.0+, #4760),
+  called through a function so that it does nothing where there is none:
+
+  ```sh
+  event() { "${RUNKON_EVENT:-true}" "$@"; }
+  event progress "UI tests" 43 74
+  event wait person "Allow access in the dialog on this Mac"
+  event wait quiet "CI checks" --until 20m
+  event wait clear
+  ```
+
+  Verify gives each command an events file of its own and follows it while the command runs. A
+  `progress` event takes the place of verify's own lines until that command ends. `wait person`,
+  `wait quiet` and `wait clear` are passed on to the step at once, and a wait the command leaves
+  open is cleared when it ends, also when it failed or timed out. Outside a script step, such as a
+  run of verify by hand, the command does nothing. An event that can't be read is a warning of
+  verify's and never fails the check.
+
+  The older way, which keeps working, is a progress line of the command's own, on stdout or
+  stderr, with the marker at the very start of the line:
 
   ```
   <<<PROGRESS>>> {"doing": "UI tests", "done": 43, "total": 74}
@@ -3644,7 +3663,8 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
 
   `doing` is required; `done` and `total` are optional whole numbers. A valid line is passed on
   unchanged and takes the place of verify's own lines until that command ends; an invalid one is
-  ordinary output. Both stay in the command's log. After a check's first line there is at most one
+  ordinary output. Both stay in the command's log. When a command reports both ways, the newer of
+  its line and its event wins. After a check's first line there is at most one
   line every 2 seconds (the newest progress wins), and one that hasn't changed for 30 seconds is
   repeated if the command printed something since. A command that goes silent gets no repeat, so
   the step can be reported as [stalled](../docs/queue.md#slow-and-stalled-steps): keep a long

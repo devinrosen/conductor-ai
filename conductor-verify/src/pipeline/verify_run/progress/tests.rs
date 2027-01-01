@@ -2,6 +2,7 @@
 //! when a line is printed, on made-up instants.
 
 use super::*;
+use runkon_events::EventWriter;
 
 /// A reporter with the real intervals, its sink and the time it starts at.
 fn reporter() -> (Reporter, SharedSink, Instant) {
@@ -333,4 +334,100 @@ fn a_reporter_without_a_copy_copies_nothing() {
     feed.push(b"text\n");
     r.finish();
     assert_eq!(lines.take(), "<<<PROGRESS>>> {\"doing\":\"check\"}\n");
+}
+
+// --- a command's progress events (#4760) -----------------------------------------------------
+
+fn own(feed: &Arc<Mutex<Feed>>) -> Option<String> {
+    lock(feed)
+        .own
+        .clone()
+        .map(|l| String::from_utf8(l).unwrap())
+}
+
+#[test]
+fn a_progress_event_is_the_same_line_as_a_progress_line() {
+    let feed: Arc<Mutex<Feed>> = Arc::default();
+    lock(&feed).event("UI tests", Some(43), Some(74), Utc::now());
+    assert_eq!(
+        own(&feed).unwrap(),
+        r#"<<<PROGRESS>>> {"doing":"UI tests","done":43,"total":74}"#
+    );
+    assert!(lock(&feed).printed);
+    lock(&feed).event("build", None, None, Utc::now());
+    let line = own(&feed).unwrap();
+    assert_eq!(line, r#"<<<PROGRESS>>> {"doing":"build"}"#);
+    assert!(is_progress_line(line.as_bytes()));
+}
+
+#[test]
+fn the_newer_of_a_line_and_an_event_wins() {
+    // A line, then an event reported after it: the event.
+    let feed = fed("<<<PROGRESS>>> {\"doing\":\"line\"}\n");
+    let later = Utc::now() + chrono::TimeDelta::seconds(1);
+    lock(&feed).event("event", None, None, later);
+    assert_eq!(own(&feed).unwrap(), r#"<<<PROGRESS>>> {"doing":"event"}"#);
+
+    // A line, then an event reported before it but read after: the line stays.
+    let feed = fed("<<<PROGRESS>>> {\"doing\":\"line\"}\n");
+    let earlier = Utc::now() - chrono::TimeDelta::seconds(60);
+    lock(&feed).event("old event", None, None, earlier);
+    assert_eq!(own(&feed).unwrap(), "<<<PROGRESS>>> {\"doing\":\"line\"}");
+
+    // An event, then a line printed after it: the line.
+    let feed: Arc<Mutex<Feed>> = Arc::default();
+    lock(&feed).event("event", None, None, earlier);
+    Scanner::new(feed.clone()).push(b"<<<PROGRESS>>> {\"doing\":\"line\"}\n");
+    assert_eq!(own(&feed).unwrap(), "<<<PROGRESS>>> {\"doing\":\"line\"}");
+}
+
+#[test]
+fn a_reporter_prints_a_progress_event_in_place_of_its_own_line() {
+    let (mut r, sink, t0) = reporter();
+    r.start("check", t0);
+    let feed = r.command();
+    lock(&feed).event("UI tests", Some(1), Some(3), Utc::now());
+    r.tick(at(t0, 2_000));
+    r.tick(at(t0, 4_000));
+    assert_eq!(
+        sink.take(),
+        "<<<PROGRESS>>> {\"doing\":\"check\"}\n<<<PROGRESS>>> {\"doing\":\"UI tests\",\"done\":1,\"total\":3}\n"
+    );
+}
+
+#[test]
+fn the_end_of_a_command_reads_its_events_file_to_the_end_and_clears_a_wait_left_in_the_rest() {
+    let d = tempfile::tempdir().unwrap();
+    let step = d.path().join("step.jsonl");
+    let (r, _sink, t0) = reporter();
+    let mut r = r.with_relay(runkon_events::Channel::new(&step, runkon_events::JSONL_1));
+    r.start("check", t0);
+    let events = CommandEvents::create(&d.path().join("1.log"), runkon_events::JSONL_1).unwrap();
+    let file = d.path().join("1.log.events");
+    // More than one poll (64 KiB) of progress events, then a wait that is never cleared.
+    let writer = runkon_events::JsonlWriter::new(&file);
+    let progress = StampedEvent::now(ScriptEvent::Progress {
+        doing: "x".repeat(200),
+        done: Some(1),
+        total: Some(2),
+    });
+    for _ in 0..600 {
+        writer.write(&progress).unwrap();
+    }
+    writer
+        .write(&StampedEvent::now(ScriptEvent::WaitPerson {
+            message: "look".into(),
+        }))
+        .unwrap();
+    assert!(std::fs::metadata(&file).unwrap().len() > 2 * 64 * 1024);
+    r.end_events(Some(events));
+    let text = std::fs::read_to_string(&step).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].contains("wait") && lines[0].contains("look"),
+        "{text}"
+    );
+    assert!(lines[1].contains("clear"), "{text}");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
