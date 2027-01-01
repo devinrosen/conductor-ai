@@ -658,6 +658,7 @@ const WORKFLOW_RUN_KEYS: &[&str] = &[
     "waited_ms",
     "waiting_since",
     "releases_milestone",
+    "pull_request",
     "replaced_by",
 ];
 

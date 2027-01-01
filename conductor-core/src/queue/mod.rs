@@ -1035,12 +1035,11 @@ pub fn item_worktree(
 /// The GitHub URL of the item's PR, when it has a PR number and a GitHub remote. Every host
 /// names the PR the same way in notifications.
 pub fn item_pr_url(conn: &Connection, config: &Config, item: &QueueItem) -> Result<Option<String>> {
-    let Some(n) = item.pr_number else {
+    let Some(n) = item.pr_number.and_then(|n| u64::try_from(n).ok()) else {
         return Ok(None);
     };
     let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
-    Ok(crate::github::parse_github_remote(&repo.remote_url)
-        .map(|(owner, name)| format!("https://github.com/{owner}/{name}/pull/{n}")))
+    Ok(crate::github::pr_url(&repo.remote_url, n))
 }
 
 /// The `verify-and-merge` definition the queue runs for `item`: its worktree's, or the main

@@ -14,7 +14,8 @@
 # Env: LIBRARY, LIBRARY_VERSION, LIBRARY_REPO, LIBRARY_SHA, HOST_VERSION, HOST_REPO, LOCK_ADDED,
 #      SCHEMA_RAISED, DB_RESULT, WORKFLOW_RUN_ID, DRY_RUN and CONDUCTOR_DRY_RUN (paired_dry_run).
 # Emits: paired_pr_number, paired_pr_url, paired_pr_head (the commit pushed), paired_agent_lines
-#   (the lines the agents' commits added and removed) and paired_golden_files (", "-separated).
+#   (the lines the agents' commits added and removed) and paired_golden_files (", "-separated),
+#   and the PR again as pr_number and pr_url, so the run's pull_request names it (#4794).
 set -uo pipefail
 
 # shellcheck source=lib-path.sh
@@ -42,7 +43,7 @@ WORKFLOW_RUN_ID=$(paired_clean WORKFLOW_RUN_ID)
 
 emit() { # CONTEXT NUMBER URL HEAD LINES GOLDEN
   paired_emit "$1" --arg paired_pr_number "$2" --arg paired_pr_url "$3" --arg paired_pr_head "$4" \
-    --arg paired_agent_lines "$5" --arg paired_golden_files "$6"
+    --arg paired_agent_lines "$5" --arg paired_golden_files "$6" --arg pr_number "$2" --arg pr_url "$3"
 }
 if paired_dry_run; then
   emit "[dry run] nothing was pushed, and no PR was opened." "" "" "" 0 ""

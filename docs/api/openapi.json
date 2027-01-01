@@ -1575,6 +1575,17 @@
                   "null"
                 ]
               },
+              "pull_request": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RunPullRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The pull request the run is about (#4794): the first whole number above 0 of the run's\n`pr_number` input, then of `pr_number` in the output of its newest completed script step,\nthen the same in its child runs in the same repo, nearest level first. Agent steps are\nnot read. The URL is built from the repo's remote. `null` when the run isn't about a PR,\nhasn't opened it yet, or its repo isn't on github.com."
+              },
               "refused": {
                 "$ref": "#/components/schemas/RunRefusal",
                 "description": "Set on a `stopped` run that a recipe or script refused on purpose (#4077): its stop\nreason begins with the reserved `refused: `. Such a run is not a failure and can't be\nresumed, since it would refuse again. No other run has the field."
@@ -2975,6 +2986,17 @@
                   "string",
                   "null"
                 ]
+              },
+              "pull_request": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RunPullRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The pull request the run is about (#4794): the first whole number above 0 of the run's\n`pr_number` input, then of `pr_number` in the output of its newest completed script step,\nthen the same in its child runs in the same repo, nearest level first. Agent steps are\nnot read. The URL is built from the repo's remote. `null` when the run isn't about a PR,\nhasn't opened it yet, or its repo isn't on github.com."
               },
               "refused": {
                 "$ref": "#/components/schemas/RunRefusal",
@@ -8164,6 +8186,25 @@
           "by",
           "since",
           "message"
+        ],
+        "type": "object"
+      },
+      "RunPullRequest": {
+        "description": "The pull request a run is about (#4794).",
+        "properties": {
+          "number": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "The PR's page on github.com.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "url"
         ],
         "type": "object"
       },

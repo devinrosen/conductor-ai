@@ -1007,6 +1007,13 @@ pub fn parse_github_remote(remote_url: &str) -> Option<(String, String)> {
     Some((remote.owner.to_string(), remote.repo.to_string()))
 }
 
+/// The page of pull request `number` of the repo at `remote_url`:
+/// `https://github.com/<owner>/<repo>/pull/<number>`. `None` when the remote isn't on GitHub.
+pub fn pr_url(remote_url: &str, number: u64) -> Option<String> {
+    let (owner, repo) = parse_github_remote(remote_url)?;
+    Some(format!("https://github.com/{owner}/{repo}/pull/{number}"))
+}
+
 /// The repo's current `(owner, repo)` on GitHub, from `gh api repos/<owner>/<repo>`.
 /// GitHub redirects a renamed or transferred repo, so `full_name` is the new name.
 pub fn fetch_repo_full_name(
@@ -1951,6 +1958,19 @@ mod tests {
     #[test]
     fn test_repo_slug() {
         assert_eq!(repo_slug("alice", "my-repo"), "alice/my-repo");
+    }
+
+    #[test]
+    fn pr_url_is_built_from_a_github_remote() {
+        assert_eq!(
+            pr_url("git@github.com:acme/app.git", 4790).as_deref(),
+            Some("https://github.com/acme/app/pull/4790")
+        );
+        assert_eq!(
+            pr_url("https://github.com/acme/app.git", 12).as_deref(),
+            Some("https://github.com/acme/app/pull/12")
+        );
+        assert_eq!(pr_url("https://gitlab.com/acme/app.git", 12), None);
     }
 
     #[test]
