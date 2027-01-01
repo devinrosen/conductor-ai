@@ -51,7 +51,8 @@ impl PersonScriptWait {
 
     /// `since_at` as the requests write a time, RFC 3339 in whole seconds.
     pub fn since(&self) -> String {
-        self.since_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        self.since_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     }
 }
 
@@ -86,7 +87,9 @@ pub(crate) fn person_script_waits_in_trees(
     conn: &Connection,
     roots: &[&str],
 ) -> Result<HashMap<String, Vec<PersonScriptWait>>> {
-    Ok(person_script_waits_of(&running_steps_in_trees(conn, roots)?))
+    Ok(person_script_waits_of(&running_steps_in_trees(
+        conn, roots,
+    )?))
 }
 
 /// The oldest person wait in the tree of `root`, if any.
@@ -118,11 +121,14 @@ mod tests {
     };
 
     const PERSON: &str = r#"{"kind":"person","message":"Allow access in the dialog on this Mac","since_at":"2026-12-31T18:02:11Z"}"#;
-    const QUIET: &str = r#"{"kind":"quiet","message":"CI checks","since_at":"2026-12-31T18:02:11Z","until":null}"#;
+    const QUIET: &str =
+        r#"{"kind":"quiet","message":"CI checks","since_at":"2026-12-31T18:02:11Z","until":null}"#;
 
     fn script(conn: &Connection, id: &str, run: &str, wait: Option<&str>) {
         let started = "2026-12-31T18:00:00Z";
-        insert_test_wf_step(conn, id, run, id, "script", "running", 0, started, None, None);
+        insert_test_wf_step(
+            conn, id, run, id, "script", "running", 0, started, None, None,
+        );
         conn.execute(
             "UPDATE workflow_run_steps SET script_wait = ?2 WHERE id = ?1",
             rusqlite::params![id, wait],

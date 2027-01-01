@@ -211,7 +211,9 @@ mod tests {
     #[test]
     fn the_command_is_known_by_its_name() {
         assert!(is_event_command(Path::new("runkon-event")));
-        assert!(is_event_command(Path::new("/home/a/.conductor/event-command/ab/runkon-event")));
+        assert!(is_event_command(Path::new(
+            "/home/a/.conductor/event-command/ab/runkon-event"
+        )));
         assert!(!is_event_command(Path::new("/usr/local/bin/conductor")));
         assert!(!is_event_command(Path::new("runkon-events")));
     }

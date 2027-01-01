@@ -2329,7 +2329,8 @@ mod tests {
             None,
         );
         let message = "Allow access in the dialog on this Mac";
-        let wait = json!({"kind": "person", "message": message, "since_at": "2026-01-01T00:03:00Z"});
+        let wait =
+            json!({"kind": "person", "message": message, "since_at": "2026-01-01T00:03:00Z"});
         c.conn
             .execute(
                 "UPDATE workflow_run_steps SET script_wait = ?1 WHERE id = 'step1'",

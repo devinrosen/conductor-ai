@@ -40,7 +40,10 @@ pub(super) enum Need {
     },
     /// A running script step that waits for a person (#4616). A new message is a new wait, with
     /// a new `since_at`; the same wait sent again keeps it.
-    ScriptWait { step_id: String, since_at: String },
+    ScriptWait {
+        step_id: String,
+        since_at: String,
+    },
 }
 
 impl Need {

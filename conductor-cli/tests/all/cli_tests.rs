@@ -8781,7 +8781,10 @@ fn queue_wait_script_waiting() {
 
     let json = wait(&[], 4);
     assert_eq!(json["outcome"], "gate_waiting");
-    assert!(causes(&json).contains(&"902:\"script_wait\"".to_string()), "{json}");
+    assert!(
+        causes(&json).contains(&"902:\"script_wait\"".to_string()),
+        "{json}"
+    );
 
     let (reason, from) = ("failed at verify: boom", queue::ParkedFrom::Run);
     queue::park_item(&conn, &gated, reason, from, None, None, None).unwrap();

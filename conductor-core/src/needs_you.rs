@@ -294,7 +294,10 @@ impl WaitSource for OpenScriptWaitSource<'_> {
             Some(rows) => {
                 // A wait in an item's preparation is the item's too.
                 let mut live = live_runs_of(rows);
-                live.extend(rows.iter().filter_map(|row| row.view.prepare_run_id.clone()));
+                live.extend(
+                    rows.iter()
+                        .filter_map(|row| row.view.prepare_run_id.clone()),
+                );
                 crate::waits::script_waits_outside(conn, &live)
             }
             None => ScriptWaitSource.waits(conn),
@@ -1629,7 +1632,10 @@ mod tests {
         let entries = queue::snapshot(&conn, &config).unwrap();
         let entry = entries.iter().find(|e| e.item.id == item).unwrap();
         assert!(entry.needs_person());
-        assert_eq!(entry.needs_person_reason(), Some(queue::NeedsPerson::ScriptWait));
+        assert_eq!(
+            entry.needs_person_reason(),
+            Some(queue::NeedsPerson::ScriptWait)
+        );
         assert_eq!(entry.shown_state(), "running");
         assert!(matches!(
             answer_target(&conn, entry.person_request.as_ref().unwrap()).unwrap(),
@@ -1644,7 +1650,11 @@ mod tests {
         .unwrap();
         assert!(script_waits(&conn, &config).is_empty());
         let entries = queue::snapshot(&conn, &config).unwrap();
-        assert!(!entries.iter().find(|e| e.item.id == item).unwrap().needs_person());
+        assert!(!entries
+            .iter()
+            .find(|e| e.item.id == item)
+            .unwrap()
+            .needs_person());
     }
 
     #[test]
@@ -1674,7 +1684,10 @@ mod tests {
         script_step(&conn, "outside-step", "outside-child");
         let waits = script_waits(&conn, &config);
         assert_eq!(waits.len(), 1, "{waits:?}");
-        assert_eq!(waits[0]["subject"], serde_json::json!({"type": "run", "id": "outside"}));
+        assert_eq!(
+            waits[0]["subject"],
+            serde_json::json!({"type": "run", "id": "outside"})
+        );
         assert_eq!(
             waits[0]["asker"],
             serde_json::json!({"type": "run", "id": "outside-child"})

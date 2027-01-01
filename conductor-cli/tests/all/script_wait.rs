@@ -60,9 +60,11 @@ fn stdout_of(home: &Path, args: &[&str]) -> String {
 
 /// The only step in the `steps` of `run-show --json`.
 fn shown_step(home: &Path, run_id: &str) -> Value {
-    let run: Value =
-        serde_json::from_str(&stdout_of(home, &["workflow", "run-show", run_id, "--json"]))
-            .unwrap();
+    let run: Value = serde_json::from_str(&stdout_of(
+        home,
+        &["workflow", "run-show", run_id, "--json"],
+    ))
+    .unwrap();
     run["steps"][0].clone()
 }
 
@@ -76,7 +78,11 @@ fn a_script_that_waits_for_a_person_says_so_through_runkon_event() {
         home.path().join("go"),
     );
     put_workflow(checkout.path(), "waiter", WAITER);
-    put_script(checkout.path(), "wait.sh", &wait_script(&pid, &command, &go));
+    put_script(
+        checkout.path(),
+        "wait.sh",
+        &wait_script(&pid, &command, &go),
+    );
     let db = home.path().join("conductor.db");
     let conn = open_test_db_file(&db);
     let run_id = create_queue_run(&conn, &db, checkout.path(), "waiter");
@@ -95,7 +101,11 @@ fn a_script_that_waits_for_a_person_says_so_through_runkon_event() {
         given.file_name().and_then(|n| n.to_str()),
         Some("runkon-event")
     );
-    assert!(given.starts_with(home.path().join("event-command")), "{}", given.display());
+    assert!(
+        given.starts_with(home.path().join("event-command")),
+        "{}",
+        given.display()
+    );
 
     let step = wait_for("the wait is stored", START_TIMEOUT, || {
         Some(shown_step(home.path(), &run_id)).filter(|step| !step["script_wait"].is_null())
@@ -110,7 +120,10 @@ fn a_script_that_waits_for_a_person_says_so_through_runkon_event() {
     );
 
     let text = stdout_of(home.path(), &["workflow", "run-show", &run_id]);
-    assert!(text.contains(&format!("waits for you: {MESSAGE}")), "{text}");
+    assert!(
+        text.contains(&format!("waits for you: {MESSAGE}")),
+        "{text}"
+    );
 
     // A run outside the queue: the request is the run's.
     let report: Value =
@@ -134,5 +147,8 @@ fn a_script_that_waits_for_a_person_says_so_through_runkon_event() {
     });
     let text = stdout_of(home.path(), &["workflow", "run-show", &run_id]);
     assert!(!text.contains("waits for you"), "{text}");
-    assert_eq!(stdout_of(home.path(), &["needs-you"]), "Nothing needs you.\n");
+    assert_eq!(
+        stdout_of(home.path(), &["needs-you"]),
+        "Nothing needs you.\n"
+    );
 }

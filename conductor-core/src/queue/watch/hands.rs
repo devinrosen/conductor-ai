@@ -683,7 +683,11 @@ mod tests {
         );
         let actions = actions_for(&conn, &[&request], &KnownGateReasons::new()).unwrap();
         assert_eq!(actions, [None]);
-        for mode in [night(), mode("day", Limits::day()), mode("off", Limits::off())] {
+        for mode in [
+            night(),
+            mode("day", Limits::day()),
+            mode("off", Limits::off()),
+        ] {
             let got = decide_at(&[running(0)], None, &mode, &allowing(), None, 5);
             assert!(!got.in_agent_hands, "{}: {got:?}", mode.mode);
         }

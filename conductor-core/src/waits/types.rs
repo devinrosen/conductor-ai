@@ -669,7 +669,10 @@ mod tests {
         assert_eq!(r.kind.label(), "Script waits for you");
         assert_eq!(r.kind.group(), PersonRequestGroup::Answer);
         // An empty message keeps the kind's line.
-        assert_eq!(r.with_asks(" ".into()).asks, "Allow access in the dialog on this Mac");
+        assert_eq!(
+            r.with_asks(" ".into()).asks,
+            "Allow access in the dialog on this Mac"
+        );
     }
 
     #[test]

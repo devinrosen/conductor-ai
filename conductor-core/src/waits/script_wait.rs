@@ -71,7 +71,10 @@ pub(crate) fn script_waits_outside(
             continue;
         }
         let subject = Subject::Run { id: root };
-        out.push((subject.clone(), Wait::Person(script_wait_request(wait, subject))));
+        out.push((
+            subject.clone(),
+            Wait::Person(script_wait_request(wait, subject)),
+        ));
     }
     Ok(out)
 }

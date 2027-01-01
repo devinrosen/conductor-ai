@@ -1199,17 +1199,18 @@ async fn contract_workflow_run_detail_and_steps() {
 #[tokio::test]
 async fn contract_a_script_that_waits_for_a_person() {
     let message = "Allow access in the dialog on this Mac";
-    let server = TestServer::spawn(|conn| {
-        let run_id = seed_check_run(conn, "running");
-        seed_check_step(conn, &run_id, "running");
-        conn.execute(
+    let server =
+        TestServer::spawn(|conn| {
+            let run_id = seed_check_run(conn, "running");
+            seed_check_step(conn, &run_id, "running");
+            conn.execute(
             "UPDATE workflow_run_steps SET script_wait = ?1 WHERE id = 's1'",
             [json!({"kind": "person", "message": message, "since_at": "2026-01-01T00:03:00Z"})
                 .to_string()],
         )
         .unwrap();
-    })
-    .await;
+        })
+        .await;
     let runs = format!("{}/api/workflows/runs", server.base);
     let (_, list) = get_json(runs.clone()).await;
     let run_id = list[0]["id"].as_str().unwrap();

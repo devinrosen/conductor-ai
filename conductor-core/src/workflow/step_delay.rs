@@ -38,7 +38,8 @@ use serde::Serialize;
 use super::manager::{parse_script_wait, parse_step_progress};
 use super::working_time::working_ms;
 use super::{
-    ScriptWait, StepProgress, WorkflowRun, ANCESTORS_SEEDED_CTE, ROOTS_RUNS_CTE, ROOTS_TREE_CTE, RUN_TREE_CTE,
+    ScriptWait, StepProgress, WorkflowRun, ANCESTORS_SEEDED_CTE, ROOTS_RUNS_CTE, ROOTS_TREE_CTE,
+    RUN_TREE_CTE,
 };
 use crate::agent::AgentManager;
 use crate::config::QueueConfig;
@@ -286,8 +287,7 @@ impl<'a> StepDelays<'a> {
         )?;
         // The steps past their limit, by root, each with when it last could have changed.
         // `None` for a script that is only ever slow for now.
-        let mut past: Vec<(&str, &RunningStep, i64, StepLimit, Option<DateTime<Utc>>)> =
-            Vec::new();
+        let mut past: Vec<(&str, &RunningStep, i64, StepLimit, Option<DateTime<Utc>>)> = Vec::new();
         // Roots in a fixed order, so that the limits are read in the same order every time.
         let mut roots: Vec<&String> = steps_by_root.keys().collect();
         roots.sort_unstable();
@@ -1628,7 +1628,10 @@ mod tests {
         f.script_wait("person", None);
         assert!(f.delays().is_empty(), "{:?}", f.delays());
         // Once it clears the wait, it is judged by its progress again.
-        f.exec("UPDATE workflow_run_steps SET script_wait = NULL WHERE id = 's'", []);
+        f.exec(
+            "UPDATE workflow_run_steps SET script_wait = NULL WHERE id = 's'",
+            [],
+        );
         assert_eq!(f.delay().level, DelayLevel::Stalled);
     }
 
@@ -1665,7 +1668,10 @@ mod tests {
         let delay = f.delay();
         assert_eq!(delay.level, DelayLevel::Slow);
         let change = delay.last_change.unwrap();
-        assert_eq!((change.kind, change.age_ms), (ChangeKind::Progress, min(5.0)));
+        assert_eq!(
+            (change.kind, change.age_ms),
+            (ChangeKind::Progress, min(5.0))
+        );
         // The floor past its until, it is stalled.
         f.script_wait("quiet", Some(-10.0));
         let delay = f.delay();

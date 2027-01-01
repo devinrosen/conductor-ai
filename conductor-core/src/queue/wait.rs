@@ -4975,7 +4975,11 @@ mod tests {
         );
         let wait = s.items[0].script_wait.as_ref().expect("its script wait");
         assert_eq!(
-            (wait.message.as_str(), wait.step_id.as_str(), wait.run_id.as_str()),
+            (
+                wait.message.as_str(),
+                wait.step_id.as_str(),
+                wait.run_id.as_str()
+            ),
             (ALLOW, "run1-step", "run1")
         );
         let json = wait_json(&s);
@@ -5064,7 +5068,11 @@ mod tests {
         let (s, polls) = wait_through(&f, since(&first.cursor), || {
             set_script_wait(&f, "run1", "Touch the key", "2026-01-01T00:05:00Z");
         });
-        assert!(polls > 0, "the seen script wait ended the wait: {:?}", s.items);
+        assert!(
+            polls > 0,
+            "the seen script wait ended the wait: {:?}",
+            s.items
+        );
         assert_eq!(s.outcome, QueueWaitOutcome::ScriptWaiting);
         assert_eq!(
             seen_listed(&s),

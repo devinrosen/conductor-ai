@@ -287,7 +287,10 @@ mod tests {
             script_wait_text(&quiet(Some(until))),
             format!("waits quietly for CI checks until {local}")
         );
-        assert_eq!(script_wait_text(&quiet(None)), "waits quietly for CI checks");
+        assert_eq!(
+            script_wait_text(&quiet(None)),
+            "waits quietly for CI checks"
+        );
         // Not cut, as a progress text is.
         let long = "x".repeat(200);
         assert_eq!(script_wait_message(&long), long);
