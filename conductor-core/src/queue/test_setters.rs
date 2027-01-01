@@ -392,6 +392,49 @@ pub fn seed_start_hold_at(
     assert!(beat.is_applied(), "the seeded runner has exited");
 }
 
+/// Store `state` as the device-suites state of its repo's base (#4782).
+pub fn seed_suites_state(conn: &Connection, state: &super::branch_suites::SuitesState) {
+    super::branch_suites::write_state(conn, state).unwrap();
+}
+
+/// Store the device-suites state of `repo_id`'s `base` whose last run passed, changed by `change`
+/// (#4782).
+pub fn seed_passed_base(
+    conn: &Connection,
+    repo_id: &str,
+    base: &str,
+    change: impl Fn(&mut super::branch_suites::SuitesState),
+) {
+    let mut state = super::branch_suites::SuitesState {
+        repo_id: repo_id.into(),
+        base_branch: base.into(),
+        last_good_sha: Some("abc1234".into()),
+        last_good_kind: Some("passed".into()),
+        last_result: Some("passed".into()),
+        ..Default::default()
+    };
+    change(&mut state);
+    seed_suites_state(conn, &state);
+}
+
+/// `repo base` of each entry of the `branch_suites` of a status JSON; `None` when the key is left
+/// out (#4782).
+pub fn suite_bases(json: &serde_json::Value) -> Option<Vec<String>> {
+    json.get("branch_suites").map(|rows| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                format!(
+                    "{} {}",
+                    row["repo"].as_str().unwrap(),
+                    row["base_branch"].as_str().unwrap()
+                )
+            })
+            .collect()
+    })
+}
+
 /// The queue runner exits, if one is live.
 pub fn stop_seeded_runner(conn: &Connection) {
     stop_seeded_runner_at(conn, t0());
