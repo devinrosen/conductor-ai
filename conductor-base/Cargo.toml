@@ -7,14 +7,14 @@ repository.workspace = true
 description = "The basic modules of Conductor: errors, settings, the database, git and GitHub"
 
 [dependencies]
-runkon-flow = { version = "0.29.0-alpha", features = ["sqlite", "diagnostics"] }
-runkon-runtimes = "0.29.0-alpha"
-runkon-notify = "0.29.0-alpha"
-runkon-pool = { version = "0.29.0-alpha", features = ["sqlite"] }
-runkon-queue = { version = "0.29.0-alpha", features = ["sqlite"] }
+runkon-flow = { version = "0.30.0-alpha", features = ["sqlite", "diagnostics"] }
+runkon-runtimes = "0.30.0-alpha"
+runkon-notify = "0.30.0-alpha"
+runkon-pool = { version = "0.30.0-alpha", features = ["sqlite"] }
+runkon-queue = { version = "0.30.0-alpha", features = ["sqlite"] }
 # Its errors become a `ConductorError` (`error`), and so do those of `runkon-stats`.
-runkon-ops = "0.29.0-alpha"
-runkon-stats = "0.29.0-alpha"
+runkon-ops = "0.30.0-alpha"
+runkon-stats = "0.30.0-alpha"
 rusqlite = { version = "0.32", features = ["bundled", "trace"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -33,7 +33,7 @@ utoipa = { version = "5", optional = true }
 ctor = { version = "0.8", optional = true }
 # The query plan check (`db_base::query_plan`) and the recording of the SQL the tests run
 # (`db_base::record`).
-runkon-sql-check = { version = "0.29.0-alpha", optional = true }
+runkon-sql-check = { version = "0.30.0-alpha", optional = true }
 
 [features]
 test-helpers = ["dep:ctor", "dep:runkon-sql-check", "rusqlite/backup"]
