@@ -465,8 +465,8 @@ for f in ${files[@]+"${files[@]}"}; do
       sleep 0.2
     done
   fi
-  # With --case, a file without a matching case prints nothing.
-  if [ "$case_mode" -eq 1 ] && [ -f "$d/rc" ] && [ ! -s "$d/cases" ]; then
+  # With --case, a file without a matching case prints nothing, unless it failed first.
+  if [ "$case_mode" -eq 1 ] && [ -f "$d/rc" ] && [ "$(cat "$d/rc")" = 0 ] && [ ! -s "$d/cases" ]; then
     i=$((i + 1))
     continue
   fi
@@ -480,7 +480,7 @@ for f in ${files[@]+"${files[@]}"}; do
   fi
   rc=$(cat "$d/rc")
   if [ "$case_mode" -eq 1 ]; then
-    total_cases=$((total_cases + $(wc -l <"$d/cases" | tr -d ' ')))
+    [ ! -f "$d/cases" ] || total_cases=$((total_cases + $(wc -l <"$d/cases" | tr -d " ")))
   fi
   cat "$d/out"
   p=$(grep -c '^PASS  ' "$d/out" || true)
@@ -555,7 +555,7 @@ fi
 
 # With --case (#4784) there is no passed/failed line, so the run can't pass for a run of whole files.
 if [ "$case_mode" -eq 1 ]; then
-  if [ "$total_cases" -eq 0 ]; then
+  if [ "$total_cases" -eq 0 ] && [ "$total_failed" -eq 0 ]; then
     echo "no case matches \"$case_text\"" >&2
     exit 2
   fi

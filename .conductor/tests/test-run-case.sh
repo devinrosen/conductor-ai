@@ -141,6 +141,16 @@ assert_exit 1
 assert_stdout_contains "FAIL  test-die.sh: exited"
 assert_eq "$HINT" "$(last_lines 1)" "last line"
 
+case_begin "a file that exits non-zero before any case matched is reported, not skipped"
+EARLY=$(new_repo)
+add_test "$EARLY" test-early.sh 'echo "setup broke" >&2
+exit 3
+case_begin "never reached"'
+run_repo --repo "$EARLY" --case "never reached"
+assert_stdout_contains "== test-early.sh"
+assert_stdout_contains "FAIL  test-early.sh: exited 3"
+assert_exit 1
+
 case_begin "TEXT is plain text, not a pattern"
 PLAIN=$(new_repo)
 add_test "$PLAIN" test-plain.sh 'case_begin "a*b"
