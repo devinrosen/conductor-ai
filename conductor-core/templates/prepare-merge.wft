@@ -1,7 +1,7 @@
 ---
 name: prepare-merge
 description: "verify-and-merge's first part: check a conductor-reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, ask a person when needed, and record on the PR that it is prepared for merge-prepared"
-version: "1.19.0"
+version: "1.20.0"
 target_types:
   - worktree
 hints:
@@ -32,6 +32,7 @@ hints:
   - "Waiting for a check a criterion depends on (prepare-merge 1.14.0, #4521): verify-acceptance may give a criterion needs_check, with the GitHub check's name in `check`, when the criterion is only that the check passes and it is still running on the head. The wait-for-criterion-checks step (wait-criterion-checks.sh, right after `call verify-acceptance` in the same `unless check-proof.suites_failed` block, with PRIOR_OUTPUT, HEAD_SHA, PR_NUMBER, BASE_BRANCH and DRY_RUN, timeout 3000) waits for those checks on head_sha in the `external` pool, up to [acceptance] max_check_wait of .conductor/pipeline.toml on the base branch (default \"30m\", at most \"45m\", \"0s\" for no wait; conductor 0.49.0 or later parses the table), and emits the report rewritten: pass or fail with the job's link, or needs_person with the reason. reverify-acceptance-fix.wf has the same step as wait-for-fixed-criterion-checks, and reverify-resolved-base.wf as wait-for-resolved-criterion-checks. Copy together: wait-criterion-checks.sh, lib-criteria.sh (crit_report_entry), post-verification.sh, merge-gate.sh, record-prepared.sh, the verify-acceptance brief and schema, and reverify-acceptance-fix.wf. A copy without the step still asks a person: merge-gate counts a needs_check left in the report as needs_person"
   - "verify-acceptance gives a criterion it can't verify one of two statuses: after_merge (can only be true or checked once the PR is merged; reported, the run goes on) or needs_person (someone could check it before the merge, but the agent can't). merge-gate.sh opens one human_review gate before the record when a criterion needs a person, when confirm is true, or both, and its prompt lists each such criterion with what to check. A status it doesn't know, including not_verifiable from a brief older than 1.8.0, counts as needs_person, so update the brief and the schema together with the workflow. record-gate-answer.sh posts the answer and note on the PR; a rejection then ends the run stopped with the note as its reason, so keep on_reject = continue on the gate"
   - "Continuing an interrupted fix (1.19.0, #4766, conductor 0.53.3 or later for the queue): the input continue_fix carries the fix after a failed verification that an earlier run committed and didn't push, as that run's check-acceptance-fix recorded it (acceptance-fix.sh's fix_head and fix_commits); the milestone queue passes it with the merge again that `queue retry` recommends when the checkout is still exactly that fix on top of the PR head, and verify-and-merge passes it through. Before check-pr-ready, the continue-fix step (continue-fix.sh, CONTINUE_FIX and DRY_RUN) checks the checkout again, stops naming the local commits when it doesn't match, and emits continue_fix with the fix run's inputs as continue_head_sha, continue_pr_number, continue_base_branch, continue_linked_issues, continue_first_verification and continue_person_note. The `if continue-fix.continue_fix` block calls fix-failed-verification.wf with them, sent_back and continue_fix: its continued-fix step (the same script) emits continued and the recorded fix_report, the fix agent and check-acceptance-fix are skipped, and verify, push-acceptance-fix and the incremental review-pr run as after an uninterrupted fix. Copy continue-fix.sh, acceptance-fix.sh and fix-failed-verification.wf of the same version together. A copy without the input keeps the refusal of a branch that isn't the PR head, which now names the commits"
+  - "What an agent says needs a person (1.20.0, #4785, conductor 0.54.0 or later): the needs-person step (needs-person.sh with PR_NUMBER, DRY_RUN and, where the repo sets it, TRUSTED_REVIEW_BOTS), just before merge-gate, reads the PR body's `## Needs a person` section (written by pr-body.sh and update-pr-smokes.sh from the change reports' `needs_person` lists) and the trusted approval comments, and emits the entries nobody approved yet as needs_person. merge-gate.sh reads them from PRIOR_CONTEXTS, asks a person at human_review in the same prompt as the rest, lists each entry with its command as text (never run) and emits asked_needs_person; ASKED_NEEDS_PERSON = \"{{asked_needs_person}}\" on both record-gate-answer steps puts the approved entries, with a hidden marker of their keys, in the approval comment, so a later commit or a second preparation doesn't ask about them again. conductor 0.54.0 or later lets only a person answer such a gate, in every watch mode. Copy needs-person.sh and lib-needs-person.sh with merge-gate.sh, record-gate-answer.sh, pr-body.sh, update-pr-smokes.sh, lib-measurements.sh and the change-report schema of the same version. A copy without the step asks about no entry"
   - "One way back to a clean review (1.18.0, #4655, conductor 0.53.0 or later): after the review-pr call (needs_rereview) or the resolve-base-conflict call (base_conflicts), the fix-round step (fix-round.sh, with PRIOR_CONTEXTS, PR_NUMBER, ASK_SIGN_OFF, WORKFLOW_RUN_ID, TICKET_SOURCE_ID, DRY_RUN and, where the repo sets it, TRUSTED_REVIEW_BOTS) emits new_head after either of them or a clean base merge, and fix_round when iterate-pr has work: always after a clean base merge, which iterate-pr itself reviews, and otherwise when the review of the head has a blocking finding that nobody accepted and the merge gate won't ask about. `if fix-round.fix_round` holds the workflow's only iterate-pr call, so a preparation makes at most one round. `if fix-round.new_head` holds one wait (wait-for-rereview-checks) and one recheck (recheck-after-rereview), which replace the pairs wait-for-pr-checks and recheck-pr-ready, and wait-for-start-conflict-checks and recheck-after-start-conflicts. The recheck gets POST_CONFLICT = \"{{post_conflict}}\" from fix-round: after a conflict an agent resolved, a sign-off of review-pipeline changes given before (the sign_off input, or an earlier run's) doesn't count, and the gate asks again with ask_sign_off. A conflict after accepted findings is resolved and not refused. A finding still open after the round refuses as before. Copy fix-round.sh with check-pr-ready.sh, pr-ready-rules.py, lib-bring-in-base.sh and lib-pr-facts.sh of the same version. An older copy of this workflow keeps its three blocks and works with the new scripts"
   - "Base moves (#3855, #4216, #4331): prepare-merge brings in its base at the start (check-pr-ready) and, through DEFER_BASE = \"true\" on every check-pr-ready step after that first one (recheck-after-rereview, recheck-after-note-fix, recheck-after-device, recheck-after-checks and recheck-after-fix; recheck-after-rereview and recheck-after-checks since 1.4.0), leaves a base that moved again later to merge-prepared, which merges it after the gate. record-prepared then writes a `## Prepared for merge` section into the PR body, replacing an earlier one: the line a person reads and the hidden markers `<!-- conductor:prepared-head SHA -->`, `<!-- conductor:prepared-base SHA -->` (the merge base of the head and origin/BASE) and `<!-- conductor:prepared-evidence B64 -->` (base64 JSON: linked issues, required checks, review_withheld, signed_off_sha, accepted_unverified, asked_person, the verdict and each criterion's status, the run). It refuses a head that moved or a dirty tree. merge-prepared's read-prepared.sh reads exactly these markers, so keep record-prepared.sh and read-prepared.sh of the same version, and keep record-prepared the last step. The queue classifies the human_review gate of a prepare-merge run, after merge-gate, as the merge's sign-off or check (conductor 0.38.0 or later)"
   - "If the repo uses release branches, the recipe confirms the PR targets the open release branch, and a release to default-branch PR stays a manual rebase-merge"
@@ -550,10 +551,18 @@ workflow prepare-merge {
       }
     }
 
+    // What an agent says needs a person (#4785): the entries of the PR's `## Needs a person` that no
+    // trusted approval comment covers yet. merge-gate reads them from PRIOR_CONTEXTS and asks about
+    // them; it never runs an entry's command. It fails when the PR can't be read.
+    script needs-person {
+      run = ".conductor/scripts/needs-person"
+      env = { PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }
+    }
+
     // One gate before the merge (#3778), when a criterion needs a person, when the review was
     // withheld because the PR changes the review pipeline (#3846), when the review is blocked only
-    // by removed or flipped tests (#4301) or findings accepted before their code changed (#4520), or
-    // with confirm. The script combines them, because conditions have no `or`, and writes the prompt:
+    // by removed or flipped tests (#4301) or findings accepted before their code changed (#4520), when
+    // an agent says something needs a person (#4785, the needs-person step above), or with confirm. The script combines them, because conditions have no `or`, and writes the prompt:
     // the changed pipeline files, the findings, and each criterion with what to check. It reads the
     // findings from the last check-pr-ready result in
     // PRIOR_CONTEXTS. DEVICE_ON_BASE_NOTE adds a line when the device suites were left to the base
@@ -578,17 +587,19 @@ workflow prepare-merge {
         script record-rejection {
           run = ".conductor/scripts/record-gate-answer"
           as  = "reviewer"
-          env = { DECISION = "rejected" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_FINDINGS = "{{asked_findings}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
+          env = { DECISION = "rejected" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_FINDINGS = "{{asked_findings}}" ASKED_NEEDS_PERSON = "{{asked_needs_person}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
         }
       }
 
       // An approval that asked about removed or flipped tests also accepts each test for the rest of
-      // the PR (#4381): record-approval's accepted_tests, which conductor reads from its row.
+      // the PR (#4381): record-approval's accepted_tests, which conductor reads from its row. Its
+      // comment records the entries an agent says need a person that the gate showed (#4785), so
+      // needs-person doesn't ask about them again.
       unless human_review.rejected {
         script record-approval {
           run = ".conductor/scripts/record-gate-answer"
           as  = "reviewer"
-          env = { DECISION = "approved" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_FINDINGS = "{{asked_findings}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
+          env = { DECISION = "approved" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_FINDINGS = "{{asked_findings}}" ASKED_NEEDS_PERSON = "{{asked_needs_person}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
         }
       }
     }

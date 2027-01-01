@@ -24,7 +24,13 @@
 # And it refreshes `## Proof of the criteria` (#4365) when an agent of this cycle returned an
 # updated `proof` (it added, renamed or removed a listed test): pr-body.sh
 # (PR_BODY_SECTION=proof) renders it, lib-criteria-proof.sh splices it. Without one, the list
-# in the body stays as it is. All sections go in with one `gh pr edit`.
+# in the body stays as it is.
+#
+# And it adds what an agent of this cycle says needs a person (#4785) to the body's
+# `## Needs a person`: pr-body.sh (PR_BODY_SECTION=needs_person) renders this cycle's entries,
+# lib-needs-person.sh reads the body's from its marker, keeps them in their order and adds each new
+# `what` once, and the section goes in with measurements_splice (before ## Measurements). With no
+# new entry the section stays as it is. All sections go in with one `gh pr edit`.
 #
 # ONLY_PR_HEAD=true (#4412) is for a verify that passed with nothing to push: the body changes
 # only when the rendered `## Verification` carries a full verify's record (a quick check's
@@ -56,6 +62,10 @@ source "$(lib_path lib-check-text.sh)" || exit 1
 source "$(lib_path lib-criteria-proof.sh)" || exit 1
 # shellcheck source=lib-dirty-tree.sh
 source "$(lib_path lib-dirty-tree.sh)" || exit 1
+# shellcheck source=lib-measurements.sh
+source "$(lib_path lib-measurements.sh)" || exit 1
+# shellcheck source=lib-needs-person.sh
+source "$(lib_path lib-needs-person.sh)" || exit 1
 
 emit() {
   jq -cn --arg context "$1" '{markers: [], context: $context}' \
@@ -102,6 +112,11 @@ render proof
 proof=""
 case "${RENDERED}" in
   "${PROOF_HEADING}"*"<!-- conductor:criteria-proof "*) proof="${RENDERED}" ;;
+esac
+render needs_person
+needs_new="[]"
+case "${RENDERED}" in
+  "${NEEDS_PERSON_HEADING}"*) needs_new=$(needs_person_from_body <<< "${RENDERED}") || needs_new="[]" ;;
 esac
 
 # only_pr_head — with ONLY_PR_HEAD, exit 0 with the reason unless the record is of exactly the
@@ -159,7 +174,7 @@ case "${ONLY_PR_HEAD:-}" in
   true | 1) only_pr_head ;;
 esac
 
-if [ -z "${section}" ] && [ -z "${verification}" ] && [ -z "${proof}" ]; then
+if [ -z "${section}" ] && [ -z "${verification}" ] && [ -z "${proof}" ] && [ "${needs_new}" = "[]" ]; then
   if [ "${smokes_rc}" -ne 0 ]; then
     emit "Could not render smokes; PR body not updated."
   else
@@ -186,7 +201,7 @@ if [ "${quick}" -eq 1 ]; then
   if [ -n "${PR_BODY_HEAD}" ] \
      && lib_run "$(lib_path verified-sha)" --body-file "${body_file}" --head "${PR_BODY_HEAD}" > /dev/null; then
     verification=""
-    if [ -z "${section}" ]; then
+    if [ -z "${section}" ] && [ "${needs_new}" = "[]" ]; then
       emit "The PR body already records that verify passed on ${PR_BODY_HEAD:0:7}; PR body unchanged."
       exit 0
     fi
@@ -232,6 +247,17 @@ if [ -n "${proof}" ]; then
     echo "WARNING: could not put the proof of the criteria in the body of PR #${pr}" >&2
   fi
 fi
+# This cycle's entries added to the body's (#4785); an unreadable marker in the body is replaced.
+if [ "${needs_new}" != "[]" ]; then
+  needs_old=$(needs_person_from_body <<< "${body}") || needs_old="[]"
+  needs_all=$(needs_person_merge "${needs_old}" "${needs_new}")
+  if [ "${needs_all}" = "${needs_old}" ]; then
+    needs_same=1
+  elif with_needs=$(measurements_splice "${new_body}" "$(needs_person_section "${needs_all}")" "${NEEDS_PERSON_HEADING}"); then
+    new_body="${with_needs}"
+    done_with "${NEEDS_PERSON_HEADING}"
+  fi
+fi
 if [ -n "${verification}" ] && splice verification "${verification}" "the verification record"; then
   done_with "## Verification"
 fi
@@ -239,6 +265,7 @@ if [ -n "${section}" ] && splice smokes "${section}" "the smokes"; then
   done_with "## Smokes"
 fi
 if [ "${#updated[@]}" -eq 0 ]; then
+  [ -z "${needs_same:-}" ] || { emit "PR #${pr}'s body already lists what needs a person; PR body unchanged."; exit 0; }
   emit "Could not update PR #${pr}; PR body not updated."
   exit 0
 fi
@@ -248,11 +275,10 @@ if ! check_text_before_post "" "${body_file}"; then
   echo "WARNING: did not update the body of PR #${pr}: it names a private registered repo (${CHECK_TEXT_MATCHES}); see docs/private-names.md" >&2
   emit "PR #${pr}'s body names a private registered repo (${CHECK_TEXT_MATCHES}); PR body not updated."
 elif gh_retry gh pr edit "${pr}" --body-file "${body_file}" >/dev/null; then
-  case "${#updated[@]}" in
-    1) emit "Updated the ${updated[0]} section of PR #${pr}." ;;
-    2) emit "Updated the ${updated[0]} and ${updated[1]} sections of PR #${pr}." ;;
-    *) emit "Updated the ${updated[0]}, ${updated[1]} and ${updated[2]} sections of PR #${pr}." ;;
-  esac
+  names="${updated[0]}" last=$((${#updated[@]} - 1))
+  for ((i = 1; i < last; i++)); do names="${names}, ${updated[i]}"; done
+  [ "${last}" -eq 0 ] || names="${names} and ${updated[last]}"
+  emit "Updated the ${names} section$([ "${last}" -eq 0 ] || echo s) of PR #${pr}."
 else
   echo "WARNING: could not update the body of PR #${pr}" >&2
   emit "Could not update PR #${pr}; PR body not updated."

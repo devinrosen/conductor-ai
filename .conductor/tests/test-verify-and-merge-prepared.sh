@@ -165,8 +165,8 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.19.0 since #4766, the continued fix that a run committed and didn't push, and
-# verify-and-merge 2.2.0, which passes it on (1.18.0 was #4655, the one way back to a clean review; 1.17.0 was #4520, the gate for a finding accepted before its code changed; 1.16.0 was #4649, a sign-off that holds when a PR is prepared again; 1.15.0 was #4628, the end of a preparation whose PR starts to conflict; 1.14.0 was #4521, the wait for a check a criterion depends on; 1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+# prepare-merge is 1.20.0 since #4785, the question about what an agent says needs a person, and
+# verify-and-merge 2.2.0 since #4766, which passes on the continued fix that a run committed and didn't push (1.19.0 was #4766; 1.18.0 was #4655, the one way back to a clean review; 1.17.0 was #4520, the gate for a finding accepted before its code changed; 1.16.0 was #4649, a sign-off that holds when a PR is prepared again; 1.15.0 was #4628, the end of a preparation whose PR starts to conflict; 1.14.0 was #4521, the wait for a check a criterion depends on; 1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
 # criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.7.0 since #4617, the wait for CI apart from the checks (1.6.0 was #4594, the
@@ -174,7 +174,7 @@ done
 # #4269, the retry after a refused merge; 1.2.0 #4367, the branch where CI tests the merged head;
 # 1.3.0 #4410, each suite once, and nothing after a failed one; 1.4.0 #4492, the device suites
 # left to the base branch; 1.5.0 #4595, the build before the suites).
-for tv in verify-and-merge:2.2.0 prepare-merge:1.19.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.2.0 prepare-merge:1.20.0 merge-prepared:1.7.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -429,7 +429,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$uw")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.2.0 prepare-merge:1.19.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.2.0 prepare-merge:1.20.0 merge-prepared:1.7.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done

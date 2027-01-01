@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.19.0
+// Generated from template: prepare-merge v1.20.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -512,10 +512,18 @@ workflow prepare-merge {
       }
     }
 
+    // What an agent says needs a person (#4785): the entries of the PR's `## Needs a person` that no
+    // trusted approval comment covers yet. merge-gate reads them from PRIOR_CONTEXTS and asks about
+    // them; it never runs an entry's command. It fails when the PR can't be read.
+    script needs-person {
+      run = ".conductor/scripts/needs-person"
+      env = { PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+    }
+
     // One gate before the merge (#3778), when a criterion needs a person, when the review was
     // withheld because the PR changes the review pipeline (#3846), when the review is blocked only
-    // by removed or flipped tests (#4301) or findings accepted before their code changed (#4520), or
-    // with confirm. The script combines them, because conditions have no `or`, and writes the prompt:
+    // by removed or flipped tests (#4301) or findings accepted before their code changed (#4520), when
+    // an agent says something needs a person (#4785, the needs-person step above), or with confirm. The script combines them, because conditions have no `or`, and writes the prompt:
     // the changed pipeline files, the findings, and each criterion with what to check. It reads the
     // findings from the last check-pr-ready result in
     // PRIOR_CONTEXTS. DEVICE_ON_BASE_NOTE adds a line when the device suites were left to the base
@@ -540,17 +548,19 @@ workflow prepare-merge {
         script record-rejection {
           run = ".conductor/scripts/record-gate-answer"
           as  = "reviewer"
-          env = { DECISION = "rejected" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_FINDINGS = "{{asked_findings}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+          env = { DECISION = "rejected" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_FINDINGS = "{{asked_findings}}" ASKED_NEEDS_PERSON = "{{asked_needs_person}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
         }
       }
 
       // An approval that asked about removed or flipped tests also accepts each test for the rest of
-      // the PR (#4381): record-approval's accepted_tests, which conductor reads from its row.
+      // the PR (#4381): record-approval's accepted_tests, which conductor reads from its row. Its
+      // comment records the entries an agent says need a person that the gate showed (#4785), so
+      // needs-person doesn't ask about them again.
       unless human_review.rejected {
         script record-approval {
           run = ".conductor/scripts/record-gate-answer"
           as  = "reviewer"
-          env = { DECISION = "approved" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_FINDINGS = "{{asked_findings}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+          env = { DECISION = "approved" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_FINDINGS = "{{asked_findings}}" ASKED_NEEDS_PERSON = "{{asked_needs_person}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
         }
       }
     }

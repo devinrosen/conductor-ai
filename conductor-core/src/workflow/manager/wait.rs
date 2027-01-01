@@ -585,13 +585,17 @@ pub(crate) struct PrecedingOutput {
     /// How many findings it lists that a person accepted before (`kind: "accepted_finding"`,
     /// #4520).
     pub asked_accepted: Option<usize>,
+    /// How many entries an agent says need a person merge-gate's `asked_needs_person` lists,
+    /// read as `shown_criteria` is (#4785). `None` before it.
+    pub asked_needs_person: Option<usize>,
     /// iterate-pr's `review-stop` `review_stop_reason`: why the review stopped, which names
     /// `sign_off` when removed or changed tests stopped it (#3999).
     pub review_stop_reason: Option<String>,
 }
 
 /// What the step just before `step` (same run) emitted: its name, the `plan_path`,
-/// `asked_sign_off`, `shown_criteria` and `asked_findings` keys of its structured output, and its FLOW_OUTPUT
+/// `asked_sign_off`, `shown_criteria`, `asked_findings` and `asked_needs_person` keys of its
+/// structured output, and its FLOW_OUTPUT
 /// `context`. An empty value, a missing key or malformed JSON gives `None`.
 pub(crate) fn preceding_step_output(
     conn: &Connection,
@@ -637,7 +641,7 @@ pub(crate) fn preceding_step_outputs(
     Ok(rows.into_iter().collect())
 }
 
-/// The seven columns [`preceding_from_row`] reads, of the step table prefixed `prefix` (`""` or
+/// The eight columns [`preceding_from_row`] reads, of the step table prefixed `prefix` (`""` or
 /// `"p."`).
 pub(crate) fn preceding_columns_sql(prefix: &str) -> String {
     let json = |key: &str, empty_is_null: bool| {
@@ -657,6 +661,7 @@ pub(crate) fn preceding_columns_sql(prefix: &str) -> String {
         json("shown_criteria", false),
         json("asked_findings", false),
         json("review_stop_reason", true),
+        json("asked_needs_person", false),
     ]
     .join(", ")
 }
@@ -689,6 +694,7 @@ pub(crate) fn preceding_from_row(
             Value::Text(t) => Some(t),
             _ => None,
         })?,
+        asked_needs_person: count(row.get(first + 7)?),
     })
 }
 
@@ -2959,6 +2965,47 @@ mod tests {
             assert_eq!(out.shown_criteria, criteria, "{output}");
             assert_eq!(out.asked_findings, findings, "{output}");
             assert_eq!(out.context.as_deref(), Some("ctx"), "{output}");
+        }
+    }
+
+    #[test]
+    fn preceding_output_reads_the_entries_an_agent_says_need_a_person() {
+        for (output, want) in [
+            (
+                r#"{"asked_sign_off":"false","shown_criteria":"[]","asked_needs_person":"[{\"what\":\"a\"}]"}"#,
+                Some(1),
+            ),
+            (
+                r#"{"asked_sign_off":"false","asked_needs_person":[{"what":"a"},{"what":"b"}]}"#,
+                Some(2),
+            ),
+            (r#"{"asked_sign_off":"false","asked_needs_person":"[]"}"#, Some(0)),
+            (r#"{"asked_sign_off":"false","asked_needs_person":"x"}"#, None),
+            (r#"{"asked_sign_off":"false"}"#, None),
+        ] {
+            let conn = setup();
+            live_run(&conn, "r");
+            insert_step(
+                &conn,
+                "p",
+                "r",
+                "merge-gate",
+                "-1 minutes",
+                Some("-50 seconds"),
+            );
+            set_step(&conn, "p", "completed", 0, None);
+            conn.execute(
+                "UPDATE workflow_run_steps SET structured_output = :o WHERE id = 'p'",
+                named_params![":o": output],
+            )
+            .unwrap();
+            insert_gate_step(&conn, "g", "r", "human_review", 1, "waiting", None, false);
+            let gate = crate::workflow::get_step_by_id(&conn, "g")
+                .unwrap()
+                .unwrap();
+            let out = preceding_step_output(&conn, &gate).unwrap();
+            assert_eq!(out.asked_needs_person, want, "{output}");
+            assert_eq!(out.asked_sign_off, Some(false), "{output}");
         }
     }
 
