@@ -523,35 +523,53 @@ pub const WITHHELD_REJECTED: &str = "the newest answer about the withheld review
 pub const WITHHELD_NOT_ASKED: &str =
     "no earlier prepare-merge run asked about the withheld review of this PR";
 
-/// What `merge-gate.sh` records about the withheld review it asked about (#4649).
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct SignOffOutput {
-    asked_sign_off: String,
-    sign_off_pr: String,
-    sign_off_head: String,
+/// Defines [`SignOffOutput`] and [`SIGN_OFF_KEYS`], its field names, from one list, so that the SQL
+/// of [`passed_over_sign_off_sql`] can't miss a field the struct gains.
+macro_rules! sign_off_output {
+    ($($field:ident),+) => {
+        /// What `merge-gate.sh` records about the withheld review it asked about (#4649).
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct SignOffOutput {
+            $($field: String,)+
+        }
+
+        /// The field names of [`SignOffOutput`].
+        const SIGN_OFF_KEYS: &[&str] = &[$(stringify!($field)),+];
+    };
 }
+
+sign_off_output!(asked_sign_off, sign_off_pr, sign_off_head);
 
 /// 1 when [`withheld_sign_off_for_pr`] would pass over the gate whose `merge-gate` row is `p`,
 /// else 0: the row has no output, or its output is an object that [`SignOffOutput`] reads without
 /// an error and it didn't ask about the withheld review of PR `:pr`. It must stay no stricter than
 /// that struct's serde reading: output that isn't valid JSON, isn't an object, or has one of the
 /// struct's fields twice or of another type than a string is kept, so that it is still the error it
-/// is today. A field added to the struct goes in the list here too.
+/// is today. The field list comes from [`SIGN_OFF_KEYS`], which the struct is defined with.
 ///
 /// `CASE` runs its branches in order, so the JSON functions only ever see valid JSON.
-const PASSED_OVER_SIGN_OFF_SQL: &str = "CASE \
-     WHEN p.structured_output IS NULL THEN 1 \
-     WHEN NOT json_valid(p.structured_output) THEN 0 \
-     WHEN json_type(p.structured_output) <> 'object' THEN 0 \
-     WHEN EXISTS (SELECT 1 FROM json_each(p.structured_output) e \
-                  WHERE e.key IN ('asked_sign_off', 'sign_off_pr', 'sign_off_head') \
-                    AND (e.type <> 'text' \
-                         OR (SELECT COUNT(*) FROM json_each(p.structured_output) f \
-                             WHERE f.key = e.key) > 1)) THEN 0 \
-     ELSE json_extract(p.structured_output, '$.sign_off_pr') IS NOT :pr \
-          OR json_extract(p.structured_output, '$.asked_sign_off') IS NOT 'true' \
-     END";
+fn passed_over_sign_off_sql() -> String {
+    let keys = SIGN_OFF_KEYS
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "CASE \
+         WHEN p.structured_output IS NULL THEN 1 \
+         WHEN NOT json_valid(p.structured_output) THEN 0 \
+         WHEN json_type(p.structured_output) <> 'object' THEN 0 \
+         WHEN EXISTS (SELECT 1 FROM json_each(p.structured_output) e \
+                      WHERE e.key IN ({keys}) \
+                        AND (e.type <> 'text' \
+                             OR (SELECT COUNT(*) FROM json_each(p.structured_output) f \
+                                 WHERE f.key = e.key) > 1)) THEN 0 \
+         ELSE json_extract(p.structured_output, '$.sign_off_pr') IS NOT :pr \
+              OR json_extract(p.structured_output, '$.asked_sign_off') IS NOT 'true' \
+         END"
+    )
+}
 
 /// What `record-gate-answer.sh` records for an approval.
 #[derive(Debug, Default, Deserialize)]
@@ -591,7 +609,7 @@ pub fn withheld_sign_off_for_pr(
         &[PREPARE_WORKFLOW],
         &format!(
             "{REPO_OF_RUN_SQL} = :id AND r.id <> :run AND COALESCE({}, 1) = 0",
-            nearest_stop_sql(PASSED_OVER_SIGN_OFF_SQL)
+            nearest_stop_sql(&passed_over_sign_off_sql())
         ),
         named_params! { ":id": repo_id, ":run": calling_run_id, ":pr": pr },
     )?;
@@ -973,6 +991,20 @@ fn reviewed_after(conn: &Connection, root_run_id: &str, since: Option<&str>) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sign_off_sql_lists_every_field_of_the_struct() {
+        // A field the struct gains is in SIGN_OFF_KEYS (one macro defines both), so the SQL names it.
+        let sql = passed_over_sign_off_sql();
+        for key in SIGN_OFF_KEYS {
+            assert!(sql.contains(&format!("'{key}'")), "{key}");
+        }
+        // And each listed key is a field serde reads as a string.
+        for key in SIGN_OFF_KEYS {
+            let err = serde_json::from_str::<SignOffOutput>(&format!("{{\"{key}\": 1}}"));
+            assert!(err.is_err(), "{key}");
+        }
+    }
+
     use super::*;
     use crate::test_helpers::{
         insert_test_acceptance_record, insert_test_approval_gate, insert_test_merge_answer,
