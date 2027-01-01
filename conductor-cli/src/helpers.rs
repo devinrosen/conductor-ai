@@ -219,6 +219,16 @@ pub(crate) fn apply_agent_isolation(cmd: &mut Command, enabled: bool) {
     cmd.env(AGENT_ISOLATION_ENV.0, AGENT_ISOLATION_ENV.1);
 }
 
+/// Launch `cmd` (a headless `claude`) so that git refuses a push to GitHub unless `push` allows it
+/// (#4786). `inherited` reads a variable `cmd` would get from this process.
+pub(crate) fn apply_agent_push(
+    cmd: &mut Command,
+    push: conductor_core::pipeline::AgentPush,
+    inherited: impl Fn(&str) -> Option<String>,
+) {
+    cmd.envs(conductor_core::pipeline::push_env(push, inherited));
+}
+
 /// Read `path` and, if it is an internal conductor temp file
 /// (`conductor-prompt-*.txt` in the system temp directory), delete it afterwards.
 ///
@@ -256,7 +266,7 @@ pub(crate) fn read_input(path: &std::path::Path, what: &str) -> anyhow::Result<S
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_agent_isolation, join_prompt_writer, parse_pr_arg,
+        apply_agent_isolation, apply_agent_push, join_prompt_writer, parse_pr_arg,
         read_and_maybe_cleanup_prompt_file, truncate_str, write_prompt_to_stdin,
     };
 
@@ -304,6 +314,22 @@ mod tests {
         apply_agent_isolation(&mut cmd, false);
         assert_eq!(args_of(&cmd), ["-p"]);
         assert_eq!(env_of(&cmd, "CLAUDE_CODE_DISABLE_AUTO_MEMORY"), None);
+        assert_eq!(cmd.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn apply_agent_push_sets_the_git_settings_only_for_a_refused_agent() {
+        use conductor_core::pipeline::AgentPush;
+        let mut cmd = std::process::Command::new("claude");
+        apply_agent_push(&mut cmd, AgentPush::Refused, |_| None);
+        assert_eq!(env_of(&cmd, "GIT_CONFIG_COUNT"), Some(Some("3".into())));
+        assert_eq!(
+            env_of(&cmd, "GIT_CONFIG_KEY_0"),
+            Some(Some("url.agent-push-refused::.pushInsteadOf".into()))
+        );
+
+        let mut cmd = std::process::Command::new("claude");
+        apply_agent_push(&mut cmd, AgentPush::Allowed, |_| None);
         assert_eq!(cmd.get_envs().count(), 0);
     }
 

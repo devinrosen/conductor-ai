@@ -94,6 +94,7 @@ call implement { retries = 2  on_fail = diagnose  output = "task-plan"  with = [
 - While an agent step runs, `conductor_get_run` shows its current command, the agent's latest text update and the share of time spent in commands. `conductor_get_step_log` with `mode=timeline` (or `conductor workflow step-log <run> <step> --mode timeline`) shows the whole timeline of a running or finished step: each text update with the commands that followed and how long each took, except that successful commands under 1s are only counted (`+ N more under 1s`). Calls that overlap are marked `(in parallel)` and counted once in the totals; they may wait for each other, which the log doesn't show.
 - An agent that works through a list can report progress by starting a Bash command with the line `echo '[PROGRESS] n/m <item>: <status>'` (`n` at most `m`), one line per item. Conductor reads it from the command when the command starts, and shows the latest count and the items as provisional. Only an `echo` of quoted text at the start of a line counts, not what a command prints. The line also counts as plain message text, but don't ask for that: a message can be logged as reworded thinking, and the line is then lost. The engine never reads these lines: they set no marker and no condition sees them.
 - `call a { as = "reviewer" }` makes every `gh` call in that agent run as the bot.
+- An agent can't push to GitHub by default (#4786): push in a `script` step. A repo names the agents that have to push in `[agents] can_push` ([pipeline/README.md](../../pipeline/README.md#pushing-to-github)).
 
 ## call workflow
 
@@ -237,7 +238,7 @@ There are five types:
 
 ```
 if review-aggregator.has_review_issues { call address-reviews }
-unless verify.has_failures { call push-and-pr }
+unless verify.has_failures { script push-and-pr { run = ".conductor/scripts/push-and-pr" } }
 if auto_merge { gate pr_checks { timeout = "2h" } }
 ```
 
