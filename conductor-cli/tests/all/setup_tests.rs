@@ -14,9 +14,17 @@ use tempfile::TempDir;
 use crate::common;
 
 /// The stub `claude`. `@STATE@` is replaced by the state directory when it is written.
+/// `STUB_ABSENT` picks how `mcp get` and `mcp remove` say nothing is registered (see
+/// [`WORDINGS`]), and `STUB_ABSENT_STREAM` the stream they say it on (see [`STREAMS`]).
 const STUB: &str = r#"#!/bin/sh
 STATE='@STATE@'
 echo "CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR-unset} | $*" >> "$STATE/calls.log"
+# Print the not-registered message on the stream `STUB_ABSENT_STREAM` names (default
+# stderr), and exit 1.
+absent() {
+  if [ "$STUB_ABSENT_STREAM" = stdout ]; then echo "$1"; else echo "$1" >&2; fi
+  exit 1
+}
 case "$1" in
   --version) echo "2.1.358 (Claude Code)"; exit 0 ;;
   mcp) ;;
@@ -41,14 +49,22 @@ case "$2" in
       printf 'conductor:\n  Scope: User config (available in all your projects)\n  Status: Connected\n  Type: stdio\n  Command: %s\n  Args: %s\n' "$cmd" "$args"
       exit 0
     fi
-    echo "No MCP server found with name: conductor" >&2; exit 1
+    case "$STUB_ABSENT" in
+      named) absent_msg='No MCP server named "conductor". Run `claude mcp add` to add one.' ;;
+      named-list) absent_msg='No MCP server named "conductor". Configured servers: other' ;;
+      *) absent_msg='No MCP server found with name: conductor' ;;
+    esac
+    absent "$absent_msg"
     ;;
   remove)
     if [ -n "$STUB_FAIL_REMOVE" ]; then echo "stub: mcp remove failed" >&2; exit 1; fi
     if [ -e "$STATE/registered" ]; then
       rm "$STATE/registered"; echo "Removed MCP server conductor from user config"; exit 0
     fi
-    echo "No user-scoped MCP server found with name: conductor" >&2; exit 1
+    case "$STUB_ABSENT" in
+      named*) absent 'No MCP server named "conductor" in user scope' ;;
+      *) echo "No user-scoped MCP server found with name: conductor" >&2; exit 1 ;;
+    esac
     ;;
 esac
 "#;
@@ -354,6 +370,82 @@ fn install_fails_when_mcp_get_fails() {
         "{}",
         text(&out)
     );
+    assert!(
+        !s.mcp_args().iter().any(|a| a.starts_with("mcp add")),
+        "a failed `mcp get` must not be taken for no registration: {:?}",
+        s.mcp_args()
+    );
+}
+
+/// The not-registered wordings of the stub: Claude Code's older `No MCP server found …`, and
+/// 2.1.358's `No MCP server named …`, without and with the list of configured servers.
+const WORDINGS: [&str; 3] = ["found", "named", "named-list"];
+const STREAMS: [&str; 2] = ["stdout", "stderr"];
+
+fn with_absent(cmd: &mut Command, wording: &str, stream: &str) {
+    cmd.env("STUB_ABSENT", wording)
+        .env("STUB_ABSENT_STREAM", stream);
+}
+
+#[test]
+fn install_registers_with_each_absent_wording() {
+    for wording in WORDINGS {
+        for stream in STREAMS {
+            let case = format!("{wording} on {stream}");
+            let s = Setup::new();
+            let mut cmd = s.cmd("install");
+            with_absent(&mut cmd, wording, stream);
+
+            let out = cmd.output().unwrap();
+
+            assert!(out.status.success(), "{case}: failed:\n{}", text(&out));
+            assert_eq!(
+                s.mcp_args(),
+                vec![
+                    "mcp get conductor".to_string(),
+                    add_call(),
+                    "mcp get conductor".to_string(),
+                ],
+                "{case}"
+            );
+            assert_eq!(
+                s.registered(),
+                Some(format!("{}\nmcp serve\n", exe())),
+                "{case}"
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("registered in Claude Code"),
+                "{case}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn uninstall_succeeds_with_each_absent_wording() {
+    for wording in WORDINGS {
+        for stream in STREAMS {
+            let case = format!("{wording} on {stream}");
+            let s = Setup::new();
+            let mut cmd = s.cmd("uninstall");
+            with_absent(&mut cmd, wording, stream);
+
+            let out = cmd.output().unwrap();
+
+            assert!(out.status.success(), "{case}: failed:\n{}", text(&out));
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("Nothing registered"),
+                "{case}: {}",
+                text(&out)
+            );
+            assert_eq!(
+                s.mcp_args().first().map(String::as_str),
+                Some("mcp remove --scope user conductor"),
+                "{case}"
+            );
+        }
+    }
 }
 
 #[test]
