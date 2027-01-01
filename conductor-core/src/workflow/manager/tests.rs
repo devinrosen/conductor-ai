@@ -4590,7 +4590,7 @@ fn seed_release_run(conn: &rusqlite::Connection, repo: &str, secs: i64) {
 #[test]
 fn each_repo_has_its_own_history_of_a_workflow() {
     let conn = setup_db();
-    crate::test_helpers::insert_test_repo(&conn, "r2", "ci-repo", "/tmp/ci-repo");
+    // `setup_db` already has the repos r1 and r2.
     crate::test_helpers::insert_test_repo(&conn, "r3", "new-repo", "/tmp/new-repo");
     for _ in 0..3 {
         seed_release_run(&conn, "r1", 3);
