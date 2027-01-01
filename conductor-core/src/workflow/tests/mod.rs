@@ -28,6 +28,8 @@ mod pipeline_markers;
 #[cfg(unix)]
 mod replaceable_verify;
 mod resumption;
+#[cfg(unix)]
+mod signal_end;
 mod smoke;
 #[cfg(unix)]
 mod staged_verify;
