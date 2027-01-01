@@ -12,7 +12,8 @@ pub enum ConductorEvent {
         run_id: String,
         worktree_id: String,
         feedback_id: String,
-        /// The person request's kind: always `question`.
+        /// The person request's kind: `question`, or `permission` for a Claude session's
+        /// permission request, which only the session answers.
         kind: String,
     },
     #[serde(rename = "feedback_submitted")]
