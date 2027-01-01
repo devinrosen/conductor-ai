@@ -331,8 +331,14 @@ wait for (#4511). Refused, adding nothing:
   repo and base (`release/<the milestone>`, or `--base`) as the new tickets.
 - `--after-release` with named tickets and no `--base`, or a `--base` that isn't
   `release/<version>`, or the release the tickets go into.
-- A release origin doesn't know: neither its branch `release/<version>` nor its tag (`v<version>`
-  unless `[release] tag` names it otherwise, see below).
+- A release that neither origin nor the queue knows (#4742). Origin knows it by its branch
+  `release/<version>` or its tag (`v<version>` unless `[release] tag` names it otherwise, see
+  below). The queue knows it when an unfinished item of the same repo has the base
+  `release/<version>`, and is asked first. Items of another repo, or only merged, closed,
+  handed-off or cancelled ones, don't count. The message says that neither knows it.
+- An add that would make releases wait for each other in a circle, such as 0.52.3 after 0.53.0
+  while 0.53.0's items wait for 0.52.3. The message names the releases of the circle: `releases
+  can't wait for each other in a circle (0.52.3 → 0.53.0 → 0.52.3)`.
 - Without `--after-release`, a `--base` that origin doesn't have.
 
 **Waiting.** The items stay `pending` and start nothing: no ready check, no worktree, no run.
@@ -375,7 +381,13 @@ the shipped check, for `queue add --after-release`, and in the `queue status` an
 messages. See [Settings: `[release]`](../pipeline/README.md#settings-release).
 
 Releases chain: `--after-release 0.47.0` for the 0.48.0 milestone waits while 0.47.0's own items
-wait for 0.46.0, so two releases can be queued behind a third.
+wait for 0.46.0, so two releases can be queued behind a third. The release in between needn't
+exist on origin while its own items are queued (#4742): the runner cuts `release/0.47.0` when
+0.46.0 ships, and `release/0.48.0` when 0.47.0 ships. If all of 0.47.0's items are removed or
+cancelled before its branch is cut, the items that wait for it stay `pending`, and `queue status`
+says `waiting for release/0.47.0 to ship: nothing in the queue goes into release/0.47.0 any more,
+and origin has neither release/0.47.0 nor tag v0.47.0`. Add items for it, or remove the waiting
+ones.
 
 **Ready to ship.** For each release branch with queued items, the runner reads its milestone. When
 its last open issue closes, `queue.release_ready` fires once, even with other items waiting in the
@@ -397,7 +409,8 @@ releases asks GitHub nothing about them, and `queue.release_ready` is never sent
 that finished before the runner started. The releases found shipped are remembered across restarts
 (in `_conductor_meta`, key `queue_shipped_releases`), so a restart doesn't check them again.
 
-The lookups (the release PR, the tag and the milestone) run on a thread of their own, one batch at
+The lookups (the release PR, the tag and the milestone, and for a release with no PR whether origin
+has its branch or tag) run on a thread of their own, one batch at
 a time, so a slow GitHub never holds up the poll: the runner goes on heartbeating, and `queue
 status` shows it running. A batch starts no new release after 30 s, and the ones it didn't reach go
 first in the next. Each batch logs `queue: release watch checked N of M releases in X s`.

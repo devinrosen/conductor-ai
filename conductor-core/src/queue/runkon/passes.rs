@@ -75,9 +75,9 @@ use crate::queue::readiness::{
     evaluate_with, merged_own_pr, own_pr_of, prefetch_states_of, stored_done_after, waits_to_start,
 };
 use crate::queue::release_wait::{
-    is_ready, lacks_reason, needs_newer, read_shipped_releases, ready_key, release_version,
-    ticket_milestone, write_shipped_releases, BaseNeeds, BranchOutcome, MilestoneIssue,
-    NeedsConductor, QueueRelease, ReleaseState, RELEASE_PREFIX,
+    is_ready, lacks_reason, needs_newer, orphaned_text, queue_goes_into, read_shipped_releases,
+    ready_key, release_version, ticket_milestone, write_shipped_releases, BaseNeeds, BranchOutcome,
+    MilestoneIssue, NeedsConductor, QueueRelease, ReleaseState, RELEASE_PREFIX,
 };
 use crate::queue::retry::{close_issue, parked_in_own_run, unavailable};
 use crate::queue::run_ops::{clear_pause_of, pause_run_at, tree_is_held};
@@ -1478,7 +1478,12 @@ impl QueueDriver {
                 }
             }
             let mut releases = Vec::new();
+            // Origin needn't be asked about a release the queue goes into (#4742).
+            let mut queued = HashSet::new();
             for (repo_id, version) in order {
+                if queue_goes_into(snapshot.pairs().map(|(_, view)| view), &repo_id, &version) {
+                    queued.insert((repo_id.clone(), version.clone()));
+                }
                 match host.repo(conn, &repo_id) {
                     Ok(repo) => releases.push((repo, version)),
                     Err(e) => report.note(format!("watching release {version}: {e}")),
@@ -1488,6 +1493,7 @@ impl QueueDriver {
                 match self.release_lookups.start(
                     host.launcher.clone(),
                     releases,
+                    queued,
                     RELEASE_LOOKUP_BUDGET,
                 ) {
                     Ok(()) => batches.extend(self.release_lookups.take(RELEASE_LOOKUP_GRACE)),
@@ -1675,13 +1681,20 @@ impl QueueDriver {
             not_queued,
             waiting: waiting.iter().map(|(_, view)| view.label()).collect(),
         };
+        let base = format!("{RELEASE_PREFIX}{version}");
+        // Nothing unfinished goes into a release that origin doesn't know either: its items were
+        // removed or cancelled before its branch was cut, and those that wait for it stay
+        // `pending` (#4742).
+        let goes_into = queue_goes_into(snapshot.pairs().map(|(_, view)| view), &repo.id, version);
+        if found.on_origin == Some(false) && !state.shipped() && !goes_into {
+            watch.state = orphaned_text(version, &state.tag);
+        }
         if state.shipped() && state.tag_sha.is_some() {
             self.shipped_releases.insert(key);
             self.store_shipped(conn, snapshot, report);
             self.start_after_release(conn, repo, version, &state, &waiting, &open_issues, report);
             return Ok((watch, None));
         }
-        let base = format!("{RELEASE_PREFIX}{version}");
         let for_base: Vec<(&RunkonItem, &QueueItem)> = snapshot
             .pairs()
             .filter(|(_, view)| view.repo_id == repo.id && view.base_branch == base)

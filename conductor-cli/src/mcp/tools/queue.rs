@@ -1101,6 +1101,64 @@ mod tests {
         assert_eq!(items[0].after_release.as_ref().unwrap().version, "9.9.8");
     }
 
+    #[test]
+    fn a_release_whose_own_items_are_queued_is_taken_by_after_release() {
+        let (_f, c) = seeded();
+        TicketSyncer::new(&c.conn)
+            .upsert_tickets("r1", &[make_ticket("3", "three")])
+            .unwrap();
+        // Origin knows only 9.9.7; 9.9.8's branch is cut once it ships (#4742).
+        let list = |_: &Repo, title: &str| -> Result<Vec<TicketInput>> {
+            assert_eq!(title, "9.9.9");
+            Ok(vec![make_ticket("3", "three")])
+        };
+        let fetch = no_fetch();
+        let io = AddIo {
+            lookup: &NothingMerged,
+            list_milestone: &list,
+            fetch: &fetch,
+            branch_exists: &|_, _| Ok(false),
+            release_known: &|_, v| Ok(v == "9.9.7"),
+        };
+        let add = |v: Value| -> Value {
+            serde_json::from_str(&text(&queue_add_listing(&c, &args(v), &io))).unwrap()
+        };
+        add(
+            json!({"repo": "alpha", "tickets": ["1"], "base": "release/9.9.8",
+                   "after_release": "9.9.7", "check": false}),
+        );
+
+        // Named tickets with a base.
+        let report = add(
+            json!({"repo": "alpha", "tickets": ["2"], "base": "release/9.9.9",
+                                "after_release": "9.9.8", "check": false}),
+        );
+        assert_eq!(report["base_branch"], "release/9.9.9");
+        assert_eq!(report["after_release"], "9.9.8");
+        // A milestone.
+        let report = add(json!({"repo": "alpha", "milestone": "9.9.9",
+                                "after_release": "9.9.8", "check": false}));
+        assert_eq!(report["base_branch"], "release/9.9.9");
+        assert_eq!(report["after_release"], "9.9.8");
+        assert_eq!(report["added"][0]["base_branch"], "release/9.9.9");
+
+        let items = queue::list_items(&c.conn).unwrap();
+        let waits: Vec<(String, String, String)> = items
+            .iter()
+            .map(|i| {
+                let wait = i.after_release.as_ref().unwrap();
+                (i.label(), i.base_branch.clone(), wait.version.clone())
+            })
+            .collect();
+        let expected = [
+            ("alpha#1", "release/9.9.8", "9.9.7"),
+            ("alpha#2", "release/9.9.9", "9.9.8"),
+            ("alpha#3", "release/9.9.9", "9.9.8"),
+        ]
+        .map(|(l, b, v)| (l.to_string(), b.to_string(), v.to_string()));
+        assert_eq!(waits, expected);
+    }
+
     /// Queue `repo`'s ticket `n` on `base`, at the end.
     fn queue_on(c: &Conductor, repo: &str, n: &str, base: &str) {
         let added = queue_add_with(
