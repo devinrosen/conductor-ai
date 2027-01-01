@@ -137,6 +137,7 @@ pub mod reads;
 pub mod recap;
 pub mod recheck;
 pub mod release_wait;
+pub(crate) mod replaced;
 pub mod report;
 pub mod retry;
 pub(crate) mod run_ops;

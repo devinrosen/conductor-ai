@@ -18,8 +18,8 @@ use conductor_core::queue::QueueStatusItem;
 use conductor_core::waits::{ActionKind, Eligible, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
     ApiListedWorkflowRun, ApiWorkflowRun, BlockedOn, ConductorWorkflowRun,
-    ListedConductorWorkflowRun, RunFigures, RunRefusal, RunWaitsSoFar, UsageLimitState,
-    WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
+    ListedConductorWorkflowRun, RunFigures, RunRefusal, RunReplacement, RunWaitsSoFar,
+    UsageLimitState, WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
 };
 use conductor_core::worktree::{Worktree, WorktreeStatus};
 
@@ -163,6 +163,8 @@ empty is an `anyOf` with `null`; one that is left out when empty is not in `requ
         BlockedOn,
         UsageLimitState,
         RunRefusal,
+        // `replaced_by` of a run (#4799).
+        RunReplacement,
         RunFigures,
         RunWaitsSoFar,
         // `releases_milestone` of a run and of `workflow_run_status_changed` (#4716).

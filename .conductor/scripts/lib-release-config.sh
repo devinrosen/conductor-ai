@@ -16,10 +16,12 @@
 #     RC_TAG                 the tag a release ships with, with `{version}` still in it;
 #                            "v{version}" when unset (#4476). The queue reads it from the
 #                            registered checkout to tell that a release shipped
+#     RC_DELETES_BRANCH      true (default) or false: whether delete-release-branch deletes
+#                            release/<version> once the PR merged (#4783)
 #     RC_SOURCE              where the values came from, for a note
 #   Returns 1 with the reason in RC_ERROR when the table has an unknown key, a value that isn't
-#   a string (or, for after_merge, an array of strings), a merge_method that isn't one of the
-#   three or a tag without `{version}`. conductor refuses the same file (conductor-core's
+#   a string (or, for after_merge, an array of strings; for deletes_branch, true or false), a
+#   merge_method that isn't one of the three or a tag without `{version}`. conductor refuses the same file (conductor-core's
 #   pipeline::pin, ReleaseConfig). No file or no table means the defaults.
 #
 # release_test_lines PRIOR_CONTEXTS
@@ -49,7 +51,8 @@ release_flat() {
 
 # The awk reader prints one "KEY<TAB>VALUE" line per string, several for after_merge, and
 # "error<TAB>REASON" for anything it refuses. Strings are TOML basic ("…", with \" \\ \n \t)
-# or literal ('…') strings on one line; an array may span lines.
+# or literal ('…') strings on one line; an array may span lines. deletes_branch is the one
+# boolean: a bare true or false, never a string, as conductor refuses "true".
 _RELEASE_TOML_AWK='
 function scan(s,   n, i, c, q, cur) {
   n = length(s); i = 1
@@ -104,8 +107,15 @@ line ~ /^\[/ { in_rel = (line ~ /^\[[ \t]*release[ \t]*\][ \t]*(#.*)?$/); next }
   if (!match(line, /^[A-Za-z0-9_-]+[ \t]*=/)) { print "error\tunreadable line: " line; next }
   KEY = substr(line, 1, RLENGTH); sub(/[ \t]*=$/, "", KEY)
   rest = substr(line, RLENGTH + 1)
-  if (KEY != "milestone" && KEY != "merge_method" && KEY != "check_before_merge" && KEY != "after_merge" && KEY != "tag") {
-    print "error\tunknown key `" KEY "` (allowed: milestone, merge_method, check_before_merge, after_merge, tag)"
+  if (KEY != "milestone" && KEY != "merge_method" && KEY != "check_before_merge" && KEY != "after_merge" && KEY != "tag" && KEY != "deletes_branch") {
+    print "error\tunknown key `" KEY "` (allowed: milestone, merge_method, check_before_merge, after_merge, tag, deletes_branch)"
+    next
+  }
+  if (KEY == "deletes_branch") {
+    if (match(rest, /^[ \t]*(true|false)[ \t]*(#.*)?$/)) {
+      v = rest; sub(/^[ \t]*/, "", v); sub(/[ \t#].*$/, "", v)
+      print "deletes_branch\t" v
+    } else print "error\t`deletes_branch` must be true or false"
     next
   }
   NS = 0; ARR = 0; BAD = 0; DONE = 0; PEND = 1
@@ -122,6 +132,7 @@ release_config_load() {
   RC_CHECK_BEFORE_MERGE=""
   RC_AFTER_MERGE=""
   RC_TAG="v{version}"
+  RC_DELETES_BRANCH="true"
   RC_ERROR=""
   RC_SOURCE="the defaults (no .conductor/pipeline.toml on origin/${branch})"
   text=$(git show "origin/${branch}:.conductor/pipeline.toml" 2>/dev/null) || return 0
@@ -138,6 +149,7 @@ release_config_load() {
       merge_method) RC_MERGE_METHOD="${v}" ;;
       check_before_merge) RC_CHECK_BEFORE_MERGE="${v}" ;;
       tag) RC_TAG="${v}" ;;
+      deletes_branch) RC_DELETES_BRANCH="${v}" ;;
       after_merge_set) RC_AFTER_MERGE="" ;;
       after_merge) [ -z "${v}" ] || RC_AFTER_MERGE="${RC_AFTER_MERGE:+${RC_AFTER_MERGE}
 }${v}" ;;

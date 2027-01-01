@@ -4486,7 +4486,8 @@ stopped it.
 | `check-release-head` | The PR is open, targets the default branch, and its head and the branch's are the approved head; no required check is failing or running. A PR already merged at that head passes (a resume). |
 | `release-merge` | A [replaceable](#replaceable-workflows) child: the base merges by `[release] merge_method` with `--match-head-commit`. |
 | `confirm-release-merged` | The PR is merged, at the approved head. It waits up to about a minute for GitHub to report that. A merge at another head fails loudly. |
-| `hook-release-after-merge` | The repo's steps after the merge (optional). |
+| `hook-release-after-merge` | The repo's steps after the merge (optional). The release branch is still there. |
+| `delete-release-branch` | Deletes `release/<version>` on origin, with `--force-with-lease` on the approved head, and the local branch of that name in the registered checkout when no worktree has it checked out and all its commits are in the approved head (#4783). It keeps the branch on origin, and says why, when its tip isn't the approved head (something was pushed after the merge), when an open PR has it as its base (deleting a PR's base closes the PR) or its head, when `gh` can't tell, or when origin refuses the push, as a branch rule that only admins may bypass does. It never fails: a branch already gone counts as done, so a resume passes, and each branch it keeps or can't delete becomes a `release_manual_step` that names it and the reason. A dry run deletes nothing and prints what it would delete. `[release] deletes_branch = false` keeps both branches. |
 | `release-done` | Runs `conductor tickets sync <repo>` (not in a dry run; a failure only warns), which with conductor 0.47.2 or later also asks the API server to sync the milestones, so the apps stop showing the closed one at once. Then prints the merge and the steps left by hand: the `[release] after_merge` lines, then each hook's `release_manual_step`, else closing the milestone; removing the worktree last. |
 
 A resumed run skips what is done: the version hook must skip a commit that is already there,
@@ -4531,7 +4532,7 @@ text there, as with the [caller values](#caller-values).
 | `hook-release-test` | after `hook-release-check` | the suite and smokes; with `local_suite` true, also tests the repo otherwise leaves to CI |
 | `hook-release-version` | after the tests, before `push-release` | the version commit; skip it when it is already there |
 | `hook-release-ci` | after `wait-for-release-checks`, before the gate; also when a required check failed | stopping on a failed check that isn't required, running what CI didn't, and a gate note that says where each check ran |
-| `hook-release-after-merge` | after `confirm-release-merged` | anything the run may do after the merge, and the steps a person must do |
+| `hook-release-after-merge` | after `confirm-release-merged`, before `delete-release-branch`, so the release branch is still there | anything the run may do after the merge, and the steps a person must do |
 
 Conventions, read from the run's `prior_contexts` (a hook's steps reach the parent one level up):
 
@@ -4541,6 +4542,8 @@ Conventions, read from the run's `prior_contexts` (a hook's steps reach the pare
 - **Gate notes.** Any hook step can export a string field `release_gate_note`, for example
   conductor-ai's `"Migration: no."`. The gate lists each one.
 - **Manual steps.** Any hook step can export `release_manual_step`; `release-done` prints each.
+  The base's `delete-release-branch` exports one too, for a release branch it kept or couldn't
+  delete.
 - **Refusing.** A hook refuses by writing `FLOW_STOP: <reason>` as its last stderr line and exiting
   non-zero: the run stops with the reason. A failing hook fails the run.
 - **Idempotent.** A completed hook isn't run again on resume, and a failed one is. A version hook
@@ -4570,6 +4573,7 @@ merge_method = "rebase"        # rebase (default), squash or merge: how the base
 check_before_merge = "Test the {version} build on a real iPhone."   # shown at the gate under "Check first"
 after_merge = ["Tag v{version}.", "Close the {version} milestone."]  # printed by release-done
 tag = "v{version}"             # the tag a release ships with, which the queue waits for
+deletes_branch = true          # false keeps release/<version> on origin and in the checkout after the merge
 ```
 
 - `{version}` is replaced in every value. Every key is optional; the defaults are the comments'.
@@ -4594,6 +4598,14 @@ tag = "v{version}"             # the tag a release ships with, which the queue w
   from the same release on accept it too: older ones refuse a
   `pipeline.toml` with `[release] tag`, so upgrade every installed binary before committing one.
   No new subcommand, so `min_conductor` stays.
+- **`deletes_branch`** (#4783), a boolean, default `true`: whether `delete-release-branch` deletes
+  `release/<version>` on origin and in the registered checkout once the PR merged. `false` keeps
+  both, for a repo that goes on working on its release branches, with no manual step. Tags and the
+  branches of earlier releases always stay. `merge-release.sh` doesn't delete the branch: a repo
+  may replace `release-merge`, and its `hook-release-after-merge` may still need the branch. A
+  string such as `"true"` is refused. Only binaries from the same release on accept the key:
+  older ones refuse a `pipeline.toml` that sets it, so upgrade every installed binary before
+  committing one. No new subcommand, so `min_conductor` stays.
 
 How the other repos fit, as `test-release.sh`'s fixtures show (their hook files are their own
 follow-up issues):

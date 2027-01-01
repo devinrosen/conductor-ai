@@ -478,6 +478,14 @@
             "null"
           ]
         },
+        "deletes_branch": {
+          "default": true,
+          "description": "`[release] deletes_branch`: whether the release deletes its `release/<version>` branch,\non origin and in the registered checkout, once its PR merged (#4783). Unset means `true`;\n`false` keeps both, for a repo that goes on working on its release branches.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "merge_method": {
           "allOf": [
             {

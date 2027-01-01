@@ -7,7 +7,9 @@
 //!
 //! `GET /api/milestones` and the run list `GET /api/workflows/runs` run the same number with 2 as
 //! with 20 milestones, started queue items or release runs (#4716): `worked_here` and
-//! `releases_milestone` are read in a fixed number of statements.
+//! `releases_milestone` are read in a fixed number of statements. The run list runs the same number
+//! with 1 as with 20 runs that the queue replaced (#4799): `replaced_by` is read in a fixed number
+//! too.
 //!
 //! The last test checks that the run detail is what the single-run functions give, for every run
 //! of the queue fixture.
@@ -45,6 +47,8 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+use super::replaced_by::replaced_item;
+
 const PORT: u16 = 3000;
 const HOST: &str = "localhost:3000";
 const RUN_DETAIL: &str = "/api/workflows/runs/{id}";
@@ -53,6 +57,8 @@ const ASSIGNMENTS: &str = "/api/pool-assignments";
 const STEPS: &str = "/api/workflows/runs/{id}/steps";
 const MILESTONES: &str = "/api/milestones";
 const RUN_LIST: &str = "/api/workflows/runs";
+/// The run list with the stopped runs, which it leaves out by default.
+const STOPPED_RUNS: &str = "/api/workflows/runs?status=stopped";
 
 /// The most statements each route may run.
 const RUN_DETAIL_LIMIT: u64 = 25;
@@ -383,6 +389,36 @@ fn release_runs(conn: &Connection, n: u64, now: DateTime<Utc>) {
     }
 }
 
+/// `n` stopped `prepare-merge` runs, each in a worktree of its own whose queue item prepares with a
+/// newer `prepare-merge` (#4799). The newer runs are dry runs, so the run list shows only the `n`
+/// replaced ones.
+fn replaced_runs(conn: &Connection, n: u64) {
+    insert_test_repo(conn, "r1", "app", "/nonexistent/app");
+    for i in 1..=n {
+        let worktree = format!("w{i}");
+        insert_test_worktree(
+            conn,
+            &worktree,
+            "r1",
+            &format!("feat-{i}"),
+            &format!("/nonexistent/{worktree}"),
+        );
+        replaced_item(
+            conn,
+            &i.to_string(),
+            &worktree,
+            &format!("old-{i}"),
+            &format!("new-{i}"),
+        );
+        // The newer runs are dry runs, so the run list shows only the replaced ones.
+        conn.execute(
+            "UPDATE workflow_runs SET dry_run = 1 WHERE id = ?1",
+            [format!("new-{i}")],
+        )
+        .unwrap();
+    }
+}
+
 /// Assert that `counts`, one per size, are at most `limit` and all equal.
 fn assert_bounded(route: &str, limit: u64, counts: &[(usize, u64)]) {
     for (size, count) in counts {
@@ -497,6 +533,25 @@ async fn the_run_list_runs_a_bounded_number_of_statements_for_release_runs() {
             let version = run["inputs"]["version"].as_str().unwrap();
             assert_eq!(run["releases_milestone"]["title"], version, "{run}");
             assert_eq!(run["releases_milestone"]["repo"], "app", "{run}");
+        }
+        // The run list uses the server's own connection: it opens none.
+        counts.push((n as usize, db.statements(RUN_LIST, 0)));
+    }
+    assert_bounded(RUN_LIST, RUN_LIST_LIMIT, &counts);
+}
+
+#[tokio::test]
+async fn the_run_list_runs_the_same_number_of_statements_for_replaced_runs() {
+    let mut counts = Vec::new();
+    for n in [1, 20] {
+        let db = Db::new(|conn, _| replaced_runs(conn, n));
+        let list = db.get(STOPPED_RUNS).await;
+        let runs = list.as_array().unwrap();
+        assert_eq!(runs.len(), n as usize, "{list}");
+        for run in runs {
+            let old = run["id"].as_str().unwrap();
+            let new = old.replace("old-", "new-");
+            assert_eq!(run["replaced_by"], json!({ "run_id": new }), "{run}");
         }
         // The run list uses the server's own connection: it opens none.
         counts.push((n as usize, db.statements(RUN_LIST, 0)));

@@ -178,6 +178,7 @@ pub fn create_workflow_run_with_targets_at(
         figures: Default::default(),
         releases_milestone: None,
         pull_request: None,
+        replaced_by: None,
         waits_so_far: Default::default(),
     })
 }
