@@ -2,7 +2,7 @@
 # apply-qualification-label.sh against a stub gh: the verdict comes from the
 # assess-ticket-readiness markers, never from its text (#3539).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The stub gh logs every call to $GH_STUB_DIR/calls and succeeds for the label calls.
 write_stub() { # DIR

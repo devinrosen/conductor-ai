@@ -3,7 +3,7 @@
 # the cargo precheck with a PASS; a repo without [commands], or with a config error, doesn't take
 # that path. A cargo stub logs any call, so the cases can tell a skip from a run.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 STUB=$(scratch_dir)
 cat > "$STUB/cargo" <<STUB_EOF

@@ -2,7 +2,7 @@
 # smoke-workflows.sh (which workflows get a dry-run smoke, how results are classified)
 # and update-pr-smokes.sh (the PR body's ## Smokes section), #3453.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # update-pr-smokes.sh renders and splices through `conductor pipeline pr-body` (#3708).
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
@@ -714,7 +714,7 @@ assert_context_contains "PR body unchanged"
 [ ! -e "$GH_DIR/calls" ] || fail "gh was called: $(cat "$GH_DIR/calls")"
 
 # --- update-pr-smokes.sh: ## Proof of the criteria (#4365) -----------------------------------
-source "$SCRIPTS/lib-criteria-proof.sh"
+source "$SCRIPTS/lib-criteria-proof.sh" || exit 1
 OLD_PROOF='[{"criterion":"It holds","tests":[{"file":"a.rs","name":"old"}]}]'
 NEW_PROOF='[{"criterion":"It holds","tests":[{"file":"a.rs","name":"renamed --> x"}]}]'
 FIX_ENTRY=$(jq -nc --argjson p "$NEW_PROOF" '{step:"address-reviews", iteration:0, context:"x", markers:[], structured_output: ({context: "x", proof: $p} | tojson)}')

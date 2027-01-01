@@ -5,8 +5,8 @@
 # (VERIFY_CONFIG_CONDUCTOR, set by run.sh), over a scratch repo in command mode. The states of
 # Rust tests are in test-acceptance-checks.sh.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
-source "$SCRIPTS/lib-criteria-proof.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
+source "$SCRIPTS/lib-criteria-proof.sh" || exit 1
 
 HEAD=0123456789abcdef0123456789abcdef01234567
 STUB=$(scratch_dir)

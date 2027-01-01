@@ -13,7 +13,7 @@
 # A read through indirect expansion (record-prepared.sh's ${!v} loop over names) can't be seen
 # here; record-prepared.sh reads PRIOR_CONTEXTS through env_value before that loop.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # check_scripts DIR — print one line per offence ("FILE:LINE: why"); exit 1 when there is any.
 check_scripts() {

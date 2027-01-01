@@ -2,13 +2,14 @@
 # unpushed-commits.sh with real git against a local bare origin (#4170): iterate-pr pushes
 # after the post-rebase lint-fix only when this step finds HEAD ahead of the tracking ref.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # new_case — a bare origin with main, and a work clone on branch `feature` with one commit
 # pushed to origin (so refs/remotes/origin/feature is HEAD); cd into the work clone.
 new_case() {
   local root
   root=$(scratch_dir)
+  need_path "$root" "new_case: root"
   origin="$root/origin.git"
   git init -q --bare "$origin" || die "init bare failed"
   git -C "$origin" symbolic-ref HEAD refs/heads/main

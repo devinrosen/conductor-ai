@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # lib-setting-names.sh: the one reader of a renamed setting in the base's scripts (#4605).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 # shellcheck source=../scripts/lib-setting-names.sh
-source "$(dirname "$0")/../scripts/lib-setting-names.sh"
+source "$(dirname "$0")/../scripts/lib-setting-names.sh" || exit 1
 
 # read_ci TEXT — setting_value TEXT ci runs_on_prs, with what it set as `rc|key|value|error`.
 read_ci() {

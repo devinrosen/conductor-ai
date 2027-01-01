@@ -3,7 +3,7 @@
 # with a stub cargo that writes $CARGO_STUB_DIR/diagram. The rebase cases (#4547) take in
 # the base as rebase-worktree does, against a bare origin, and push with push-rebased.sh.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 STUB_DIR=$(scratch_dir)
 export CARGO_STUB_DIR="$STUB_DIR"

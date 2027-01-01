@@ -3,7 +3,7 @@
 # when that is set and not empty, otherwise the value of NAME; a NAME_FILE that can't be read is
 # an error naming the file, never an empty value.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 D=$(scratch_dir)
 # The caller sources the library and writes env_value's stdout to a file, so the bytes are
@@ -11,7 +11,7 @@ D=$(scratch_dir)
 cat > "$D/caller.sh" <<EOF2
 #!/usr/bin/env bash
 set -u
-source "$SCRIPTS/lib-env-value.sh"
+source "$SCRIPTS/lib-env-value.sh" || exit 1
 env_value "\$1" > "$D/out"
 EOF2
 

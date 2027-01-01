@@ -2,7 +2,7 @@
 # verified-sha.sh: the commit verify tested, read from a PR body's ## Verification section,
 # and whether a check may be skipped on the head being merged (#4022).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 TESTED=0123456789abcdef0123456789abcdef01234567
 LATER=89abcdef0123456789abcdef0123456789abcdef

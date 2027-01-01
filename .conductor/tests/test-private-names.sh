@@ -3,7 +3,7 @@
 # planted name in a file's contents or path fails, redacted, and passes again once removed;
 # untracked files don't count; no list, a missing list and a comment-only list skip.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 command -v perl >/dev/null 2>&1 || die "perl is required"
 

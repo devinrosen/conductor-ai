@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # show-plan-decisions.sh: lists the plan's open decisions; never fails the step.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 repo=$(scratch_repo)
 cd "$repo" || die "cd failed"

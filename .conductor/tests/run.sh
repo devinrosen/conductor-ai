@@ -5,6 +5,7 @@
 #   .conductor/tests/run.sh --repo DIR [files] # a downstream repo's own tests (DIR/.conductor/tests)
 #   .conductor/tests/run.sh -j 1               # one file at a time (-j N, -jN, --jobs N; or RUN_JOBS=N)
 #   .conductor/tests/run.sh --part 1/2         # part 1 of 2 of the files it would run otherwise
+#   .conductor/tests/run.sh --case TEXT [files] # only the cases whose name contains TEXT (#4784)
 # Options come before the files, in any order. The job count is -j, then RUN_JOBS, then the CPU
 # count; it is exported as RUN_JOBS, so a nested run.sh (test-pipeline-base.sh) runs as wide.
 # Output is printed per file in file order as soon as that file and every one before it finished,
@@ -12,6 +13,18 @@
 # With --part I/N (#4772) the files it would run are dealt into N parts one at a time in start
 # order (SLOW_FIRST first, then file order), and part I runs: each file is in exactly one part,
 # and the deal depends only on the file list, never on -j. A run without --part is whole.
+# With --case TEXT (#4784) only the cases whose name contains TEXT, as plain text, run, in the files
+# named or in all; lib.sh skips the others, and the file first moves to an empty folder outside any
+# git repo. A file without a matching case prints nothing. There is no `passed: N, failed: M` line:
+# the run ends with `ran N case(s) matching "TEXT"`, and when a case failed, with a hint that a case
+# can depend on an earlier one, which was skipped. Exit 0 when every matching case passed, 1 when
+# one failed, 2 when none matches or with --part. It is for working on a test: verify, the release
+# and CI run whole files.
+# A test file must load a library with `source … || exit 1` (#4784): one that can't load lib.sh
+# would go on without die, scratch_dir or the git isolation, in the caller's checkout. A file
+# whose column-0 `source`/`.` line of a lib.sh or lib-*.sh lacks it fails without running; a repo
+# test (--repo) gets a WARN line and runs.
+# Git in the tests reaches only local folders: GIT_ALLOW_PROTOCOL=file, like lib.sh.
 # With --repo, CONDUCTOR_PIPELINE_BASE is this run.sh's own .conductor and CONDUCTOR_PIPELINE_REPO is
 # DIR/.conductor, so repo tests load lib.sh from the base and repo scripts load base libraries
 # through lib_path.
@@ -20,7 +33,7 @@
 set -uo pipefail
 
 usage() {
-  echo "usage: run.sh [--repo DIR] [-j N] [--part I/N] [test files]" >&2
+  echo "usage: run.sh [--repo DIR] [-j N] [--part I/N] [--case TEXT] [test files]" >&2
   exit 2
 }
 # valid_jobs N — N is a positive integer (no sign, no leading zero).
@@ -36,6 +49,8 @@ repo_arg=""
 jobs_arg=""
 part_i=""
 part_n=""
+case_text=""
+case_mode=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --repo)
@@ -63,6 +78,11 @@ while [ "$#" -gt 0 ]; do
       [ "$part_i" -le "$part_n" ] || usage
       shift 2
       ;;
+    --case)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || usage
+      case_text=$2 case_mode=1
+      shift 2
+      ;;
     --)
       shift
       break
@@ -71,6 +91,10 @@ while [ "$#" -gt 0 ]; do
     *) break ;;
   esac
 done
+if [ "$case_mode" -eq 1 ] && [ -n "$part_n" ]; then
+  echo "error: --case can't be used with --part" >&2
+  exit 2
+fi
 if [ "$repo_mode" -eq 1 ]; then
   [ -d "$repo_arg/.conductor/tests" ] || { echo "error: $repo_arg has no .conductor/tests" >&2; exit 2; }
   REPO_ROOT="$(cd "$repo_arg" && pwd)"
@@ -109,6 +133,9 @@ unset VERIFY_STAGE VERIFY_SUMMARY VERIFY_DEFER VERIFY_BEFORE_PR
 unset PART SPLIT CI_EVIDENCE MERGED_FROM EVIDENCE
 # check-proof.sh's (#4365).
 unset PROOF_TESTS DEVICE_PROOF_TESTS LINKED_ISSUES
+# lib.sh's --case mode (#4784): only this run's own --case sets it.
+unset RUN_CASE RUN_CASE_LOG
+[ "$case_mode" -eq 0 ] || export RUN_CASE="$case_text"
 if [ "$repo_mode" -eq 1 ]; then
   export CONDUCTOR_PIPELINE_BASE="$OWN_CONDUCTOR_DIR" CONDUCTOR_PIPELINE_REPO="$REPO_ROOT/.conductor"
 fi
@@ -137,6 +164,9 @@ if [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ]; then
 else
   echo "warning: no conductor found for VERIFY_CONFIG_CONDUCTOR; the tests that load a verify.toml or aggregate reviews will fail" >&2
 fi
+# Git in the tests reaches only local folders (#4784), as lib.sh sets too. After the build above,
+# so cargo's own git fetches of dependencies aren't refused.
+export GIT_ALLOW_PROTOCOL=file
 
 # The whole run works in its own temp dir (#3687), and each test file in its own slot of it,
 # slots/<n>/ (#3689): home/ is the file's CONDUCTOR_HOME, tmp/ its TMPDIR (so its TEST_TMP
@@ -324,11 +354,50 @@ for f in ${files[@]+"${files[@]}"}; do
   i=$((i + 1))
 done
 
+# lib_rule FILE — print the first column-0 `source`/`.` line of a lib.sh or lib-*.sh in FILE that
+# doesn't end in `|| exit 1` (a comment may follow), with backslash-continued lines joined (#4784).
+lib_rule() {
+  awk '
+    { line = cont $0 }
+    /\\$/ { cont = substr(line, 1, length(line) - 1); next }
+    { cont = "" }
+    line ~ /^(source|\.)[ \t]/ && line ~ /[^A-Za-z0-9_]lib(-[A-Za-z0-9_.-]+)?\.sh/ \
+      && line !~ /\|\|[ \t]*exit[ \t]+1[ \t]*(#.*)?$/ { print line; exit }
+  ' "$1" 2>/dev/null
+}
+
+# The library rule: refused[I] holds the line of a file that breaks it. Such a file doesn't run,
+# but a repo test's (--repo) only gets a WARN line in its output.
+refused=()
+i=0
+for f in ${files[@]+"${files[@]}"}; do
+  if [ -f "$f" ]; then
+    bad=$(lib_rule "$f")
+    [ -z "$bad" ] || refused[$i]=$bad
+  fi
+  i=$((i + 1))
+done
+# lib_rule_line I — the FAIL or WARN line for file I's refused line.
+lib_rule_line() {
+  local kind=FAIL
+  [ "$repo_mode" -eq 0 ] || kind=WARN
+  echo "$kind  $(basename "${files[$1]}"): loads a library without \`|| exit 1\`: ${refused[$1]}"
+}
+# runs I — file I runs: it exists and the library rule doesn't stop it.
+runs() {
+  [ -f "${files[$1]}" ] && { [ -z "${refused[$1]:-}" ] || [ "$repo_mode" -eq 1 ]; }
+}
+
 # run_one I FILE — run one test file in its own bash, in slot I, and write its exit code
-# (atomically: the printer waits for rc).
+# (atomically: the printer waits for rc). With --case, RUN_CASE_LOG is the slot's cases file, one
+# line per case that matched.
 run_one() {
   local d="$RUN_TMP/slots/$1" rc
-  CONDUCTOR_HOME="$d/home" TMPDIR="$d/tmp" bash "$2" >"$d/out" 2>&1
+  if [ "$case_mode" -eq 1 ]; then
+    RUN_CASE_LOG="$d/cases" CONDUCTOR_HOME="$d/home" TMPDIR="$d/tmp" bash "$2" >"$d/out" 2>&1
+  else
+    CONDUCTOR_HOME="$d/home" TMPDIR="$d/tmp" bash "$2" >"$d/out" 2>&1
+  fi
   rc=$?
   echo "$rc" >"$d/rc.tmp" && mv "$d/rc.tmp" "$d/rc"
 }
@@ -348,7 +417,7 @@ if [ "$jobs" -gt 1 ]; then
     trap - EXIT INT
     for i in ${order[@]+"${order[@]}"}; do
       f=${files[$i]}
-      [ -f "$f" ] || continue
+      runs "$i" || continue
       while :; do
         still=()
         for p in ${live[@]+"${live[@]}"}; do
@@ -368,10 +437,18 @@ fi
 
 total_failed=0
 total_passed=0
+total_cases=0
 i=0
 for f in ${files[@]+"${files[@]}"}; do
   if [ ! -f "$f" ]; then
     echo "FAIL  $f: no such test file"
+    total_failed=$((total_failed + 1))
+    i=$((i + 1))
+    continue
+  fi
+  if ! runs "$i"; then
+    echo "== $(basename "$f")"
+    lib_rule_line "$i"
     total_failed=$((total_failed + 1))
     i=$((i + 1))
     continue
@@ -388,7 +465,13 @@ for f in ${files[@]+"${files[@]}"}; do
       sleep 0.2
     done
   fi
+  # With --case, a file without a matching case prints nothing, unless it failed first.
+  if [ "$case_mode" -eq 1 ] && [ -f "$d/rc" ] && [ "$(cat "$d/rc")" = 0 ] && [ ! -s "$d/cases" ]; then
+    i=$((i + 1))
+    continue
+  fi
   echo "== $(basename "$f")"
+  [ -z "${refused[$i]:-}" ] || lib_rule_line "$i"
   if [ ! -f "$d/rc" ]; then
     echo "FAIL  $(basename "$f"): did not run (the scheduler stopped)"
     total_failed=$((total_failed + 1))
@@ -396,6 +479,9 @@ for f in ${files[@]+"${files[@]}"}; do
     continue
   fi
   rc=$(cat "$d/rc")
+  if [ "$case_mode" -eq 1 ]; then
+    [ ! -f "$d/cases" ] || total_cases=$((total_cases + $(wc -l <"$d/cases" | tr -d " ")))
+  fi
   cat "$d/out"
   p=$(grep -c '^PASS  ' "$d/out" || true)
   n=$(grep -c '^FAIL  ' "$d/out" || true)
@@ -441,7 +527,7 @@ for f in ${files[@]+"${files[@]}"}; do
   if [ -d "$d" ]; then
     while IFS= read -r e; do
       [ -n "$e" ] && leaks="$leaks$e ($(basename "$f"))"$'\n'
-    done < <({ find "$d" -mindepth 1 -maxdepth 1 ! -name home ! -name tmp ! -name out ! -name rc
+    done < <({ find "$d" -mindepth 1 -maxdepth 1 ! -name home ! -name tmp ! -name out ! -name rc ! -name cases
       find "$d/tmp" -mindepth 1 -maxdepth 1; } 2>/dev/null | sort)
   fi
   i=$((i + 1))
@@ -467,6 +553,19 @@ else
   report_maybe_leaks "$new_entries"
 fi
 
+# With --case (#4784) there is no passed/failed line, so the run can't pass for a run of whole files.
+if [ "$case_mode" -eq 1 ]; then
+  if [ "$total_cases" -eq 0 ] && [ "$total_failed" -eq 0 ]; then
+    echo "no case matches \"$case_text\"" >&2
+    exit 2
+  fi
+  plural=s
+  [ "$total_cases" -ne 1 ] || plural=""
+  echo "ran $total_cases case$plural matching \"$case_text\"; the other cases were skipped"
+  [ "$total_failed" -eq 0 ] && exit 0
+  echo "a case can depend on an earlier one: run the whole file before you trust this failure"
+  exit 1
+fi
 echo
 echo "passed: $total_passed, failed: $total_failed"
 [ "$total_failed" -eq 0 ]

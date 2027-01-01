@@ -3,7 +3,7 @@
 # job that reported success without running its step (#3684). Of two runs of a check or workflow on
 # the commit, the newest counts, so a cancelled older one doesn't (#4775).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   runs.json   what `gh api repos/o/r/commits/<sha>/check-runs?...` prints

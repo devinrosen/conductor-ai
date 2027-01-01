@@ -5,7 +5,7 @@
 # scratch repo in cargo mode with stubs for cargo, gh and one device suite. The parts that need
 # neither are in Rust (conductor-verify's pipeline::verify_run::acceptance).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 CONFIG='crates = ["core", "cli"]
 
@@ -1075,7 +1075,7 @@ assert_row "cargo fmt" "passed in approval-checks on ${HEAD_SHA:0:7}"
 
 # --- the tests listed as proof (#4365) ---------------------------------------------------------------
 
-source "$SCRIPTS/lib-criteria-proof.sh"
+source "$SCRIPTS/lib-criteria-proof.sh" || exit 1
 
 # proof_repo [CI_YML] — new_repo whose core crate has a manifest and the tests one and two, without a
 # CI workflow by default; the PR lists both and a test that doesn't exist. The tests are on main, so

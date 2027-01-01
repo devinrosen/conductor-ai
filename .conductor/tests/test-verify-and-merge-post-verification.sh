@@ -12,12 +12,12 @@
 # Split from test-verify-and-merge.sh (#4696); the stub gh and the helpers these files share are in
 # lib-verify-and-merge.sh.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.29.0 or later"
 
-source "$(dirname "$0")/lib-verify-and-merge.sh"
+source "$(dirname "$0")/lib-verify-and-merge.sh" || exit 1
 
 # --- post-verification.sh ---
 

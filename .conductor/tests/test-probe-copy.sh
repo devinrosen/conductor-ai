@@ -13,7 +13,7 @@
 # The fixture's files are dated years back before the cold build, so a clock that steps back
 # can't make cargo think they changed after it (#4468).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "skipped: cargo is not installed, so no probe was built"
@@ -23,7 +23,7 @@ fi
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.37.3 or later"
 # shellcheck source=../scripts/lib-verify-config.sh
-source "$SCRIPTS/lib-verify-config.sh"
+source "$SCRIPTS/lib-verify-config.sh" || exit 1
 
 # The fixture's own target/ in each tree, whatever the developer's environment says.
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR

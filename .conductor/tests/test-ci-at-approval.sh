@@ -4,7 +4,7 @@
 # acceptance-checks.sh and ci-check-result.sh produce some of its input, over stub gh and cargo.
 # The workflow around it runs in Rust (workflow::tests::ci_at_approval).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.44.0 or later"

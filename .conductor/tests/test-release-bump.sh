@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/release/bump.sh against a scratch repo holding a dependency-free Cargo workspace.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 command -v cargo >/dev/null 2>&1 || die "cargo is required"
 

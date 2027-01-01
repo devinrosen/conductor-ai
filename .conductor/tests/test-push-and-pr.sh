@@ -3,7 +3,7 @@
 # created from a built body or --fill always gets --title, the ticket link, an existing PR,
 # and whether the step created the PR (#3629: the pr_created marker and field).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The built body comes from pr-body.sh, a wrapper around `conductor pipeline pr-body` (#3708).
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
@@ -76,6 +76,7 @@ STUB
 new_case() {
   local root other
   root=$(scratch_dir)
+  need_path "$root" "new_case: root"
   origin="$root/origin.git"
   git init -q --bare "$origin" || die "init bare failed"
   git -C "$origin" symbolic-ref HEAD refs/heads/main
@@ -131,7 +132,7 @@ assert_jq ".pr_url == \"$URL\" and .pr_number == \"7\""
 assert_eq "$(git -C "$work" rev-parse HEAD)" "$(git -C "$origin" rev-parse feature 2>/dev/null)" "pushed head"
 
 case_begin "the tests an agent listed as proof reach the PR, above the summary-head comment and the Closes line (#4365)"
-source "$SCRIPTS/lib-criteria-proof.sh"
+source "$SCRIPTS/lib-criteria-proof.sh" || exit 1
 PROOF='[{"criterion":"It holds","tests":[{"file":"a.rs","name":"a::tests::holds"}]}]'
 new_case
 run_pap TICKET_SOURCE_ID=42 "PRIOR_CONTEXTS=$(contexts "$(entry plan x "$PLAN")" \

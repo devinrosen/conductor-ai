@@ -12,9 +12,9 @@
 # Hooks are found from the `call workflow` lines, so the test names no file the pipeline base
 # leaves out and passes in the packaged base too.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 # shellcheck source=../scripts/lib-review-pipeline.sh
-source "$SCRIPTS/lib-review-pipeline.sh"
+source "$SCRIPTS/lib-review-pipeline.sh" || exit 1
 
 # Files a review uses that stay off the list, one per line, each with its reason. Keep it short:
 # a file belongs here only when no change to it can change which reviewers run, what they are
@@ -134,9 +134,9 @@ workflow review-pr {
 EOF
   cat > "$t/.conductor/scripts/submit-review.sh" <<'EOF'
 #!/usr/bin/env bash
-source "$(dirname "${BASH_SOURCE[0]}")/lib-path.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib-path.sh" || exit 1
 # source "$(lib_path lib-commented-out.sh)"
-source "$(lib_path lib-new-thing.sh)"
+source "$(lib_path lib-new-thing.sh)" || exit 1
 EOF
   printf '#!/usr/bin/env bash\n' > "$t/.conductor/scripts/lib-path.sh"
   printf '#!/usr/bin/env bash\n' > "$t/.conductor/scripts/lib-new-thing.sh"

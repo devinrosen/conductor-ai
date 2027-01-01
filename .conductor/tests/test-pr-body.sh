@@ -10,7 +10,7 @@
 # passed through, one body end to end, and the old-conductor fallback. run.sh exports a real
 # conductor as VERIFY_CONFIG_CONDUCTOR.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
   || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.29.0 or later"
@@ -198,7 +198,7 @@ assert_stderr_contains "has no \`pipeline pr-body\` (conductor older than 0.29.0
 assert_eq "1" "$(printf '%s\n' "$STDERR" | wc -l | tr -d ' ')" "stderr lines"
 
 # --- ## Proof of the criteria (#4365) ------------------------------------------------------
-source "$SCRIPTS/lib-criteria-proof.sh"
+source "$SCRIPTS/lib-criteria-proof.sh" || exit 1
 # The criterion holds what would end an HTML comment, and the name a double dash.
 PROOF='[{"criterion":"`run --wait` prints <a> --> b","tests":[{"file":"core/src/a.rs","name":"a::tests::waits"},{"file":".conductor/tests/test-a.sh","name":"--wait: it `waits`"}]},{"criterion":"It looks right","tests":[],"no_test":"a person looks at it"}]'
 # with_proof JSON — an agent's structured output with that proof.
@@ -309,7 +309,7 @@ assert_eq "$NEWER" "$(proof_from_body "$(sed $'s/$/\r/' <<< "$new")")" "a body w
 
 
 # --- ## Measurements (#4522) -----------------------------------------------------------------
-source "$SCRIPTS/lib-measurements.sh"
+source "$SCRIPTS/lib-measurements.sh" || exit 1
 MCRIT="The PR gives the time before and after"
 MPLAN=$(jq -c --arg c "$MCRIT" '. + {measurements: [{criterion: $c, command: "time ./run", commits: ["origin/main", "HEAD"]}]}' <<< "$PLAN")
 # took JSON — a change report with that measurements list.

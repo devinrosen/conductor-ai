@@ -2,8 +2,8 @@
 # lib-verify-and-merge.sh's setup (#4739): the stubs, the repository and its origin are made once per
 # test file, and still no case sees what another one changed.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
-source "$(dirname "$0")/lib-verify-and-merge.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
+source "$(dirname "$0")/lib-verify-and-merge.sh" || exit 1
 
 # The case after this one checks that none of these changes are there.
 case_begin "new_case: a case can commit, push to origin and replace a stub"

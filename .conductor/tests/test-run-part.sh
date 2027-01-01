@@ -3,7 +3,7 @@
 # order (SLOW_FIRST first, then file order), so each file is in exactly one part, the slow files
 # are spread over the parts, and the deal is the same at any -j.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 RUN_SH="$TESTS_DIR/run.sh"
 # Four names of run.sh's SLOW_FIRST, and six others.

@@ -3,7 +3,7 @@
 # that reads it to the end, so a long diff never ends gh with SIGPIPE and the step with exit 141
 # (#4543).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The stub gh: `pr view` prints a small JSON, `pr diff` prints $GH_STUB_DIR/diff, or fails when
 # $GH_STUB_DIR/diff_fails exists. Unknown calls fail loudly.

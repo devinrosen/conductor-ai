@@ -4,7 +4,7 @@
 # HOME's ~/.cargo/bin and a scratch conductor-ai checkout tagged v0.9.8 and v0.9.9. The runner
 # is stopped before the install, and started again after a failed one (#4091).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 command -v jq >/dev/null 2>&1 || die "jq is required"
 

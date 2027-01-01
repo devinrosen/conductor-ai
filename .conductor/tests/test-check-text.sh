@@ -5,7 +5,7 @@
 # CHECK_TEXT_CONDUCTOR is a stub here: check-text itself (the names, the visibilities, the exit
 # codes) is tested in Rust (conductor-core's private_names, conductor-cli's github handler).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   calls    written: every call

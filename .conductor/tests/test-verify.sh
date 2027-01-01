@@ -5,7 +5,7 @@
 # (conductor-verify/src/pipeline/verify_plan/tests.rs, #3706); the cases here run the plan
 # end to end, one or more per plan field.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 STUB_DIR=$(scratch_dir)
 export CARGO_STUB_DIR="$STUB_DIR"

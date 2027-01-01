@@ -3,7 +3,7 @@
 # transient errors, no retry for a 404 or 422, the 5xx schedule's fallback to GH_RETRY_DELAYS,
 # and the fixed line it writes to stderr when it gives up on a transient error (#4265).
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 MARKER="gh-retry: gave up on a transient error"
 UNAVAILABLE="HTTP 503: No server is currently available to service your request"
