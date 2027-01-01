@@ -2366,6 +2366,9 @@ templates = "path/to/templates" # default: none. Adds --templates (validates the
 
 checks_after_review = "quick"   # default: "full"; conductor 0.49.0+. After a review fix or a base
                                 # merge run a quick check here and leave the full tests to CI (below)
+script_tests_before_pr = "near" # default: "affected"; conductor 0.53.2+. Before the PR opens, run only
+                                # the pipeline script tests near the change; CI runs the rest (below).
+                                # Needs checks_after_review = "quick"
 
 [prebuild]                      # analyze-lint only: run `command` (bash -c) when `creates` is missing
 command = "cd web && npm run build"
@@ -2528,6 +2531,38 @@ runs the full verify each time, as before. `ticket-to-pr`'s first verify is alwa
   verify. The approval and the base merge use CI.
 - **An older conductor** refuses a `verify.toml` with the key, so upgrade every installed binary
   before you commit it.
+
+#### The script tests before the PR: `script_tests_before_pr`
+
+`ticket-to-pr`'s first verify runs the pipeline script tests (`.conductor/tests/run.sh`) on the
+machine while it holds the `compute` place, and CI runs them again once the PR is open. With
+`script_tests_before_pr = "near"` (#4773, conductor 0.53.2 or later) that verify runs only the test
+files nearest to the change, and leaves the rest to CI. The default, `"affected"`, runs every file the
+change can affect, as any verify does.
+
+- **Near** is a changed `.conductor/tests/test-*.sh` itself; for a changed `.conductor/scripts/<name>.sh`
+  or `.py`, `test-<name>.sh` and every `test-<name>-*.sh`, so a shared library `lib-foo.sh` gives only
+  `test-lib-foo.sh`; and, for any change under `.conductor/` or `pipeline/`, the quick checks of a rule
+  over all scripts or briefs (`test-script-lint.sh`, `test-no-placeholder-checks.sh`,
+  `test-prior-contexts-reads.sh`, `test-agent-briefs.sh`, those that exist). When nothing is near, no
+  script test runs on the machine. With an unknown diff, or when every affected file is near, the
+  check runs as without the setting.
+- **Only `ticket-to-pr`'s first verify, its fix rounds included,** uses it: `verify.wf` passes its
+  `early_device` input on to `verify-test` as `VERIFY_BEFORE_PR`, and `verify.sh` runs `pipeline verify
+  --before-pr`. A full verify after a review, the merge and the release are as before. A conductor
+  without `--before-pr` runs every affected file, with a warning.
+- **It says what it left out.** The check is `pipeline script tests (near)`, with the summary `6 near
+  files passed; 49 left to CI; …`, and the PR's `## Verification` shows it so.
+- **It is no pass of the script tests.** No step that looks for `pipeline script tests` takes it as
+  one, and the test stage keeps no memo after it, so a later verify on the same commit runs them.
+  `ci-at-approval` takes CI's `ran: pipeline script tests` or runs them here, before the run ends as
+  approved; a failure in CI goes to `fix-ci-failures`.
+- **It needs `checks_after_review = "quick"`,** which is what makes the run wait for CI before it ends
+  as approved. `verify-config` and `conductor workflow validate` refuse `"near"` without it.
+- **The trade:** a failure outside the near files shows in CI, after the PR opened and perhaps after a
+  review round, and its fix needs another round.
+- **macOS.** CI runs on Linux. conductor-ai's `release-ci-checks` runs the script tests on the machine
+  when the release runs on macOS, although CI ran them ([What runs where](../docs/releasing.md#what-runs-where)).
 
 #### A slow suite that runs only when the PR changes it: `[[test_when]]`
 
@@ -3442,11 +3477,13 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
   `VERIFY_SUMMARY=1` (merge the stages' results); `VERIFY_DEFER` (`true` or `1`, with
   `VERIFY_STAGE=device`: leave the stage for the end of the review, below); `VERIFY_EARLY`
   (`true` or `1`, with `VERIFY_STAGE=device`: run the early device check, `run_early`, below);
+  `VERIFY_BEFORE_PR` (`true` or `1`, with `VERIFY_STAGE=test` or none: ticket-to-pr's first verify,
+  for the [near script tests](#the-script-tests-before-the-pr-script_tests_before_pr));
   `VERIFY_PASSED_SUITES`
   (the suites an earlier step of the same run passed, below); `FEATURE_BASE_BRANCH`;
   `PRIOR_CONTEXTS` (the engine's, or the file `PRIOR_CONTEXTS_FILE` names, read by a summary); `VERIFY_CONFIG`, `VERIFY_CRATES`,
   `VERIFY_RERUNS`, `VERIFY_RERUN_MAX_TESTS`, `VERIFY_RERUN_BUDGET` and `VERIFY_LOADAVG_FILE`, as
-  before. The command takes `--stage`, `--summary`, `--defer`, `--early`, `--passed-suites`, `--base`,
+  before. The command takes `--stage`, `--summary`, `--defer`, `--early`, `--before-pr`, `--passed-suites`, `--base`,
   `--repo` and `--config` for the same.
 - **Output.** One FLOW_OUTPUT block on stdout and exit 0, whether or not the checks passed.
   There are two exceptions, both with no result and a non-zero exit. A runner too old to have
@@ -3595,6 +3632,12 @@ quick-fix-pr call `verify` with `defer_device = "true"`, and its `verify-device`
   stage whose files haven't changed since a full pass skips as before, and an entry without
   `run_early` runs `run` and its pass is remembered. An override that ignores `VERIFY_EARLY`, or
   a conductor older than 0.47.0 (it warns), runs `run` before the PR, as before.
+- **The near script tests** (conductor 0.53.2+, #4773). The same `early_device` input reaches
+  `verify-test` as `VERIFY_BEFORE_PR`, so with
+  [`script_tests_before_pr = "near"`](#the-script-tests-before-the-pr-script_tests_before_pr) the
+  test stage runs only the script tests near the change, as `pipeline script tests (near)`, and
+  keeps no memo. An override that ignores `VERIFY_BEFORE_PR`, or a conductor older than 0.53.2 (it
+  warns), runs every affected file, as before.
 
 **Suites an earlier step of the run passed** (conductor 0.45.0+, #4410). merge-prepared builds
 the merged head first (`merged-build`, verify.sh's build stage, #4595; `verify` then reports that
@@ -3909,7 +3952,7 @@ below. A child sees only the inputs it is passed and the host variables
 
 | Workflow | Called by | Inputs |
 |---|---|---|
-| `verify` | `ticket-to-pr` (after `fmt-fix-pre-verify`), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes), `verify-at-approval`, `fix-failed-verification` | `defer_device` (boolean: iterate-pr and quick-fix-pr pass `"true"` after review fixes, #4117), `early_device` (boolean: ticket-to-pr passes `"true"` for its first verify, #4470) |
+| `verify` | `ticket-to-pr` (after `fmt-fix-pre-verify`), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes), `verify-at-approval`, `fix-failed-verification` | `defer_device` (boolean: iterate-pr and quick-fix-pr pass `"true"` after review fixes, #4117), `early_device` (boolean: ticket-to-pr passes `"true"` for its first verify, #4470; `verify-test` passes it on as `VERIFY_BEFORE_PR`, #4773) |
 | `verify-at-approval` | `iterate-pr` (at the end of a cycle that pushed nothing) | the `hook_*` caller values |
 | `ci-at-approval` | `iterate-pr`, instead of `verify-at-approval` with [`checks_after_review = "quick"`](#a-quick-check-after-a-review-fix-checks_after_review) (#4367) | `ci_fix_rounds` (the CI fixes the run already made) and the `hook_*` caller values |
 | `verify-at-approval-review` | `quick-fix-pr` (after its review), `prepare-merge` (when `device-pending` emits `device_pending`); the same as `verify-at-approval`, plus an incremental review of a pushed fix, as a separate workflow because `review-pr` called from `verify-at-approval` nests past the depth cap under `iterate-pr` | the `hook_*` caller values |

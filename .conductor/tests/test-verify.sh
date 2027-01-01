@@ -266,6 +266,71 @@ assert_eq "" "$(cat "$STUB_DIR/run_args")" "run.sh arguments"
 [[ "$(script_summary)" == *"all: .conductor/scripts/other.sh maps to no test file"* ]] \
   || fail "summary should say all: $(script_summary)"
 
+# The near script tests before the PR (#4773): with script_tests_before_pr = "near", ticket-to-pr's
+# first verify (VERIFY_BEFORE_PR) runs only the test files near the change. foo.sh has its own test
+# test-foo.sh; test-bar.sh runs it too, so it is affected but not near; test-script-lint.sh is a
+# rule check, near to any pipeline change. CI's workflow says what it ran, as "quick" needs.
+NEAR_CONFIG="script_tests_before_pr = \"near\"
+checks_after_review = \"quick\"
+${CONDUCTOR_AI_CONFIG}"
+near_status() { # status of the near script tests check, or "none"
+  flow_output | jq -r '[.checks[] | select(.name == "pipeline script tests (near)") | .status][0] // "none"'
+}
+near_summary() {
+  flow_output | jq -r '[.checks[] | select(.name == "pipeline script tests (near)") | .summary][0] // ""'
+}
+new_near_repo() { # CONFIG
+  REPO_CONFIG="$1" new_repo "$RECORDING"
+  rm -f "$STUB_DIR/run_args" "$STUB_DIR/run_jobs"
+  git -C "$repo" checkout -q main
+  commit_file "$repo" .github/workflows/ci.yml 'jobs:
+  scripts:
+    steps:
+      - run: .conductor/tests/run.sh
+      - name: "ran: pipeline script tests"
+        run: echo ran' base
+  commit_file "$repo" .conductor/scripts/foo.sh "echo foo" base
+  commit_file "$repo" .conductor/tests/test-foo.sh "run_script foo.sh" base
+  commit_file "$repo" .conductor/tests/test-bar.sh "run_script foo.sh" base
+  commit_file "$repo" .conductor/tests/test-script-lint.sh "true" base
+  git -C "$repo" checkout -q -B feature
+  commit_file "$repo" .conductor/scripts/foo.sh "echo changed" change
+}
+
+case_begin "near: the first verify runs the near files and says how many were left to CI (#4773)"
+new_near_repo "$NEAR_CONFIG"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test VERIFY_BEFORE_PR=true
+assert_exit 0
+assert_no_markers
+assert_eq "test-foo.sh
+test-script-lint.sh" "$(cat "$STUB_DIR/run_args")" "run.sh arguments"
+assert_eq "pass" "$(near_status)" "near check status"
+assert_eq "none" "$(check_status)" "no pass of pipeline script tests"
+[[ "$(near_summary)" == "2 near files passed; 1 left to CI; passed: 1, failed: 0; RUN_JOBS="* ]] \
+  || fail "the summary should say what was left to CI: $(near_summary)"
+
+case_begin "near: a later verify on the same commit runs every affected file, as pipeline script tests (#4773)"
+new_near_repo "$NEAR_CONFIG"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test VERIFY_BEFORE_PR=true
+assert_eq "pass" "$(near_status)" "the first verify's near check"
+rm -f "$STUB_DIR/run_args"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test
+assert_exit 0
+assert_eq "test-bar.sh
+test-foo.sh" "$(cat "$STUB_DIR/run_args")" "run.sh arguments"
+assert_eq "pass" "$(check_status)" "check status"
+assert_eq "none" "$(near_status)" "no near check"
+
+case_begin "near: without the setting VERIFY_BEFORE_PR changes nothing (#4773)"
+new_near_repo "$CONDUCTOR_AI_CONFIG"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test VERIFY_BEFORE_PR=true
+assert_exit 0
+assert_eq "test-bar.sh
+test-foo.sh" "$(cat "$STUB_DIR/run_args")" "run.sh arguments"
+assert_eq "pass" "$(check_status)" "check status"
+assert_eq "none" "$(near_status)" "no near check"
+[[ "$(script_summary)" == "passed: 1, failed: 0; 2 of 3 files: "* ]] || fail "the summary as before: $(script_summary)"
+
 # precheck-tests is gone from the callers (#4115): the build stage finds a pending insta
 # snapshot, and verify.wf sends it to fix-verify.
 case_begin "build stage: a pending insta snapshot fails it, naming the snapshot"
@@ -388,7 +453,8 @@ assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
 # NO_DEFER_HELP drops `--defer` from its help, as a conductor older than 0.39.0 (#4117), and
 # NO_PASSED_HELP drops `--passed-suites`, as a conductor older than 0.45.0 (#4410), and
 # NO_EARLY_HELP drops `--early`, as a conductor older than 0.47.0 (#4470), and NO_ON_BASE_HELP
-# drops `--device-on-base`, as a conductor older than 0.47.0 (#4492).
+# drops `--device-on-base`, as a conductor older than 0.47.0 (#4492), and NO_BEFORE_PR_HELP drops
+# `--before-pr`, as a conductor older than 0.53.2 (#4773).
 ARGS_CONDUCTOR=$(scratch_dir)
 cat > "$ARGS_CONDUCTOR/conductor" <<'SHIM'
 #!/usr/bin/env bash
@@ -397,6 +463,7 @@ if [ "$3" = "--help" ]; then
   [ -n "${NO_PASSED_HELP:-}" ] || echo "      --passed-suites <JSON>"
   [ -n "${NO_EARLY_HELP:-}" ] || echo "      --early"
   [ -n "${NO_ON_BASE_HELP:-}" ] || echo "      --device-on-base"
+  [ -n "${NO_BEFORE_PR_HELP:-}" ] || echo "      --before-pr"
   exit 0
 fi
 echo "$*" > "$ARGS_LOG"
@@ -482,6 +549,36 @@ assert_exit 0
 assert_eq "pipeline verify" "$(cat "$TEST_TMP/args")" "the arguments"
 assert_stderr_contains "older than 0.47.0"
 assert_stderr_contains "running the device stage instead of leaving it to the base branch"
+assert_jq '.passed'
+
+case_begin "VERIFY_BEFORE_PR passes --before-pr for every stage or the test stage only (#4773)"
+new_repo "$PASSING"
+for v in true 1; do
+  run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=test VERIFY_BEFORE_PR=$v
+  assert_exit 0
+  assert_eq "pipeline verify --stage test --before-pr" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_BEFORE_PR=$v)"
+done
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_BEFORE_PR=true
+assert_eq "pipeline verify --before-pr" "$(cat "$TEST_TMP/args")" "the arguments (every stage)"
+for v in false ""; do
+  run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=test "VERIFY_BEFORE_PR=$v"
+  assert_exit 0
+  assert_eq "pipeline verify --stage test" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_BEFORE_PR=$v)"
+  case "$STDERR" in *before-pr*) fail "a warning for VERIFY_BEFORE_PR=$v: $STDERR" ;; esac
+done
+# Another stage and the summary ignore it: the command refuses those.
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=device VERIFY_BEFORE_PR=true
+assert_eq "pipeline verify --stage device" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_STAGE=device)"
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_SUMMARY=1 VERIFY_BEFORE_PR=true
+assert_eq "pipeline verify --summary" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_SUMMARY)"
+
+case_begin "VERIFY_BEFORE_PR with a conductor older than 0.53.2 runs every affected file, with a warning (#4773)"
+new_repo "$PASSING"
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" NO_BEFORE_PR_HELP=1 VERIFY_STAGE=test VERIFY_BEFORE_PR=true
+assert_exit 0
+assert_eq "pipeline verify --stage test" "$(cat "$TEST_TMP/args")" "the arguments"
+assert_stderr_contains "older than 0.53.2"
+assert_stderr_contains "running every affected pipeline script test"
 assert_jq '.passed'
 
 case_begin "VERIFY_PASSED_SUITES passes --passed-suites to the command (#4410)"

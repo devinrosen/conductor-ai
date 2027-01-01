@@ -259,7 +259,9 @@ Reads verify.toml and git; never opens the conductor database except read-only, 
 
 `--device-on-base` (without `--stage`, or with `--stage device`) leaves the device stage to the base branch when the queue runs it there: when `pipeline device-on-base` would say so for `--base`, nothing runs and the stage is reported as `on_base`, a pass, with the commit the device suites last passed on for the PR. It keeps no record. Otherwise the stage runs, with a warning saying why. merge-prepared's verify asks for it (#4492).
 
-Exit status: 0 with a result, whether or not the checks passed; 1 when `--summary` reads a stage result that doesn't fit pipeline/verify-result.schema.json; 2 for `--defer` or `--early` without `--stage device`, `--early` with `--defer`, or `--device-on-base` with another stage, `--defer`, `--early` or `--summary`; 143 when cancelled.
+`--before-pr` (without `--stage`, or with `--stage test`) marks ticket-to-pr's first verify and its fix rounds (#4773). With `script_tests_before_pr = "near"` in verify.toml the pipeline script tests run only the files nearest to the change, as the check `pipeline script tests (near)` with the summary `N near files passed; M left to CI`, and the test stage keeps no memo, so a later verify runs them all. Without the setting it changes nothing.
+
+Exit status: 0 with a result, whether or not the checks passed; 1 when `--summary` reads a stage result that doesn't fit pipeline/verify-result.schema.json; 2 for `--defer` or `--early` without `--stage device`, `--early` with `--defer`, `--device-on-base` with another stage, `--defer`, `--early` or `--summary`, or `--before-pr` with another stage, `--defer`, `--device-on-base` or `--summary`; 143 when cancelled.
 
 Usage: conductor pipeline verify [OPTIONS]
 
@@ -284,6 +286,9 @@ Options:
 
       --device-on-base
           Not with `--defer`, `--early`, `--summary` or a stage other than device: when the queue runs the device suites on the base branch (`[queue.branch_suites]`) and they passed on the PR's own changes, report the device stage as `on_base` without running it, and keep no record (#4492)
+
+      --before-pr
+          Not with `--summary`, `--defer`, `--device-on-base` or a stage other than test: ticket-to-pr's first verify. With `script_tests_before_pr = "near"` in verify.toml, run only the pipeline script tests near the change and leave the rest to CI, and keep no memo of the test stage (#4773)
 
       --passed-suites <JSON>
           The `[[test_when]]` suites an earlier step of this run passed, as JSON `{"run", "step", "head", "suites"}` (merged-suites.sh's suites_passed_record): each matched one is reported as passed without running, when `head` is HEAD, the tree is clean and `run` is $CONDUCTOR_WORKFLOW_RUN_ID (#4410)

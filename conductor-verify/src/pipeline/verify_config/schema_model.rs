@@ -78,6 +78,12 @@ pub struct VerifyToml {
     /// Old name of `checks_after_review`; still read. Don't set both.
     #[schemars(extend("deprecated" = true))]
     after_review: Option<ChecksAfterReview>,
+    /// Which pipeline script tests `ticket-to-pr`'s first verify, its fix rounds included, runs
+    /// before the PR opens: `"affected"` (the default), every file the change can affect, or
+    /// `"near"`, only the files nearest to the change, and CI runs the rest. `"near"` needs
+    /// `checks_after_review = "quick"`. conductor 0.53.2+.
+    #[schemars(extend("default" = "affected"))]
+    script_tests_before_pr: Option<ScriptTestsBeforePr>,
     /// Cargo mode, analyze-lint only: run `command` (bash -c) when `creates` is missing.
     /// `command` and `creates` go together, a rule the reader checks.
     prebuild: Option<Prebuild>,
@@ -123,6 +129,16 @@ enum ChecksAfterReview {
     Full,
     /// A quick check, and the full tests in CI.
     Quick,
+}
+
+/// `script_tests_before_pr`.
+#[derive(JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum ScriptTestsBeforePr {
+    /// Every pipeline script test file the change can affect.
+    Affected,
+    /// Only the files nearest to the change; CI runs the rest.
+    Near,
 }
 
 /// `[prebuild]`.

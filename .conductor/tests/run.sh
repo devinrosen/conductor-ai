@@ -102,7 +102,7 @@ unset WORKFLOW_RUN_ID
 unset RUNKON_SCRIPT_EXTENSIONS
 # verify.wf runs verify.sh per stage with these set (#4115, VERIFY_DEFER #4117); inside verify's
 # test stage they would make every verify.sh case run one stage only.
-unset VERIFY_STAGE VERIFY_SUMMARY VERIFY_DEFER
+unset VERIFY_STAGE VERIFY_SUMMARY VERIFY_DEFER VERIFY_BEFORE_PR
 # acceptance-checks.sh's own env: it runs this suite as one of the checks, and MERGED_FROM would
 # widen the change of the tests' scratch repos (#4364). SPLIT and CI_EVIDENCE would make the cases of
 # the other parts fail or run one step only (#4400).

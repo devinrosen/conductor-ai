@@ -18,6 +18,9 @@
 #      format            ran: cargo fmt
 #      Pipeline Scripts  ran: pipeline script tests
 #      Pipeline Base     ran: pipeline base tests
+#    On macOS, Pipeline Scripts runs here even when CI ran it (#4773): CI runs on Linux only, and
+#    ticket-to-pr's first verify may run only the script tests near the change, so this is the one
+#    full run with macOS's bash 3.2 and BSD tools. On Linux it is as the others.
 #    The first failure here stops the run like one in CI. Log: release-ci-checks.log in the
 #    worktree's git directory.
 # 4. Where each check ran goes into the release PR's description, in a section of its own inside the
@@ -296,7 +299,12 @@ check_tests
 check clippy "$(for c in ${CRATES}; do echo "cargo clippy -p ${c}"; done)" \
   cargo clippy --workspace --all-targets -- -D warnings
 check format "cargo fmt" cargo fmt --all --check
-check "Pipeline Scripts" "pipeline script tests" .conductor/tests/run.sh
+if [ "$(uname -s)" = Darwin ] && [ "${LOCAL_SUITE}" != "true" ]; then
+  run_here "Pipeline Scripts" .conductor/tests/run.sh
+  add_line "Pipeline Scripts: this machine; macOS, CI ran it on Linux only"
+else
+  check "Pipeline Scripts" "pipeline script tests" .conductor/tests/run.sh
+fi
 check "Pipeline Base" "pipeline base tests" \
   env PIPELINE_BASE_FULL=1 .conductor/tests/run.sh test-pipeline-base.sh
 

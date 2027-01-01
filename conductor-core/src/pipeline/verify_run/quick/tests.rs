@@ -55,6 +55,7 @@ fn a_repo_whose_ci_cant_stand_in_is_refused() {
         defer: false,
         early: false,
         device_on_base: false,
+        before_pr: false,
         compute_places: ComputePlaces::of(2),
         passed_suites: None,
         run_id: None,

@@ -66,6 +66,7 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             defer,
             early,
             device_on_base,
+            before_pr,
             passed_suites,
             base,
             repo,
@@ -76,6 +77,7 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             defer,
             early,
             device_on_base,
+            before_pr,
             passed_suites,
             base,
             repo.as_deref(),
@@ -1278,6 +1280,7 @@ fn handle_quick_check(
         defer: false,
         early: false,
         device_on_base: false,
+        before_pr: false,
         compute_places: compute_places(),
         passed_suites: None,
         run_id: None,
@@ -1304,7 +1307,8 @@ fn handle_quick_check(
 /// `<repo>/.conductor/verify.toml`; the base is `--base`, else `$FEATURE_BASE_BRANCH`, else
 /// `main`. Exit 0 with a result, 1 when `--summary` reads a result that doesn't fit the
 /// schema, 2 for `--defer` or `--early` without `--stage device` or both together, or
-/// `--device-on-base` with another stage, `--defer`, `--early` or `--summary`, 75 when a check
+/// `--device-on-base` with another stage, `--defer`, `--early` or `--summary`, or `--before-pr`
+/// with another stage than test, `--summary`, `--defer` or `--device-on-base`, 75 when a check
 /// failed on a full disk (#4449), 143 when a signal cancelled the run.
 /// `--passed-suites` is checked against the run in `$CONDUCTOR_WORKFLOW_RUN_ID` (#4410).
 #[allow(clippy::too_many_arguments)]
@@ -1314,12 +1318,23 @@ pub fn handle_verify(
     defer: bool,
     early: bool,
     device_on_base: bool,
+    before_pr: bool,
     passed_suites: Option<String>,
     base: Option<String>,
     repo: Option<&Path>,
     config: Option<&Path>,
 ) -> Result<i32> {
     let stage: Option<pipeline::Stage> = stage.map(Into::into);
+    if before_pr
+        && (summary || defer || device_on_base || stage.is_some_and(|s| s != pipeline::Stage::Test))
+    {
+        eprintln!(
+            "`pipeline verify --before-pr` goes only with all stages or --stage test, and not \
+             with --summary, --defer or --device-on-base: it picks the script tests of \
+             ticket-to-pr's first verify"
+        );
+        return Ok(2);
+    }
     if device_on_base
         && (defer || early || summary || stage.is_some_and(|s| s != pipeline::Stage::Device))
     {
@@ -1364,6 +1379,7 @@ pub fn handle_verify(
         defer,
         early,
         device_on_base,
+        before_pr,
         compute_places: compute_places(),
         passed_suites,
         run_id: std::env::var(conductor_core::workflow::step_env::RUN_ID_ENV)
@@ -2079,7 +2095,8 @@ mod tests {
             Some(VerifyStageArg::Test),
         ] {
             assert_eq!(
-                handle_verify(stage, false, true, false, false, None, None, None, None).unwrap(),
+                handle_verify(stage, false, true, false, false, false, None, None, None, None)
+                    .unwrap(),
                 2,
                 "--defer with {stage:?}"
             );
@@ -2095,7 +2112,8 @@ mod tests {
             Some(VerifyStageArg::Test),
         ] {
             assert_eq!(
-                handle_verify(stage, false, false, true, false, None, None, None, None).unwrap(),
+                handle_verify(stage, false, false, true, false, false, None, None, None, None)
+                    .unwrap(),
                 2,
                 "--early with {stage:?}"
             );
@@ -2106,6 +2124,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
                 false,
                 None,
                 None,
@@ -2119,6 +2138,45 @@ mod tests {
     }
 
     #[test]
+    fn verify_before_pr_is_refused_with_another_stage_summary_defer_or_device_on_base() {
+        for stage in [
+            Some(VerifyStageArg::Lint),
+            Some(VerifyStageArg::Build),
+            Some(VerifyStageArg::Device),
+        ] {
+            assert_eq!(
+                handle_verify(stage, false, false, false, false, true, None, None, None, None)
+                    .unwrap(),
+                2,
+                "--before-pr with {stage:?}"
+            );
+        }
+        for (stage, summary, defer, device_on_base) in [
+            (None, true, false, false),
+            (Some(VerifyStageArg::Test), false, true, false),
+            (Some(VerifyStageArg::Test), false, false, true),
+        ] {
+            assert_eq!(
+                handle_verify(
+                    stage,
+                    summary,
+                    defer,
+                    false,
+                    device_on_base,
+                    true,
+                    None,
+                    None,
+                    None,
+                    None
+                )
+                .unwrap(),
+                2,
+                "--before-pr with summary {summary}, defer {defer}, on base {device_on_base}"
+            );
+        }
+    }
+
+    #[test]
     fn verify_device_on_base_is_refused_with_another_stage_defer_early_or_summary() {
         for stage in [
             Some(VerifyStageArg::Lint),
@@ -2126,7 +2184,8 @@ mod tests {
             Some(VerifyStageArg::Test),
         ] {
             assert_eq!(
-                handle_verify(stage, false, false, false, true, None, None, None, None).unwrap(),
+                handle_verify(stage, false, false, false, true, false, None, None, None, None)
+                    .unwrap(),
                 2,
                 "--device-on-base with {stage:?}"
             );
@@ -2139,7 +2198,8 @@ mod tests {
         ] {
             let stage = if summary { None } else { device };
             assert_eq!(
-                handle_verify(stage, summary, defer, early, true, None, None, None, None).unwrap(),
+                handle_verify(stage, summary, defer, early, true, false, None, None, None, None)
+                    .unwrap(),
                 2,
                 "--device-on-base with summary {summary}, defer {defer}, early {early}"
             );

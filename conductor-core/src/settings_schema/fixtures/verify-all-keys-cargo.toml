@@ -6,6 +6,7 @@ crates = ["core", "cli"]
 clippy_args = ["--all-features"]
 templates = "core/templates"
 checks_after_review = "quick"
+script_tests_before_pr = "near"
 
 [prebuild]
 command = "cd web && npm run build"

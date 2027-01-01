@@ -29,6 +29,7 @@ use std::process::Command;
 use serde::Serialize;
 
 use super::verify_config::{ReaderKind, Stage, VerifyConfig};
+use super::verify_run::script_near::NAME as NEAR_SCRIPT_TESTS;
 
 /// The workflows directory, relative to the repo root.
 const WORKFLOWS_DIR: &str = ".conductor/workflows";
@@ -710,7 +711,9 @@ pub fn stage_of(check: &str, plan: &VerifyPlan) -> Option<Stage> {
         | "test targets compile"
         | "pending snapshots"
         | "conductor workflow validate" => return Some(Stage::Build),
-        "flaky tests" | "pipeline script tests" | "workflow smokes" => return Some(Stage::Test),
+        "flaky tests" | "pipeline script tests" | "workflow smokes" | NEAR_SCRIPT_TESTS => {
+            return Some(Stage::Test)
+        }
         _ => {}
     }
     let prefixed = [

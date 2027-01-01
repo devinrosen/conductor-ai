@@ -44,6 +44,13 @@
 // again. Every other caller leaves the input out and runs `run`. A repo's own verify.wf may
 // ignore it; the device stage then runs `run` before the PR, as before.
 //
+// The near script tests (#4773): early_device also marks ticket-to-pr's first verify for the
+// test stage. verify-test passes it on as VERIFY_BEFORE_PR, in every round of the loop, so with
+// script_tests_before_pr = "near" in verify.toml the pipeline script tests run only the files
+// near the change, as `pipeline script tests (near)`, and CI runs the rest. That run is not a
+// pass of the script tests and keeps no memo: a later verify runs them, and ci-at-approval takes
+// CI's result or runs them here. Without the setting VERIFY_BEFORE_PR changes nothing.
+//
 // Every condition reads a step that ran earlier in the same round on every path that
 // reaches it, so none reads a stage this round skipped. The summary reads only the stage
 // results after the previous round's `verify`.
@@ -66,7 +73,8 @@ workflow verify {
   inputs {
     // "true" leaves verify-device for the end of the review (#4117): see above.
     defer_device boolean
-    // "true" runs the early device check (#4470): see above. Only ticket-to-pr passes it.
+    // "true" runs the early device check (#4470) and the near script tests (#4773): see above.
+    // Only ticket-to-pr passes it.
     early_device boolean
   }
 
@@ -96,6 +104,7 @@ workflow verify {
           run = ".conductor/scripts/verify"
           env = {
             VERIFY_STAGE        = "test"
+            VERIFY_BEFORE_PR    = "{{early_device}}"
             FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
           }
         }

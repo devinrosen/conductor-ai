@@ -513,6 +513,21 @@
       },
       "type": "object"
     },
+    "ScriptTestsBeforePr": {
+      "description": "`script_tests_before_pr`.",
+      "oneOf": [
+        {
+          "const": "affected",
+          "description": "Every pipeline script test file the change can affect.",
+          "type": "string"
+        },
+        {
+          "const": "near",
+          "description": "Only the files nearest to the change; CI runs the rest.",
+          "type": "string"
+        }
+      ]
+    },
     "StageName": {
       "description": "A stage of verify.",
       "oneOf": [
@@ -872,6 +887,18 @@
         }
       ],
       "description": "Which files `detect-file-types.sh` counts as code."
+    },
+    "script_tests_before_pr": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ScriptTestsBeforePr"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": "affected",
+      "description": "Which pipeline script tests `ticket-to-pr`'s first verify, its fix rounds included, runs\nbefore the PR opens: `\"affected\"` (the default), every file the change can affect, or\n`\"near\"`, only the files nearest to the change, and CI runs the rest. `\"near\"` needs\n`checks_after_review = \"quick\"`. conductor 0.53.2+."
     },
     "smoke_inputs": {
       "additionalProperties": {

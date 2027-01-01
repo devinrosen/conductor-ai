@@ -218,6 +218,7 @@ impl Repos {
             defer: false,
             early,
             device_on_base,
+            before_pr: false,
             compute_places: ComputePlaces::of(2),
             passed_suites: None,
             run_id: None,
