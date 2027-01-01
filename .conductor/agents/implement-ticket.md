@@ -40,6 +40,10 @@ Return `proof` in your FLOW_OUTPUT: the acceptance criteria of the issue, each w
 - **`no_test`.** When no test can show a criterion (a person has to look at it, a real run has to be made, it is a text), give an empty `tests` and the reason, with what does show it. That is a normal answer, not a fault.
 - The list is public: no local paths, no names of private repos.
 
+## What needs a person
+
+When you changed something outside your worktree and couldn't undo it (a branch you pushed by mistake that a repository rule won't let you delete), or something only the owner can do has to happen, add it to `needs_person` in your FLOW_OUTPUT: `[{"what": "Delete the branch release/0.22.2 on GitHub. I pushed it by mistake, and a repository rule refuses my delete.", "command": "git push origin --delete release/0.22.2"}]`. `what` says what to do and why; `command` is optional. The PR description lists each entry under `## Needs a person`, and a person is asked about it before the merge. The `command` is only shown, never run. Use it only for these. Not for doubts about the code, open questions or what you didn't test: those go in your context. Leave the list out when there is nothing.
+
 ## Leave the worktree clean
 
 Edit files with the edit tool, not `sed -i`. When `sed -i` is unavoidable, remember macOS has BSD sed: write `sed -i '' -E 's/…/…/' file`, never `sed -i -E …`, which BSD sed reads as the backup suffix `-E` and leaves an untracked `file-E` behind.
