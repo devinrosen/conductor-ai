@@ -110,15 +110,14 @@ _read_pr_checks() {
 }
 
 # _newest_of_cancelled REPO
-#   Replaces each cancelled entry of _PR_CHECKS that has an Actions job link by the newest run of
-#   its name on its commit, when that is a newer one (read_required_checks, #4775). The job ID in
-#   the link is the check run's ID. Anything that can't be read leaves the entry as it is.
+#   Glue for newest-check-run.py, which holds the rule (#4775): reads the commit of the cancelled
+#   checks that have an Actions job link and the runs of each name on it, and lets the script
+#   replace each by the newest run. Anything that can't be read leaves the entry as it is.
 _newest_of_cancelled() {
-  local repo="${1:-}" cancelled first sha name id runs newest err_file failed=""
+  local repo="${1:-}" cancelled first sha name id runs_doc="{}" one resolved script err_file failed=""
   [ -n "${repo}" ] || repo='{owner}/{repo}'
-  cancelled=$(printf '%s' "${_PR_CHECKS}" | jq -r '.[] | select(.bucket == "cancel")
-    | (.link // "" | capture("/actions/runs/[0-9]+/job/(?<id>[0-9]+)")?) as $m
-    | select($m != null) | "\($m.id)\t\(.name)"' 2>/dev/null) || return 0
+  script=$(lib_path newest-check-run) || { echo "Note: newest-check-run was not found; a cancelled check counts as failed." >&2; return 0; }
+  cancelled=$(printf '%s' "${_PR_CHECKS}" | python3 -I -B "${script}" list 2>/dev/null) || return 0
   [ -n "${cancelled}" ] || return 0
   first="${cancelled%%$'\t'*}"
   err_file=$(mktemp "${TMPDIR:-/tmp}/pr_checks_cancel_err.XXXXXX")
@@ -128,20 +127,14 @@ _newest_of_cancelled() {
     failed="could not read the commit of check run ${first}: $(head -c 200 "${err_file}" | tr '\r\n' '  ')"
   else
     while IFS=$'\t' read -r id name; do
-      runs=$(gh_retry gh api "repos/${repo}/commits/${sha}/check-runs?check_name=$(jq -rn --arg n "${name}" '$n | @uri')&filter=all&per_page=100" 2>"${err_file}") \
-        && newest=$(printf '%s' "${runs}" | jq -ce --argjson id "${id}" '
-          (.check_runs | max_by(.id)) as $r | if $r == null or $r.id <= $id then {} else
-          {link: $r.html_url, bucket: (if $r.status != "completed" then "pending"
-            else {success: "pass", skipped: "skipping", neutral: "skipping", cancelled: "cancel",
-                  stale: "pending"}[$r.conclusion // ""] // "fail" end)} end' 2>/dev/null) || {
+      one=$(gh_retry gh api "repos/${repo}/commits/${sha}/check-runs?check_name=$(jq -rn --arg n "${name}" '$n | @uri')&filter=all&per_page=100" 2>"${err_file}") \
+        && runs_doc=$(jq -c --arg n "${name}" --argjson r "${one}" '. + {($n): $r}' <<< "${runs_doc}" 2>/dev/null) || {
         failed="could not read the runs of ${name} on ${sha}: $(head -c 200 "${err_file}" | tr '\r\n' '  ')"
         continue
       }
-      [ "${newest}" != "{}" ] || continue
-      runs=$(printf '%s' "${_PR_CHECKS}" | jq -c --arg name "${name}" --arg id "${id}" --argjson n "${newest}" '
-        map(if .name == $name and .bucket == "cancel" and ((.link // "") | test("/job/\($id)$")) then . + $n else . end)') \
-        && _PR_CHECKS="${runs}"
     done <<< "${cancelled}"
+    resolved=$(jq -cn --argjson c "${_PR_CHECKS}" --argjson r "${runs_doc}" '{checks: $c, runs: $r}' \
+      | python3 -I -B "${script}" resolve 2>/dev/null) && _PR_CHECKS="${resolved}"
   fi
   gh_retry_relay_marker "${err_file}"
   rm -f "${err_file}"
