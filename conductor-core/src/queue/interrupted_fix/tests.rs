@@ -249,7 +249,10 @@ fn a_fix_from_before_the_record_is_not_found() {
     interrupted(&conn, "p1", "f1", &tree.head, &tree.fix);
     conn.execute(
         "UPDATE workflow_run_steps SET structured_output = ?2 WHERE id = ?1",
-        ["f1-check", r#"{"markers":[],"context":"c","fix_report":"{}"}"#],
+        [
+            "f1-check",
+            r#"{"markers":[],"context":"c","fix_report":"{}"}"#,
+        ],
     )
     .unwrap();
     assert_eq!(recorded_fix(&conn, "p1").unwrap(), None);

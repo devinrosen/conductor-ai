@@ -1101,8 +1101,7 @@ mod continue_fix {
     /// recommends says it continues the fix, names the commit, and its launch passes the recorded
     /// fix to `prepare-merge`, which verifies, pushes and reviews it before the merge checks.
     #[test]
-    fn an_interruption_between_the_fix_commit_and_the_push_is_continued_by_the_recommended_retry(
-    ) {
+    fn an_interruption_between_the_fix_commit_and_the_push_is_continued_by_the_recommended_retry() {
         let f = Fixture::split(1, 1);
         let (checkout, fix_run) = f.interrupted_before_the_push(true);
 
@@ -1159,11 +1158,23 @@ mod continue_fix {
             ),
             "{text}"
         );
-        assert!(text.contains(&format!("run {fix_run} committed can't be continued")), "{text}");
-        assert!(text.contains(&format!("`{}` a hand commit", &mine[..7])), "{text}");
+        assert!(
+            text.contains(&format!("run {fix_run} committed can't be continued")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("`{}` a hand commit", &mine[..7])),
+            "{text}"
+        );
         let step = plan.hand_step.expect("a step by hand");
-        assert!(step.command.ends_with("push origin HEAD:feat/test"), "{}", step.command);
-        assert!(step.does.contains(&format!("reset --hard {}", &checkout.head[..7])));
+        assert!(
+            step.command.ends_with("push origin HEAD:feat/test"),
+            "{}",
+            step.command
+        );
+        assert!(step
+            .does
+            .contains(&format!("reset --hard {}", &checkout.head[..7])));
 
         f.retries_as_recommended();
         assert_eq!(continue_input(&f), None);

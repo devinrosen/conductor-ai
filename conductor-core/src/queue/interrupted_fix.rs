@@ -222,7 +222,11 @@ pub(super) fn launch_tree_root(
     item: &super::QueueItem,
     workflow: &str,
 ) -> Result<Option<String>> {
-    if let Some(run) = item.prepare_run_id.as_deref().or(item.merge_run_id.as_deref()) {
+    if let Some(run) = item
+        .prepare_run_id
+        .as_deref()
+        .or(item.merge_run_id.as_deref())
+    {
         return Ok(Some(run.to_string()));
     }
     let Some(worktree) = item.worktree_id.as_deref() else {
@@ -282,7 +286,12 @@ pub fn branch_matches_origin(worktree: &Path, branch: &str) -> bool {
     let head = git(worktree, &["rev-parse", "HEAD"]);
     let origin = git(
         worktree,
-        &["rev-parse", "-q", "--verify", &format!("refs/remotes/origin/{branch}")],
+        &[
+            "rev-parse",
+            "-q",
+            "--verify",
+            &format!("refs/remotes/origin/{branch}"),
+        ],
     );
     head.is_some() && head == origin
 }
@@ -332,7 +341,12 @@ pub fn short(sha: &str) -> &str {
 fn commits_since(worktree: &Path, base: &str) -> Vec<LocalCommit> {
     git(
         worktree,
-        &["log", "--reverse", "--format=%H%x1f%s", &format!("{base}..HEAD")],
+        &[
+            "log",
+            "--reverse",
+            "--format=%H%x1f%s",
+            &format!("{base}..HEAD"),
+        ],
     )
     .unwrap_or_default()
     .lines()

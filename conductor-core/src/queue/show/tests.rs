@@ -493,7 +493,10 @@ fn a_branch_the_merge_checks_refused_recommends_the_push_before_the_retry() {
         format!("git -C {path} push origin HEAD:feat/test")
     );
     assert_eq!(next[0]["recommended"], true);
-    assert!(next[0]["does"].as_str().unwrap().contains("To drop them instead"));
+    assert!(next[0]["does"]
+        .as_str()
+        .unwrap()
+        .contains("To drop them instead"));
     assert_eq!(next[1]["command"], "conductor queue retry alpha#3");
     assert_eq!(next[1]["recommended"], false);
     let does = next[1]["does"].as_str().unwrap();
@@ -504,7 +507,10 @@ fn a_branch_the_merge_checks_refused_recommends_the_push_before_the_retry() {
     assert!(text.contains("push origin HEAD:feat/test"), "{text}");
 
     // Pushed by hand since: the plain retry is the one to run again.
-    git_fixture(dir.path(), &["update-ref", "refs/remotes/origin/feat/test", "HEAD"]);
+    git_fixture(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/feat/test", "HEAD"],
+    );
     let (json, _) = show(&conn, "alpha#3");
     assert_eq!(json["next"][0]["command"], "conductor queue retry alpha#3");
     assert_eq!(json["next"][0]["recommended"], true);

@@ -810,7 +810,11 @@ fn merge_fixes(conn: &Connection, items: &[&QueueItem]) -> Result<HashMap<String
     if merge_lane.is_empty() {
         return Ok(HashMap::new());
     }
-    let roots: Vec<&str> = merge_lane.iter().copied().filter_map(gate_tree_run).collect();
+    let roots: Vec<&str> = merge_lane
+        .iter()
+        .copied()
+        .filter_map(gate_tree_run)
+        .collect();
     let fixes = super::interrupted_fix::recorded_fixes(conn, &roots)?;
     fn head_not_pushed(item: &QueueItem) -> bool {
         item.parked_reason
