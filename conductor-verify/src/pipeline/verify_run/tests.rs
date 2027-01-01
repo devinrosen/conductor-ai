@@ -2414,6 +2414,379 @@ fn the_spool_keeps_a_commands_progress_lines() {
     );
 }
 
+// --- the commands' events (#4760) ----------------------------------------------------------
+
+/// A bash function for the commands below, put before the rest of one: `ev FIELDS` appends a
+/// `jsonl-1` event with the kind and fields `FIELDS`, stamped now, to the command's events file.
+const EV: &str = r#"ev() { printf '{"at":"%s",%s}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$RUNKON_EVENTS_FILE"; }; "#;
+
+/// A test stage whose `[commands] test` is `cmds` (TOML literal strings), run with the
+/// reporter `progress`: the scratch repo, whose parent holds the files the commands leave, and
+/// the outcome.
+fn verify_cmds(cmds: &[String], progress: Reporter) -> (Scratch, VerifyOutcome) {
+    let sc = Scratch::new();
+    let list: Vec<String> = cmds.iter().map(|c| format!("'''{c}'''")).collect();
+    sc.write(
+        ".conductor/verify.toml",
+        &format!("[commands]\ntest = [{}]\n", list.join(", ")),
+    );
+    sc.write("src/x.c", "int x = 1;\n");
+    sc.commit("commands");
+    let opts = VerifyOptions {
+        repo: sc.repo.clone(),
+        config: sc.repo.join(".conductor/verify.toml"),
+        config_display: ".conductor/verify.toml".to_string(),
+        base: "main".to_string(),
+        stage: Some(Stage::Test),
+        summary: false,
+        defer: false,
+        early: false,
+        device_on_base: false,
+        before_pr: false,
+        compute_places: ComputePlaces::of(2),
+        passed_suites: None,
+        run_id: None,
+    };
+    let outcome = run_verify_with(&HOST, &opts, progress);
+    (sc, outcome)
+}
+
+/// What a run of [`run_with_events`] printed and warned.
+struct EventsRun {
+    sc: Scratch,
+    outcome: VerifyOutcome,
+    /// The progress lines.
+    lines: Vec<String>,
+    /// The copy of the commands' output, with verify's warnings.
+    copy: String,
+}
+
+impl EventsRun {
+    fn result(&self) -> &VerifyResult {
+        match &self.outcome {
+            VerifyOutcome::Result(r) => r,
+            other => panic!("verify ended {other:?}"),
+        }
+    }
+
+    /// A file the commands leave next to the scratch repo.
+    fn left(&self, name: &str) -> PathBuf {
+        self.sc.repo.parent().unwrap().join(name)
+    }
+
+    /// The copy up to the warnings printed again at the end.
+    fn copy_once(&self) -> &str {
+        self.copy.split(WARNINGS_AGAIN).next().unwrap_or_default()
+    }
+
+    /// Verify's warnings about the commands' events.
+    fn event_warnings(&self) -> Vec<&str> {
+        self.copy_once()
+            .lines()
+            .filter(|l| l.starts_with("WARNING: ") && (l.contains("event") || l.contains("wait")))
+            .collect()
+    }
+}
+
+/// [`verify_cmds`] with a reporter that prints every change and copies the output, passing the
+/// events on to the step's file `step`, or without a step file when `step` is `None`.
+fn run_with_events(cmds: &[String], step: Option<&Path>) -> EventsRun {
+    let (mut progress, lines, copy) = echoing();
+    if let Some(step) = step {
+        progress = progress.with_relay(runkon_events::Channel::new(step, runkon_events::JSONL_1));
+    }
+    let (sc, outcome) = verify_cmds(cmds, progress);
+    let lines = lines.take().lines().map(str::to_string).collect();
+    EventsRun {
+        sc,
+        outcome,
+        lines,
+        copy: copy.take(),
+    }
+}
+
+/// The events in the step's file `step`, without their times; none when it isn't there.
+fn step_events(step: &Path) -> Vec<runkon_events::ScriptEvent> {
+    use runkon_events::EventReader;
+    let bytes = std::fs::read(step).unwrap_or_default();
+    let read = runkon_events::JsonlReader::new().read(&bytes);
+    assert!(read.rejected.is_empty(), "{:?}", read.rejected);
+    read.events.into_iter().map(|e| e.event).collect()
+}
+
+/// The exit code `conductor pipeline verify` gives `outcome`, as its handler in conductor-cli.
+fn exit_code(outcome: &VerifyOutcome) -> i32 {
+    match outcome {
+        VerifyOutcome::Result(_) => 0,
+        VerifyOutcome::Cancelled => 143,
+        VerifyOutcome::DiskFull { .. } => 75,
+        VerifyOutcome::Misfit(_) => 1,
+    }
+}
+
+fn wait_person(message: &str) -> runkon_events::ScriptEvent {
+    runkon_events::ScriptEvent::WaitPerson {
+        message: message.to_string(),
+    }
+}
+
+#[test]
+fn a_progress_event_is_the_commands_progress_until_it_ends() {
+    let d = tempfile::tempdir().unwrap();
+    let step = d.path().join("step.jsonl");
+    let first =
+        format!(r#"{EV}ev '"kind":"progress","doing":"UI tests","done":1,"total":3'; sleep 0.5"#);
+    let run = run_with_events(&[first, "true".to_string()], Some(&step));
+    assert!(run.result().passed, "{}", run.result().context);
+    assert_eq!(run.lines.len(), 3, "{:?}", run.lines);
+    assert!(
+        run.lines[0].starts_with(r#"<<<PROGRESS>>> {"doing":"test: ev() {"#),
+        "{:?}",
+        run.lines
+    );
+    // While the command runs, verify's own line doesn't come back: the event stands.
+    assert_eq!(
+        run.lines[1],
+        r#"<<<PROGRESS>>> {"doing":"UI tests","done":1,"total":3}"#
+    );
+    // The next command gets verify's line.
+    assert_eq!(run.lines[2], r#"<<<PROGRESS>>> {"doing":"test: true"}"#);
+    // Progress isn't a wait: nothing went to the step's file.
+    assert_eq!(step_events(&step), []);
+}
+
+#[test]
+fn the_waits_reach_the_steps_file_in_order_with_their_text() {
+    let d = tempfile::tempdir().unwrap();
+    let step = d.path().join("step.jsonl");
+    let cmd = format!(
+        "{EV}{}{}{}",
+        r#"ev '"kind":"wait_person","message":"Allow access in the dialog"'; "#,
+        r#"ev '"kind":"wait_quiet","message":"CI checks","until":"2027-01-01T00:20:00Z"'; "#,
+        r#"ev '"kind":"wait_clear"'"#,
+    );
+    let run = run_with_events(&[cmd], Some(&step));
+    assert!(run.result().passed, "{}", run.result().context);
+    // In order, with their text, and no clear of verify's after the command's own.
+    assert_eq!(
+        step_events(&step),
+        [
+            wait_person("Allow access in the dialog"),
+            runkon_events::ScriptEvent::WaitQuiet {
+                message: "CI checks".to_string(),
+                until: Some("2027-01-01T00:20:00Z".parse().unwrap()),
+            },
+            runkon_events::ScriptEvent::WaitClear,
+        ]
+    );
+    assert_eq!(run.event_warnings(), Vec::<&str>::new(), "{}", run.copy);
+}
+
+#[test]
+fn a_wait_left_open_is_cleared_when_the_command_succeeds_or_fails() {
+    for (exit, passed) in [(0, true), (1, false)] {
+        let d = tempfile::tempdir().unwrap();
+        let step = d.path().join("step.jsonl");
+        let cmd = format!(r#"{EV}ev '"kind":"wait_person","message":"Unlock"'; exit {exit}"#);
+        let run = run_with_events(&[cmd, "true".to_string()], Some(&step));
+        assert_eq!(run.result().passed, passed, "{}", run.result().context);
+        assert_eq!(
+            step_events(&step),
+            [wait_person("Unlock"), runkon_events::ScriptEvent::WaitClear],
+            "exit {exit}"
+        );
+    }
+}
+
+#[test]
+fn a_wait_left_open_is_cleared_when_the_command_times_out() {
+    let d = tempfile::tempdir().unwrap();
+    let step = d.path().join("step.jsonl");
+    let lines = SharedSink::default();
+    let mut progress = Reporter::new(Box::new(lines.clone()))
+        .with_relay(runkon_events::Channel::new(&step, runkon_events::JSONL_1));
+    progress.start("check", Instant::now());
+    let cmd = format!(r#"{EV}ev '"kind":"wait_person","message":"Unlock"'; sleep 30"#);
+    let spec = Spec::bash(&cmd, d.path(), exec::clean_env(), d.path().join("1.log"))
+        .with_timeout(Some(1));
+    let ended = exec::run_watched(&spec, &mut progress).unwrap();
+    assert_eq!(ended, Ended::TimedOut { secs: 1 });
+    assert_eq!(
+        step_events(&step),
+        [wait_person("Unlock"), runkon_events::ScriptEvent::WaitClear]
+    );
+}
+
+#[test]
+fn each_command_has_its_own_file_and_a_late_event_of_the_first_isnt_the_seconds() {
+    let d = tempfile::tempdir().unwrap();
+    let step = d.path().join("step.jsonl");
+    // The first leaves a process that reports once the second has started.
+    let first = format!(
+        "{EV}{}{}{}",
+        r#"echo "$RUNKON_EVENTS_FILE" > ../first; "#,
+        r#"( while [ ! -e ../second ]; do sleep 0.05; done; ev '"kind":"progress","doing":"late"'; "#,
+        r#"ev '"kind":"wait_person","message":"late"'; touch ../late ) >/dev/null 2>&1 &"#,
+    );
+    let second = concat!(
+        r#"echo "$RUNKON_EVENTS_FILE" > ../second; "#,
+        r#"for _ in $(seq 200); do [ -e ../late ] && break; sleep 0.05; done; "#,
+        r#"[ -e ../late ] && sleep 0.3"#,
+    );
+    let run = run_with_events(&[first, second.to_string()], Some(&step));
+    assert!(run.result().passed, "{}", run.result().context);
+    let first = std::fs::read_to_string(run.left("first")).unwrap();
+    let second = std::fs::read_to_string(run.left("second")).unwrap();
+    assert!(!first.trim().is_empty() && !second.trim().is_empty());
+    assert_ne!(first, second);
+    assert!(
+        !run.lines.iter().any(|l| l.contains("late")),
+        "{:?}",
+        run.lines
+    );
+    assert_eq!(step_events(&step), []);
+}
+
+#[test]
+fn without_a_step_file_the_commands_get_none_and_the_result_is_as_before() {
+    // The step's own variables never reach a command, whoever set them; the event command does.
+    for k in [
+        runkon_events::EVENTS_FILE_VAR,
+        runkon_events::EVENTS_FORMAT_VAR,
+    ] {
+        assert!(!exec::keeps_env(k), "{k} kept");
+    }
+    assert!(exec::keeps_env(runkon_events::EVENT_COMMAND_VAR));
+    let d = tempfile::tempdir().unwrap();
+    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = exec::clean_env()
+        .into_iter()
+        .chain([
+            (
+                runkon_events::EVENTS_FILE_VAR.into(),
+                d.path().join("step.jsonl").into(),
+            ),
+            (runkon_events::EVENTS_FORMAT_VAR.into(), "jsonl-1".into()),
+        ])
+        .filter(|(k, _)| exec::keeps_env(&k.to_string_lossy()))
+        .collect();
+    let log = d.path().join("1.log");
+    let spec = Spec::bash(
+        r#"echo "${RUNKON_EVENTS_FILE-unset} ${RUNKON_EVENTS_FORMAT-unset}""#,
+        d.path(),
+        env,
+        log.clone(),
+    );
+    assert!(exec::run_watched(&spec, &mut Reporter::silent())
+        .unwrap()
+        .success());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "unset unset\n");
+    assert!(!d.path().join("1.log.events").exists());
+
+    // Through verify without a step file: the commands see neither variable, and no warning.
+    let unset =
+        r#"test "${RUNKON_EVENTS_FILE-unset} ${RUNKON_EVENTS_FORMAT-unset}" = "unset unset""#;
+    let run = run_with_events(&[unset.to_string()], None);
+    assert!(run.result().passed, "{}", run.result().context);
+    assert_eq!(run.lines.len(), 1, "{:?}", run.lines);
+    assert_eq!(run.event_warnings(), Vec::<&str>::new(), "{}", run.copy);
+
+    // A command that reports nothing: the same lines and result with a step file and without.
+    let cmds = ["echo hello".to_string(), "echo bye; exit 1".to_string()];
+    let step = d.path().join("step.jsonl");
+    let with = run_with_events(&cmds, Some(&step));
+    let without = run_with_events(&cmds, None);
+    assert_eq!(with.lines, without.lines);
+    let (w, wo) = (with.result(), without.result());
+    assert!(!wo.passed);
+    assert_eq!(
+        (&w.markers, w.passed, w.failure_count, &w.failures),
+        (&wo.markers, wo.passed, wo.failure_count, &wo.failures)
+    );
+    assert_eq!(step_events(&step), []);
+}
+
+#[test]
+fn a_malformed_event_is_a_warning_and_changes_no_result() {
+    let d = tempfile::tempdir().unwrap();
+    for exit in [0, 1] {
+        // The same command, with a step file (its bad event is read) and without (none is).
+        let cmd = format!(
+            r#"if [ -n "${{RUNKON_EVENTS_FILE-}}" ]; then echo 'not json' >> "$RUNKON_EVENTS_FILE"; fi; exit {exit}"#
+        );
+        let step = d.path().join(format!("step-{exit}.jsonl"));
+        let with = run_with_events(std::slice::from_ref(&cmd), Some(&step));
+        let without = run_with_events(&[cmd], None);
+        let warned = with.event_warnings();
+        assert_eq!(warned.len(), 1, "{}", with.copy);
+        assert!(
+            warned[0].starts_with("WARNING: verify: test: ")
+                && warned[0].contains("an event of the command could not be read"),
+            "{}",
+            with.copy
+        );
+        assert_eq!(without.event_warnings(), Vec::<&str>::new(), "{}", without.copy);
+        let (w, wo) = (with.result(), without.result());
+        assert_eq!(w.markers, wo.markers, "exit {exit}");
+        assert_eq!(w.passed, wo.passed, "exit {exit}");
+        assert_eq!(w.passed, exit == 0);
+        assert_eq!(w.failure_count, wo.failure_count, "exit {exit}");
+        assert_eq!(exit_code(&with.outcome), exit_code(&without.outcome));
+        assert_eq!(step_events(&step), []);
+    }
+}
+
+#[test]
+fn a_step_file_that_cant_be_written_is_one_warning_and_changes_no_result() {
+    let d = tempfile::tempdir().unwrap();
+    let step = d.path().join("missing/step.jsonl");
+    let cmd =
+        format!(r#"{EV}ev '"kind":"wait_person","message":"a"'; ev '"kind":"wait_clear"'; exit 1"#);
+    let with = run_with_events(std::slice::from_ref(&cmd), Some(&step));
+    let without = run_with_events(&[cmd], None);
+    let warned = with.event_warnings();
+    assert_eq!(warned.len(), 1, "{}", with.copy);
+    assert!(
+        warned[0].contains("a wait could not be passed on to the step"),
+        "{}",
+        with.copy
+    );
+    let (w, wo) = (with.result(), without.result());
+    assert_eq!(
+        (&w.markers, w.passed, w.failure_count),
+        (&wo.markers, wo.passed, wo.failure_count)
+    );
+    assert_eq!(exit_code(&with.outcome), exit_code(&without.outcome));
+    assert!(!step.exists());
+}
+
+#[test]
+fn an_events_file_that_cant_be_made_is_a_warning_and_the_command_runs_without_one() {
+    let d = tempfile::tempdir().unwrap();
+    let step = d.path().join("step.jsonl");
+    let (lines, copy) = (SharedSink::default(), SharedSink::default());
+    let mut progress = Reporter::with_echo(Box::new(lines.clone()), Box::new(copy.clone()))
+        .with_relay(runkon_events::Channel::new(&step, runkon_events::JSONL_1));
+    progress.start("check", Instant::now());
+    // A directory is in the way of the log's events file.
+    let log = d.path().join("1.log");
+    std::fs::create_dir(d.path().join("1.log.events")).unwrap();
+    let spec = Spec::bash(
+        r#"echo "${RUNKON_EVENTS_FILE-unset}""#,
+        d.path(),
+        exec::clean_env(),
+        log.clone(),
+    );
+    assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
+    progress.finish();
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "unset\n");
+    let copied = copy.take();
+    assert!(
+        copied.contains("WARNING: verify: check: the command's events file")
+            && copied.contains("the command runs without events"),
+        "{copied}"
+    );
+}
+
 // --- suites an earlier step of the run passed (#4410) ----------------------------------------
 
 const UI: &str = "test_when: echo ui >> ../checks.log";

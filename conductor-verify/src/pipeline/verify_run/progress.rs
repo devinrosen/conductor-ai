@@ -14,15 +14,25 @@
 //!
 //! The reporter also owns the copy of the commands' output on stderr ([`super::echo`], #4472)
 //! and verify's warnings, which it prints again at the end, after the copied output.
+//!
+//! Events (#4760): in a script step the reporter also holds the step's events file
+//! ([`Relay`]), and each command gets one of its own ([`Reporter::command_events`]). The wait
+//! loop passes what it reports on ([`Reporter::relay_events`]): a `progress` event is the
+//! command's own progress, as a valid progress line is, and the newer of the two wins by time;
+//! a wait is written to the step's file at once. When the command ends with a wait still open,
+//! [`Reporter::end_events`] clears it. A problem with an event is a warning, never a failure.
 
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use regex_lite::Regex;
+use runkon_events::{ScriptEvent, StampedEvent};
 use runkon_flow::constants::{PROGRESS_DOING_MAX_CHARS, PROGRESS_LINE_MAX_BYTES, PROGRESS_MARKER};
 
 use super::echo::{Echo, EchoFeed, HEADER_PREFIX};
+use super::events::{CommandEvents, Relay};
 use super::readers::clean_line;
 
 /// The least time between two lines, except before a check's first.
@@ -76,18 +86,53 @@ pub(super) struct Feed {
     printed: bool,
     /// nextest's newest counter.
     count: Option<(u64, u64)>,
-    /// Its own newest valid progress line, without the `\n`.
+    /// Its own newest valid progress line, without the `\n`, from a line it printed or a
+    /// `progress` event it reported.
     own: Option<Vec<u8>>,
+    /// When `own` was reported: when its line was read, or its event's time.
+    own_at: Option<DateTime<Utc>>,
     /// nextest printed its summary: it then prints the failures again with their old counters,
     /// which are ignored until the next run starts.
     recap: bool,
 }
 
 impl Feed {
+    /// A `progress` event of the command, reported at `at` (#4760): the same line as a valid
+    /// progress line of its own. It counts as output for the repeat of an unchanged line.
+    pub(super) fn event(
+        &mut self,
+        doing: &str,
+        done: Option<u64>,
+        total: Option<u64>,
+        at: DateTime<Utc>,
+    ) {
+        self.printed = true;
+        let mut progress = serde_json::json!({ "doing": doing });
+        if let Some(done) = done {
+            progress["done"] = done.into();
+        }
+        if let Some(total) = total {
+            progress["total"] = total.into();
+        }
+        let line = format!("{PROGRESS_MARKER} {progress}").into_bytes();
+        if is_progress_line(&line) {
+            self.set_own(line, at);
+        }
+    }
+
+    /// `line` becomes the command's own progress, unless what it has is newer than `at`.
+    fn set_own(&mut self, line: Vec<u8>, at: DateTime<Utc>) {
+        if self.own_at.is_some_and(|own_at| at < own_at) {
+            return;
+        }
+        self.own = Some(line);
+        self.own_at = Some(at);
+    }
+
     fn line(&mut self, line: &[u8]) {
         if line.starts_with(PROGRESS_MARKER.as_bytes()) {
             if is_progress_line(line) {
-                self.own = Some(line.to_vec());
+                self.set_own(line.to_vec(), Utc::now());
             }
             return;
         }
@@ -171,6 +216,8 @@ pub(super) struct Reporter {
     echo: Option<Echo>,
     /// Verify's warnings so far, printed again after the commands' output.
     warnings: Vec<String>,
+    /// The step's events file, in a script step (#4760).
+    relay: Option<Relay>,
 }
 
 impl Reporter {
@@ -184,6 +231,7 @@ impl Reporter {
             last: None,
             echo,
             warnings: Vec::new(),
+            relay: None,
         }
     }
 
@@ -193,12 +241,26 @@ impl Reporter {
         Reporter::with(Some(sink), None)
     }
 
-    /// Progress lines and the copy of the commands' output on stderr.
+    /// Progress lines and the copy of the commands' output on stderr, and the commands'
+    /// events passed on to the step's events file when verify runs in a script step.
     pub(super) fn stderr() -> Reporter {
-        Reporter::with(
+        let mut r = Reporter::with(
             Some(Box::new(std::io::stderr())),
             Some(Echo::new(Box::new(std::io::stderr()))),
-        )
+        );
+        match Relay::from_env() {
+            Ok(relay) => r.relay = relay,
+            Err(e) => r.warn(&format!("verify: {e}")),
+        }
+        r
+    }
+
+    /// The reporter, passing the commands' events on to `channel`. No test reads the
+    /// process's environment: the tests themselves may run in a script step.
+    #[cfg(test)]
+    pub(super) fn with_relay(mut self, channel: runkon_events::Channel) -> Reporter {
+        self.relay = Some(Relay::new(channel).expect("a channel the test can write"));
+        self
     }
 
     /// Progress lines into `sink` and the copy of the commands' output into `echo`.
@@ -274,6 +336,69 @@ impl Reporter {
     pub(super) fn command(&mut self) -> Arc<Mutex<Feed>> {
         self.feed = Arc::default();
         Arc::clone(&self.feed)
+    }
+
+    /// The events file of the next command, beside its log `log`; `None` outside a script
+    /// step, and when it can't be made (a warning: the command then runs without one).
+    pub(super) fn command_events(&mut self, log: &std::path::Path) -> Option<CommandEvents> {
+        let format = self.relay.as_ref()?.format().to_string();
+        match CommandEvents::create(log, &format) {
+            Ok(events) => Some(events),
+            Err(e) => {
+                self.warn(&format!(
+                    "verify: {}: {e}; the command runs without events",
+                    self.name
+                ));
+                None
+            }
+        }
+    }
+
+    /// Pass on what the command reported since the last call: a `progress` event goes into its
+    /// feed, a wait to the step's events file, and an event that can't be read is a warning.
+    pub(super) fn relay_events(&mut self, events: &mut CommandEvents) {
+        let polled = events.poll();
+        for problem in &polled.problems {
+            self.warn(&format!("verify: {}: {problem}", self.name));
+        }
+        for stamped in &polled.events {
+            match &stamped.event {
+                ScriptEvent::Progress { doing, done, total } => {
+                    lock(&self.feed).event(doing, *done, *total, stamped.at)
+                }
+                ScriptEvent::WaitPerson { .. }
+                | ScriptEvent::WaitQuiet { .. }
+                | ScriptEvent::WaitClear => self.pass_on(events, stamped),
+                _ => {}
+            }
+        }
+    }
+
+    /// The command has ended: pass on what it reported last, then clear the wait it left open,
+    /// however it ended. Its file isn't read again, so a background process's late event never
+    /// reaches the next command.
+    pub(super) fn end_events(&mut self, events: Option<CommandEvents>) {
+        let Some(mut events) = events else {
+            return;
+        };
+        self.relay_events(&mut events);
+        if events.open_wait() {
+            self.pass_on(&mut events, &StampedEvent::now(ScriptEvent::WaitClear));
+        }
+    }
+
+    /// Write `event` to the step's events file. A failed write is a warning, once a command.
+    fn pass_on(&mut self, events: &mut CommandEvents, event: &StampedEvent) {
+        let Some(Err(e)) = self.relay.as_ref().map(|relay| relay.write(event)) else {
+            return;
+        };
+        if !events.write_warned {
+            events.write_warned = true;
+            self.warn(&format!(
+                "verify: {}: a wait could not be passed on to the step: {e}",
+                self.name
+            ));
+        }
     }
 
     /// Print the command's progress if a line is due.

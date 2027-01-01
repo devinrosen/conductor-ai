@@ -19,5 +19,6 @@ mod script_wait;
 mod server;
 mod setup_tests;
 mod statusline;
+mod verify_events;
 
 conductor_core::isolate_test_home!();

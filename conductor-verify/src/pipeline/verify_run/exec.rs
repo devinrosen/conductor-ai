@@ -11,6 +11,8 @@
 //! - **Process group.** Each command leads its own group, so a time limit or a cancel ends
 //!   everything it started (`kill(-pgid)`). On Linux the child also gets `PR_SET_PDEATHSIG`, so
 //!   a SIGKILL of the runner ends it too; macOS has no equivalent.
+//!   The step's `RUNKON_EVENTS_FILE` and `RUNKON_EVENTS_FORMAT` are dropped too: a command gets
+//!   an events file of its own instead (below). `RUNKON_EVENT`, the event command, is kept.
 //! - **Output.** stdout and stderr share one pipe (as `> log 2>&1` does), drained by a thread
 //!   into a spool file of at most [`SPOOL_CAP`] bytes; the rest is read and dropped, and the
 //!   file ends with [`TRUNCATED_MARKER`]. Memory stays bounded whatever the command prints. A
@@ -22,6 +24,11 @@
 //! - **Progress.** The drain threads also show each chunk to a [`Scanner`], and the wait loop
 //!   prints the progress line that is due ([`super::progress`], #4329). The spool keeps every
 //!   byte, a command's own progress lines included.
+//! - **Events.** In a script step each command gets an events file of its own, beside its log,
+//!   in `RUNKON_EVENTS_FILE` and `RUNKON_EVENTS_FORMAT`; the wait loop reads it and the reporter
+//!   passes its progress and waits on ([`super::events`], #4760). When the command has ended,
+//!   however it ended, a last read is made and a wait it left open is cleared; the file isn't
+//!   read again.
 //! - **Time limit.** SIGTERM to the group, [`KILL_GRACE`] later SIGKILL.
 //! - **Cancel.** [`install_cancel_handlers`] makes SIGTERM, SIGINT and SIGHUP set a flag; the
 //!   wait loop polls it, ends the running command's group the same way and reports
@@ -86,11 +93,14 @@ pub(super) const KEPT_ENV: &[&str] = &[
 
 /// Whether a command of verify gets the variable `name`.
 pub(super) fn keeps_env(name: &str) -> bool {
+    if name == runkon_events::EVENTS_FILE_VAR || name == runkon_events::EVENTS_FORMAT_VAR {
+        return false;
+    }
     KEPT_ENV.contains(&name) || !(name.starts_with("CONDUCTOR_") || name.starts_with("FLOW_"))
 }
 
 /// The parent environment without the engine's `CONDUCTOR_*` and `FLOW_*` variables, except
-/// [`KEPT_ENV`].
+/// [`KEPT_ENV`], and without the step's events file and format.
 pub fn clean_env() -> Vec<(OsString, OsString)> {
     std::env::vars_os()
         .filter(|(k, _)| keeps_env(&k.to_string_lossy()))
@@ -305,6 +315,10 @@ pub(super) fn run_watched(spec: &Spec, progress: &mut Reporter) -> std::io::Resu
             err.clone()
         }
     };
+    let mut events = progress.command_events(&first_log);
+    if let Some(events) = &events {
+        cmd.envs(events.vars());
+    }
 
     let spawned = cmd.spawn();
     // The parent's copies of the write ends live in `cmd`: drop them so the drains see EOF.
@@ -316,6 +330,7 @@ pub(super) fn run_watched(spec: &Spec, progress: &mut Reporter) -> std::io::Resu
                 let _ = h.join();
             }
             echo.close();
+            progress.end_events(events);
             let reason = format!("could not start `{}`: {e}\n", spec.program);
             if let Err(we) = std::fs::write(&first_log, &reason) {
                 progress.warn(&format!(
@@ -359,6 +374,9 @@ pub(super) fn run_watched(spec: &Spec, progress: &mut Reporter) -> std::io::Resu
                 };
             }
         }
+        if let Some(events) = &mut events {
+            progress.relay_events(events);
+        }
         progress.tick(Instant::now());
         thread::sleep(POLL);
     };
@@ -374,6 +392,8 @@ pub(super) fn run_watched(spec: &Spec, progress: &mut Reporter) -> std::io::Resu
     // Output a background process prints from now on is in the spool, not in the copy: it
     // would land in the next command's part of the log.
     echo.close();
+    // The last events too; then a wait the command left open is cleared.
+    progress.end_events(events);
     // The last output may have come after the loop's last look.
     progress.tick(Instant::now());
     Ok(ended)

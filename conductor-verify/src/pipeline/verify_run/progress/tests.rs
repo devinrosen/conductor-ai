@@ -334,3 +334,62 @@ fn a_reporter_without_a_copy_copies_nothing() {
     r.finish();
     assert_eq!(lines.take(), "<<<PROGRESS>>> {\"doing\":\"check\"}\n");
 }
+
+// --- a command's progress events (#4760) -----------------------------------------------------
+
+fn own(feed: &Arc<Mutex<Feed>>) -> Option<String> {
+    lock(feed)
+        .own
+        .clone()
+        .map(|l| String::from_utf8(l).unwrap())
+}
+
+#[test]
+fn a_progress_event_is_the_same_line_as_a_progress_line() {
+    let feed: Arc<Mutex<Feed>> = Arc::default();
+    lock(&feed).event("UI tests", Some(43), Some(74), Utc::now());
+    assert_eq!(
+        own(&feed).unwrap(),
+        r#"<<<PROGRESS>>> {"doing":"UI tests","done":43,"total":74}"#
+    );
+    assert!(lock(&feed).printed);
+    lock(&feed).event("build", None, None, Utc::now());
+    let line = own(&feed).unwrap();
+    assert_eq!(line, r#"<<<PROGRESS>>> {"doing":"build"}"#);
+    assert!(is_progress_line(line.as_bytes()));
+}
+
+#[test]
+fn the_newer_of_a_line_and_an_event_wins() {
+    // A line, then an event reported after it: the event.
+    let feed = fed("<<<PROGRESS>>> {\"doing\":\"line\"}\n");
+    let later = Utc::now() + chrono::TimeDelta::seconds(1);
+    lock(&feed).event("event", None, None, later);
+    assert_eq!(own(&feed).unwrap(), r#"<<<PROGRESS>>> {"doing":"event"}"#);
+
+    // A line, then an event reported before it but read after: the line stays.
+    let feed = fed("<<<PROGRESS>>> {\"doing\":\"line\"}\n");
+    let earlier = Utc::now() - chrono::TimeDelta::seconds(60);
+    lock(&feed).event("old event", None, None, earlier);
+    assert_eq!(own(&feed).unwrap(), "<<<PROGRESS>>> {\"doing\":\"line\"}");
+
+    // An event, then a line printed after it: the line.
+    let feed: Arc<Mutex<Feed>> = Arc::default();
+    lock(&feed).event("event", None, None, earlier);
+    Scanner::new(feed.clone()).push(b"<<<PROGRESS>>> {\"doing\":\"line\"}\n");
+    assert_eq!(own(&feed).unwrap(), "<<<PROGRESS>>> {\"doing\":\"line\"}");
+}
+
+#[test]
+fn a_reporter_prints_a_progress_event_in_place_of_its_own_line() {
+    let (mut r, sink, t0) = reporter();
+    r.start("check", t0);
+    let feed = r.command();
+    lock(&feed).event("UI tests", Some(1), Some(3), Utc::now());
+    r.tick(at(t0, 2_000));
+    r.tick(at(t0, 4_000));
+    assert_eq!(
+        sink.take(),
+        "<<<PROGRESS>>> {\"doing\":\"check\"}\n<<<PROGRESS>>> {\"doing\":\"UI tests\",\"done\":1,\"total\":3}\n"
+    );
+}
