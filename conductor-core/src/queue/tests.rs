@@ -4041,9 +4041,9 @@ fn a_release_only_another_repos_or_only_finished_items_go_into_is_refused() {
     f.queue("alpha", &[&one], "release/0.2.0");
     set_to(&f, "alpha#1", QueueState::Merged);
     refused(&f);
-    // Nor does a cancelled one.
+    // Nor does a closed one (a cancelled item isn't stored: runkon-queue has no such state).
     f.queue("alpha", &[&two], "release/0.2.0");
-    set_to(&f, "alpha#2", QueueState::Cancelled);
+    set_to(&f, "alpha#2", QueueState::Closed);
     refused(&f);
 }
 
