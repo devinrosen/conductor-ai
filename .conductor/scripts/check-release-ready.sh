@@ -34,7 +34,8 @@
 # Emits: release_version, release_branch, release_default_branch, release_repo,
 #   release_start_sha (the origin tip the tests run on), release_milestone (resolved, "" when
 #   skipped), release_merge_method, release_check_before_merge, release_after_merge (lines),
-#   release_pr_number and release_pr_url (the open release PR, "" when none), and the marker
+#   release_pr_number and release_pr_url (the open release PR, "" when none),
+#   release_deletes_branch ([release] deletes_branch, true or false), and the marker
 #   release_pr_open when that PR exists already (a resumed or repeated run reuses it).
 # Refuses with a `FLOW_STOP:` last stderr line, so the run ends stopped with the reasons.
 set -euo pipefail
@@ -220,9 +221,9 @@ echo "Settings from ${RC_SOURCE}: merge_method ${RC_MERGE_METHOD}, milestone '${
 jq -n --argjson markers "${MARKERS}" --arg c "${CONTEXT}" --arg v "${VERSION}" --arg b "${RELEASE}" \
   --arg d "${DEFAULT_BRANCH}" --arg r "${OWNER_REPO}" --arg s "${START_SHA}" --arg m "${MILESTONE}" \
   --arg mm "${RC_MERGE_METHOD}" --arg cf "${CHECK_FIRST}" --arg am "${AFTER_MERGE}" \
-  --arg pn "${PR_NUMBER}" --arg pu "${PR_URL}" '
+  --arg pn "${PR_NUMBER}" --arg pu "${PR_URL}" --arg db "${RC_DELETES_BRANCH}" '
   { markers: $markers, context: $c, release_version: $v, release_branch: $b,
     release_default_branch: $d, release_repo: $r, release_start_sha: $s, release_milestone: $m,
     release_merge_method: $mm, release_check_before_merge: $cf, release_after_merge: $am,
-    release_pr_number: $pn, release_pr_url: $pu }' \
+    release_pr_number: $pn, release_pr_url: $pu, release_deletes_branch: $db }' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

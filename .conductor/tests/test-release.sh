@@ -241,6 +241,27 @@ case "$out" in
   *) fail "tag without {version} not refused: $out" ;;
 esac
 
+case_begin "lib-release-config: deletes_branch defaults to true, reads false, and refuses a string (#4783)"
+new_release release/1.2.3
+out=$(source "$SCRIPTS/lib-path.sh"; source "$SCRIPTS/lib-release-config.sh"
+      release_config_load release/1.2.3 && printf '%s' "$RC_DELETES_BRANCH")
+assert_eq "true" "$out" "the default deletes_branch"
+printf '[release]\ndeletes_branch = false   # keep them\n' > "$toml"
+new_release release/1.2.3 "$toml"
+out=$(source "$SCRIPTS/lib-path.sh"; source "$SCRIPTS/lib-release-config.sh"
+      release_config_load release/1.2.3 && printf '%s' "$RC_DELETES_BRANCH")
+assert_eq "false" "$out" "deletes_branch = false"
+for bad in '"no"' '"true"' 'yes'; do
+  printf '[release]\ndeletes_branch = %s\n' "$bad" > "$toml"
+  new_release release/1.2.3 "$toml"
+  out=$(source "$SCRIPTS/lib-path.sh"; source "$SCRIPTS/lib-release-config.sh"
+        release_config_load release/1.2.3 || printf 'refused: %s' "$RC_ERROR")
+  case "$out" in
+    refused:*"\`deletes_branch\` must be true or false"*) ;;
+    *) fail "deletes_branch = $bad not refused: $out" ;;
+  esac
+done
+
 case_begin "check-release-ready: a bad [release] setting refuses the run"
 ready
 assert_exit 1
@@ -257,6 +278,7 @@ assert_jq '.release_version == "1.2.3" and .release_branch == "release/1.2.3" an
 assert_jq '.release_repo == "o/r" and .release_milestone == "1.2.3" and .release_merge_method == "rebase"'
 assert_jq ".release_start_sha == \"$(git -C "$ORIGIN" rev-parse release/1.2.3)\""
 assert_jq '.release_pr_number == "" and .release_after_merge == "" and .release_check_before_merge == ""'
+assert_jq '.release_deletes_branch == "true"'
 [ ! -f "$STUB/norepo" ] || fail "gh calls without --repo: $(cat "$STUB/norepo")"
 
 case_begin "check-release-ready: open milestone issues refuse, listed"
@@ -1161,7 +1183,9 @@ for pair in "script check-release-ready:call workflow hook-release-test" \
             "script release-gate-prompt:gate human_review" \
             "unless human_review.rejected:script check-release-head" \
             "script check-release-head:call workflow release-merge" \
-            "call workflow release-merge:script confirm-release-merged"; do
+            "call workflow release-merge:script confirm-release-merged" \
+            "call workflow hook-release-after-merge:script delete-release-branch" \
+            "script delete-release-branch:script release-done"; do
   a=$(pos "${pair%%:*}"); b=$(pos "${pair#*:}")
   if [ -z "$a" ] || [ -z "$b" ] || [ "$a" -ge "$b" ]; then
     fail "expected [${pair%%:*}] before [${pair#*:}] in release.wf"
@@ -1180,6 +1204,9 @@ done
 case "$block" in *'head_sha       = "{{release_head_sha}}"'*) ;; *) fail "hook-release-ci doesn't get the release commit" ;; esac
 awk '/script push-release/ { on = 1 } on { print } on && /^  }/ { exit }' "$wf" \
   | grep 'TESTED_SHA = "{{release_tested_sha}}"' >/dev/null || fail "push-release must lease on the tip the tests ran on (#4258)"
+block=$(awk '/script delete-release-branch/ { on = 1 } on { print } on && /^    }/ { exit }' "$wf")
+case "$block" in *'APPROVED_HEAD = "{{release_approved_head}}"'*) ;; *) fail "delete-release-branch must lease on the approved head (#4783)" ;; esac
+case "$block" in *'DELETES_BRANCH = "{{release_deletes_branch}}"'*) ;; *) fail "delete-release-branch doesn't get [release] deletes_branch (#4783)" ;; esac
 grep -E 'on_reject *= *continue' "$wf" >/dev/null || fail "the gate must continue on reject, to post the note"
 grep -E 'call workflow release-merge' "$WORKFLOWS/release.wf" >/dev/null || fail "release-merge isn't a child workflow"
 grep -E '^[[:space:]]*optional' "$WORKFLOWS/release-merge.wf" >/dev/null && fail "release-merge must not be optional"

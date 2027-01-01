@@ -205,6 +205,16 @@ workflow release {
       }
     }
 
+    // release/<version> on origin, leased on the approved head, and in the registered checkout
+    // (#4783). Here, and not in merge-release.sh: a repo may replace release-merge, and its
+    // after-merge hook may still need the branch. It never fails: a branch it keeps or can't
+    // delete (moved after the merge, an open PR on it, a branch rule) becomes a
+    // release_manual_step that release-done prints. [release] deletes_branch = false keeps both.
+    script delete-release-branch {
+      run = ".conductor/scripts/delete-release-branch"
+      env = { RELEASE_BRANCH = "{{release_branch}}" APPROVED_HEAD = "{{release_approved_head}}" REPO = "{{release_repo}}" DELETES_BRANCH = "{{release_deletes_branch}}" DRY_RUN = "{{dry_run}}" }
+    }
+
     // The checklist, after a `conductor tickets sync` of the repo (not in a dry run), which also
     // asks the API server to sync the milestones, so the apps stop showing this one as ready to
     // release. A failed sync only warns.
