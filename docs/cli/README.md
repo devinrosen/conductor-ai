@@ -20,7 +20,7 @@ Commands:
   setup          Set up Claude Code integration (registers the MCP server with `claude mcp add`)
   mcp            Model Context Protocol server (stdio transport for Claude Code integration)
   usage          Show the latest Claude usage-window reading recorded from agent runs, with an estimate
-  needs-you      What a person is asked to answer: open gates, failed or held queue items and agent questions, oldest first
+  needs-you      What a person is asked to answer: open gates, failed or held queue items, agent questions and failed runs outside the queue, oldest first
   plan           The open milestones of each GitHub repo in the owner's order, and what each waits for
   statusline     One short line for Claude Code's status line: what needs you, what runs and the queue
   dev            Development utilities
@@ -50,7 +50,7 @@ Options:
 | [`conductor setup`](setup.md) |  | Set up Claude Code integration (registers the MCP server with `claude mcp add`) |
 | [`conductor mcp`](mcp.md) |  | Model Context Protocol server (stdio transport for Claude Code integration) |
 | [`conductor usage`](usage.md) |  | Show the latest Claude usage-window reading recorded from agent runs, with an estimate |
-| [`conductor needs-you`](needs-you.md) |  | What a person is asked to answer: open gates, failed or held queue items and agent questions, oldest first |
+| [`conductor needs-you`](needs-you.md) |  | What a person is asked to answer: open gates, failed or held queue items, agent questions and failed runs outside the queue, oldest first |
 | [`conductor plan`](plan.md) |  | The open milestones of each GitHub repo in the owner's order, and what each waits for |
 | [`conductor statusline`](statusline.md) |  | One short line for Claude Code's status line: what needs you, what runs and the queue |
 | [`conductor dev`](dev.md) |  | Development utilities |

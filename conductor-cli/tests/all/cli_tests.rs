@@ -9605,6 +9605,46 @@ fn needs_you_lists_every_open_request() {
     assert!(!lines[1].contains("being fixed"), "{}", lines[1]);
 }
 
+/// A run that failed outside the queue (#4637) is listed with its workflow and its error, until it
+/// is dismissed; `--undo` brings it back.
+#[test]
+fn needs_you_lists_a_failed_run_until_it_is_dismissed() {
+    use conductor_core::test_helpers::{insert_test_wf_run, set_test_wf_run_times};
+
+    let home = tempfile::tempdir().unwrap();
+    let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+    insert_test_wf_run(
+        &conn,
+        "run-1",
+        "release",
+        "failed",
+        Some("release not ready"),
+    );
+    // The real clock: `needs-you` reads it.
+    let ended = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    set_test_wf_run_times(&conn, "run-1", &ended, Some(&ended));
+
+    let conductor = |args: &[&str]| {
+        let out = conductor_cmd(home.path()).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = conductor(&["needs-you"]);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.contains("Failed  run-1  release: release not ready"),
+        "{text}"
+    );
+    conductor(&["workflow", "dismiss", "run-1"]);
+    assert_eq!(conductor(&["needs-you"]), "Nothing needs you.\n");
+    conductor(&["workflow", "dismiss", "run-1", "--undo"]);
+    assert_eq!(conductor(&["needs-you"]), text);
+}
+
 #[test]
 fn server_token_creates_once_then_rotates() {
     let home = tempfile::tempdir().unwrap();
