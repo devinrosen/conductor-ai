@@ -42,7 +42,7 @@ sorted() {
 slow_in() {
   local f n=0
   for f in $SLOW; do
-    printf '%s\n' "$1" | grep -qxF "$f" && n=$((n + 1))
+    grep -qxF "$f" <<< "$1" && n=$((n + 1))
   done
   echo "$n"
 }
@@ -128,7 +128,7 @@ case_begin "without --part the run is whole, as before"
 run_repo --repo "$repo"
 assert_exit 0
 assert_eq "$all" "$(ran | LC_ALL=C sort)" "files without --part"
-printf '%s\n' "$STDOUT" | grep -q '^part ' && fail "a run without --part printed a part line: $STDOUT"
+grep -q '^part ' <<< "$STDOUT" && fail "a run without --part printed a part line: $STDOUT"
 assert_stdout_contains "passed: 10, failed: 0"
 
 case_begin "a wrong --part exits 2 with the usage line"
