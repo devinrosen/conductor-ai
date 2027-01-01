@@ -865,6 +865,19 @@ mod worked_here {
     }
 
     #[test]
+    fn an_unreadable_item_leaves_the_other_tickets_right() {
+        let conn = two_milestones();
+        queue_ticket_1(&conn, |item| item.state = QueueState::Merged);
+        let bad = insert_item(&conn, "r1", "2");
+        conn.execute(
+            "UPDATE runkon_queue_items SET payload = '{' WHERE id = ?1",
+            [&bad],
+        )
+        .unwrap();
+        assert_eq!(worked(&conn), [(1, true), (2, false)]);
+    }
+
+    #[test]
     fn a_ticket_of_another_repo_with_the_same_number_doesnt_count() {
         let conn = two_milestones();
         let id = insert_item(&conn, "r2", "1");
