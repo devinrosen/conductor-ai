@@ -153,7 +153,7 @@ pub fn first_error_line(log: &str) -> String {
     let lines = || log.lines().map(str::trim).filter(|l| !l.is_empty());
     lines()
         .find(|l| l.starts_with("error"))
-        .or_else(|| lines().last())
+        .or_else(|| lines().next_back())
         .unwrap_or("the build failed without any output")
         .to_string()
 }
@@ -194,7 +194,7 @@ fn builds_of(
             Some((sha, binary, modified))
         })
         .collect();
-    found.sort_by(|a, b| b.2.cmp(&a.2));
+    found.sort_by_key(|b| std::cmp::Reverse(b.2));
     found
 }
 
