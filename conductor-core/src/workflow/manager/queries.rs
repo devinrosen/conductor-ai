@@ -222,6 +222,7 @@ fn enrich_runs(conn: &Connection, runs: &mut [ConductorWorkflowRun]) {
     }
     fill_waits_so_far(conn, runs);
     fill_releases_milestone(conn, runs);
+    fill_pull_requests(conn, runs);
 }
 
 /// Set `releases_milestone` of each `release` run that releases a version of its repo's open
@@ -257,6 +258,124 @@ fn fill_releases_milestone(conn: &Connection, runs: &mut [ConductorWorkflowRun])
         .collect();
     for (at, milestone) in filled {
         runs[at].releases_milestone = Some(milestone);
+    }
+}
+
+/// The candidates for the PR of each root run of `:roots`, in one statement: each run of its
+/// tree in the root's repo gives its `pr_number` input (kind 0) and the `pr_number` in the
+/// output of each of its completed script steps (kind 1). Agent steps are never read: their text
+/// can name another PR. Each row: root, depth, kind, time, position, value, the root repo's
+/// remote.
+fn pull_request_candidates_sql() -> String {
+    let tree = crate::workflow::ROOTS_TREE_CTE;
+    let input = "CASE WHEN json_valid(r.inputs) THEN json_extract(r.inputs, '$.pr_number') END";
+    let output = "CASE WHEN json_valid(s.structured_output) \
+                  THEN json_extract(s.structured_output, '$.pr_number') END";
+    format!(
+        "{tree}
+         SELECT t.root, t.depth, 0, r.started_at, 0, {input}, p.remote_url
+         FROM tree t
+         JOIN workflow_runs r ON r.id = t.id
+         JOIN workflow_runs o ON o.id = t.root
+         JOIN repos p ON p.id = o.repo_id
+         WHERE r.repo_id = o.repo_id AND ({input}) IS NOT NULL
+         UNION ALL
+         SELECT t.root, t.depth, 1, COALESCE(s.ended_at, s.started_at), s.position, {output},
+                p.remote_url
+         FROM tree t
+         JOIN workflow_runs r ON r.id = t.id
+         JOIN workflow_runs o ON o.id = t.root
+         JOIN repos p ON p.id = o.repo_id
+         JOIN workflow_run_steps s ON s.workflow_run_id = t.id
+         WHERE r.repo_id = o.repo_id AND s.role = 'script' AND s.status = 'completed'
+           AND ({output}) IS NOT NULL"
+    )
+}
+
+/// One candidate of [`pull_request_candidates_sql`].
+struct PullRequestCandidate {
+    root: String,
+    depth: i64,
+    kind: i64,
+    at: Option<String>,
+    position: i64,
+    value: rusqlite::types::Value,
+    remote_url: String,
+}
+
+/// A PR number: a whole number above 0, as an integer or as text. `None` for anything else, such
+/// as `""`, `"0"` or an unfilled `{{pr_number}}`.
+fn pr_number_of(value: &rusqlite::types::Value) -> Option<u64> {
+    use rusqlite::types::Value;
+    let number = match value {
+        Value::Integer(n) => u64::try_from(*n).ok(),
+        Value::Text(t) => t.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    number.filter(|n| *n > 0)
+}
+
+/// Set `pull_request` of each run with a repo (#4794): the first whole number above 0 of the
+/// run's `pr_number` input, then of `pr_number` in the output of its newest completed script
+/// step, then the same in its child runs in the same repo, nearest level first. The URL is built
+/// from the repo's remote; a repo not on github.com gives none. One statement for any number of
+/// runs, none when no run has a repo. On an error the runs keep `null`, with a warning.
+pub(super) fn fill_pull_requests(conn: &Connection, runs: &mut [ConductorWorkflowRun]) {
+    let mut roots: Vec<&str> = runs
+        .iter()
+        .filter(|run| run.repo_id.is_some())
+        .map(|run| run.id.as_str())
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    if roots.is_empty() {
+        return;
+    }
+    let roots = serde_json::to_string(&roots).unwrap_or_else(|_| "[]".into());
+    let mut candidates = match query_collect(
+        conn,
+        &pull_request_candidates_sql(),
+        named_params! { ":roots": roots },
+        |row| {
+            Ok(PullRequestCandidate {
+                root: row.get(0)?,
+                depth: row.get(1)?,
+                kind: row.get(2)?,
+                at: row.get(3)?,
+                position: row.get(4)?,
+                value: row.get(5)?,
+                remote_url: row.get(6)?,
+            })
+        },
+    ) {
+        Ok(candidates) => candidates,
+        Err(e) => {
+            tracing::warn!("could not read the pull requests of runs: {e}");
+            return;
+        }
+    };
+    // Nearest level first, the input before the script steps, and the newest step first.
+    candidates.sort_by(|a, b| {
+        (a.depth, a.kind)
+            .cmp(&(b.depth, b.kind))
+            .then_with(|| (&b.at, b.position).cmp(&(&a.at, a.position)))
+    });
+    let mut found: HashMap<&str, Option<crate::workflow::RunPullRequest>> = HashMap::new();
+    for candidate in &candidates {
+        if found.contains_key(candidate.root.as_str()) {
+            continue;
+        }
+        let Some(number) = pr_number_of(&candidate.value) else {
+            continue;
+        };
+        let pull_request = crate::github::pr_url(&candidate.remote_url, number)
+            .map(|url| crate::workflow::RunPullRequest { number, url });
+        found.insert(candidate.root.as_str(), pull_request);
+    }
+    for run in runs.iter_mut() {
+        if let Some(Some(pull_request)) = found.get(run.id.as_str()) {
+            run.pull_request = Some(pull_request.clone());
+        }
     }
 }
 

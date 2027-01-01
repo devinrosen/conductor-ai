@@ -47,6 +47,12 @@ pub struct ConductorWorkflowRun {
     /// another run started, and when the repo has no open milestone of that title. The run's own
     /// `status` and gate say how the release goes.
     pub releases_milestone: Option<crate::milestones::ReleasedMilestone>,
+    /// The pull request the run is about (#4794): the first whole number above 0 of the run's
+    /// `pr_number` input, then of `pr_number` in the output of its newest completed script step,
+    /// then the same in its child runs in the same repo, nearest level first. Agent steps are
+    /// not read. The URL is built from the repo's remote. `null` when the run isn't about a PR,
+    /// hasn't opened it yet, or its repo isn't on github.com.
+    pub pull_request: Option<RunPullRequest>,
     #[serde(flatten)]
     pub figures: RunFigures,
     #[serde(flatten)]
@@ -327,6 +333,12 @@ pub struct ListedConductorWorkflowRun {
     /// another run started, and when the repo has no open milestone of that title. The run's own
     /// `status` and gate say how the release goes.
     pub releases_milestone: Option<crate::milestones::ReleasedMilestone>,
+    /// The pull request the run is about (#4794): the first whole number above 0 of the run's
+    /// `pr_number` input, then of `pr_number` in the output of its newest completed script step,
+    /// then the same in its child runs in the same repo, nearest level first. Agent steps are
+    /// not read. The URL is built from the repo's remote. `null` when the run isn't about a PR,
+    /// hasn't opened it yet, or its repo isn't on github.com.
+    pub pull_request: Option<RunPullRequest>,
     #[serde(flatten)]
     pub figures: RunFigures,
     #[serde(flatten)]
@@ -346,6 +358,7 @@ impl From<&ConductorWorkflowRun> for ListedConductorWorkflowRun {
             stop_reason: run.stop_reason.clone(),
             refused: run.refused.clone(),
             releases_milestone: run.releases_milestone.clone(),
+            pull_request: run.pull_request.clone(),
             figures: run.figures.clone(),
             waits_so_far: run.waits_so_far.clone(),
         }
@@ -378,6 +391,15 @@ impl FailedOrStopped for runkon_flow::status::WorkflowStepStatus {
     fn is_failed_or_stopped(&self) -> bool {
         matches!(self, Self::Failed | Self::Stopped)
     }
+}
+
+/// The pull request a run is about (#4794).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunPullRequest {
+    pub number: u64,
+    /// The PR's page on github.com.
+    pub url: String,
 }
 
 /// Why a run was refused on purpose (#4077), such as a verify recipe's rule that
@@ -919,6 +941,10 @@ mod tests {
             }),
             figures: RunFigures::default(),
             releases_milestone: None,
+            pull_request: Some(RunPullRequest {
+                number: 7,
+                url: "https://github.com/o/r/pull/7".into(),
+            }),
             waits_so_far: RunWaitsSoFar::default(),
         };
         let full = serde_json::to_value(&run).unwrap();
@@ -930,7 +956,13 @@ mod tests {
         assert!(expected.remove("definition_snapshot"));
         expected.insert("inputs_left_out".into());
         assert_eq!(keys(&listed), expected);
-        for key in ["usage_limit", "stop_reason", "refused", "worktree_id"] {
+        for key in [
+            "usage_limit",
+            "stop_reason",
+            "refused",
+            "worktree_id",
+            "pull_request",
+        ] {
             assert_eq!(listed[key], full[key], "{key}");
         }
     }

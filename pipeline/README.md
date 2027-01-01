@@ -4121,6 +4121,14 @@ below. A child sees only the inputs it is passed and the host variables
 | `qualify-ticket` | `ticket-to-pr` when `qualify` is set | `ticket_id` (required) |
 | `release-merge` | `release`, after its gate's approval and `check-release-head` | `pr_number`, `approved_head`, `release_branch`, `default_branch`, `merge_method`, `repo`, `version` |
 
+**A script step that opens a PR emits `pr_number` and `pr_url`** in its FLOW_OUTPUT, as
+`push-and-pr.sh`, `open-release-pr.sh` and `paired-start-pr.sh` do, next to any names of its
+own (#4794). A run's `pull_request` in `GET /api/workflows/runs` and
+`GET /api/workflows/runs/{id}` comes from the run's `pr_number` input, then the `pr_number` of
+its newest completed script step, then the same in its child runs in the same repo, so a repo's
+own workflow that opens a PR this way gets the link in the apps too. An agent step's output is
+never read for it: its text can name another PR. The URL is built from the repo's remote.
+
 **What callers rely on, and the identity of fix steps**
 
 - **`verify`.** Callers read no marker. Success means the checks pass and every fix is

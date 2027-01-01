@@ -657,6 +657,7 @@ open_pr NOTES_FILE="$NOTES"
 assert_exit 0
 assert_marker release_pr_created
 assert_jq ".release_pr_number == \"90\" and .release_pr_url == \"https://github.com/o/r/pull/90\" and .release_head_sha == \"$HEAD_SHA\""
+assert_jq '.pr_number == "90" and .pr_url == "https://github.com/o/r/pull/90"'
 case "$(cat "$STUB/created")" in
   *"--title release: 1.2.3"*"base=main head=release/1.2.3"*) ;;
   *) fail "pr create args: $(cat "$STUB/created")" ;;
@@ -673,6 +674,7 @@ open_pr NOTES_FILE="$NOTES"
 assert_exit 0
 assert_no_markers
 assert_jq '.release_pr_number == "90"'
+assert_jq '.pr_number == "90" and .pr_url == "https://github.com/o/r/pull/90"'
 [ ! -f "$STUB/created" ] || fail "a second PR was created"
 assert_eq 1 "$(grep -c '^pr list' "$STUB/calls")" "reads of a PR whose head is right at once"
 
