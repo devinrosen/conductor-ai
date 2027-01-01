@@ -9,9 +9,9 @@ description = "The checks of Conductor's pipeline: verify.toml, the plan and the
 # The versions and features are conductor-core's, so that no dependency is built twice.
 [dependencies]
 conductor-base = { path = "../conductor-base" }
-runkon-flow = { version = "0.29.0-alpha", features = ["sqlite", "diagnostics"] }
+runkon-flow = { version = "0.30.0-alpha", features = ["sqlite", "diagnostics"] }
 # The events of the commands verify runs (#4760): the model, the reader and the writer.
-runkon-events = "0.29.0-alpha"
+runkon-events = "0.30.0-alpha"
 rusqlite = { version = "0.32", features = ["bundled", "trace"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
