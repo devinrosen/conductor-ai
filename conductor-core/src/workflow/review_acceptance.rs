@@ -329,20 +329,23 @@ pub fn acceptances_for_pr(
 /// Walks the repo's review-stop gates that were about this PR, newest first, with the output of
 /// the step that recorded each one's stop, and stops at the first one `visit` returns `Some` for.
 /// Gates without a readable stop are skipped.
+///
+/// The gates query already leaves out the gates whose recording step names another PR (#4759), so
+/// that the step's row is read only for this PR's gates. The checks here still decide.
 fn scan_pr_gates<T>(
     conn: &Connection,
     repo_id: &str,
     pr_number: u64,
     mut visit: impl FnMut(GateRow, StopOutput) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
+    let pr = pr_number.to_string();
     let gates = gates(
         conn,
         "",
         &[ITERATE_WORKFLOW, PREPARE_WORKFLOW],
-        &format!("{REPO_OF_RUN_SQL} = :id"),
-        named_params! { ":id": repo_id },
+        &format!("{REPO_OF_RUN_SQL} = :id AND {} = :pr", nearest_stop_sql(STOP_PR_SQL)),
+        named_params! { ":id": repo_id, ":pr": pr },
     )?;
-    let pr = pr_number.to_string();
     for gate in gates {
         let Some(stop) = stop_before(conn, &gate)? else {
             continue;
@@ -526,6 +529,27 @@ struct SignOffOutput {
     sign_off_head: String,
 }
 
+/// 1 when [`withheld_sign_off_for_pr`] would pass over the gate whose `merge-gate` row is `p`,
+/// else 0: the row has no output, or its output is an object that [`SignOffOutput`] reads without
+/// an error and it didn't ask about the withheld review of PR `:pr`. It must stay no stricter than
+/// that struct's serde reading: output that isn't valid JSON, isn't an object, or has one of the
+/// struct's fields twice or of another type than a string is kept, so that it is still the error it
+/// is today. A field added to the struct goes in the list here too.
+///
+/// `CASE` runs its branches in order, so the JSON functions only ever see valid JSON.
+const PASSED_OVER_SIGN_OFF_SQL: &str = "CASE \
+     WHEN p.structured_output IS NULL THEN 1 \
+     WHEN NOT json_valid(p.structured_output) THEN 0 \
+     WHEN json_type(p.structured_output) <> 'object' THEN 0 \
+     WHEN EXISTS (SELECT 1 FROM json_each(p.structured_output) e \
+                  WHERE e.key IN ('asked_sign_off', 'sign_off_pr', 'sign_off_head') \
+                    AND (e.type <> 'text' \
+                         OR (SELECT COUNT(*) FROM json_each(p.structured_output) f \
+                             WHERE f.key = e.key) > 1)) THEN 0 \
+     ELSE json_extract(p.structured_output, '$.sign_off_pr') IS NOT :pr \
+          OR json_extract(p.structured_output, '$.asked_sign_off') IS NOT 'true' \
+     END";
+
 /// What `record-gate-answer.sh` records for an approval.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -555,14 +579,19 @@ pub fn withheld_sign_off_for_pr(
     calling_run_id: &str,
     pr_number: u64,
 ) -> Result<WithheldLookup> {
+    let pr = pr_number.to_string();
+    // Leaves out the gates this loop would pass over for their output alone (#4759); a missing
+    // row is one of them.
     let gates = gates(
         conn,
         "",
         &[PREPARE_WORKFLOW],
-        &format!("{REPO_OF_RUN_SQL} = :id AND r.id <> :run"),
-        named_params! { ":id": repo_id, ":run": calling_run_id },
+        &format!(
+            "{REPO_OF_RUN_SQL} = :id AND r.id <> :run AND COALESCE({}, 1) = 0",
+            nearest_stop_sql(PASSED_OVER_SIGN_OFF_SQL)
+        ),
+        named_params! { ":id": repo_id, ":run": calling_run_id, ":pr": pr },
     )?;
-    let pr = pr_number.to_string();
     for gate in gates {
         let Some(stop) = stop_before(conn, &gate)? else {
             continue;
@@ -709,14 +738,52 @@ fn gates(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// The order in which the nearest row before a gate comes first, for the columns of `table`
+/// (`""`, or an alias with its dot). [`stop_before`] and [`nearest_stop_sql`] both use it, so they
+/// pick the same row.
+fn nearest_first(table: &str) -> String {
+    format!("{table}position DESC, datetime({table}started_at) DESC, {table}id DESC")
+}
+
+/// A subquery of [`gates`]' query: `expr` over the row `p` that [`stop_before`] reads for the gate
+/// `s` of run `r`, or NULL when there is none. Like it, it doesn't look at who wrote the row.
+fn nearest_stop_sql(expr: &str) -> String {
+    let step = STOP_KINDS
+        .iter()
+        .map(|k| {
+            let (wf, gate, step) = (k.workflow, k.gate, k.step);
+            format!("WHEN r.workflow_name = '{wf}' AND s.step_name = '{gate}' THEN '{step}'")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let order = nearest_first("p.");
+    format!(
+        "(SELECT {expr} FROM workflow_run_steps p \
+          WHERE p.workflow_run_id = s.workflow_run_id AND p.step_name = CASE {step} END \
+            AND p.position < s.position \
+          ORDER BY {order} LIMIT 1)"
+    )
+}
+
+/// The PR a recording step's output `p` names, as [`StopOutput`] reads it: its `review_stop_pr`,
+/// or the first item of an array, which serde reads as that field. NULL when the output isn't
+/// valid JSON, so that such output never fails the query.
+const STOP_PR_SQL: &str = "CASE WHEN json_valid(p.structured_output) THEN \
+     CASE json_type(p.structured_output) \
+       WHEN 'array' THEN json_extract(p.structured_output, '$[0]') \
+       ELSE json_extract(p.structured_output, '$.review_stop_pr') END END";
+
 /// The nearest row of the gate's recording step before it, whatever wrote it: [`judge`] refuses
 /// one that isn't the script step, rather than look past it.
 fn stop_before(conn: &Connection, gate: &GateRow) -> Result<Option<StopRow>> {
     Ok(conn
         .query_row(
-            "SELECT role, status, markers_out, structured_output FROM workflow_run_steps \
-             WHERE workflow_run_id = :run AND step_name = :step AND position < :pos \
-             ORDER BY position DESC, datetime(started_at) DESC, id DESC LIMIT 1",
+            &format!(
+                "SELECT role, status, markers_out, structured_output FROM workflow_run_steps \
+                 WHERE workflow_run_id = :run AND step_name = :step AND position < :pos \
+                 ORDER BY {} LIMIT 1",
+                nearest_first("")
+            ),
             named_params! { ":run": gate.run_id, ":step": gate.kind.step, ":pos": gate.position },
             |r| {
                 Ok(StopRow {
@@ -2168,5 +2235,164 @@ mod tests {
         )
         .unwrap();
         assert!(findings_on_pr(&conn).is_empty(), "a removed test");
+    }
+
+    thread_local! {
+        static STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// What `lookup` answers on `conn`, and how many SQL statements it ran.
+    fn counted<T>(conn: &mut Connection, lookup: impl FnOnce(&Connection) -> T) -> (T, usize) {
+        STATEMENTS.set(0);
+        conn.trace(Some(|_| STATEMENTS.set(STATEMENTS.get() + 1)));
+        let answer = lookup(conn);
+        conn.trace(None);
+        (answer, STATEMENTS.get())
+    }
+
+    /// `lookup`'s answer on `build`'s database, after asserting that it is the same with 1 and
+    /// with 50 gates of other PRs added by `others`, in the same number of SQL statements (#4759).
+    #[track_caller]
+    fn same_with_other_prs<T: PartialEq + std::fmt::Debug>(
+        build: fn() -> Connection,
+        others: fn(&Connection, usize),
+        lookup: fn(&Connection) -> T,
+    ) -> T {
+        let [(alone, _), (with_one, one), (with_fifty, fifty)] = [0, 1, 50].map(|n| {
+            let mut conn = build();
+            others(&conn, n);
+            counted(&mut conn, lookup)
+        });
+        assert_eq!(one, fifty, "statements with 1 and with 50 gates of other PRs");
+        assert_eq!(with_one, alone);
+        assert_eq!(with_fifty, alone);
+        alone
+    }
+
+    /// `n` `iterate-pr` runs of repo `r1`, newer than [`accepted`]'s, each stopped on PR #8 at
+    /// [`HEAD`] with an approved and recorded gate.
+    fn other_pr_gates(conn: &Connection, n: usize) {
+        for i in 0..n {
+            let run = format!("o{i:02}");
+            iterate_run(conn, &run);
+            let (id, started) = at(&run, 30);
+            let output = test_review_stop_output(8, HEAD, "false");
+            insert_test_review_stop(conn, &id, &run, 30, &started, &output);
+            gate(conn, &run, 31, "completed", Some("devin"), true, None);
+            record(conn, &run, 32);
+        }
+    }
+
+    /// `n` `prepare-merge` runs of repo `r1`, newer than [`signed_off`]'s, each signing off the
+    /// withheld review of PR #8.
+    fn other_pr_sign_offs(conn: &Connection, n: usize) {
+        for i in 0..n {
+            let run = format!("q{i:02}");
+            repo_run(conn, &run, "prepare-merge");
+            merge_stop(conn, &run, 24, &test_withheld_gate_output(8, OTHER_HEAD, true));
+            pushback_gate(conn, &run, 25, "completed", Some("devin"), true);
+            let (id, started) = at(&run, 26);
+            insert_test_merge_answer(conn, &id, &run, 26, &started, OTHER_HEAD);
+        }
+    }
+
+    fn acceptances_at_head(conn: &Connection) -> Vec<AcceptanceLookup> {
+        acceptances_for_pr(conn, "r1", 7, &[HEAD]).unwrap()
+    }
+
+    fn withheld_answer(conn: &Connection) -> WithheldLookup {
+        withheld(conn).unwrap()
+    }
+
+    #[test]
+    fn acceptances_for_pr_reads_no_more_for_other_prs_gates() {
+        let found = same_with_other_prs(accepted, other_pr_gates, acceptances_at_head);
+        assert_eq!(is_accepted(found[0].clone()).gate_step_id, "i1-5");
+    }
+
+    #[test]
+    fn accepted_tests_for_pr_reads_no_more_for_other_prs_gates() {
+        let found = same_with_other_prs(accepted_with_a_test, other_pr_gates, tests_on_pr);
+        assert_eq!(found, ["gone"]);
+    }
+
+    #[test]
+    fn accepted_findings_for_pr_reads_no_more_for_other_prs_gates() {
+        let found = same_with_other_prs(accepted, other_pr_gates, findings_on_pr);
+        assert_eq!(found, [by_devin("allocates", HEAD)]);
+    }
+
+    #[test]
+    fn withheld_sign_off_for_pr_reads_no_more_for_other_prs_gates() {
+        let found = same_with_other_prs(signed_off, other_pr_sign_offs, withheld_answer);
+        assert_eq!(signed_off_by(Ok(found)).run_id, "p1");
+    }
+
+    type FindingsAnswers = (Vec<AcceptanceLookup>, Vec<AcceptedTest>, Vec<FindingAcceptance>);
+
+    /// The answers of the three findings lookups for PR #7 at [`HEAD`].
+    fn findings_answers(conn: &Connection) -> FindingsAnswers {
+        (
+            acceptances_at_head(conn),
+            accepted_tests_for_pr(conn, "r1", 7).unwrap(),
+            accepted_findings_for_pr(conn, "r1", 7).unwrap(),
+        )
+    }
+
+    /// Run `i2` of repo `r1`, newer than [`accepted`]'s, whose stop recorded `output` and whose
+    /// gate was rejected: if it were read as this PR's, it would void the acceptance at [`HEAD`].
+    fn rejected_stop_with(conn: &Connection, output: &str) {
+        iterate_run(conn, "i2");
+        let (id, started) = at("i2", 14);
+        insert_test_review_stop(conn, &id, "i2", 14, &started, output);
+        gate(conn, "i2", 15, "completed", Some("devin"), false, None);
+    }
+
+    #[test]
+    fn a_newer_gate_whose_output_is_not_json_changes_nothing_in_the_findings_lookups() {
+        let conn = accepted_with_a_test();
+        let before = findings_answers(&conn);
+        is_accepted(before.0[0].clone());
+        assert_eq!(before.1.len(), 1);
+        assert_eq!(before.2.len(), 1);
+        rejected_stop_with(&conn, "{not json");
+        assert_eq!(findings_answers(&conn), before);
+    }
+
+    #[test]
+    fn this_prs_stop_output_that_cant_be_read_is_passed_over_as_before() {
+        let conn = accepted_with_a_test();
+        let before = findings_answers(&conn);
+        is_accepted(before.0[0].clone());
+        let mut output: serde_json::Value =
+            serde_json::from_str(&stop_json(HEAD, "false")).unwrap();
+        output["review_stop_findings"] = "x".into();
+        assert_eq!(output["review_stop_pr"], "7");
+        rejected_stop_with(&conn, &output.to_string());
+        assert_eq!(findings_answers(&conn), before);
+    }
+
+    #[test]
+    fn a_merge_gate_output_that_cant_be_read_is_an_error_whichever_pr_it_names() {
+        let wrong_type = |pr: u64| {
+            let mut output: serde_json::Value =
+                serde_json::from_str(&test_withheld_gate_output(pr, OTHER_HEAD, true)).unwrap();
+            output["asked_sign_off"] = 1.into();
+            output.to_string()
+        };
+        // serde refuses a field it reads twice, whichever value SQL would read.
+        let once = r#""sign_off_pr":"8""#;
+        let both = format!("{once},{once}");
+        let twice = test_withheld_gate_output(8, OTHER_HEAD, true).replacen(once, &both, 1);
+        assert!(twice.contains(&both), "{twice}");
+        for output in [wrong_type(7), wrong_type(8), twice] {
+            let conn = signed_off();
+            repo_run(&conn, "p2", "prepare-merge");
+            merge_stop(&conn, "p2", 24, &output);
+            pushback_gate(&conn, "p2", 25, "completed", Some("devin"), false);
+            let err = withheld(&conn).unwrap_err().to_string();
+            assert!(err.contains("corrupt"), "{output}: {err}");
+            assert!(err.contains("p2"), "{output}: {err}");
+        }
     }
 }
