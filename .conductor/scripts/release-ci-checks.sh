@@ -5,7 +5,9 @@
 #
 # 1. The PR's checks are read now, not taken from the wait step, so a resume sees CI as it is. A
 #    failed or cancelled check, required or not, stops the run with its link and the steps that drop
-#    the release commit. So does a required check that hasn't finished.
+#    the release commit. So does a required check that hasn't finished. Only the checks of the PR's
+#    head count, and a cancelled check that a newer run of the same commit replaced counts as that
+#    newer run (lib-pr-checks.sh, #4775).
 # 2. CI's report (ci-check-result.sh --report) says what really ran: a job whose steps were skipped
 #    is green too. An unreadable report is no evidence, and everything runs here.
 # 3. Each check with a passed `ran:` step counts; the others run here:

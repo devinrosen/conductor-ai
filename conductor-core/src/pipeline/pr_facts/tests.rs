@@ -974,6 +974,50 @@ fn reported_checks_are_sorted_by_their_result() {
     assert_eq!(facts.unreadable, []);
 }
 
+/// A check gh lists as cancelled counts as its newest run on the head (#4775): lib-pr-checks.sh
+/// (`read_required_checks`) puts the newer run's bucket and link in place of the cancelled one,
+/// and lib-pr-facts.sh passes that list on. Its newer run passed, is still running, or there is
+/// none and the cancelled one stays failed, as before.
+#[test]
+fn a_cancelled_check_counts_as_its_newest_run_on_the_head() {
+    let repo = Checkout::new();
+    let older = "https://github.com/o/r/actions/runs/5/job/11";
+    let newer = "https://github.com/o/r/actions/runs/6/job/12";
+    let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let reported = |passed: &[&str], running: &[&str], failed: &[&str]| Checks::Reported {
+        passed: names(passed),
+        running: names(running),
+        failed: failed
+            .iter()
+            .map(|n| FailedCheck {
+                name: n.to_string(),
+                infrastructure_error: Some(false),
+            })
+            .collect(),
+    };
+    let cases = [
+        (
+            json!({"name": "Test", "bucket": "pass", "link": newer}),
+            reported(&["Clippy", "Test"], &[], &[]),
+        ),
+        (
+            json!({"name": "Test", "bucket": "pending", "link": newer}),
+            reported(&["Clippy"], &["Test"], &[]),
+        ),
+        (
+            json!({"name": "Test", "bucket": "cancel", "link": older, "infrastructure_error": false}),
+            reported(&["Clippy"], &[], &["Test"]),
+        ),
+    ];
+    for (test, want) in cases {
+        let mut input = repo.input();
+        input.checks = answer(&json!([{"name": "Clippy", "bucket": "pass", "link": ""}, test]));
+        let facts = repo.facts(&input);
+        assert_eq!(facts.checks, Some(want));
+        assert_eq!(facts.unreadable, []);
+    }
+}
+
 #[test]
 fn a_failed_check_nobody_judged_is_named() {
     let repo = Checkout::new();

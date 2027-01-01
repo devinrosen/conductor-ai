@@ -19,8 +19,12 @@ const RAN: &str = "ran: ";
 const RELEASE_ONLY: [&str; 2] = ["cargo build --workspace", BASE_TESTS];
 const BASE_TESTS: &str = "pipeline base tests";
 
+fn workflow(name: &str) -> String {
+    std::fs::read_to_string(format!("{ROOT}/.github/workflows/{name}")).unwrap()
+}
+
 fn ci_yml() -> String {
-    std::fs::read_to_string(format!("{ROOT}/.github/workflows/ci.yml")).unwrap()
+    workflow("ci.yml")
 }
 
 fn config() -> VerifyConfig {
@@ -314,13 +318,19 @@ fn the_test_partitions_agree_on_their_count_and_test_waits_for_them() {
     }
     assert!(needs("query-plans").iter().any(|n| n == "test-partition"));
     let test = job("test");
-    assert_eq!(text(&test, "if"), "always()");
+    // Not `skipped` in a cancelled run (#4775): a skipped required check reads as passed.
+    let test_if = text(&test, "if");
+    assert!(
+        ["${{ !cancelled() }}", "always()"].contains(&test_if),
+        "{test_if}"
+    );
     let verdict = test
         .get("steps")
         .and_then(Value::as_sequence)
         .and_then(|s| s.last())
         .unwrap();
     let env = verdict.get("env").unwrap();
+    assert_eq!(text(env, "CHANGES"), "${{ needs.changes.result }}");
     assert_eq!(text(env, "BUILD"), "${{ needs.test-build.result }}");
     assert_eq!(
         text(env, "PARTITIONS"),
@@ -329,6 +339,7 @@ fn the_test_partitions_agree_on_their_count_and_test_waits_for_them() {
     assert_eq!(text(env, "PLANS"), "${{ needs.query-plans.result }}");
     let run = text(verdict, "run");
     for check in [
+        r#"[ "$CHANGES" = success ]"#,
         r#"[ "$BUILD" = success ]"#,
         r#"ok "$PARTITIONS" ||"#,
         r#"ok "$PLANS" ||"#,
@@ -421,4 +432,353 @@ fn a_change_in_a_crate_runs_the_tests_of_the_crates_that_depend_on_it() {
     // `-p <crate>` is two words.
     let full = format!("if [ ${{#pkgs[@]}} -eq {} ]", 2 * crates.len());
     assert!(run.contains(&full), "{full} in {run}");
+}
+
+/// `yaml` with its one `from` replaced.
+fn replaced(yaml: &str, from: &str, to: &str) -> String {
+    assert_eq!(yaml.matches(from).count(), 1, "{from}");
+    yaml.replace(from, to)
+}
+
+/// A value that is `false`, as a bool or as the string GitHub passes to an action.
+fn is_false(value: Option<&Value>) -> bool {
+    matches!(value, Some(Value::Bool(false))) || value.and_then(Value::as_str) == Some("false")
+}
+
+fn is_true(value: Option<&Value>) -> bool {
+    matches!(value, Some(Value::Bool(true))) || value.and_then(Value::as_str) == Some("true")
+}
+
+fn jobs(workflow: &Value) -> Vec<(String, Value)> {
+    workflow
+        .get("jobs")
+        .and_then(Value::as_mapping)
+        .unwrap()
+        .iter()
+        .map(|(id, job)| (id.as_str().unwrap_or_default().to_string(), job.clone()))
+        .collect()
+}
+
+fn steps_of(job: &Value) -> Vec<Value> {
+    job.get("steps")
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// What is wrong with the concurrency of the workflows (#4775): ci.yml has one run per PR, and
+/// neither `release` nor `close` is ever cancelled, at the top or in a job.
+fn concurrency_problems(ci: &str, release: &str, close: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let ci: Value = serde_yml::from_str(ci).unwrap();
+    let group = ci.get("concurrency").map(|c| text(c, "group"));
+    if group != Some("ci-${{ github.event.pull_request.number }}") {
+        problems.push(format!("ci.yml: concurrency group is {group:?}"));
+    }
+    let cancel = ci
+        .get("concurrency")
+        .and_then(|c| c.get("cancel-in-progress"));
+    if !is_true(cancel) {
+        problems.push(format!("ci.yml: cancel-in-progress is {cancel:?}"));
+    }
+    for (name, yaml) in [("release.yml", release), ("close-linked-issues.yml", close)] {
+        let workflow: Value = serde_yml::from_str(yaml).unwrap();
+        let mut places = vec![("the workflow".to_string(), workflow.clone())];
+        places.extend(
+            jobs(&workflow)
+                .into_iter()
+                .map(|(id, j)| (format!("job {id}"), j)),
+        );
+        for (place, v) in places {
+            let cancel = v
+                .get("concurrency")
+                .and_then(|c| c.get("cancel-in-progress"));
+            if cancel.is_some() && !is_false(cancel) {
+                problems.push(format!("{name}: {place} may be cancelled"));
+            }
+        }
+    }
+    problems
+}
+
+#[test]
+fn a_pr_has_one_run_and_a_release_is_never_cancelled() {
+    let (ci, release, close) = (
+        ci_yml(),
+        workflow("release.yml"),
+        workflow("close-linked-issues.yml"),
+    );
+    assert_eq!(
+        concurrency_problems(&ci, &release, &close),
+        Vec::<String>::new()
+    );
+
+    let block = "concurrency:\n  group: ci-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n";
+    let got = concurrency_problems(&replaced(&ci, block, ""), &release, &close);
+    assert!(
+        got.iter().any(|p| p.contains("concurrency group")),
+        "{got:?}"
+    );
+    let got = concurrency_problems(
+        &replaced(
+            &ci,
+            "  cancel-in-progress: true\n",
+            "  cancel-in-progress: false\n",
+        ),
+        &release,
+        &close,
+    );
+    assert!(
+        got.iter().any(|p| p.contains("cancel-in-progress")),
+        "{got:?}"
+    );
+
+    let cancel = "concurrency:\n  group: x\n  cancel-in-progress: true\n\npermissions:\n";
+    let cancelled = |yaml: &str| replaced(yaml, "\npermissions:\n", &format!("\n{cancel}"));
+    let got = concurrency_problems(&ci, &cancelled(&release), &close);
+    assert!(got.iter().any(|p| p.starts_with("release.yml")), "{got:?}");
+    let got = concurrency_problems(&ci, &release, &cancelled(&close));
+    assert!(
+        got.iter().any(|p| p.starts_with("close-linked-issues.yml")),
+        "{got:?}"
+    );
+}
+
+/// The `Swatinem/rust-cache` steps of `workflow`, each with its job id.
+fn rust_cache_steps(workflow: &Value) -> Vec<(String, Value)> {
+    jobs(workflow)
+        .into_iter()
+        .flat_map(|(id, job)| steps_of(&job).into_iter().map(move |s| (id.clone(), s)))
+        .filter(|(_, s)| text(s, "uses").starts_with("Swatinem/rust-cache@"))
+        .collect()
+}
+
+fn with_value<'a>(step: &'a Value, key: &str) -> Option<&'a Value> {
+    step.get("with").and_then(|w| w.get(key))
+}
+
+fn shared_key(step: &Value) -> &str {
+    with_value(step, "shared-key")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn is_lookup(step: &Value) -> bool {
+    is_true(with_value(step, "lookup-only"))
+}
+
+fn saves(step: &Value) -> bool {
+    !is_lookup(step) && !is_false(with_value(step, "save-if"))
+}
+
+/// The variables rust-cache hashes into its key, from the workflow's top-level `env`.
+fn cache_env(workflow: &Value) -> BTreeMap<String, String> {
+    let Some(env) = workflow.get("env").and_then(Value::as_mapping) else {
+        return BTreeMap::new();
+    };
+    env.iter()
+        .filter_map(|(k, v)| Some((k.as_str()?, v)))
+        .filter(|(k, _)| ["CARGO", "RUST", "CC"].iter().any(|p| k.starts_with(p)))
+        .map(|(k, v)| (k.to_string(), format!("{v:?}")))
+        .collect()
+}
+
+/// What is wrong with the build caches (#4775): every rust-cache step of `ci` only reads, under
+/// a key that a saving step of `cache` saves with the same action, whose job looks the key up
+/// first; and both hash the same variables into the key.
+fn cache_problems(ci: &str, cache: &str) -> Vec<String> {
+    let ci: Value = serde_yml::from_str(ci).unwrap();
+    let cache: Value = serde_yml::from_str(cache).unwrap();
+    let mut problems = Vec::new();
+    let cache_steps = rust_cache_steps(&cache);
+    let reading = rust_cache_steps(&ci);
+    if reading.is_empty() {
+        problems.push("ci.yml has no rust-cache step".to_string());
+    }
+    for (job, step) in &reading {
+        if !is_false(with_value(step, "save-if")) {
+            problems.push(format!("ci.yml, {job}: rust-cache may save"));
+        }
+        let key = shared_key(step);
+        let saved = cache_steps.iter().any(|(_, s)| {
+            saves(s) && shared_key(s) == key && text(s, "uses") == text(step, "uses")
+        });
+        if key.is_empty() || !saved {
+            problems.push(format!(
+                "ci.yml, {job}: build-cache.yml saves no cache `{key}` with the same action"
+            ));
+        }
+    }
+    for (job, step) in cache_steps.iter().filter(|(_, s)| saves(s)) {
+        let key = shared_key(step);
+        let looked_up = cache_steps.iter().any(|(j, s)| {
+            j == job && is_lookup(s) && is_false(with_value(s, "save-if")) && shared_key(s) == key
+        });
+        if !looked_up {
+            problems.push(format!(
+                "build-cache.yml, {job}: `{key}` isn't looked up first"
+            ));
+        }
+    }
+    if cache_env(&ci) != cache_env(&cache) {
+        problems.push(format!(
+            "the env of the two files differs: {:?} and {:?}",
+            cache_env(&ci),
+            cache_env(&cache)
+        ));
+    }
+    problems
+}
+
+#[test]
+fn every_rust_cache_step_only_reads_a_cache_build_cache_saves() {
+    let cache = workflow("build-cache.yml");
+    assert_eq!(cache_problems(&ci_yml(), &cache), Vec::<String>::new());
+    let cases = [
+        // ci.yml saves.
+        (
+            "          shared-key: clippy\n          save-if: false\n",
+            "          shared-key: clippy\n",
+            "may save",
+        ),
+        // A key nothing saves.
+        (
+            "          shared-key: test\n          save-if: false\n",
+            "          shared-key: tests\n          save-if: false\n",
+            "saves no cache `tests`",
+        ),
+        // Another env than build-cache.yml's.
+        (
+            "  CARGO_TERM_COLOR: always\n",
+            "  CARGO_TERM_COLOR: always\n  RUSTFLAGS: -Dwarnings\n",
+            "env of the two files differs",
+        ),
+    ];
+    for (from, to, want) in cases {
+        let got = cache_problems(&broken(from, to), &cache);
+        assert!(got.iter().any(|p| p.contains(want)), "{to}: {got:?}");
+    }
+    // build-cache.yml saves nothing under a key, or saves without looking it up.
+    let got = cache_problems(
+        &ci_yml(),
+        &replaced(
+            &cache,
+            "          shared-key: build\n      # Each",
+            "          shared-key: build\n          save-if: false\n      # Each",
+        ),
+    );
+    assert!(
+        got.iter().any(|p| p.contains("saves no cache `build`")),
+        "{got:?}"
+    );
+    let got = cache_problems(
+        &ci_yml(),
+        &replaced(
+            &cache,
+            "          shared-key: clippy\n          lookup-only: true\n",
+            "          shared-key: clippy-lookup\n          lookup-only: true\n",
+        ),
+    );
+    assert!(
+        got.iter().any(|p| p.contains("`clippy` isn't looked up")),
+        "{got:?}"
+    );
+}
+
+/// A `uses:` pinned to a full commit ID.
+fn is_pinned(uses: &str) -> bool {
+    uses.split_once('@').is_some_and(|(action, sha)| {
+        !action.is_empty()
+            && sha.len() == 40
+            && sha
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
+}
+
+/// What is wrong with build-cache.yml (#4775): it only reads the repository, runs on a push to
+/// main and the release branches, has a time limit on each job, pins its actions, reads no
+/// secret, and names no job as ci.yml does, whose job names are required checks.
+fn build_cache_problems(cache: &str, ci: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    if cache.contains("secrets.") {
+        problems.push("it reads a secret".to_string());
+    }
+    let workflow: Value = serde_yml::from_str(cache).unwrap();
+    let ci: Value = serde_yml::from_str(ci).unwrap();
+    let read: Value = serde_yml::from_str("contents: read").unwrap();
+    if workflow.get("permissions") != Some(&read) {
+        problems.push(format!("permissions are {:?}", workflow.get("permissions")));
+    }
+    let on = workflow
+        .get("on")
+        .or_else(|| workflow.as_mapping().and_then(|m| m.get(Value::Bool(true))));
+    let branches: Vec<&str> = on
+        .and_then(|o| o.get("push"))
+        .and_then(|p| p.get("branches"))
+        .and_then(Value::as_sequence)
+        .map(|b| b.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    for want in ["main", "release/**"] {
+        if !branches.contains(&want) {
+            problems.push(format!("it doesn't run on a push to {want}"));
+        }
+    }
+    let ci_names: BTreeSet<String> = jobs(&ci)
+        .iter()
+        .map(|(_, j)| text(j, "name").to_string())
+        .collect();
+    for (id, job) in jobs(&workflow) {
+        if job.get("timeout-minutes").and_then(Value::as_u64).is_none() {
+            problems.push(format!("{id}: no time limit"));
+        }
+        if ci_names.contains(text(&job, "name")) {
+            problems.push(format!("{id}: named as a job of ci.yml"));
+        }
+        for step in steps_of(&job) {
+            let uses = text(&step, "uses");
+            if !uses.is_empty() && !is_pinned(uses) {
+                problems.push(format!("{id}: `{uses}` isn't pinned to a commit"));
+            }
+        }
+    }
+    problems
+}
+
+#[test]
+fn build_cache_reads_only_and_pins_its_actions() {
+    let (cache, ci) = (workflow("build-cache.yml"), ci_yml());
+    assert_eq!(build_cache_problems(&cache, &ci), Vec::<String>::new());
+    let cases = [
+        (
+            "permissions:\n  contents: read\n",
+            "permissions:\n  contents: write\n",
+            "permissions",
+        ),
+        (
+            "branches: [main, \"release/**\"]",
+            "branches: [main]",
+            "release/**",
+        ),
+        (
+            "    name: Build Cache (Clippy)\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n",
+            "    name: Build Cache (Clippy)\n    runs-on: ubuntu-latest\n",
+            "clippy: no time limit",
+        ),
+        ("name: Build Cache (Clippy)", "name: Clippy", "named as a job of ci.yml"),
+        (
+            "taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87",
+            "taiki-e/install-action@v2",
+            "isn't pinned",
+        ),
+        (
+            "          tool: nextest@0.9.152\n",
+            "          tool: nextest@0.9.152\n        env:\n          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n",
+            "secret",
+        ),
+    ];
+    for (from, to, want) in cases {
+        let got = build_cache_problems(&replaced(&cache, from, to), &ci);
+        assert!(got.iter().any(|p| p.contains(want)), "{to}: {got:?}");
+    }
 }
