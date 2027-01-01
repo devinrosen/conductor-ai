@@ -28,15 +28,61 @@ struct InstallationTokenResponse {
     token: String,
 }
 
-/// Process-level cache: `(app_id, owner) → installation_id`.
+/// What an installation token may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenAccess {
+    /// Everything the app may do.
+    Full,
+    /// The app's permissions with `contents` lowered to `read` (#4786): the token can't push,
+    /// delete a branch or merge.
+    ReadContents,
+}
+
+/// An app's installation for one owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Installation {
+    id: u64,
+    /// The permissions GitHub lists for it, such as `contents: write`. Empty when it lists none.
+    permissions: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Installation {
+    /// The body of the token request for `access`: `None` asks for everything the app may do.
+    fn token_request(&self, access: TokenAccess) -> Result<Option<serde_json::Value>> {
+        if access == TokenAccess::Full {
+            return Ok(None);
+        }
+        // Without the list, a request for `contents: read` alone would drop the others.
+        if self.permissions.is_empty() {
+            return Err(ConductorError::TicketSync(
+                "GitHub lists no permissions for the GitHub App installation, so a token without \
+                 write access to contents can't be asked for"
+                    .to_string(),
+            ));
+        }
+        let mut permissions = self.permissions.clone();
+        // An app without `contents` isn't given it: GitHub refuses a request for more than it has.
+        if let Some(contents) = permissions.get_mut("contents") {
+            *contents = "read".into();
+        }
+        Ok(Some(serde_json::json!({ "permissions": permissions })))
+    }
+}
+
+const GITHUB_API: &str = "https://api.github.com";
+
+type InstallationCache = Mutex<HashMap<(u64, String), Installation>>;
+
+/// Process-level cache: `(app_id, owner) → installation`.
 ///
 /// Installation IDs don't expire (they are only revoked), so process-lifetime
 /// is appropriate.  The per-owner token cache in `GitHubTokenCache` handles
-/// short-lived access-token TTL separately.
-static INSTALLATION_ID_CACHE: OnceLock<Mutex<HashMap<(u64, String), u64>>> = OnceLock::new();
+/// short-lived access-token TTL separately.  No token is kept here: the key
+/// doesn't say which [`TokenAccess`] a token has.
+static INSTALLATION_CACHE: OnceLock<InstallationCache> = OnceLock::new();
 
-fn installation_id_cache() -> &'static Mutex<HashMap<(u64, String), u64>> {
-    INSTALLATION_ID_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn installation_cache() -> &'static InstallationCache {
+    INSTALLATION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Generate a short-lived JWT for the GitHub App.
@@ -94,18 +140,27 @@ fn generate_jwt(app_config: &GitHubAppConfig) -> Result<String> {
 /// Makes a direct HTTPS request to the GitHub API instead of using `gh api`,
 /// so that the JWT is kept in memory and never exposed as a command-line
 /// argument (which would be visible to other processes via `ps`/`/proc`).
-fn exchange_installation_token(jwt: &str, installation_id: u64) -> Result<String> {
-    let url = format!("https://api.github.com/app/installations/{installation_id}/access_tokens",);
+/// The `base_url` parameter exists so tests can point at a local mockito server.
+fn exchange_installation_token(
+    jwt: &str,
+    installation: &Installation,
+    access: TokenAccess,
+    base_url: &str,
+) -> Result<String> {
+    let id = installation.id;
+    let url = format!("{base_url}/app/installations/{id}/access_tokens");
+    let body = installation.token_request(access)?;
 
-    let resp = ureq::post(&url)
+    let request = ureq::post(&url)
         .set("Authorization", &format!("Bearer {jwt}"))
         .set("Accept", "application/vnd.github+json")
         .set("X-GitHub-Api-Version", "2022-11-28")
-        .set("User-Agent", "conductor-ai")
-        .call()
-        .map_err(|e| {
-            ConductorError::TicketSync(format!("GitHub App token exchange failed: {e}"))
-        })?;
+        .set("User-Agent", "conductor-ai");
+    let resp = match body {
+        Some(body) => request.send_json(body),
+        None => request.call(),
+    }
+    .map_err(|e| ConductorError::TicketSync(format!("GitHub App token exchange failed: {e}")))?;
 
     let token_resp: InstallationTokenResponse = resp.into_json().map_err(|e| {
         ConductorError::TicketSync(format!("failed to parse installation token response: {e}"))
@@ -114,17 +169,17 @@ fn exchange_installation_token(jwt: &str, installation_id: u64) -> Result<String
     Ok(token_resp.token)
 }
 
-/// Discover the GitHub App installation ID for the given owner.
+/// Discover the GitHub App installation for the given owner.
 ///
 /// Tries `GET {base_url}/orgs/{owner}/installation` first; on any error falls
 /// back to `GET {base_url}/users/{owner}/installation`.  The `base_url`
 /// parameter exists so tests can point at a local mockito server.
-fn discover_installation_id_with_base(
+fn discover_installation_with_base(
     _app_id: u64,
     jwt: &str,
     owner: &str,
     base_url: &str,
-) -> Result<u64> {
+) -> Result<Installation> {
     // Try org endpoint first.
     let org_url = format!("{base_url}/orgs/{owner}/installation");
     let org_resp = ureq::get(&org_url)
@@ -162,45 +217,58 @@ fn discover_installation_id_with_base(
         }
     };
 
-    json["id"].as_u64().ok_or_else(|| {
+    let id = json["id"].as_u64().ok_or_else(|| {
         ConductorError::TicketSync(format!(
             "GitHub App installation response for '{owner}' missing 'id' field"
         ))
-    })
+    })?;
+    let permissions = json["permissions"].as_object().cloned().unwrap_or_default();
+    Ok(Installation { id, permissions })
 }
 
-/// Obtain a GitHub App installation token for the given owner.
-///
-/// Checks the process-level `(app_id, owner)` cache first.  On cache miss,
-/// mints an app JWT, calls the GitHub API to discover the installation ID,
-/// stores the result in the cache, then exchanges for an access token.
+/// Obtain a GitHub App installation token with everything the app may do, for the given owner.
 pub fn get_app_token(app_config: &GitHubAppConfig, owner: &str) -> Result<String> {
-    let app_id = app_config.app_id;
+    get_app_token_with(app_config, owner, TokenAccess::Full)
+}
 
-    // Check cache for an existing installation_id for this (app_id, owner).
-    {
-        let cache = installation_id_cache().lock().map_err(|e| {
-            ConductorError::TicketSync(format!("installation_id cache poisoned: {e}"))
-        })?;
-        if let Some(&cached_id) = cache.get(&(app_id, owner.to_string())) {
-            let jwt = generate_jwt(app_config)?;
-            return exchange_installation_token(&jwt, cached_id);
-        }
-    }
-
-    // Cache miss — mint JWT, discover, store, exchange.
+/// [`get_app_token`] with the access the token gets.
+fn get_app_token_with(
+    app_config: &GitHubAppConfig,
+    owner: &str,
+    access: TokenAccess,
+) -> Result<String> {
     let jwt = generate_jwt(app_config)?;
-    let installation_id =
-        discover_installation_id_with_base(app_id, &jwt, owner, "https://api.github.com")?;
+    installation_token(app_config.app_id, &jwt, owner, access, GITHUB_API)
+}
 
-    {
-        let mut cache = installation_id_cache().lock().map_err(|e| {
-            ConductorError::TicketSync(format!("installation_id cache poisoned: {e}"))
-        })?;
-        cache.insert((app_id, owner.to_string()), installation_id);
-    }
-
-    exchange_installation_token(&jwt, installation_id)
+/// A new installation token for the app `app_id` and `owner`.
+///
+/// Checks the process-level `(app_id, owner)` cache first.  On cache miss, calls the
+/// GitHub API to discover the installation and stores it in the cache, then exchanges
+/// the app JWT for an access token.
+fn installation_token(
+    app_id: u64,
+    jwt: &str,
+    owner: &str,
+    access: TokenAccess,
+    base_url: &str,
+) -> Result<String> {
+    let lock = || {
+        installation_cache()
+            .lock()
+            .map_err(|e| ConductorError::TicketSync(format!("installation cache poisoned: {e}")))
+    };
+    let key = (app_id, owner.to_string());
+    let cached = lock()?.get(&key).cloned();
+    let installation = match cached {
+        Some(installation) => installation,
+        None => {
+            let found = discover_installation_with_base(app_id, jwt, owner, base_url)?;
+            lock()?.insert(key, found.clone());
+            found
+        }
+    };
+    exchange_installation_token(jwt, &installation, access, base_url)
 }
 
 /// Result of attempting to resolve a GitHub App installation token.
@@ -256,16 +324,41 @@ impl TokenResolution {
 /// to discover the correct App installation ID via the GitHub API.  Pass an
 /// empty string for non-GitHub repos — discovery will fail and
 /// `TokenResolution::Fallback` is returned, matching the previous behaviour.
+///
+/// The token may do everything the app may. An agent's comes from [`resolve_agent_app_token`].
 pub fn resolve_named_app_token(
     config: &Config,
     name: Option<&str>,
     owner: &str,
     context: &str,
 ) -> TokenResolution {
+    resolve_app_token_with(config, name, owner, TokenAccess::Full, context)
+}
+
+/// [`resolve_named_app_token`] for an agent, whose token gets `access` (#4786).
+///
+/// When a token without write access to contents can't be had, the result is
+/// [`TokenResolution::Fallback`], never the full token.
+pub fn resolve_agent_app_token(
+    config: &Config,
+    name: Option<&str>,
+    owner: &str,
+    access: TokenAccess,
+) -> TokenResolution {
+    resolve_app_token_with(config, name, owner, access, "agent-run")
+}
+
+fn resolve_app_token_with(
+    config: &Config,
+    name: Option<&str>,
+    owner: &str,
+    access: TokenAccess,
+    context: &str,
+) -> TokenResolution {
     // Try named app first
     if let Some(n) = name {
         if let Some(app_config) = config.github.apps.get(n) {
-            return match get_app_token(app_config, owner) {
+            return match get_app_token_with(app_config, owner, access) {
                 Ok(token) => TokenResolution::AppToken(token),
                 Err(e) => {
                     tracing::warn!(context, name = n, error = %e,
@@ -289,7 +382,7 @@ pub fn resolve_named_app_token(
         Some(c) => c,
         None => return TokenResolution::NotConfigured,
     };
-    match get_app_token(app_config, owner) {
+    match get_app_token_with(app_config, owner, access) {
         Ok(token) => TokenResolution::AppToken(token),
         Err(e) => {
             tracing::warn!(context, error = %e, "GitHub App token failed, falling back to gh user");
@@ -454,7 +547,7 @@ mod tests {
             .with_status(404)
             .create();
 
-        let result = discover_installation_id_with_base(12345, "fake-jwt", "testowner", &base_url);
+        let result = discover_installation_with_base(12345, "fake-jwt", "testowner", &base_url);
         assert!(
             result.is_err(),
             "expected error when both endpoints return 404"
@@ -473,8 +566,8 @@ mod tests {
             .with_body(r#"{"id": 123456, "account": {"login": "myorg"}}"#)
             .create();
 
-        let result = discover_installation_id_with_base(12345, "fake-jwt", "myorg", &base_url);
-        assert_eq!(result.unwrap(), 123456);
+        let result = discover_installation_with_base(12345, "fake-jwt", "myorg", &base_url);
+        assert_eq!(result.unwrap().id, 123456);
     }
 
     #[test]
@@ -493,8 +586,136 @@ mod tests {
             .with_body(r#"{"id": 789, "account": {"login": "myuser"}}"#)
             .create();
 
-        let result = discover_installation_id_with_base(12345, "fake-jwt", "myuser", &base_url);
-        assert_eq!(result.unwrap(), 789);
+        let result = discover_installation_with_base(12345, "fake-jwt", "myuser", &base_url);
+        assert_eq!(result.unwrap().id, 789);
+    }
+
+    const PERMISSIONS: &str =
+        r#"{"contents": "write", "issues": "write", "metadata": "read", "pull_requests": "write"}"#;
+
+    /// Mocks the app's installation 42 for `owner` with `permissions`, found at most once.
+    fn mock_installation(
+        server: &mut mockito::ServerGuard,
+        owner: &str,
+        permissions: &str,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", format!("/orgs/{owner}/installation").as_str())
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(r#"{{"id": 42, "permissions": {permissions}}}"#))
+            .expect(1)
+            .create()
+    }
+
+    /// Mocks the token request with the body `body`, answered with `token`, `times` times.
+    fn mock_token(
+        server: &mut mockito::ServerGuard,
+        body: mockito::Matcher,
+        token: &str,
+        times: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("POST", "/app/installations/42/access_tokens")
+            .match_body(body)
+            .with_status(201)
+            .with_header("content-type", "application/json")
+            .with_body(format!(r#"{{"token": "{token}"}}"#))
+            .expect(times)
+            .create()
+    }
+
+    /// One process asks for both kinds for one app and owner: the installation is looked up
+    /// once, and each request gets the token it asked for.
+    #[test]
+    fn an_agents_token_and_a_scripts_are_asked_for_apart_and_never_mixed_up() {
+        let mut server = mockito::Server::new();
+        let base_url = server.url();
+        let found = mock_installation(&mut server, "mixowner", PERMISSIONS);
+        let full = mock_token(
+            &mut server,
+            mockito::Matcher::Exact(String::new()),
+            "full",
+            2,
+        );
+        let reduced = mock_token(
+            &mut server,
+            // Not `Matcher::Json`, which panics on the other request's empty body.
+            mockito::Matcher::Exact(
+                serde_json::json!({"permissions": {
+                    "contents": "read",
+                    "issues": "write",
+                    "metadata": "read",
+                    "pull_requests": "write",
+                }})
+                .to_string(),
+            ),
+            "reduced",
+            1,
+        );
+
+        let token =
+            |access| installation_token(99_992, "jwt", "mixowner", access, &base_url).unwrap();
+        assert_eq!(token(TokenAccess::Full), "full");
+        assert_eq!(token(TokenAccess::ReadContents), "reduced");
+        assert_eq!(token(TokenAccess::Full), "full");
+        found.assert();
+        full.assert();
+        reduced.assert();
+    }
+
+    #[test]
+    fn an_app_without_contents_is_not_given_it() {
+        let installation = Installation {
+            id: 1,
+            permissions: serde_json::json!({"issues": "write"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        assert_eq!(
+            installation
+                .token_request(TokenAccess::ReadContents)
+                .unwrap(),
+            Some(serde_json::json!({"permissions": {"issues": "write"}}))
+        );
+    }
+
+    /// Asking for `contents: read` alone would drop the app's other permissions, and the full
+    /// token is never the way out.
+    #[test]
+    fn an_installation_without_listed_permissions_gives_no_reduced_token() {
+        let mut server = mockito::Server::new();
+        let base_url = server.url();
+        let _found = mock_installation(&mut server, "nolist", "{}");
+        let asked = mock_token(&mut server, mockito::Matcher::Any, "full", 0);
+        let err = installation_token(
+            99_993,
+            "jwt",
+            "nolist",
+            TokenAccess::ReadContents,
+            &base_url,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("lists no permissions"), "{err}");
+        asked.assert();
+    }
+
+    #[test]
+    fn an_agents_token_falls_back_to_the_gh_user() {
+        let mut config = Config::default();
+        config.github.app = Some(GitHubAppConfig {
+            app_id: 12345,
+            client_id: None,
+            private_key_path: "/nonexistent/key.pem".to_string(),
+            installation_id: None,
+        });
+        let res = resolve_agent_app_token(&config, None, "o", TokenAccess::ReadContents);
+        assert!(res.is_fallback());
+        let none = Config::default();
+        let res = resolve_agent_app_token(&none, None, "o", TokenAccess::ReadContents);
+        assert_eq!(res, TokenResolution::NotConfigured);
     }
 
     #[test]
@@ -503,7 +724,7 @@ mod tests {
         // fails at the JWT step (not at the discovery step), proving the
         // cache path is taken.  We can't call get_app_token end-to-end
         // without a real key, so instead we verify discovery skips the mock
-        // by calling discover_installation_id_with_base once and checking
+        // by calling discover_installation_with_base once and checking
         // the cache was populated.
         let mut server = mockito::Server::new();
         let base_url = server.url();
@@ -521,19 +742,19 @@ mod tests {
         let owner = "cachetest";
 
         // First call — hits the mock.
-        let id1 = discover_installation_id_with_base(app_id, "jwt", owner, &base_url).unwrap();
-        assert_eq!(id1, 55555);
+        let found = discover_installation_with_base(app_id, "jwt", owner, &base_url).unwrap();
+        assert_eq!(found.id, 55555);
 
         // Populate the process-level cache as get_app_token would.
         {
-            let mut cache = installation_id_cache().lock().unwrap();
-            cache.insert((app_id, owner.to_string()), id1);
+            let mut cache = installation_cache().lock().unwrap();
+            cache.insert((app_id, owner.to_string()), found.clone());
         }
 
         // Verify the cache now holds the value.
         {
-            let cache = installation_id_cache().lock().unwrap();
-            assert_eq!(cache.get(&(app_id, owner.to_string())), Some(&55555));
+            let cache = installation_cache().lock().unwrap();
+            assert_eq!(cache.get(&(app_id, owner.to_string())), Some(&found));
         }
 
         // The mock was only set up for 1 call; _m.assert() would panic if called twice.

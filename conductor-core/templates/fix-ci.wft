@@ -1,10 +1,11 @@
 ---
 name: fix-ci
 description: Read failing CI logs, fix the code, push, and verify CI goes green
-version: "1.0.0"
+version: "1.1.0"
 target_types:
   - worktree
 hints:
+  - "The agent only commits: an agent step can't push to GitHub unless [agents] can_push in .conductor/pipeline.toml names it. The scripts push and wait, so keep both out of the fix-ci-failures brief. Copy ci-status.sh, wait-for-pr-checks.sh, fmt-fix.sh, approval-outcome.sh and push.sh with the libraries they source, or write your own: ci-status emits the has_failures marker and ci_failures (the failed checks with their links) when CI needs a fix"
   - Check the CI provider (GitHub Actions, CircleCI, Buildkite, etc.) and adapt the fix-ci-failures agent prompt to fetch logs from the right API
   - Look at the repo's CI config to understand which jobs are required vs optional — the agent should prioritize fixing required checks
   - Inspect the most common failure categories (lint, test, build, type check) and tune max_iterations accordingly
@@ -19,13 +20,44 @@ workflow fix-ci {
     group       = "Development"
   }
 
-  do {
-    max_iterations = 3
-    on_max_iter    = fail
+  script ci-status {
+    run     = ".conductor/scripts/ci-status"
+    env     = { PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 3000
+  }
 
-    call fix-ci-failures {
-      output = "fix-ci-failures"
-      as     = "developer"
-    }
-  } while fix-ci-failures.has_failures
+  if ci-status.has_failures {
+    do {
+      max_iterations = 3
+      on_max_iter    = fail
+
+      // Gets ci_failures from the last ci-status step: it commits, and neither pushes nor waits.
+      call fix-ci-failures {
+        output = "fix-ci-failures"
+        as     = "developer"
+      }
+
+      script fmt-fix {
+        run = ".conductor/scripts/fmt-fix"
+        env = { FMT_FIX_ALLOW_FAILURE = "1" }
+      }
+
+      // Fails the run when the agent committed nothing: no failure was this PR's to fix.
+      script ci-fix-committed {
+        run = ".conductor/scripts/approval-outcome"
+        env = { OUTCOME = "fixed" }
+      }
+
+      script push {
+        run = ".conductor/scripts/push"
+        as  = "developer"
+      }
+
+      script ci-status-after-push {
+        run     = ".conductor/scripts/ci-status"
+        env     = { PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }
+        timeout = 3000
+      }
+    } while ci-status-after-push.has_failures
+  }
 }

@@ -21,6 +21,7 @@ paths = ["db/**"]
 [agents]
 isolate = true
 short_cache = false
+can_push = ["sync-docs"]
 
 [cache_ttl]
 implement = "1h"

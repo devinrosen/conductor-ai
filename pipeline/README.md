@@ -553,6 +553,55 @@ Whether a run is isolated is, highest first:
 - A conductor older than 0.27.5 refuses a `pipeline.toml` with an `[agents]` table, as it
   would any unknown table, so upgrade every installed binary before committing one.
 
+### Pushing to GitHub
+
+By default an agent step can't push to GitHub (#4786). The workflow's script steps push, so an
+agent that pushes does it by accident. It can still fetch, commit, push to a local folder, and
+read and comment with `gh`. Script steps and interactive sessions are not affected.
+
+- **git.** Every headless agent, whatever its runtime, starts with git settings in its
+  environment (`GIT_CONFIG_COUNT` and its pairs) that send a push to `https://`, `ssh://` or
+  `git@` to an address no git helper serves. It fails before any network call:
+
+  ```text
+  git: 'remote-agent-push-refused' is not a git command. See 'git --help'.
+  ```
+
+- **`gh` with a bot.** The agent's `GH_TOKEN` has `contents: read` and the app's other
+  permissions unchanged, so it can't push, delete a branch or merge. When GitHub doesn't give
+  such a token, the agent gets none and uses the person's `gh` login, with a warning in its log.
+
+A repo whose own agent has to push names it in `.conductor/pipeline.toml`. That agent gets
+neither the git settings nor the reduced token:
+
+```toml
+[agents]
+can_push = ["sync-docs"]
+```
+
+- **Names** are those the workflow's `call` uses. `conductor pipeline verify-config` warns about
+  a name without an agent file.
+- **Only the registered checkout's file counts**, as for `isolate`: a PR can't allow its own
+  agents. A change takes effect once it is merged and pulled. A file that can't be parsed
+  refuses, with a warning.
+- **The agent's stderr log** says which applies, after the line about isolation: `[conductor]
+  Push to GitHub: refused` or `allowed ([agents] can_push)`.
+- A conductor older than 0.55.0 refuses a `pipeline.toml` with `can_push`, as it would any
+  unknown key, so upgrade every installed binary before committing it.
+
+The limits:
+
+- It stops accidents, not an agent that tries to get around it: the agent could change its own
+  environment.
+- Without a bot, `gh` has all the rights of the person's login, so `gh api` could still delete a
+  branch. Only the git part applies there. The same goes for a runtime other than `claude`, which
+  gets no bot token from conductor.
+- Git prefers a remote's own push address (`remote.<name>.pushurl`) and a longer `pushInsteadOf`
+  or an `insteadOf` alias of the person's over these settings. When such a remote points to a
+  server, a push to it isn't refused, and the agent's log warns with the remote's name.
+- `conductor` commands that push by themselves, such as `conductor worktree delete`, are refused
+  too when an agent runs them.
+
 ## Prompt-cache lifetime
 
 Claude Code writes its prompt cache with a one-hour lifetime, billed at 2× the input price.
