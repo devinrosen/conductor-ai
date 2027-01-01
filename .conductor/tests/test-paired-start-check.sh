@@ -73,6 +73,12 @@ JSON
   printf '%s\n' "$PLAIN_TOML" > "$GH_DIR/toml-main"
 }
 
+# add_issue JSON — adds an issue to the library milestone.
+add_issue() {
+  jq --argjson i "$1" '. + [$i]' "$GH_DIR/library_issues.json" > "$GH_DIR/issues.tmp" \
+    && mv "$GH_DIR/issues.tmp" "$GH_DIR/library_issues.json" || die "jq failed"
+}
+
 check() { # [ENV=VAL...]
   run_script paired-start-check.sh PATH="$BIN:$PATH" CONDUCTOR_HOME="$HOME_DIR" LIBRARY=runkon \
     LIBRARY_VERSION=0.27.0-alpha HOST_VERSION=0.46.0 "$@"
@@ -93,6 +99,37 @@ assert_jq '.paired_library == "runkon" and .paired_library_version == "0.27.0-al
 assert_jq '.paired_library_repo == "acme/runkon" and .paired_host_repo == "acme/host"'
 assert_jq ".paired_library_path == \"$LIB_DIR\""
 assert_jq '.paired_links == "runkon#11 by #900" and .paired_switched == "false"'
+assert_context_contains "No host use: #12 CI only (no-host-use)"
+
+case_begin "an open umbrella and an issue closed as not planned need no host, and the result says why"
+setup
+add_issue '{"number": 13, "title": "events channel", "state": "OPEN", "labels": [{"name": "umbrella"}]}'
+add_issue '{"number": 14, "title": "a script waits", "state": "CLOSED", "stateReason": "NOT_PLANNED", "labels": []}'
+check
+assert_exit 0
+assert_context_contains "No host use: #12 CI only (no-host-use), #13 events channel (umbrella), #14 a script waits (not planned)"
+assert_jq '.paired_links == "runkon#11 by #900"'
+
+case_begin "an issue closed as completed, or open without a label, still needs a host"
+setup
+add_issue '{"number": 15, "title": "done work", "state": "CLOSED", "stateReason": "COMPLETED", "labels": []}'
+check
+assert_refused "no issue in milestone 0.46.0 is blocked by: runkon#15 done work (link the host issue that needs it as blocked by it, or label it no-host-use)"
+setup
+add_issue '{"number": 16, "title": "open work", "state": "OPEN", "labels": [{"name": "qualified"}]}'
+check
+assert_refused "no issue in milestone 0.46.0 is blocked by: runkon#16 open work (link the host issue that needs it as blocked by it, or label it no-host-use)"
+
+case_begin "an umbrella's parts are still checked"
+setup
+add_issue '{"number": 13, "title": "events channel", "state": "OPEN", "labels": [{"name": "umbrella"}]}'
+add_issue '{"number": 17, "title": "a part", "state": "OPEN", "labels": [{"name": "qualified"}]}'
+check
+assert_refused "no issue in milestone 0.46.0 is blocked by: runkon#17 a part"
+case "$STDERR" in *"runkon#13"*) fail "the umbrella #13 is a reason: $STDERR" ;; esac
+blocks 17 0.46.0
+check
+assert_exit 0
 
 case_begin "step 1 reason: a missing host milestone refuses"
 setup
