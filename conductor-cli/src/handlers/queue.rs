@@ -2337,6 +2337,7 @@ mod tests {
                     option: None,
                 },
             ],
+            hand_step: None,
         });
         let text = plain_text(std::slice::from_ref(&failed));
         assert!(

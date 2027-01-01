@@ -454,3 +454,62 @@ fn showing_an_item_writes_nothing() {
     show(&conn, "alpha#3");
     assert_eq!(conn.total_changes(), changes);
 }
+
+/// #4766: after the merge checks refused a branch that isn't the PR head, `queue show` recommended
+/// the same retry, which can't pass. Pushing or dropping the commits comes first now, and the
+/// retry after it says why it waits for that.
+#[test]
+fn a_branch_the_merge_checks_refused_recommends_the_push_before_the_retry() {
+    use crate::test_helpers::{git_fixture, insert_test_worktree, write_fixture};
+    let conn = db();
+    let dir = tempfile::tempdir().unwrap();
+    git_fixture(dir.path(), &["init", "-q"]);
+    write_fixture(dir.path(), "a.txt", "a\n");
+    git_fixture(dir.path(), &["add", "-A"]);
+    git_fixture(dir.path(), &["commit", "-q", "-m", "a hand commit"]);
+    let path = dir.path().to_str().unwrap();
+    insert_test_worktree(&conn, "w1", "r1", "feat-3", path);
+    let item = insert_item(&conn, "r1", "3");
+    park_item(
+        &conn,
+        &item,
+        "not merged: local branch (bbbbbbb) is not the PR head (aaaaaaa): it has 1 commit that \
+         PR #7 lacks (bbbbbbb a hand commit); push them or drop them in the worktree, then retry",
+        ParkedFrom::Merge,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    edit_item(&conn, &item, |item| {
+        item.worktree_id = Some("w1".into());
+    })
+    .unwrap();
+
+    let (json, text) = show(&conn, "alpha#3");
+    let next = json["next"].as_array().unwrap();
+    assert_eq!(
+        next[0]["command"],
+        format!("git -C {path} push origin HEAD:feat/test")
+    );
+    assert_eq!(next[0]["recommended"], true);
+    assert!(next[0]["does"].as_str().unwrap().contains("To drop them instead"));
+    assert_eq!(next[1]["command"], "conductor queue retry alpha#3");
+    assert_eq!(next[1]["recommended"], false);
+    let does = next[1]["does"].as_str().unwrap();
+    assert!(
+        does.contains("refuse until the local branch is the PR head"),
+        "{does}"
+    );
+    assert!(text.contains("push origin HEAD:feat/test"), "{text}");
+
+    // Pushed by hand since: the plain retry is the one to run again.
+    git_fixture(dir.path(), &["update-ref", "refs/remotes/origin/feat/test", "HEAD"]);
+    let (json, _) = show(&conn, "alpha#3");
+    assert_eq!(json["next"][0]["command"], "conductor queue retry alpha#3");
+    assert_eq!(json["next"][0]["recommended"], true);
+    assert_eq!(
+        json["next"][0]["does"],
+        "Runs the merge checks again and merges the PR if they pass."
+    );
+}

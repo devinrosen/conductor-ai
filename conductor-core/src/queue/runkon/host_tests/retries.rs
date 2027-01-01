@@ -937,3 +937,265 @@ mod fix_from_note {
         assert_eq!(f.item(1).fix_from_note, None);
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Continuing a fix that a merge run committed and didn't push (#4766)
+// ---------------------------------------------------------------------------------------
+
+mod continue_fix {
+    use super::*;
+    use crate::queue::runner::{CONTINUE_FIX_INPUT, PREPARE_WORKFLOW};
+    use crate::queue::{retry_item, retry_plan, IssueCloser, RetryAction, RetryRequest};
+    use crate::test_helpers::{git_fixture, git_rev, insert_test_step_output, write_fixture};
+
+    struct NoClose;
+
+    impl IssueCloser for NoClose {
+        fn close_issue(&self, _: &str, issue: &str, _: &str) -> Result<()> {
+            panic!("closed issue {issue} unexpectedly")
+        }
+    }
+
+    /// The worktree of an item, as a merge run left it: the PR head `head` with the fix agent's
+    /// commit `fix` on top, committed and not pushed.
+    struct Checkout {
+        dir: tempfile::TempDir,
+        head: String,
+        fix: String,
+    }
+
+    impl Checkout {
+        fn commit(dir: &Path, file: &str, text: &str, message: &str) -> String {
+            write_fixture(dir, file, text);
+            git_fixture(dir, &["add", "-A"]);
+            git_fixture(dir, &["commit", "-q", "-m", message]);
+            git_rev(dir, "HEAD")
+        }
+    }
+
+    impl Fixture {
+        /// Give alpha a `prepare-merge` that declares the continue_fix input, or not with
+        /// `continues` false (a pipeline base from before it).
+        fn continue_workflow(&self, continues: bool) {
+            let dir = self.alpha_dir.path().join(".conductor/workflows");
+            std::fs::create_dir_all(&dir).unwrap();
+            let input = if continues {
+                "    continue_fix default = \"\"\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                dir.join(format!("{PREPARE_WORKFLOW}.wf")),
+                format!(
+                    "workflow {PREPARE_WORKFLOW} {{\n  meta {{\n    description = \"test\"\n    \
+                     trigger = \"manual\"\n    targets = [\"worktree\"]\n  }}\n  inputs {{\n    \
+                     sign_off default = \"false\"\n{input}  }}\n  script check {{\n    \
+                     run = \"true.sh\"\n  }}\n}}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        /// Item 1's `prepare-merge` run is interrupted between the fix commit and the push: its
+        /// `fix-failed-verification` child recorded the fix at check-acceptance-fix, its verify
+        /// ended without a result and push-acceptance-fix never ran. The item's worktree is the
+        /// PR head with the fix on top. Returns the checkout and the fix run.
+        fn interrupted_before_the_push(&self, continues: bool) -> (Checkout, String) {
+            self.continue_workflow(continues);
+            let prepare = self.to_preparing(1);
+            let dir = tempfile::tempdir().unwrap();
+            git_fixture(dir.path(), &["init", "-q"]);
+            let head = Checkout::commit(dir.path(), "a.txt", "feature\n", "feature");
+            let fix = Checkout::commit(dir.path(), "a.txt", "fixed\n", "fix: the failed criterion");
+            let worktree = self.item(1).worktree_id.unwrap();
+            self.conn
+                .execute(
+                    "UPDATE worktrees SET path = ?2 WHERE id = ?1",
+                    [worktree.as_str(), dir.path().to_str().unwrap()],
+                )
+                .unwrap();
+
+            let fix_run = format!("{prepare}-fix");
+            crate::test_helpers::insert_test_wf_run(
+                &self.conn,
+                &fix_run,
+                "fix-failed-verification",
+                "failed",
+                Some("Step failed"),
+            );
+            let inputs = serde_json::json!({
+                "head_sha": head, "pr_number": "7", "base_branch": "main", "linked_issues": "",
+                "first_verification": "{\"failed_criteria\":[]}", "person_note": "", "sent_back": "",
+            });
+            self.conn
+                .execute(
+                    "UPDATE workflow_runs SET parent_workflow_run_id = ?2, inputs = ?3 WHERE id = ?1",
+                    [fix_run.as_str(), prepare.as_str(), inputs.to_string().as_str()],
+                )
+                .unwrap();
+            let commits = serde_json::json!([{"sha": fix, "subject": "fix: the failed criterion"}]);
+            let recorded = serde_json::json!({
+                "markers": [], "context": "The fix is safe to build and test.",
+                "fix_report": "{\"fixes\":[],\"test_changes\":[],\"summary\":\"s\"}",
+                "fix_head": fix, "fix_commits": commits.to_string(),
+            });
+            insert_test_step_output(
+                &self.conn,
+                &format!("{fix_run}-check"),
+                &fix_run,
+                "check-acceptance-fix",
+                "script",
+                1,
+                "2026-01-01T00:00:01Z",
+                "[]",
+                &recorded.to_string(),
+            );
+            insert_test_wf_step(
+                &self.conn,
+                &format!("{fix_run}-verify"),
+                &fix_run,
+                "workflow:verify",
+                "workflow",
+                "failed",
+                2,
+                "2026-01-01T00:00:02Z",
+                None,
+                Some("the run ended"),
+            );
+            self.fail_step(
+                &prepare,
+                "workflow:fix-failed-verification",
+                "Sub-workflow 'fix-failed-verification' failed",
+                0,
+            );
+            self.settle();
+            assert_eq!(self.state(1), QueueState::Parked);
+            assert_eq!(self.item(1).parked_from, Some(ParkedFrom::Merge));
+            (Checkout { dir, head, fix }, fix_run)
+        }
+
+        /// The recommended retry, the one `queue show` and `queue status` name, without options.
+        fn retries_as_recommended(&self) {
+            let outcome = retry_item(
+                &self.conn,
+                "alpha#1",
+                &RetryRequest::Default,
+                &NoClose,
+                crate::queue::Actor::Person,
+            )
+            .unwrap();
+            assert_eq!(outcome.action, RetryAction::MergeAgain);
+            self.settle();
+        }
+    }
+
+    fn continue_input(f: &Fixture) -> Option<serde_json::Value> {
+        let launches = f.launches_of(PREPARE_WORKFLOW);
+        let last = launches.last().unwrap();
+        last.inputs
+            .get(CONTINUE_FIX_INPUT)
+            .map(|v| serde_json::from_str(v).unwrap())
+    }
+
+    /// The test of an interruption between the fix commit and the push: the retry `queue show`
+    /// recommends says it continues the fix, names the commit, and its launch passes the recorded
+    /// fix to `prepare-merge`, which verifies, pushes and reviews it before the merge checks.
+    #[test]
+    fn an_interruption_between_the_fix_commit_and_the_push_is_continued_by_the_recommended_retry(
+    ) {
+        let f = Fixture::split(1, 1);
+        let (checkout, fix_run) = f.interrupted_before_the_push(true);
+
+        let plan = retry_plan(&f.conn, &f.item(1)).unwrap().unwrap();
+        assert_eq!(plan.command("alpha#1"), "conductor queue retry alpha#1");
+        let again = plan.recommended().unwrap();
+        assert_eq!(again.action, RetryAction::MergeAgain);
+        assert!(
+            again.description.starts_with(&format!(
+                "Continues the fix that run {fix_run} committed and didn't push: builds and tests \
+                 its unpushed commits `{}` fix: the failed criterion, pushes them, reviews them",
+                &checkout.fix[..7]
+            )),
+            "{}",
+            again.description
+        );
+        assert_eq!(plan.hand_step, None);
+
+        f.retries_as_recommended();
+        assert_eq!(f.state(1), QueueState::Preparing);
+        let input = continue_input(&f).expect("the launch continues the fix");
+        assert_eq!(input["run_id"], fix_run.as_str());
+        assert_eq!(input["head_sha"], checkout.head.as_str());
+        assert_eq!(input["fix_head"], checkout.fix.as_str());
+        assert_eq!(input["pr_number"], "7");
+        let commits: serde_json::Value =
+            serde_json::from_str(input["fix_commits"].as_str().unwrap()).unwrap();
+        assert_eq!(commits[0]["subject"], "fix: the failed criterion");
+        // The first preparation had nothing to continue.
+        assert_eq!(
+            f.launches_of(PREPARE_WORKFLOW)[0]
+                .inputs
+                .get(CONTINUE_FIX_INPUT),
+            None
+        );
+    }
+
+    /// A commit that isn't the fix's is refused as before: the retry isn't offered as a
+    /// continuation, its description names the commits, a step by hand comes first, and the launch
+    /// passes nothing.
+    #[test]
+    fn a_commit_the_fix_didnt_make_is_not_continued() {
+        let f = Fixture::split(1, 1);
+        let (checkout, fix_run) = f.interrupted_before_the_push(true);
+        let mine = Checkout::commit(checkout.dir.path(), "b.txt", "b\n", "a hand commit");
+
+        let plan = retry_plan(&f.conn, &f.item(1)).unwrap().unwrap();
+        let again = plan.recommended().unwrap();
+        assert_eq!(again.action, RetryAction::MergeAgain);
+        let text = &again.description;
+        assert!(
+            text.starts_with(
+                "Runs the merge checks again, which refuse until the local branch is the PR head"
+            ),
+            "{text}"
+        );
+        assert!(text.contains(&format!("run {fix_run} committed can't be continued")), "{text}");
+        assert!(text.contains(&format!("`{}` a hand commit", &mine[..7])), "{text}");
+        let step = plan.hand_step.expect("a step by hand");
+        assert!(step.command.ends_with("push origin HEAD:feat/test"), "{}", step.command);
+        assert!(step.does.contains(&format!("reset --hard {}", &checkout.head[..7])));
+
+        f.retries_as_recommended();
+        assert_eq!(continue_input(&f), None);
+    }
+
+    /// A branch that diverged from the PR head the fix was made on is refused too.
+    #[test]
+    fn a_diverged_branch_is_not_continued() {
+        let f = Fixture::split(1, 1);
+        let (checkout, _) = f.interrupted_before_the_push(true);
+        let dir = checkout.dir.path();
+        git_fixture(dir, &["checkout", "-q", "--orphan", "other"]);
+        Checkout::commit(dir, "c.txt", "c\n", "another history");
+
+        let plan = retry_plan(&f.conn, &f.item(1)).unwrap().unwrap();
+        let text = &plan.recommended().unwrap().description;
+        assert!(text.contains("diverged from the PR head"), "{text}");
+        assert!(plan.hand_step.is_some());
+
+        f.retries_as_recommended();
+        assert_eq!(continue_input(&f), None);
+    }
+
+    /// A pipeline base whose `prepare-merge` has no continue_fix input runs a plain merge again,
+    /// which refuses the branch with its commits named.
+    #[test]
+    fn a_prepare_merge_without_the_input_gets_none() {
+        let f = Fixture::split(1, 1);
+        // Kept until the end: the worktree is still the fix at the launch.
+        let (_checkout, _) = f.interrupted_before_the_push(false);
+        f.retries_as_recommended();
+        assert_eq!(f.state(1), QueueState::Preparing);
+        assert_eq!(continue_input(&f), None);
+    }
+}

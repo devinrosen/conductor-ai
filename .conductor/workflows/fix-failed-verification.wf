@@ -21,29 +21,48 @@ workflow fix-failed-verification {
     person_note        default = ""
     // prepare-merge's: why the PR is prepared again (#4351). For the agents' briefs.
     sent_back          default = ""
+    // The fix an earlier run committed and didn't push (#4766), as the queue recorded it from
+    // that run's check-acceptance-fix (JSON, continue-fix.sh): prepare-merge's continue-fix passes
+    // it on. With it, the fix agent and check-acceptance-fix are skipped, and the recorded commits
+    // are built, tested, pushed and reviewed as after an uninterrupted fix.
+    continue_fix       default = ""
   }
 
-  // A separate agent from the verifier. It fixes the failures or declines (a person or a
-  // decision is needed, the cause isn't in the PR, or it is unclear) and commits nothing.
-  call fix-acceptance {
-    output  = "fix-acceptance"
-    as      = "developer"
-    retries = 1
-    with    = ["developer-context"]
-  }
-
-  // A declined or unsafe fix (review-pipeline or verification files, a merge commit, a dirty
-  // tree) stops the run, pushes nothing and puts the checkout back on head_sha. One decline
-  // doesn't stop it (#4171): `unclear` on the only failure, with every check passed, puts the
-  // checkout back and emits accept_unverified, and verify-and-merge asks a person at
-  // human_review instead. With person_note every decline stops.
-  script check-acceptance-fix {
-    run = ".conductor/scripts/acceptance-fix"
+  // Without continue_fix it emits nothing. With it, it checks that the checkout is still the
+  // recorded fix on top of head_sha, and emits the continued marker and the recorded fix_report
+  // (and fix_head and fix_commits), which push-acceptance-fix reads as after check-acceptance-fix.
+  script continued-fix {
+    run = ".conductor/scripts/continue-fix"
     as  = "developer"
-    env = { STAGE = "check" PRIOR_OUTPUT = "{{prior_output}}" FIRST_VERIFICATION = "{{first_verification}}" PERSON_NOTE = "{{person_note}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }
+    env = { CONTINUE_FIX = "{{continue_fix}}" DRY_RUN = "{{dry_run}}" }
   }
 
-  // Nothing to build, push or review when the criterion goes to a person.
+  unless continued-fix.continued {
+    // A separate agent from the verifier. It fixes the failures or declines (a person or a
+    // decision is needed, the cause isn't in the PR, or it is unclear) and commits nothing.
+    call fix-acceptance {
+      output  = "fix-acceptance"
+      as      = "developer"
+      retries = 1
+      with    = ["developer-context"]
+    }
+
+    // A declined or unsafe fix (review-pipeline or verification files, a merge commit, a dirty
+    // tree) stops the run, pushes nothing and puts the checkout back on head_sha. One decline
+    // doesn't stop it (#4171): `unclear` on the only failure, with every check passed, puts the
+    // checkout back and emits accept_unverified, and verify-and-merge asks a person at
+    // human_review instead. With person_note every decline stops. A safe fix is recorded
+    // (fix_head and fix_commits, #4766), so that a retry can continue it if the run ends before
+    // the push.
+    script check-acceptance-fix {
+      run = ".conductor/scripts/acceptance-fix"
+      as  = "developer"
+      env = { STAGE = "check" PRIOR_OUTPUT = "{{prior_output}}" FIRST_VERIFICATION = "{{first_verification}}" PERSON_NOTE = "{{person_note}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }
+    }
+  }
+
+  // Nothing to build, push or review when the criterion goes to a person. A continued fix never
+  // ran check-acceptance-fix, which reads as no marker.
   unless check-acceptance-fix.accept_unverified {
     // Build and test the fix, with its own fix-verify attempts. Failures left fail the run, and
     // the fix commits stay local and unpushed.

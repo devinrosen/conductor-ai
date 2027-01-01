@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.18.0
+// Generated from template: prepare-merge v1.19.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -39,6 +39,39 @@ workflow prepare-merge {
     // queue passes it when this input exists; the agents that resolve a conflict, fix a failure
     // or verify again see it. Empty on a first preparation and outside the queue.
     sent_back default = ""
+    // The fix after a failed verification that an earlier run committed and didn't push (#4766):
+    // the milestone queue passes it, as that run recorded it, with the merge again that `queue
+    // retry` recommends when the checkout is still that fix on top of the PR head. The
+    // continue-fix block below then builds, tests, pushes and reviews it before the checks.
+    continue_fix default = ""
+  }
+
+  // An interrupted fix (#4766): a run that ended between fix-failed-verification's commit and its
+  // push leaves the branch ahead of the PR, and check-pr-ready would refuse it. With continue_fix,
+  // continue-fix checks that the checkout is still exactly the recorded fix (it stops, naming the
+  // commits, otherwise, and resets nothing) and emits continue_fix with the fix run's inputs,
+  // prefixed with continue_. fix-failed-verification then skips its agent, and verify builds and
+  // tests the recorded commits; a failure fails the run as after any fix, with the commits still
+  // local. Otherwise it pushes them with its comment and reviews them, and check-pr-ready goes on
+  // from the pushed head as in any run. Without continue_fix it emits nothing.
+  script continue-fix {
+    run = ".conductor/scripts/continue-fix"
+    env = { CONTINUE_FIX = "{{continue_fix}}" DRY_RUN = "{{dry_run}}" }
+  }
+
+  if continue-fix.continue_fix {
+    call workflow fix-failed-verification {
+      inputs {
+        head_sha           = "{{continue_head_sha}}"
+        pr_number          = "{{continue_pr_number}}"
+        base_branch        = "{{continue_base_branch}}"
+        linked_issues      = "{{continue_linked_issues}}"
+        first_verification = "{{continue_first_verification}}"
+        person_note        = "{{continue_person_note}}"
+        sent_back          = "{{sent_back}}"
+        continue_fix       = "{{continue_fix}}"
+      }
+    }
   }
 
   script check-pr-ready {

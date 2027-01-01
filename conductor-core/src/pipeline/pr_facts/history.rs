@@ -34,6 +34,56 @@ pub(super) fn local_head(repo: &Path) -> Result<String, String> {
     git(repo, &["rev-parse", "HEAD"]).map(|out| out.trim().to_string())
 }
 
+/// How the commit checked out at `repo` differs from `pr_head` (#4766): the commits `pr_head`
+/// lacks, oldest first, and the counts both ways. `None` when git can't tell, for example when
+/// `pr_head` isn't in the object store.
+pub(super) fn local_ahead(repo: &Path, pr_head: &str) -> Option<super::LocalAhead> {
+    if !is_sha(pr_head) {
+        return None;
+    }
+    git(repo, &["cat-file", "-e", &format!("{pr_head}^{{commit}}")]).ok()?;
+    let counts = git(
+        repo,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{pr_head}...HEAD"),
+        ],
+    )
+    .ok()?;
+    let mut counts = counts.split_whitespace().map(str::parse::<u32>);
+    let (Some(Ok(behind)), Some(Ok(ahead))) = (counts.next(), counts.next()) else {
+        return None;
+    };
+    let log = git(
+        repo,
+        &[
+            "log",
+            "--reverse",
+            "--format=%H%x1f%s",
+            &format!("{pr_head}..HEAD"),
+        ],
+    )
+    .ok()?;
+    let commits = log
+        .lines()
+        .filter_map(|line| {
+            let (sha, subject) = line.split_once('\u{1f}')?;
+            Some(super::LocalCommit {
+                sha: sha.to_string(),
+                subject: subject.to_string(),
+            })
+        })
+        .take(super::MAX_LOCAL_COMMITS)
+        .collect();
+    Some(super::LocalAhead {
+        commits,
+        ahead,
+        behind,
+    })
+}
+
 /// Whether the branch has the recipe at `path`. Only a missing one needs the history.
 pub(super) fn verify_recipe(
     repo: &Path,

@@ -216,6 +216,49 @@ class ThePr(RulesTest):
             "could not read the commit checked out here: no HEAD",
         )
 
+    def test_a_branch_ahead_names_its_commits_and_how_to_push_or_drop_them_4766(self) -> None:
+        """#4766: the refusal said only "pull or push first", and named no commit."""
+        document = facts(local_head=OLD)
+        document["local_ahead"] = {
+            "commits": [{"sha": OLD, "subject": "fix: the failed criterion"}],
+            "ahead": 1,
+            "behind": 0,
+        }
+        self.refuses(
+            document,
+            "head_pushed",
+            "local branch (bbbbbbb) is not the PR head (aaaaaaa): it has 1 commit that PR #7 "
+            "lacks (bbbbbbb fix: the failed criterion); push them "
+            "(`git push origin HEAD:feat/x`) or drop them (`git reset --hard aaaaaaa`) in the "
+            "worktree, then retry",
+        )
+        document["local_ahead"]["ahead"] = 12
+        self.refuses(document, "head_pushed", "12 commits", "fix: the failed criterion and 11 more")
+
+    def test_a_diverged_branch_names_both_sides_4766(self) -> None:
+        document = facts(local_head=OLD)
+        document["local_ahead"] = {
+            "commits": [{"sha": OLD, "subject": "a hand commit"}],
+            "ahead": 1,
+            "behind": 2,
+        }
+        self.refuses(
+            document,
+            "head_pushed",
+            "is not the PR head (aaaaaaa): they diverged, the branch has 1 commit the PR lacks "
+            "(bbbbbbb a hand commit) and lacks 2 commits of PR #7",
+            "`git reset --hard aaaaaaa`",
+        )
+
+    def test_without_local_ahead_the_refusal_keeps_its_old_text(self) -> None:
+        document = facts(local_head=OLD)
+        document["local_ahead"] = None
+        self.refuses(
+            document,
+            "head_pushed",
+            "local branch (bbbbbbb) is not the PR head (aaaaaaa); pull or push first",
+        )
+
 
 class TheVerifyRecipe(RulesTest):
     def test_a_repo_without_one_refuses_and_names_the_path(self) -> None:

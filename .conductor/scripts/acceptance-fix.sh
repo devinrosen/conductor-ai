@@ -6,7 +6,9 @@
 #   (fixed false: a person or a decision is needed, the cause isn't in the PR, or it is
 #   unclear) or when the fix is unsafe (below). Otherwise emits fix_report, the agent's fixes and
 #   test changes as a JSON string, for the push stage's PR comment: by then prior_output is
-#   verify's.
+#   verify's. It also records the fix (#4766): fix_head, the full HEAD after the agent, and
+#   fix_commits, a JSON string of [{sha, subject}] for HEAD_SHA..HEAD, oldest first. The queue reads
+#   them when the run ends before the push, and a retry continues that fix (continue-fix.sh).
 #   One decline goes to a person instead (#4171): the agent declined `unclear` (it couldn't show
 #   whether the criterion holds) and FIRST_VERIFICATION, post-verification.sh's
 #   first_verification, has exactly one failed criterion, no failed check and incomplete_checks
@@ -218,8 +220,11 @@ if [ "${STAGE}" = "check" ]; then
       fixes: [ (.fixes // []) | if type == "array" then .[] else empty end | select(type == "object") ],
       test_changes: [ (.test_changes // []) | if type == "array" then .[] else empty end | select(type == "object") ],
       summary: ((.summary // "") | tostring) }') || fail "could not read the fixing agent's fixes"
-  emit "$(jq -nc --arg report "${REPORT}" --arg n "${N}" --arg sha "${HEAD:0:7}" \
-    '{markers: [], context: "The fix (\($n) commit(s), head \($sha)) is safe to build and test.", fix_report: $report}')"
+  FIX_COMMITS=$(git log --reverse --format='%H%x1f%s' "${HEAD_SHA}..HEAD" \
+    | jq -Rsc '[split("\n")[] | select(length > 0) | split("\u001f") | {sha: .[0], subject: (.[1] // "")}]') \
+    || fail "could not list the fix commits"
+  emit "$(jq -nc --arg report "${REPORT}" --arg n "${N}" --arg head "${HEAD}" --arg commits "${FIX_COMMITS}" \
+    '{markers: [], context: "The fix (\($n) commit(s), head \($head[0:7])) is safe to build and test.", fix_report: $report, fix_head: $head, fix_commits: $commits}')"
 fi
 
 # --- STAGE=push ---

@@ -3110,6 +3110,9 @@ run, so `queue.empty` doesn't fire while its mark counts (#3877).
   next poll) and a new run starts in the same worktree.
 - An item that failed in `verify-and-merge` runs it again (`approved`). `--from-step` doesn't apply
   to it.
+- An item whose merge run ended between the fix after a failed verification and its push runs
+  its merge again as well, and that merge continues the fix (see [Continuing an interrupted
+  fix](#continuing-an-interrupted-fix)).
 - An item whose merge stopped at the `human_review` gate a person rejected with a note is fixed
   from the note with `--fix-from-note` (see [Fixing from a gate's note](#fixing-from-a-gates-note)).
   Without it, it runs the merge again as above.
@@ -3182,6 +3185,47 @@ the item's `retry.options` list `fix_from_note` first (#4251). `conductor queue 
 
 A bare `conductor queue retry` of such an item still runs the merge again: it never starts an
 agent round nobody asked for.
+
+#### Continuing an interrupted fix
+
+`fix-failed-verification` commits its fix, builds and tests it with `verify`, and only then
+pushes it. A merge run that ends in between (the machine slept, the process died, `verify` ran out
+of time) leaves the worktree one or more commits ahead of the PR, and a plain merge again would
+only refuse at `check-pr-ready`: the local branch is not the PR head. Since #4766 the retry that
+`queue show` recommends, `conductor queue retry <ticket>`, carries on from that fix instead:
+
+- **When.** `check-acceptance-fix` records each safe fix in its output: `fix_head`, the commit
+  after the fix, and `fix_commits`. The queue looks for the newest `fix-failed-verification` run in
+  the tree of the item's last merge run (its `prepare-merge` run, or `verify-and-merge` in a repo
+  without the split) that recorded a fix and never completed `push-acceptance-fix`. The fix is
+  continued only while the worktree is exactly that: `HEAD` is `fix_head`, the PR head the fix was
+  made on is an ancestor of it, no merge is in progress and the tree is clean. The queue tells the
+  fix agent's commits from any other by what the run recorded, never by a commit's author or
+  message.
+- **What the retry says.** Its action is still `merge_again`, with no new option or `--json` field.
+  Its description says that it continues the fix and names the unpushed commits: "Continues the
+  fix that run `<id>` committed and didn't push: builds and tests its unpushed commits `915bea2`
+  fix: …, pushes them, reviews them, runs the merge checks again and merges the PR if they pass."
+- **What it does.** The runner checks the worktree again when it launches `prepare-merge` (or
+  `verify-and-merge`), and passes the recorded fix as the `continue_fix` input when the workflow
+  declares it. `prepare-merge`'s first step, `continue-fix`, checks the checkout once more, and
+  calls `fix-failed-verification` with the recorded inputs. That run skips its agent and
+  `check-acceptance-fix`, and `verify` builds and tests the commits. A `verify` that fails fails
+  the run, with the commits still local, as after any fix. Otherwise `push-acceptance-fix` pushes
+  them (after the same safety checks) with its PR comment, the new commits are reviewed, and
+  `check-pr-ready` goes on from the pushed head as in any preparation.
+- **Anything else is refused as before:** other local commits (a person's, or those `verify`'s own
+  fix agents made before the interruption, which no run recorded), a branch that diverged from the
+  PR head, uncommitted changes, or a fix from before #4766, which recorded nothing. The merge
+  check's refusal then names the commits the PR lacks, from the `local_ahead` fact, and a next
+  step that can succeed: push them (`git push origin HEAD:<branch>`) or drop them (`git reset
+  --hard <PR head>`) in the worktree, then retry. For such an item `queue show` recommends that step
+  by hand first, with the worktree's path and branch, and lists the retry after it, whose
+  description says it refuses until the branch is the PR head. Once the worktree's
+  `origin/<branch>` is its `HEAD` again, the plain retry is the recommended one.
+- A pipeline base older than the `continue_fix` input (`prepare-merge` 1.19.0, `verify-and-merge`
+  2.2.0) gets no input, with a warning in the runner's log, and its merge again refuses the branch
+  as above.
 
 **From the app.** `POST /api/queue/{item_id}/retry` of the API server does the same retries. It takes
 an entry's `option`, or without one does the recommended retry, and refuses one that no longer

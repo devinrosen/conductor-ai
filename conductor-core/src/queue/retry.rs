@@ -33,6 +33,14 @@
 //! ([`super::runkon::item::FinishedRun`]), so reading the options asks GitHub nothing; the item
 //! stays parked until someone retries it.
 //!
+//! An item whose merge run ended between the fix after a failed verification and its push (#4766)
+//! is retried with the same merge again: when the worktree is still exactly the fix that run
+//! recorded, on top of the PR head, the merge again continues it (builds, tests, pushes and
+//! reviews it before the checks), and its description says so and names the commits
+//! ([`super::interrupted_fix`]). A branch ahead of the PR in any other way is refused as before;
+//! then the plan carries a [`HandStep`] (push the commits, or drop them) that `queue show`
+//! recommends before the retry, which can't pass until it is done.
+//!
 //! A retry can also wait for another item to merge first
 //! ([`retry_item_after`](super::retry_item_after), #3877): the rules are in [`super::after`]. A
 //! retry ends a being-fixed mark.
@@ -43,6 +51,9 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::check;
+use super::interrupted_fix::{
+    fix_state, named_commits, short, FixState, InterruptedFix, LocalCommit, HEAD_NOT_PUSHED,
+};
 use super::ops::RetryMade;
 use super::parking::{park_kind, ParkKind};
 use super::runkon::mapping::runkon_option;
@@ -168,9 +179,30 @@ impl RetryOption {
 pub struct RetryPlan {
     /// The recommended one first. Never empty.
     pub options: Vec<RetryOption>,
+    /// What a person has to do by hand before the merge again can pass (#4766): its branch has
+    /// commits the PR lacks that no retry may push. `queue show` puts it first. Not in the JSON:
+    /// the options are the same as without it.
+    #[serde(skip)]
+    pub hand_step: Option<HandStep>,
+}
+
+/// A command a person runs by hand before a retry (#4766).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandStep {
+    pub command: String,
+    /// What it does, in a sentence for a person.
+    pub does: String,
 }
 
 impl RetryPlan {
+    /// The plan of `options`, with no step by hand.
+    fn new(options: Vec<RetryOption>) -> Self {
+        RetryPlan {
+            options,
+            hand_step: None,
+        }
+    }
+
     pub fn recommended(&self) -> Option<&RetryOption> {
         self.options.first()
     }
@@ -211,7 +243,8 @@ impl RetryPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetryRequest {
     /// `conductor queue retry` without options (#4450): run the merge checks again for an item
-    /// the merge lane parked, check a not-ready one again, start over one whose run found it
+    /// the merge lane parked (continuing a fix its last merge run committed and didn't push,
+    /// #4766), check a not-ready one again, start over one whose run found it
     /// already fixed, and resume any other failed run from the recommended step. A run that
     /// can't be resumed is refused with the reason and `--start-over`.
     Default,
@@ -499,6 +532,34 @@ struct RetryFacts {
     has_worktree: bool,
     /// Whether [`finished_run_offered`] offers its finished run.
     finished_run: bool,
+    /// For an item the merge lane parked: what a merge again finds of local commits the PR lacks
+    /// (#4766).
+    merge_fix: Option<MergeFix>,
+}
+
+/// What a merge again of a merge-lane item finds of local commits the PR lacks (#4766).
+#[derive(Debug, Clone)]
+enum MergeFix {
+    /// The fix its last merge run committed and didn't push, which the merge again continues.
+    Continue {
+        fix: InterruptedFix,
+        commits: Vec<LocalCommit>,
+    },
+    /// Commits a merge again would refuse until a person pushes or drops them: a recorded fix
+    /// that can't be continued (`fix` and `reason`), or the last merge refused a branch that isn't
+    /// the PR head ([`HEAD_NOT_PUSHED`]).
+    Refused {
+        fix: Option<(InterruptedFix, String)>,
+        commits: Vec<LocalCommit>,
+        worktree: WorktreeAt,
+    },
+}
+
+/// Where an item's worktree is, for a step by hand.
+#[derive(Debug, Clone)]
+struct WorktreeAt {
+    path: String,
+    branch: String,
 }
 
 /// The [`RetryFacts`] of each of `items` that has a plan, by item ID, in a fixed number of
@@ -532,6 +593,7 @@ fn retry_facts(
     }
     let source_types = ticket_source_types(conn, &tickets)?;
     let gate_notes = gate_notes_in(conn, &notes)?;
+    let merge_fixes = merge_fixes(conn, items)?;
     let worktrees = existing_worktrees(
         conn,
         &run_lane
@@ -577,6 +639,7 @@ fn retry_facts(
                     .as_deref()
                     .is_some_and(|id| worktrees.contains(id)),
                 finished_run: finished.contains(item.id.as_str()),
+                merge_fix: merge_fixes.get(&item.id).cloned(),
             };
             (item.id.clone(), facts)
         })
@@ -592,15 +655,12 @@ fn plan_of(item: &QueueItem, facts: &RetryFacts) -> Option<RetryPlan> {
         Some(ParkKind::AlreadyFixed) => return Some(already_fixed_plan(facts)),
         // A settling item (#4220) is checked again at once, as a not-ready one.
         Some(ParkKind::NotReady | ParkKind::Settling) => {
-            return Some(RetryPlan {
-                options: vec![RetryOption::new(
-                    RetryAction::CheckAgain,
-                    None,
-                    "Checks the ticket again, even if it didn't change. Editing or commenting on \
-                     the ticket checks it again too, and `conductor queue approve` starts it \
-                     anyway.",
-                )],
-            })
+            return Some(RetryPlan::new(vec![RetryOption::new(
+                RetryAction::CheckAgain,
+                None,
+                "Checks the ticket again, even if it didn't change. Editing or commenting on the \
+                 ticket checks it again too, and `conductor queue approve` starts it anyway.",
+            )]))
         }
         _ => return None,
     }
@@ -615,12 +675,9 @@ fn plan_of(item: &QueueItem, facts: &RetryFacts) -> Option<RetryPlan> {
                  the gate again if needed.",
             ));
         }
-        options.push(RetryOption::new(
-            RetryAction::MergeAgain,
-            None,
-            "Runs the merge checks again and merges the PR if they pass.",
-        ));
-        return Some(RetryPlan { options });
+        let (again, hand_step) = merge_again_of(facts.merge_fix.as_ref());
+        options.push(RetryOption::new(RetryAction::MergeAgain, None, again));
+        return Some(RetryPlan { options, hand_step });
     }
     let mut options = Vec::new();
     // A run that completed after the park is taken on first (#4524).
@@ -664,7 +721,168 @@ fn plan_of(item: &QueueItem, facts: &RetryFacts) -> Option<RetryPlan> {
             "Starts the ticket over with a new run."
         },
     ));
-    Some(RetryPlan { options })
+    Some(RetryPlan::new(options))
+}
+
+/// The description of a merge again, and the step a person takes by hand first when the merge
+/// checks would refuse (#4766).
+fn merge_again_of(found: Option<&MergeFix>) -> (String, Option<HandStep>) {
+    match found {
+        None => (
+            "Runs the merge checks again and merges the PR if they pass.".to_string(),
+            None,
+        ),
+        Some(MergeFix::Continue { fix, commits }) => (
+            format!(
+                "Continues the fix that run {} committed and didn't push: builds and tests its \
+                 unpushed commits {}, pushes them, reviews them, runs the merge checks again and \
+                 merges the PR if they pass.",
+                fix.run_id,
+                named_commits(commits)
+            ),
+            None,
+        ),
+        Some(MergeFix::Refused {
+            fix,
+            commits,
+            worktree,
+        }) => {
+            let why = match fix {
+                Some((fix, reason)) => format!(
+                    "the fix that run {} committed can't be continued ({reason}), and the local \
+                     branch has commits the PR lacks: {}",
+                    fix.run_id,
+                    named_commits(commits)
+                ),
+                None if commits.is_empty() => {
+                    "the local branch has commits the PR lacks, which the last refusal names"
+                        .to_string()
+                }
+                None => format!(
+                    "the local branch has commits the PR lacks: {}",
+                    named_commits(commits)
+                ),
+            };
+            let to_drop = match fix {
+                Some((fix, _)) => format!(
+                    "`git -C {} reset --hard {}`",
+                    worktree.path,
+                    short(&fix.head_sha)
+                ),
+                None => "a reset of the worktree to the PR head".to_string(),
+            };
+            (
+                format!(
+                    "Runs the merge checks again, which refuse until the local branch is the PR \
+                     head: {why}. Push them or drop them by hand first, then this merges the PR \
+                     if the checks pass."
+                ),
+                Some(HandStep {
+                    command: format!(
+                        "git -C {} push origin HEAD:{}",
+                        worktree.path, worktree.branch
+                    ),
+                    does: format!(
+                        "Pushes the local commits the PR lacks, so the merge checks can pass; \
+                         then retry. To drop them instead: {to_drop}."
+                    ),
+                }),
+            )
+        }
+    }
+}
+
+/// [`MergeFix`] of each of `items` the merge lane parked that has one, by item ID. Git runs only
+/// for an item whose last merge run recorded a fix it didn't push, or whose park reason is the
+/// refusal of a branch that isn't the PR head.
+fn merge_fixes(conn: &Connection, items: &[&QueueItem]) -> Result<HashMap<String, MergeFix>> {
+    let merge_lane: Vec<&QueueItem> = items
+        .iter()
+        .copied()
+        .filter(|&item| {
+            lane(item) == ParkedFrom::Merge
+                && matches!(
+                    park_kind(item),
+                    Some(ParkKind::Failed | ParkKind::BeingFixed | ParkKind::TransientRetry)
+                )
+        })
+        .collect();
+    if merge_lane.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let roots: Vec<&str> = merge_lane.iter().copied().filter_map(gate_tree_run).collect();
+    let fixes = super::interrupted_fix::recorded_fixes(conn, &roots)?;
+    fn head_not_pushed(item: &QueueItem) -> bool {
+        item.parked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains(HEAD_NOT_PUSHED))
+    }
+    let asks: Vec<&QueueItem> = merge_lane
+        .into_iter()
+        .filter(|&item| {
+            gate_tree_run(item).is_some_and(|run| fixes.contains_key(run)) || head_not_pushed(item)
+        })
+        .collect();
+    let worktrees = worktree_places(
+        conn,
+        &asks
+            .iter()
+            .filter_map(|item| item.worktree_id.as_deref())
+            .collect::<Vec<_>>(),
+    )?;
+    let mut out = HashMap::new();
+    for item in asks {
+        let Some(worktree) = item.worktree_id.as_deref().and_then(|id| worktrees.get(id)) else {
+            continue;
+        };
+        let path = std::path::Path::new(&worktree.path);
+        let fix = gate_tree_run(item).and_then(|run| fixes.get(run));
+        let found = match fix.and_then(|fix| Some((fix, fix_state(path, fix)?))) {
+            Some((fix, FixState::Continuable { commits })) => Some(MergeFix::Continue {
+                fix: fix.clone(),
+                commits,
+            }),
+            Some((fix, FixState::NotContinuable { reason, commits })) => Some(MergeFix::Refused {
+                fix: Some((fix.clone(), reason)),
+                commits,
+                worktree: worktree.clone(),
+            }),
+            // Pushed or dropped by hand since, as far as the worktree saw: a plain merge again.
+            None if !head_not_pushed(item)
+                || super::interrupted_fix::branch_matches_origin(path, &worktree.branch) =>
+            {
+                None
+            }
+            None => Some(MergeFix::Refused {
+                fix: None,
+                commits: Vec::new(),
+                worktree: worktree.clone(),
+            }),
+        };
+        if let Some(found) = found {
+            out.insert(item.id.clone(), found);
+        }
+    }
+    Ok(out)
+}
+
+/// The path and branch of each of the worktrees `ids` still in the database, in one query.
+fn worktree_places(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, WorktreeAt>> {
+    let rows: Vec<(String, WorktreeAt)> = crate::db::query_by_ids(
+        conn,
+        "SELECT id, path, branch FROM worktrees WHERE id IN (SELECT value FROM json_each(:ids))",
+        ids,
+        |r| {
+            Ok((
+                r.get(0)?,
+                WorktreeAt {
+                    path: r.get(1)?,
+                    branch: r.get(2)?,
+                },
+            ))
+        },
+    )?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Whether `item` is parked as failed (or being fixed) in its own ticket run, not a hand-off's,
@@ -810,16 +1028,14 @@ fn already_fixed_plan(facts: &RetryFacts) -> RetryPlan {
         "Finishes the item; close the ticket in its tracker yourself. The items waiting on it \
          become ready."
     };
-    RetryPlan {
-        options: vec![
-            RetryOption::new(RetryAction::CloseAsFixed, None, close),
-            RetryOption::new(
-                RetryAction::StartOver,
-                None,
-                "Starts the ticket over with a new run, for when it isn't fixed.",
-            ),
-        ],
-    }
+    RetryPlan::new(vec![
+        RetryOption::new(RetryAction::CloseAsFixed, None, close),
+        RetryOption::new(
+            RetryAction::StartOver,
+            None,
+            "Starts the ticket over with a new run, for when it isn't fixed.",
+        ),
+    ])
 }
 
 /// The item's ticket source (`github`, `jira`, ...), `None` when the ticket row is gone.
