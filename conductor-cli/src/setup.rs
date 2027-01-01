@@ -81,6 +81,17 @@ struct Registration {
     args: String,
 }
 
+/// How `claude mcp get` says no server of that name is registered, lowercased. Older Claude
+/// Code prints `No MCP server found with name: …`; 2.1.358 prints `No MCP server named "…"`.
+const ABSENT_PHRASES: [&str; 2] = ["no mcp server found", "no mcp server named"];
+
+/// Whether the output of a failed `claude mcp get` says the server isn't registered, in any
+/// case. Any other output is a real failure, so a broken `claude` isn't taken for "absent".
+fn is_absent_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ABSENT_PHRASES.iter().any(|p| lower.contains(p))
+}
+
 /// Parse the text output of `claude mcp get <name>`. `None` when it has no `Scope:` or
 /// `Command:` line, so a format this code doesn't know is never taken for a match.
 fn parse_get(stdout: &str) -> Option<Registration> {
@@ -200,7 +211,8 @@ impl ClaudeCli {
     }
 
     /// `claude mcp get conductor`, classified. A non-zero exit is `Absent` only when its
-    /// output says no such server exists; any other failure is an error.
+    /// output, stdout or stderr, says no such server exists (`No MCP server found …` or
+    /// `No MCP server named …`, see [`is_absent_message`]); any other failure is an error.
     fn state(&self) -> Result<McpState> {
         let out = self.output(&["mcp", "get", SERVER_NAME])?;
         if !out.status.success() {
@@ -209,7 +221,7 @@ impl ClaudeCli {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            if text.to_ascii_lowercase().contains("no mcp server found") {
+            if is_absent_message(&text) {
                 return Ok(McpState::Absent);
             }
             bail!(
@@ -492,5 +504,29 @@ mod tests {
     fn parse_get_rejects_unknown_format() {
         assert_eq!(parse_get("something else entirely\n"), None);
         assert_eq!(parse_get(""), None);
+    }
+
+    #[test]
+    fn absent_message_accepts_both_wordings() {
+        assert!(is_absent_message(
+            "No MCP server found with name: conductor"
+        ));
+        assert!(is_absent_message(
+            "No MCP server named \"conductor\". Run `claude mcp add` to add one."
+        ));
+        assert!(is_absent_message(
+            "No MCP server named \"conductor\". Configured servers: other, foo"
+        ));
+        assert!(is_absent_message("\nNO MCP Server Named \"conductor\"\n"));
+        assert!(is_absent_message(
+            "no mcp server FOUND with name: conductor"
+        ));
+    }
+
+    #[test]
+    fn absent_message_rejects_other_failures() {
+        assert!(!is_absent_message("stub: mcp get failed"));
+        assert!(!is_absent_message("Error: config file is corrupt"));
+        assert!(!is_absent_message(""));
     }
 }

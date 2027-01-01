@@ -13,10 +13,10 @@ use conductor_core::queue::outside::{self, ServeEnd};
 use conductor_core::queue::runkon::{run_loop, LoopEnd};
 use conductor_core::queue::runner;
 use conductor_core::queue::{
-    self, AddIo, AddReport, AddRequest, AddSource, GhMergeLookup, MergeLookup, NeedsPerson,
-    ParkKind, QueueState, RunnerStatus, StatusEntry,
+    self, AddIo, AddReport, AddRequest, AddSource, GhMergeLookup, NeedsPerson, ParkKind,
+    QueueState, RunnerStatus, StatusEntry,
 };
-use conductor_core::tickets::{LiveFetch, TicketFetch};
+use conductor_core::tickets::LiveFetch;
 use conductor_core::usage::ClaudeProber;
 
 use crate::color::{self, Painter};
@@ -69,14 +69,14 @@ struct AddOptions {
     after_release: Option<String>,
 }
 
-/// `conductor queue add`, with the merge lookup and the ticket fetch given. A ticket the database
-/// doesn't know syncs the repo's tickets once with `fetch`, then is added.
+/// `conductor queue add`, with what the add asks of the outside given (`io`): the merge lookup,
+/// the milestone listing, the ticket fetch and origin. A ticket the database doesn't know syncs
+/// the repo's tickets once with `io.fetch`, then is added.
 fn add(
     conn: &Connection,
     config: &Config,
     options: &AddOptions,
-    lookup: &dyn MergeLookup,
-    fetch: &dyn TicketFetch,
+    io: &AddIo<'_>,
 ) -> Result<AddReport> {
     let source = match options.milestone.as_deref() {
         Some(title) => AddSource::Milestone(title),
@@ -96,11 +96,7 @@ fn add(
         last: options.last,
         after_release: options.after_release.as_deref(),
     };
-    let io = AddIo {
-        fetch,
-        ..AddIo::live(lookup)
-    };
-    Ok(queue::add_to_queue(conn, config, &request, &io)?)
+    Ok(queue::add_to_queue(conn, config, &request, io)?)
 }
 
 pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) -> Result<()> {
@@ -135,7 +131,12 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 last,
                 after_release,
             };
-            let report = add(conn, config, &options, &GhMergeLookup::new(), &LiveFetch)?;
+            let lookup = GhMergeLookup::new();
+            let io = AddIo {
+                fetch: &LiveFetch,
+                ..AddIo::live(&lookup)
+            };
+            let report = add(conn, config, &options, &io)?;
             println!("{}", render_add_report(&report));
         }
         QueueCommands::Status {
@@ -1137,6 +1138,68 @@ mod tests {
         }
     }
 
+    /// The live add, but with no merged PR and `fetch` for the ticket sync.
+    fn live_io(fetch: &StubTicketFetch) -> AddIo<'_> {
+        AddIo {
+            fetch,
+            ..AddIo::live(&NothingMerged)
+        }
+    }
+
+    /// `conductor queue add` where origin knows only release 0.1.0 and has no release branch,
+    /// and milestone 0.3.0 lists ticket 3 (#4742).
+    fn add_on_origin(conn: &Connection, config: &Config, options: &AddOptions) -> String {
+        use conductor_core::repo::Repo;
+        use conductor_core::tickets::TicketInput;
+        let fetch = StubTicketFetch::default();
+        let list = |_: &Repo, title: &str| -> conductor_core::error::Result<Vec<TicketInput>> {
+            assert_eq!(title, "0.3.0");
+            Ok(vec![conductor_core::test_helpers::make_ticket(
+                "3", "three",
+            )])
+        };
+        let io = AddIo {
+            lookup: &NothingMerged,
+            list_milestone: &list,
+            fetch: &fetch,
+            branch_exists: &|_, _| Ok(false),
+            release_known: &|_, v| Ok(v == "0.1.0"),
+        };
+        render_add_report(&add(conn, config, options, &io).unwrap())
+    }
+
+    #[test]
+    fn queue_add_takes_a_release_whose_own_items_are_queued_for_after_release() {
+        let (conn, config) = alpha();
+        let syncer = conductor_core::tickets::TicketSyncer::new(&conn);
+        let tickets = ["1", "2", "3"].map(|n| conductor_core::test_helpers::make_ticket(n, n));
+        syncer.upsert_tickets("r1", &tickets).unwrap();
+        let on = |n: &str, base: &str, after: &str| AddOptions {
+            base: Some(base.into()),
+            after_release: Some(after.into()),
+            ..add_options(&[n])
+        };
+        add_on_origin(&conn, &config, &on("1", "release/0.2.0", "0.1.0"));
+
+        // Named tickets: 0.2.0 isn't on origin, but alpha#1 goes into it.
+        let waits = "They wait for release/0.2.0 to ship: once its PR has merged and tag v0.2.0 \
+                     is on the default branch, the runner creates release/0.3.0 from it";
+        let shown = add_on_origin(&conn, &config, &on("2", "release/0.3.0", "0.2.0"));
+        assert!(shown.contains("Queued alpha#2"), "{shown}");
+        assert!(shown.contains(waits), "{shown}");
+        // A milestone.
+        let milestone = AddOptions {
+            milestone: Some("0.3.0".into()),
+            after_release: Some("0.2.0".into()),
+            ..add_options(&[])
+        };
+        let shown = add_on_origin(&conn, &config, &milestone);
+        assert!(shown.contains("Queued alpha#3"), "{shown}");
+        assert!(shown.contains("cut when release/0.2.0 ships"), "{shown}");
+        assert!(shown.contains(waits), "{shown}");
+        assert_eq!(queued(&conn), ["alpha#1", "alpha#2", "alpha#3"]);
+    }
+
     /// A database with repo alpha, whose remote is `test/repo`.
     fn alpha() -> (Connection, Config) {
         let conn = create_test_conn();
@@ -1148,7 +1211,7 @@ mod tests {
     fn queue_add_syncs_an_unknown_ticket_and_queues_it() {
         let (conn, config) = alpha();
         let fetch = StubTicketFetch::default().with_tickets("test/repo", &["7"]);
-        let report = add(&conn, &config, &add_options(&["7"]), &NothingMerged, &fetch).unwrap();
+        let report = add(&conn, &config, &add_options(&["7"]), &live_io(&fetch)).unwrap();
         assert_eq!(report.added.len(), 1, "{report:?}");
         assert_eq!(fetch.fetches(), 1);
         assert_eq!(queued(&conn), ["alpha#7"]);
@@ -1159,7 +1222,7 @@ mod tests {
         let (conn, config) = alpha();
         let fetch = StubTicketFetch::default().with_tickets("test/repo", &["7", "8"]);
         let options = add_options(&["7", "8"]);
-        let report = add(&conn, &config, &options, &NothingMerged, &fetch).unwrap();
+        let report = add(&conn, &config, &options, &live_io(&fetch)).unwrap();
         assert_eq!(report.added.len(), 2, "{report:?}");
         assert_eq!(fetch.fetches(), 1);
         assert_eq!(queued(&conn), ["alpha#7", "alpha#8"]);
@@ -1172,7 +1235,7 @@ mod tests {
         let known = conductor_core::test_helpers::make_ticket("1", "known");
         syncer.upsert_tickets("r1", &[known]).unwrap();
         let fetch = StubTicketFetch::default().with_tickets("test/repo", &["1"]);
-        let report = add(&conn, &config, &add_options(&["1"]), &NothingMerged, &fetch).unwrap();
+        let report = add(&conn, &config, &add_options(&["1"]), &live_io(&fetch)).unwrap();
         assert_eq!(report.added.len(), 1, "{report:?}");
         assert_eq!(fetch.fetches(), 0);
     }
@@ -1181,14 +1244,7 @@ mod tests {
     fn queue_add_of_a_ticket_that_does_not_exist_says_the_repo_was_synced() {
         let (conn, config) = alpha();
         let fetch = StubTicketFetch::default().with_tickets("test/repo", &["7"]);
-        let err = add(
-            &conn,
-            &config,
-            &add_options(&["99"]),
-            &NothingMerged,
-            &fetch,
-        )
-        .unwrap_err();
+        let err = add(&conn, &config, &add_options(&["99"]), &live_io(&fetch)).unwrap_err();
         assert_eq!(
             err.to_string(),
             queue::not_found_after_sync("alpha", "99", None).to_string()

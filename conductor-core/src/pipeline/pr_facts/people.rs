@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::super::accepted_findings::{same_finding, FindingsState};
+use super::super::posted_review::is_full_sha;
 use super::super::review_state::model::{alt, num, number, text, tostring, Object};
 use super::super::review_state::{names_file, written_by_person};
 use super::history::{GoneTest, History};
@@ -89,7 +90,7 @@ impl Asked<'_> {
             return Ok(Answer::NotAsked);
         }
         let no = |reason: &str| Ok(Answer::No(reason.to_string()));
-        let commit = review.commit.as_deref().filter(|c| c.len() == 40);
+        let commit = review.commit.as_deref().filter(|c| is_full_sha(c));
         let (Some(run_id), Some(commit)) = (self.run_id, commit) else {
             return no(NOTHING_TO_ASK_WITH);
         };
@@ -284,7 +285,7 @@ impl Asked<'_> {
         let run_id = self.run_id.ok_or("no workflow run ID")?;
         let pr = self.pr.ok_or(PR_UNREADABLE)?;
         let commits = standing.reviewed.iter();
-        let earlier = commits.filter(|c| c.len() == 40 && *c != head);
+        let earlier = commits.filter(|c| is_full_sha(c) && *c != head);
         let RepoOfRun::Known(conn, repo_id) = self.repo(run_id)? else {
             return Ok(Vec::new());
         };

@@ -48,9 +48,16 @@ const LENIENT_BASE64: GeneralPurpose = GeneralPurpose::new(
 );
 
 /// Whether `text` is a commit git can take: 7 to 40 lowercase hex digits, never an option or
-/// another revision. The one rule for the marker reader and the scope decision (#4125).
+/// another revision. For text that may be shortened, such as a marker or a scope's `since`.
+/// With [`is_full_sha`] it is the one place in `pipeline` for what counts as a commit ID.
 pub(super) fn is_sha(text: &str) -> bool {
     (7..=40).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `text` is a full commit ID: [`is_sha`] with all 40 digits. For a recorded commit,
+/// which is never shortened.
+pub(super) fn is_full_sha(text: &str) -> bool {
+    text.len() == 40 && is_sha(text)
 }
 
 /// The answer of `conductor pipeline posted-reviews`.

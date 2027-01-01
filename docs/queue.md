@@ -331,8 +331,14 @@ wait for (#4511). Refused, adding nothing:
   repo and base (`release/<the milestone>`, or `--base`) as the new tickets.
 - `--after-release` with named tickets and no `--base`, or a `--base` that isn't
   `release/<version>`, or the release the tickets go into.
-- A release origin doesn't know: neither its branch `release/<version>` nor its tag (`v<version>`
-  unless `[release] tag` names it otherwise, see below).
+- A release that neither origin nor the queue knows (#4742). Origin knows it by its branch
+  `release/<version>` or its tag (`v<version>` unless `[release] tag` names it otherwise, see
+  below). The queue knows it when an unfinished item of the same repo has the base
+  `release/<version>`, and is asked first. Items of another repo, or only merged, closed,
+  handed-off or cancelled ones, don't count. The message says that neither knows it.
+- An add that would make releases wait for each other in a circle, such as 0.52.3 after 0.53.0
+  while 0.53.0's items wait for 0.52.3. The message names the releases of the circle: `releases
+  can't wait for each other in a circle (0.52.3 → 0.53.0 → 0.52.3)`.
 - Without `--after-release`, a `--base` that origin doesn't have.
 
 **Waiting.** The items stay `pending` and start nothing: no ready check, no worktree, no run.
@@ -375,13 +381,21 @@ the shipped check, for `queue add --after-release`, and in the `queue status` an
 messages. See [Settings: `[release]`](../pipeline/README.md#settings-release).
 
 Releases chain: `--after-release 0.47.0` for the 0.48.0 milestone waits while 0.47.0's own items
-wait for 0.46.0, so two releases can be queued behind a third.
+wait for 0.46.0, so two releases can be queued behind a third. The release in between needn't
+exist on origin while its own items are queued (#4742): the runner cuts `release/0.47.0` when
+0.46.0 ships, and `release/0.48.0` when 0.47.0 ships. If all of 0.47.0's items are removed or
+cancelled before its branch is cut, the items that wait for it stay `pending`, and `queue status`
+says `waiting for release/0.47.0 to ship: nothing in the queue goes into release/0.47.0 any more,
+and origin has neither release/0.47.0 nor tag v0.47.0`. Add items for it, or remove the waiting
+ones.
 
 **Ready to ship.** For each release branch with queued items, the runner reads its milestone. When
 its last open issue closes, `queue.release_ready` fires once, even with other items waiting in the
 queue (`queue.empty` doesn't come while they wait). Without a milestone, the release is ready once
 all its items merged or were closed. An issue added to the milestone afterwards is listed as `open
-but not queued`, and its close announces the release again.
+but not queued`, and its close announces the release again. `queue wait` returns
+`release_ready` (13) for it too, once per release and set of issues, while the next release's
+tickets still wait for it ([A release ready to ship](#waiting-for-the-queue), #4748).
 
 **Shipping with open issues** is a person's decision, and doesn't hold the next release: its items
 start, and `queue.release_started` warns, naming the open issues.
@@ -395,7 +409,8 @@ releases asks GitHub nothing about them, and `queue.release_ready` is never sent
 that finished before the runner started. The releases found shipped are remembered across restarts
 (in `_conductor_meta`, key `queue_shipped_releases`), so a restart doesn't check them again.
 
-The lookups (the release PR, the tag and the milestone) run on a thread of their own, one batch at
+The lookups (the release PR, the tag and the milestone, and for a release with no PR whether origin
+has its branch or tag) run on a thread of their own, one batch at
 a time, so a slow GitHub never holds up the poll: the runner goes on heartbeating, and `queue
 status` shows it running. A batch starts no new release after 30 s, and the ones it didn't reach go
 first in the next. Each batch logs `queue: release watch checked N of M releases in X s`.
@@ -784,7 +799,7 @@ account for every running ticket (#4189):
 `conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--ignore <ticket>]... [--since <cursor>] [--cost-cap <usd>] [--json]` blocks until something
 happens that a person or session should know about. It makes no `gh` calls and doesn't change the
 items; the things it writes are which [slow and stalled steps](#slow-and-stalled-steps) and which
-[stuck signs](#stuck-signs) it has reported, and the reset time of the last usage hold and the start of the last disk space hold it reported. Unless `--ignore` or `--since` leaves some out, it returns `gate_waiting` or `parked` for exactly the
+[stuck signs](#stuck-signs) it has reported, the reset time of the last usage hold and the start of the last disk space hold it reported, and the set of issues of each ready release it reported. Unless `--ignore` or `--since` leaves some out, it returns `gate_waiting` or `parked` for exactly the
 items whose `needs_person` is true in `queue status --json`, so an answered gate never makes it
 return.
 
@@ -802,6 +817,7 @@ return.
 | 10 | `disk_hold` | the runner starts nothing new until there is free disk space ([Disk space holds](#disk-space-holds), #4449); runs in flight go on, and nothing needs doing if space frees itself |
 | 11 | `branch_suites_failed` | the device suites failed twice on a base branch, so the queue merges nothing more into it ([Device suites on the base branch](#device-suites-on-the-base-branch), #4491) |
 | 12 | `stuck` | an agent step shows a sign of being stuck, such as no change to its worktree in `[agents] stuck_no_change_turns` turns ([Stuck signs](#stuck-signs), #4090); it only warns, and the agent goes on |
+| 13 | `release_ready` | every issue of a release the queue watches is closed and the release hasn't shipped, by the runner's record of it (#4748); a person starts the release |
 
 Codes 0, 2 and 4 mean what they do for `conductor workflow wait`. Its 3 is also "stalled", but there
 the run's engine died, and here the engine is alive and a step makes no progress. Any other code is an error,
@@ -810,14 +826,19 @@ such as an unknown repo.
 - **Order.** When several apply, a gate goes first, then a failed item or a sign-off, then nothing to
   run, then an item over the cost cap, then a stalled step, then a slow one, then a stuck sign,
   then a usage hold,
-  then a held base branch, then a disk space hold, then the runner, then the timeout. `items` lists all of
+  then a held base branch, then a disk space hold, then the runner, then a release ready to ship,
+  then the timeout. `items` lists all of
   the first three either way, each with its own `cause`, and the stalled items before the slow ones.
+  A ready release comes after nothing to run too: with nothing left to run the wait still returns
+  0, with the ready release in `releases`.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
   run), the `runner` object of `queue status`, `items`, `nothing_to_ignore` (see `--ignore`),
   `cost_cap` (the `--cost-cap` given, else `null`), `usage_hold` (`resets_at` and the runner's
   `message` for `usage_hold`, else `null`) and `disk_hold` (`path`, `free_gb`, `free_bytes`,
   `min_free_gb` and `since` for `disk_hold`, else `null`), `branch_suites` (the held bases, as
-  in `queue status --json`, else empty) and `cursor` (what this result reported, for `--since`).
+  in `queue status --json`, else empty), `releases` (the releases of its repos that are ready to
+  ship and haven't shipped, for every outcome, each as in `runner.releases` of `queue status
+  --json`, else empty) and `cursor` (what this result reported, for `--since`).
   Each item has `ignored`, `seen` (see `--since`), `cause` (`gate`,
   `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `run_paused`, `stalled`, `slow`,
   `stuck` or `over_cost`), `cost_usd` (for `over_cost`, else `null`), `state`, `parked_reason`, `parked_from`, `sign_off`,
@@ -833,13 +854,14 @@ such as an unknown repo.
 - **`--exit-on <events>`** ends the wait only on the events named, comma-separated or repeated
   (#4174): `gate` (4), `parked` (5, which also covers `not_ready`), `stalled` (3), `slow` (7),
   `done` (0, `nothing_to_run`), `runner-gone` (6), `over-cost` (8), `usage-hold` (9),
-  `disk-hold` (10), `branch-suites-failed` (11) and `stuck` (12). The
+  `disk-hold` (10), `branch-suites-failed` (11), `stuck` (12) and `release-ready` (13). The
   default is all of them, and a timeout
   always ends the wait. For example `--exit-on gate,parked,stalled,done` waits through a slow step
   and returns 4 or 5 as before. The order above holds among the events left: with `gate` left out, a
   gated item isn't listed and a failure returns `parked`. A step whose event is left out isn't
   counted as reported, so its report stays for the next watcher that asks for it, and the same
-  goes for a usage hold when `usage-hold` is left out, and a disk space hold when `disk-hold` is.
+  goes for a usage hold when `usage-hold` is left out, a disk space hold when `disk-hold` is, and
+  a ready release when `release-ready` is.
   Leaving out
   `stalled` hides a stalled step altogether: it isn't reported as slow instead. Leaving out `done`
   with no `--timeout` waits forever once the queue is empty.
@@ -918,6 +940,24 @@ such as an unknown repo.
   twice on a base, the wait returns `branch_suites_failed` (11), with the commit, the failing
   tests and the PRs merged since the last good commit. Like a failed item, it makes every wait
   return at once until a person lifts the hold with `queue branch-suites --run` or `--accept`.
+- **A release ready to ship** (#4748): every issue of a release the queue watches is closed
+  (without a milestone, every item of its branch merged or was closed) and the release hasn't
+  shipped. The wait returns `release_ready` (13), with the release in `releases`: its `repo`,
+  `version`, `state`, `open_issues`, `not_queued` and the `waiting` tickets, those queued with
+  `--after-release` for it. It reads the runner's own record, the one behind `runner.releases[].ready`
+  of `queue status`, and asks GitHub nothing. Each release is reported once per set of issues,
+  whoever waits, as `queue.release_ready` is announced: the wait stores the release's ready key in
+  the database (`_conductor_meta`, key `queue_wait_release_ready:<repo>:<version>`), and an issue
+  added and closed later reports it again. A wait that returns anything else, or leaves
+  `release-ready` out of `--exit-on`, reports nothing of it. It comes after every other event and
+  after `nothing_to_run`: a script that waits for an empty queue still gets 0, and that result
+  lists the ready release in `releases`. With `--repo`, only releases of those repos count. The
+  text says `my-repo 1.4.0 is ready to release: all its issues are closed. 2 tickets wait for
+  it.`, and names `Start the release: conductor worktree create … then conductor workflow run
+  release …` when the repo's checkout or its cached pipeline base has a `release` workflow. A
+  person starts the release. The runner stops watching a release that nothing waits for once it
+  announced it ([Which releases are watched](#waiting-for-a-release-to-ship)), so a wait started
+  a minute or more after that no longer lists it; `queue.release_ready` covers that case.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
   items left. An item waiting behind another repo's failed item isn't left to run: the wait returns 0 and

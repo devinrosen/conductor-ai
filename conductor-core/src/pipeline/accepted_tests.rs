@@ -26,6 +26,7 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
+use super::posted_review::is_full_sha;
 use super::removed_tests::{
     base_patterns, is_candidate, list_tests, CompiledPattern, RemovedTestsReport,
 };
@@ -537,7 +538,7 @@ impl<'a> TestHistory<'a> {
 
 /// A full commit SHA, so a recorded value is never read as an option or another revision.
 pub(super) fn check_sha(commit: &str) -> Result<(), String> {
-    if commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if is_full_sha(commit) {
         Ok(())
     } else {
         Err(format!("`{commit}` is not a full commit SHA"))

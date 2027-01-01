@@ -240,7 +240,7 @@ pub use trends::{
 pub use wait::{
     format_queue_wait, format_queue_wait_progress, parse_cost_cap, wait_for_queue, wait_json,
     QueueWaitCause, QueueWaitEvent, QueueWaitItem, QueueWaitOptions, QueueWaitOutcome,
-    QueueWaitProgress, QueueWaitSummary, UsageHoldReport,
+    QueueWaitProgress, QueueWaitSummary, ReadyRelease, UsageHoldReport,
 };
 
 /// The workflow a queue item runs when none is given.
@@ -1294,6 +1294,8 @@ pub struct AddIo<'a> {
     pub branch_exists: &'a dyn Fn(&Repo, &str) -> Result<bool>,
     /// Whether origin knows release `version`: its branch `release/<version>` or its tag
     /// (`v<version>`, or as `[release] tag` in the registered checkout names it, #4476) (#3819).
+    /// The queue is asked first: a release that an unfinished item of the repo goes into isn't
+    /// looked up (#4742).
     pub release_known: &'a dyn Fn(&Repo, &str) -> Result<bool>,
 }
 
@@ -1354,7 +1356,7 @@ pub fn add_to_queue(
         .map(str::trim)
         .filter(|v| !v.is_empty());
     let release_base = match after_release {
-        Some(after) => Some(check_after_release(&repo, request, after, io)?),
+        Some(after) => Some(check_after_release(conn, &repo, request, after, io)?),
         None => {
             check_base_exists(&repo, request.base, io)?;
             None
@@ -1475,9 +1477,13 @@ fn note_start_hold(
 
 /// Refuse an `--after-release` add that can't wait for that release (#3819): an unsafe or
 /// unknown version, and a base that isn't the branch of a later release, `release/<version>`:
-/// `--milestone <version>` without `--base`, or `--base release/<version>`. Returns the new
-/// items' base, which an anchor must share ([`check_anchor_fits`]).
+/// `--milestone <version>` without `--base`, or `--base release/<version>`. A release is known
+/// when an unfinished queue item of the repo goes into it, which is asked first, or else when
+/// origin has its branch or tag (#4742). An add that would make releases wait for each other in
+/// a circle is refused too. Returns the new items' base, which an anchor must share
+/// ([`check_anchor_fits`]).
 fn check_after_release(
+    conn: &Connection,
     repo: &Repo,
     request: &AddRequest<'_>,
     after: &str,
@@ -1524,16 +1530,27 @@ fn check_after_release(
              before it"
         ));
     }
-    let known = (io.release_known)(repo, after).map_err(|e| branch_probe_error(e, repo, after))?;
+    let live = store::list_live_items(conn)?;
+    if let Some(circle) = release_wait::release_circle(&live, &repo.id, &target, after) {
+        let next = circle.get(2).map_or(target.as_str(), String::as_str);
+        return refuse(format!(
+            "release {target} would wait for {after}, which waits for {next}: releases can't \
+             wait for each other in a circle ({})",
+            circle.join(" → ")
+        ));
+    }
+    let known = release_wait::queue_goes_into(&live, &repo.id, after)
+        || (io.release_known)(repo, after).map_err(|e| branch_probe_error(e, repo, after))?;
     if !known {
         // A `pipeline.toml` that can't be read failed in `release_known` already.
         let tag = release_wait::repo_release_tag(repo, after).unwrap_or_else(|_| {
             release_wait::release_tag(release_wait::DEFAULT_TAG_TEMPLATE, after)
         });
         return refuse(format!(
-            "origin of {} has neither release/{after} nor tag {tag}, so release {after} is \
-             unknown; check the version",
-            repo.slug
+            "origin of {slug} has neither release/{after} nor tag {tag}, and no unfinished item \
+             of {slug} in the queue goes into release/{after}, so release {after} is unknown; \
+             check the version",
+            slug = repo.slug
         ));
     }
     Ok(base

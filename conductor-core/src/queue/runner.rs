@@ -270,6 +270,10 @@ pub(super) struct RunnerNotes {
     /// The releases the queue's items wait for or target (#3819), as the runner last found them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) releases: Vec<QueueRelease>,
+    /// The key `queue.release_ready` is deduped on, for each of those releases that is ready
+    /// (#4748): the queue wait reports a release once per key, so once per set of issues.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) ready_keys: Vec<ReadyKey>,
     /// The branches whose pipeline base needs a newer conductor than the runner (#3819).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) needs_conductor: Vec<NeedsConductor>,
@@ -277,6 +281,17 @@ pub(super) struct RunnerNotes {
     /// item ahead of them (#4587).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) conflict_waits: Vec<ConflictWait>,
+}
+
+/// The dedupe key of a ready release ([`crate::queue::release_wait::ready_key`]), beside the
+/// release it belongs to (#4748).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ReadyKey {
+    pub(super) repo_id: String,
+    /// The repo's slug, as [`QueueRelease::repo`] has it.
+    pub(super) repo: String,
+    pub(super) version: String,
+    pub(super) key: String,
 }
 
 /// An `approved` item that waits to prepare because its PR conflicts with the PR of the item

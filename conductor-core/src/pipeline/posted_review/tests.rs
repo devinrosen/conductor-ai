@@ -743,6 +743,39 @@ fn an_uppercase_commit_marker_names_no_commit() {
     assert!(is_sha(&upper.to_lowercase()) && !is_sha(upper));
 }
 
+/// The inputs both commit rules are tested with, each with whether `is_sha` and
+/// `is_full_sha` take it (#4751).
+fn commit_id_cases() -> Vec<(String, bool, bool)> {
+    let hex = "0123456789abcdef".repeat(4);
+    vec![
+        (hex[..6].to_string(), false, false),
+        (hex[..7].to_string(), true, false),
+        (hex[..39].to_string(), true, false),
+        (hex[..40].to_string(), true, true),
+        (hex[..41].to_string(), false, false),
+        (hex[..64].to_string(), false, false),
+        (hex[..40].to_uppercase(), false, false),
+        (format!("{}g", &hex[..39]), false, false),
+        (String::new(), false, false),
+        (format!("-{}", &hex[..39]), false, false),
+        ("--all".to_string(), false, false),
+    ]
+}
+
+#[test]
+fn is_sha_takes_7_to_40_lowercase_hex_digits() {
+    for (text, sha, _) in commit_id_cases() {
+        assert_eq!(is_sha(&text), sha, "is_sha({text:?})");
+    }
+}
+
+#[test]
+fn is_full_sha_takes_only_40_lowercase_hex_digits() {
+    for (text, _, full) in commit_id_cases() {
+        assert_eq!(is_full_sha(&text), full, "is_full_sha({text:?})");
+    }
+}
+
 #[test]
 fn limited_paths_drops_empty_strings_and_no_path_means_no_limit() {
     assert_eq!(limited_paths(Vec::<String>::new()), None);

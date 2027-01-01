@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::queue::readiness::{snapshot, StatusEntry};
-use crate::queue::release_wait::{Milestone, MilestoneIssue, QueueRelease};
+use crate::queue::release_wait::{ready_key, Milestone, MilestoneIssue, QueueRelease};
 use crate::queue::runkon::item::AfterRelease;
 use crate::queue::runkon::release_watch::RELEASE_WATCH_AFTER_DONE_SECS;
 use crate::queue::runner::runner_status_with;
@@ -310,6 +310,89 @@ fn two_releases_can_be_queued_behind_a_third() {
     f.watch_again();
     assert_eq!(f.ensured(), ["release/0.30.1", "release/0.30.2"]);
     assert!(f.has_run("alpha#2"));
+}
+
+#[test]
+fn a_release_queued_behind_a_queued_release_starts_only_once_that_one_ships() {
+    let f = Fixture::with_slots(2, 0);
+    // 0.2.0 isn't on origin yet: its own items wait for 0.1.0 (#4742).
+    f.fake().unknown_releases.insert("0.2.0".into());
+    f.add_after_release(1, "release/0.2.0", "0.1.0");
+    f.add_after_release(2, "release/0.3.0", "0.2.0");
+    f.settle();
+    assert_eq!(f.runs(), 0);
+    assert!(f.ensured().is_empty());
+
+    // 0.1.0 ships: 0.2.0's branch is cut and its item starts, 0.3.0's still waits.
+    f.ship("0.1.0");
+    f.watch_again();
+    assert_eq!(f.ensured(), ["release/0.2.0"]);
+    assert!(f.has_run("alpha#1"));
+    assert!(!f.has_run("alpha#2"), "0.2.0 hasn't shipped");
+    let entry = f.entry_of("alpha#2");
+    assert_eq!(entry.item.state, QueueState::Pending);
+    let waiting = entry.waiting_for_release.unwrap_or_default();
+    assert!(waiting.starts_with("release/0.2.0 to ship"), "{waiting}");
+    assert!(!f.item(2).after_release.unwrap().shipped);
+
+    // 0.2.0 ships: release/0.3.0 is cut then, from the default branch it shipped to, and
+    // 0.3.0's item starts on it.
+    f.fake().unknown_releases.clear();
+    f.ship("0.2.0");
+    f.watch_again();
+    assert_eq!(f.ensured(), ["release/0.2.0", "release/0.3.0"]);
+    assert!(f.has_run("alpha#2"));
+    assert_eq!(f.item(2).base_branch, "release/0.3.0");
+    assert!(f.item(2).after_release.unwrap().shipped);
+}
+
+#[test]
+fn the_release_watch_doesnt_ask_origin_about_a_release_the_queue_goes_into() {
+    let f = Fixture::new(0);
+    f.fake().unknown_releases.insert("0.2.0".into());
+    f.add_after_release(1, "release/0.2.0", "0.1.0");
+    f.add_after_release(2, "release/0.3.0", "0.2.0");
+    f.settle();
+    let probes = f.fake().known_probes.clone();
+    assert!(!probes.contains(&"0.2.0".to_string()), "{probes:?}");
+
+    // Once 0.2.0's item is gone, nothing in the queue goes into it, and origin is asked.
+    f.remove(1);
+    f.watch_again();
+    assert!(f.fake().known_probes.contains(&"0.2.0".to_string()));
+}
+
+#[test]
+fn queue_status_says_nothing_goes_into_a_release_whose_items_were_removed() {
+    let f = Fixture::new(0);
+    f.fake().unknown_releases.insert("0.2.0".into());
+    f.add_after_release(1, "release/0.2.0", "0.1.0");
+    f.add_after_release(2, "release/0.3.0", "0.2.0");
+    f.settle();
+    // While 0.2.0's own item is queued, it is waited for as usual.
+    assert_eq!(
+        f.entry_of("alpha#2").waiting_for_release.as_deref(),
+        Some("release/0.2.0 to ship: no release PR from release/0.2.0 into main yet")
+    );
+
+    f.remove(1);
+    f.watch_again();
+    let orphaned = "release/0.2.0 to ship: nothing in the queue goes into release/0.2.0 any \
+                    more, and origin has neither release/0.2.0 nor tag v0.2.0";
+    let entry = f.entry_of("alpha#2");
+    assert_eq!(entry.item.state, QueueState::Pending);
+    assert_eq!(entry.waiting_for_release.as_deref(), Some(orphaned));
+    assert_eq!(
+        crate::queue::display::waits_on(&entry).as_deref(),
+        Some(format!("waiting for {orphaned}").as_str())
+    );
+    assert_eq!(
+        f.release("0.2.0").state,
+        "nothing in the queue goes into release/0.2.0 any more, and origin has neither \
+         release/0.2.0 nor tag v0.2.0"
+    );
+    assert_eq!(f.runs(), 0);
+    assert!(f.ensured().is_empty());
 }
 
 #[test]
@@ -700,4 +783,70 @@ fn a_release_whose_milestone_is_closed_is_checked_once_after_its_items_finished(
     f.watch_again();
     assert_eq!(f.release_calls(), ["release_pr 0.30.0", "milestone 0.30.0"]);
     assert_eq!(f.notices(RELEASE_READY), 0);
+}
+
+impl Fixture {
+    /// The ready keys the runner last noted (#4748).
+    fn ready_keys(&self) -> Vec<crate::queue::runner::ReadyKey> {
+        crate::queue::runner::read_notes(&self.conn)
+            .unwrap()
+            .ready_keys
+    }
+}
+
+#[test]
+fn the_notes_keep_the_ready_key_of_a_ready_release_and_a_new_set_of_issues_changes_it() {
+    let f = Fixture::new(0);
+    f.add("alpha", "1", "release/0.30.0", None);
+    f.add_after_release(2, "release/0.30.1", "0.30.0");
+    f.set_milestone("0.30.0", vec![issue("1", "ticket 1", true)]);
+    f.settle();
+    assert!(f.ready_keys().is_empty(), "not ready yet");
+
+    f.set_milestone("0.30.0", vec![issue("1", "ticket 1", false)]);
+    f.watch_again();
+    let keys = f.ready_keys();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(
+        (keys[0].repo.as_str(), keys[0].version.as_str()),
+        ("alpha", "0.30.0")
+    );
+    let first = keys[0].key.clone();
+    assert_eq!(
+        first,
+        ready_key(&keys[0].repo_id, "0.30.0", &["1".to_string()])
+    );
+
+    // An issue added and closed again: another set of issues, another key.
+    f.set_milestone(
+        "0.30.0",
+        vec![issue("1", "ticket 1", false), issue("3", "late", true)],
+    );
+    f.watch_again();
+    assert!(f.ready_keys().is_empty(), "no longer ready");
+    f.set_milestone(
+        "0.30.0",
+        vec![issue("1", "ticket 1", false), issue("3", "late", false)],
+    );
+    f.watch_again();
+    let second = f.ready_keys()[0].key.clone();
+    assert_ne!(second, first);
+}
+
+#[test]
+fn a_ready_release_in_the_past_has_its_ready_key_though_it_isnt_announced() {
+    let mut f = Fixture::new(0);
+    f.add("alpha", "1", "release/0.29.0", None);
+    f.merged_now(1);
+    f.set_milestone("0.29.0", vec![issue("1", "ticket 1", false)]);
+    f.set_release_pr("0.29.0", ReleasePr::Open(12));
+    f.add_after_release(2, "release/0.29.1", "0.29.0");
+    f.advance(60);
+    f.restart();
+    f.settle();
+    assert!(f.release("0.29.0").ready);
+    assert_eq!(f.notices(RELEASE_READY), 0);
+    let keys = f.ready_keys();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].version, "0.29.0");
 }
