@@ -5,7 +5,7 @@
 # VERIFY_CONFIG_CONDUCTOR still wins over both. Every binary here is a stub: run.sh's real
 # conductor is unset in each case.
 set -uo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/lib.sh" || exit 1
 
 STUBS=$(scratch_dir)
 
