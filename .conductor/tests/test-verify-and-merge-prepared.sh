@@ -39,6 +39,8 @@ unwrapped() {
 # wf_body FILE — the workflow of a .wf or .wft file without its comments (and a template's
 # front matter), so a hint or a comment that names a step or a gate doesn't count.
 wf_body() { awk '/^workflow / { p = 1 } p && !/^ *\/\// { print }' "$1"; }
+# steps_of TEXT — the names of the steps in TEXT, in order.
+steps_of() { printf '%s\n' "$1" | grep -oE '(call workflow|call|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -; }
 # env_of FILE STEP — the env line of the script step STEP of FILE.
 env_of() { awk -v s="$2" '$0 ~ "^ *script " s " \\{" { p = 1 } p && /^ *env *=/ { print; exit } p && /^ *\}$/ { exit }' "$1"; }
 case_begin "prepare-merge: a changed head has one way back: a review, one fix round, one wait and one recheck (#4655)"
@@ -1009,8 +1011,6 @@ assert_stderr_contains "$BASE moved and the merged head fails: cargo test"
 run_script stop-prepare-again.sh REASON=checks_failed CHECKS="Test" PR_NUMBER=7 BASE_BRANCH="$BASE"
 assert_stderr_contains "a required check failed or didn't finish before the merge: Test"
 
-# steps_of TEXT — the names of the steps in TEXT, in order.
-steps_of() { printf '%s\n' "$1" | grep -oE '(call workflow|call|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -; }
 
 # build_guard FILE — merge-prepared's `unless merged-build.has_failures` block, in the path
 # without ci_after_base, of a .wf or .wft file (#4595).
