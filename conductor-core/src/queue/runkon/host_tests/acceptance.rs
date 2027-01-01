@@ -2138,7 +2138,10 @@ fn an_item_whose_run_dies_past_the_limit_is_parked_as_interrupted() {
                 break;
             }
         }
-        assert!(w.engines.is_live(&run_id), "not resumed after death {death}");
+        assert!(
+            w.engines.is_live(&run_id),
+            "not resumed after death {death}"
+        );
         assert_eq!(w.item(&id).state, QueueState::Running, "death {death}");
     }
     assert_eq!(w.counted_resumes(&run_id), limit);

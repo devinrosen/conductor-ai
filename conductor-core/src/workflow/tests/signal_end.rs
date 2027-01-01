@@ -67,7 +67,11 @@ fn write_scripts(e: &Env) {
             go = file(e, "go").display(),
         ),
     );
-    write_script(e, "fix", &format!("echo fixed >> '{}'\n", file(e, "fixed").display()));
+    write_script(
+        e,
+        "fix",
+        &format!("echo fixed >> '{}'\n", file(e, "fixed").display()),
+    );
 }
 
 fn def() -> runkon_flow::dsl::WorkflowDef {
@@ -124,12 +128,8 @@ struct FirstEngine {
 /// waits far longer than the test after a signal end. Returns once the check's process is gone.
 fn start_and_end_the_check(e: &Env) -> FirstEngine {
     write_scripts(e);
-    let (handle, run_id) = super::gates::spawn_standalone_in(
-        def(),
-        e.ws.path(),
-        &e.db_path,
-        Some(("w1", "r1")),
-    );
+    let (handle, run_id) =
+        super::gates::spawn_standalone_in(def(), e.ws.path(), &e.db_path, Some(("w1", "r1")));
     let wait = WaitOverride::set(&run_id, LONG_WAIT);
     std::fs::write(file(e, "go"), "").unwrap();
     wait_until("the check's end", || reaped(e));
@@ -144,7 +144,10 @@ fn start_and_end_the_check(e: &Env) -> FirstEngine {
 /// first engine is still in the wait.
 fn assert_left_running(e: &Env, first: &FirstEngine) {
     std::thread::sleep(SETTLE);
-    assert!(!first.handle.is_finished(), "the first engine is in the wait");
+    assert!(
+        !first.handle.is_finished(),
+        "the first engine is in the wait"
+    );
     let check = steps_named(e, &first.run_id, "check");
     assert_eq!(check.len(), 1, "{check:?}");
     assert_eq!(check[0].status, WorkflowStepStatus::Running, "{check:?}");
