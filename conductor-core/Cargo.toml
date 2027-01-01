@@ -86,7 +86,7 @@ runkon-flow = { version = "0.29.0-alpha", features = ["test-utils"] }
 # runkon's store conformance suite (flow_store_conformance!). Not on crates.io, so it comes from
 # git: from the branch the root Cargo.toml's `[patch.crates-io]` names while there is a patch, else
 # from the tag of the runkon release the other crates are at.
-runkon-test-support = { git = "https://github.com/runkon/runkon", tag = "runkon-flow-v0.29.0-alpha" }
+runkon-test-support = { git = "https://github.com/runkon/runkon", branch = "release/0.30.0-alpha" }
 mockito = "0.32"
 # Validates the settings files against their JSON Schemas in `settings_schema`'s tests. No HTTP
 # or file resolver: the schemas reference only themselves.
