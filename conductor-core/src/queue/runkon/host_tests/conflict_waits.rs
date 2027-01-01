@@ -158,6 +158,42 @@ fn of_two_conflicting_approved_items_the_first_prepares_and_the_other_after_its_
     assert_eq!(f.launches_of(PREPARE_WORKFLOW).len(), 2);
 }
 
+/// A continued item whose PR conflicts with that of an item ahead goes on during that item's
+/// merge (#4792), and once approved waits for it to merge before it prepares (#4587).
+#[test]
+fn a_continued_item_whose_pr_conflicts_starts_and_once_approved_waits_for_the_merge_ahead() {
+    let f = Fixture::with_heads(2);
+    f.conflicts("h1", "h2");
+    let run = f.run_of(2);
+    f.run_fails(2, "checks failed");
+    f.finish_approved(1);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Preparing, "{:?}", f.item(1));
+
+    f.retry(2, f.resume_from(2, "verify"));
+    f.settle();
+    assert_eq!(f.fake().resumes, [(run.clone(), Some("verify".into()))]);
+    assert_eq!(f.state(2), QueueState::Running);
+    f.assert_waits_for_none(2);
+
+    f.finish_approved(2);
+    f.settle();
+    f.assert_waits_for(2, 1, QueueState::Preparing);
+    let prepares = f.launches_of(PREPARE_WORKFLOW);
+    assert!(
+        prepares.iter().all(|l| l.item != f.item(2).id),
+        "{prepares:?}"
+    );
+
+    f.finish_prepare(1);
+    assert_eq!(f.state(1), QueueState::Merging);
+    f.assert_waits_for(2, 1, QueueState::Merging);
+
+    f.finish_merge(1);
+    f.second_prepares();
+    assert_eq!(f.run_of(2), run, "the same run all along");
+}
+
 /// The fake's trial says they merge cleanly, as git does for two PRs that change the same file
 /// in different places (`conflict_wait`'s
 /// `heads_that_change_the_same_file_apart_merge_cleanly`).

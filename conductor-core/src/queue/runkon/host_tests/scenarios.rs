@@ -401,7 +401,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         &["a_merge_waiting_at_a_gate_lets_the_next_item_start_until_it_is_answered"],
     ),
     (
-        Ported("a_resume_waits_for_the_merge_into_its_base"),
+        Dropped("a retry that continues its run doesn't wait for a merge into its base: it has its worktree (#4792)"),
         &["a_resume_from_a_step_waits_for_the_merge_too"],
     ),
     (
