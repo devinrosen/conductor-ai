@@ -172,7 +172,11 @@ pub fn build_dir(root: &Path, repo_slug: &str, sha: &str) -> PathBuf {
 
 /// The builds of `base` under `root` for `repo_slug` that have a binary: their commit and the
 /// binary, newest first.
-fn builds_of(root: &Path, repo_slug: &str, base: &str) -> Vec<(String, PathBuf, std::time::SystemTime)> {
+fn builds_of(
+    root: &Path,
+    repo_slug: &str,
+    base: &str,
+) -> Vec<(String, PathBuf, std::time::SystemTime)> {
     let Ok(entries) = std::fs::read_dir(root.join(repo_slug)) else {
         return Vec::new();
     };
@@ -302,7 +306,12 @@ pub struct ThreadBuild {
 impl ThreadBuild {
     /// Start the build of `request` with the database at `db` (the caller's, never the default:
     /// a test's runner must not open the real one), into `root`.
-    pub fn spawn(db: PathBuf, config: &Config, request: &BuildRequest<'_>, root: PathBuf) -> Result<Self> {
+    pub fn spawn(
+        db: PathBuf,
+        config: &Config,
+        request: &BuildRequest<'_>,
+        root: PathBuf,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let job = Job {
             db,
@@ -371,7 +380,9 @@ impl Job {
             Ok(place) => place,
             Err(e) => return failed(format!("error: taking a place in the compute pool: {e}")),
         };
-        let outcome = self.build(&dir, &log).unwrap_or_else(|e| failed(format!("error: {e}")));
+        let outcome = self
+            .build(&dir, &log)
+            .unwrap_or_else(|e| failed(format!("error: {e}")));
         place.leave();
         outcome
     }

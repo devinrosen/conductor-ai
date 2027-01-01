@@ -22,8 +22,8 @@ pub(super) use child_workflow_runner::{ConductorChildWorkflowRunner, FreshChildr
 pub(super) use item_providers::{
     RkReposItemProvider, RkTicketsItemProvider, RkWorkflowRunsItemProvider, RkWorktreesItemProvider,
 };
-pub(super) use script_env::ConductorScriptEnvProvider;
 pub use script_env::set_process_branch_build;
+pub(super) use script_env::ConductorScriptEnvProvider;
 
 /// Wraps conductor-core's `ClaudeAgentExecutor` behind the runkon-flow
 /// `ActionExecutor` trait.

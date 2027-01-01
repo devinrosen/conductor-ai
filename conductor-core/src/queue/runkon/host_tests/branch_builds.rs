@@ -7,12 +7,16 @@ use crate::waits::{ResourceWait, Wait};
 
 /// What this repo's `verify.toml` has: `conductor = "cargo run -q --bin conductor --"`.
 fn spec() -> BuildSpec {
-    crate::queue::branch_build::spec_of_verify_toml("conductor = \"cargo run -q --bin conductor --\"\n")
-        .unwrap()
+    crate::queue::branch_build::spec_of_verify_toml(
+        "conductor = \"cargo run -q --bin conductor --\"\n",
+    )
+    .unwrap()
 }
 
 fn binary(sha: &str) -> PathBuf {
-    PathBuf::from(format!("/home/.conductor/branch-builds/alpha/{sha}/conductor"))
+    PathBuf::from(format!(
+        "/home/.conductor/branch-builds/alpha/{sha}/conductor"
+    ))
 }
 
 fn held(reason: &str) -> Option<Wait> {
@@ -48,7 +52,9 @@ impl Fixture {
             sha.into(),
             BuildOutcome::Failed(BuildFailure {
                 first_error: "error[E0425]: cannot find value `x` in this scope".into(),
-                log: PathBuf::from(format!("/home/.conductor/branch-builds/alpha/{sha}/build.log")),
+                log: PathBuf::from(format!(
+                    "/home/.conductor/branch-builds/alpha/{sha}/build.log"
+                )),
             }),
         );
     }
@@ -60,7 +66,11 @@ impl Fixture {
 
     /// The commits of the builds started, in order.
     fn builds(&self) -> Vec<String> {
-        self.fake().builds.iter().map(|(_, sha, _)| sha.clone()).collect()
+        self.fake()
+            .builds
+            .iter()
+            .map(|(_, sha, _)| sha.clone())
+            .collect()
     }
 
     /// The build run `run_id` was last started or resumed with.
@@ -135,7 +145,12 @@ fn merge_changing(files: &[&str]) -> Fixture {
 
 #[test]
 fn a_merge_of_only_pipeline_docs_github_or_markdown_files_starts_no_build() {
-    let f = merge_changing(&[".conductor/scripts/x.sh", "docs/a.md", ".github/w.yml", "README.md"]);
+    let f = merge_changing(&[
+        ".conductor/scripts/x.sh",
+        "docs/a.md",
+        ".github/w.yml",
+        "README.md",
+    ]);
     f.settle();
     assert_eq!(f.builds(), ["a1"], "the earlier build counts");
     assert_eq!(f.state(2), QueueState::Running);
@@ -260,6 +275,9 @@ fn a_running_item_keeps_its_build_while_a_new_one_is_made() {
     let (base, keep) = prunes.last().expect("the new build prunes the old ones");
     assert_eq!(base, "main");
     assert!(keep.contains(&binary("b2")));
-    assert!(keep.contains(&binary("a1")), "alpha#1 runs with it: {keep:?}");
+    assert!(
+        keep.contains(&binary("a1")),
+        "alpha#1 runs with it: {keep:?}"
+    );
     assert_eq!(f.build_of_run(&run), Some(binary("a1")));
 }

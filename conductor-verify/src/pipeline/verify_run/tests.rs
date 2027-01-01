@@ -3393,7 +3393,11 @@ fn a_pr_that_adds_a_subcommand_and_calls_it_from_a_script_fails_its_first_verify
         c.summary,
         "pipeline command order: review-body is new in this PR and submit-review.sh already calls it. Merge the command first, and the scripts that call it in a ticket of their own."
     );
-    assert!(r.failures.iter().any(|f| f == "pipeline command order"), "{:?}", r.failures);
+    assert!(
+        r.failures.iter().any(|f| f == "pipeline command order"),
+        "{:?}",
+        r.failures
+    );
 }
 
 #[test]
@@ -3407,12 +3411,21 @@ fn a_pr_that_only_adds_a_subcommand_or_only_calls_one_the_base_has_passes_verify
     sc.commit("add review-body");
     let r = sc.run(Stage::Lint);
     assert!(r.passed, "{}", r.context);
-    assert!(command_order_check(&r).is_none(), "no changed script: no check");
+    assert!(
+        command_order_check(&r).is_none(),
+        "no changed script: no check"
+    );
     // Only calls one the base has.
     let sc = scratch_with_cli_doc();
-    sc.write(".conductor/scripts/verify.sh", "exec conductor pipeline verify\n");
+    sc.write(
+        ".conductor/scripts/verify.sh",
+        "exec conductor pipeline verify\n",
+    );
     sc.commit("call verify");
     let r = sc.run(Stage::Lint);
     assert!(r.passed, "{}", r.context);
-    assert_eq!(command_order_check(&r).map(|c| c.status.as_str()), Some("pass"));
+    assert_eq!(
+        command_order_check(&r).map(|c| c.status.as_str()),
+        Some("pass")
+    );
 }

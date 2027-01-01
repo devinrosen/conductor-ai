@@ -39,12 +39,20 @@ fn the_failure_line_is_the_tickets_text() {
 
 /// A scratch repo whose `main` has `base_doc` as the CLI reference (none for `None`), then a
 /// branch that writes `files`. Returns the dir, the merge base and the changed paths.
-fn change(base_doc: Option<&str>, files: &[(&str, &str)]) -> (tempfile::TempDir, String, Vec<String>) {
+fn change(
+    base_doc: Option<&str>,
+    files: &[(&str, &str)],
+) -> (tempfile::TempDir, String, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
             .args(args)
             .current_dir(dir.path())
             .output()
@@ -84,7 +92,10 @@ fn a_change_that_adds_a_subcommand_and_calls_it_from_a_script_has_a_problem() {
         Some(DOC),
         &[
             (CLI_DOC, doc.as_str()),
-            (".conductor/scripts/submit-review.sh", "pipeline_conductor pipeline review-body\n"),
+            (
+                ".conductor/scripts/submit-review.sh",
+                "pipeline_conductor pipeline review-body\n",
+            ),
         ],
     );
     assert_eq!(
@@ -96,33 +107,69 @@ fn a_change_that_adds_a_subcommand_and_calls_it_from_a_script_has_a_problem() {
 #[test]
 fn a_change_that_only_adds_a_subcommand_or_only_calls_one_the_base_has_has_none() {
     let doc = with_new("review-body");
-    let (dir, base, changed) = change(Some(DOC), &[(CLI_DOC, doc.as_str()), ("src/x.rs", "fn x() {}\n")]);
-    assert_eq!(command_order_problems(dir.path(), &base, &changed), Ok(None));
     let (dir, base, changed) = change(
         Some(DOC),
-        &[(".conductor/scripts/a.sh", "conductor pipeline review-state\n")],
+        &[(CLI_DOC, doc.as_str()), ("src/x.rs", "fn x() {}\n")],
     );
-    assert_eq!(command_order_problems(dir.path(), &base, &changed), Ok(Some(vec![])));
+    assert_eq!(
+        command_order_problems(dir.path(), &base, &changed),
+        Ok(None)
+    );
+    let (dir, base, changed) = change(
+        Some(DOC),
+        &[(
+            ".conductor/scripts/a.sh",
+            "conductor pipeline review-state\n",
+        )],
+    );
+    assert_eq!(
+        command_order_problems(dir.path(), &base, &changed),
+        Ok(Some(vec![]))
+    );
     // A new subcommand, and a changed script that calls only one the base has.
     let (dir, base, changed) = change(
         Some(DOC),
-        &[(CLI_DOC, doc.as_str()), (".conductor/scripts/a.sh", "conductor pipeline verify\n# pipeline review-body\n")],
+        &[
+            (CLI_DOC, doc.as_str()),
+            (
+                ".conductor/scripts/a.sh",
+                "conductor pipeline verify\n# pipeline review-body\n",
+            ),
+        ],
     );
-    assert_eq!(command_order_problems(dir.path(), &base, &changed), Ok(Some(vec![])));
+    assert_eq!(
+        command_order_problems(dir.path(), &base, &changed),
+        Ok(Some(vec![]))
+    );
 }
 
 #[test]
 fn a_repo_without_the_cli_reference_gets_no_check() {
     let (dir, base, changed) = change(
         None,
-        &[(".conductor/scripts/a.sh", "conductor pipeline review-body\n")],
+        &[(
+            ".conductor/scripts/a.sh",
+            "conductor pipeline review-body\n",
+        )],
     );
-    assert_eq!(command_order_problems(dir.path(), &base, &changed), Ok(None));
+    assert_eq!(
+        command_order_problems(dir.path(), &base, &changed),
+        Ok(None)
+    );
     // Only in the PR: every subcommand would be new, so it isn't read either.
     let doc = with_new("review-body");
     let (dir, base, changed) = change(
         None,
-        &[(CLI_DOC, doc.as_str()), (".conductor/scripts/a.sh", "conductor pipeline review-body\n")],
+        &[
+            (CLI_DOC, doc.as_str()),
+            (
+                ".conductor/scripts/a.sh",
+                "conductor pipeline review-body\n",
+            ),
+        ],
     );
-    assert_eq!(command_order_problems(dir.path(), &base, &changed), Ok(None));
+    assert_eq!(
+        command_order_problems(dir.path(), &base, &changed),
+        Ok(None)
+    );
 }

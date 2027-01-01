@@ -15,7 +15,10 @@ fn a_change_of_only_pipeline_docs_github_or_markdown_files_keeps_the_build() {
         "conductor-core/NOTES.md",
     ])));
     assert!(keeps_build(&[]));
-    assert!(!keeps_build(&paths(&["docs/a.md", "conductor-core/src/lib.rs"])));
+    assert!(!keeps_build(&paths(&[
+        "docs/a.md",
+        "conductor-core/src/lib.rs"
+    ])));
     assert!(!keeps_build(&paths(&["Cargo.lock"])));
     assert!(!keeps_build(&paths(&["pipeline/base.toml"])));
     // A folder only named like one.
@@ -28,17 +31,32 @@ fn the_spec_is_read_from_a_cargo_run_conductor_key_only() {
     assert_eq!(spec.bin, "conductor");
     assert_eq!(
         spec.cargo_args(),
-        ["build", "--bin", "conductor", "--message-format=json-render-diagnostics"]
+        [
+            "build",
+            "--bin",
+            "conductor",
+            "--message-format=json-render-diagnostics"
+        ]
     );
-    let spec =
-        spec_of_verify_toml("conductor = \"cargo run --release -p conductor-cli --bin conductor\"\n")
-            .unwrap();
-    assert_eq!(spec.args, ["--release", "-p", "conductor-cli", "--bin", "conductor"]);
+    let spec = spec_of_verify_toml(
+        "conductor = \"cargo run --release -p conductor-cli --bin conductor\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        spec.args,
+        ["--release", "-p", "conductor-cli", "--bin", "conductor"]
+    );
     // No key, the installed conductor, another command, or no --bin: no build.
     assert_eq!(spec_of_verify_toml("crates = [\"a\"]\n"), None);
     assert_eq!(spec_of_verify_toml("conductor = \"conductor\"\n"), None);
-    assert_eq!(spec_of_verify_toml("conductor = \"./bin/conductor\"\n"), None);
-    assert_eq!(spec_of_verify_toml("conductor = \"cargo run -q --\"\n"), None);
+    assert_eq!(
+        spec_of_verify_toml("conductor = \"./bin/conductor\"\n"),
+        None
+    );
+    assert_eq!(
+        spec_of_verify_toml("conductor = \"cargo run -q --\"\n"),
+        None
+    );
     assert_eq!(spec_of_verify_toml("not toml ["), None);
 }
 
@@ -67,7 +85,10 @@ fn the_texts_are_the_tickets() {
 fn the_first_error_line_is_the_first_error_else_the_last_line() {
     let log = "   Compiling a v0.1.0\nwarning: unused\nerror[E0308]: mismatched types\n  --> src/a.rs:1:1\nerror: could not compile `a`\n";
     assert_eq!(first_error_line(log), "error[E0308]: mismatched types");
-    assert_eq!(first_error_line("a\nkilled by signal 9\n\n"), "killed by signal 9");
+    assert_eq!(
+        first_error_line("a\nkilled by signal 9\n\n"),
+        "killed by signal 9"
+    );
     assert_eq!(first_error_line(""), "the build failed without any output");
 }
 
@@ -119,13 +140,21 @@ fn the_newest_build_of_a_branch_is_found_and_the_others_are_pruned() {
 
 #[test]
 fn the_build_worktree_has_a_prefix_that_keeps_its_name() {
-    assert_eq!(worktree_name("release/0.53.3"), "chore-build-conductor-release-0.53.3");
+    assert_eq!(
+        worktree_name("release/0.53.3"),
+        "chore-build-conductor-release-0.53.3"
+    );
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-        .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .args(args)
         .current_dir(dir)
         .output()
@@ -162,7 +191,10 @@ fn a_pr_that_changes_the_conductor_key_changes_neither_the_build_nor_its_commit(
     let work = dir.path().join("work");
     std::fs::create_dir_all(&origin).unwrap();
     git(&origin, &["init", "-q", "--bare", "-b", "main"]);
-    git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), "work"]);
+    git(
+        dir.path(),
+        &["clone", "-q", origin.to_str().unwrap(), "work"],
+    );
     std::fs::create_dir_all(work.join(".conductor")).unwrap();
     std::fs::write(
         work.join(VERIFY_TOML),
@@ -190,7 +222,12 @@ fn a_pr_that_changes_the_conductor_key_changes_neither_the_build_nor_its_commit(
     assert_eq!(spec.args, ["--bin", "conductor"]);
     // The PR's branch, read as a base, is the PR's own: only a base is ever read.
     assert_eq!(
-        read_head(&repo_at(&work), "feat").unwrap().unwrap().spec.unwrap().bin,
+        read_head(&repo_at(&work), "feat")
+            .unwrap()
+            .unwrap()
+            .spec
+            .unwrap()
+            .bin,
         "evil"
     );
     assert_eq!(read_head(&repo_at(&work), "gone").unwrap(), None);

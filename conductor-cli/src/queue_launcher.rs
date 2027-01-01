@@ -10,7 +10,9 @@ use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::error::{ConductorError, Result as CoreResult};
-use conductor_core::queue::branch_build::{self, BaseHead, BuildRequest, PendingBuild, ThreadBuild};
+use conductor_core::queue::branch_build::{
+    self, BaseHead, BuildRequest, PendingBuild, ThreadBuild,
+};
 use conductor_core::queue::branch_suites;
 use conductor_core::queue::runkon::launcher::{
     BranchSuitesRequest, BranchSuitesStart, ResumeReason, RunResume, RunStart,

@@ -30,8 +30,8 @@ use rusqlite::Connection;
 use super::host::{ConductorQueueHost, LaneBuildView, Snapshot};
 use super::mapping::before_start;
 use crate::queue::branch_build::{
-    building_reason, failed_reason, keeps_build, park_reason, BaseHead, BuildFailure,
-    BuildOutcome, BuildRequest, PendingBuild,
+    building_reason, failed_reason, keeps_build, park_reason, BaseHead, BuildFailure, BuildOutcome,
+    BuildRequest, PendingBuild,
 };
 use crate::queue::runner::READINESS_EVERY;
 use crate::queue::QueueState;
@@ -114,10 +114,7 @@ impl Lane {
 impl BranchBuilds {
     /// Read the head of `repo_id`'s `base` at the next pass: something merged into it.
     pub(super) fn merged_into(&mut self, repo_id: &str, base: &str) {
-        if let Some(lane) = self
-            .lanes
-            .get_mut(&(repo_id.to_string(), base.to_string()))
-        {
+        if let Some(lane) = self.lanes.get_mut(&(repo_id.to_string(), base.to_string())) {
             lane.due = true;
         }
     }
@@ -182,7 +179,9 @@ impl BranchBuilds {
             .filter(|v| !v.state.is_finished())
             .map(|v| v.id.as_str())
             .collect();
-        state.build_users.retain(|id, _| alive.contains(id.as_str()));
+        state
+            .build_users
+            .retain(|id, _| alive.contains(id.as_str()));
         Ok(notes)
     }
 }
@@ -215,7 +214,10 @@ fn finish_build(
     let sha = sha.clone();
     lane.build = match outcome {
         BuildOutcome::Built(path) => {
-            tracing::info!("queue: built conductor from {base} at {sha}: {}", path.display());
+            tracing::info!(
+                "queue: built conductor from {base} at {sha}: {}",
+                path.display()
+            );
             let mut keep = in_use.clone();
             keep.insert(path.clone());
             host.launcher.prune_branch_builds(repo, base, &keep);
@@ -312,7 +314,10 @@ fn decide(
         sha: &sha,
         spec: &spec,
     };
-    lane.build = match host.launcher.start_branch_build(conn, &host.config, &request) {
+    lane.build = match host
+        .launcher
+        .start_branch_build(conn, &host.config, &request)
+    {
         Ok(pending) => {
             tracing::info!("queue: building conductor from {base} at {sha}");
             Build::Building { sha, pending }

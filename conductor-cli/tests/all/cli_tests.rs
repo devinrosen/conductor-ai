@@ -645,7 +645,9 @@ fn schema_versions(db: &std::path::Path) -> Vec<(String, Option<i64>)> {
         .collect();
     for t in tables {
         let v = conn
-            .query_row(&format!("SELECT MAX(version) FROM \"{t}\""), [], |r| r.get(0))
+            .query_row(&format!("SELECT MAX(version) FROM \"{t}\""), [], |r| {
+                r.get(0)
+            })
             .unwrap();
         out.push((t, v));
     }
@@ -676,7 +678,10 @@ fn pipeline_subcommands_the_scripts_call_leave_the_schema_version_alone() {
         }
     }
     called.sort();
-    assert!(called.len() > 10, "the scan found the scripts' calls: {called:?}");
+    assert!(
+        called.len() > 10,
+        "the scan found the scripts' calls: {called:?}"
+    );
     for migrates in ["bump", "smoke"] {
         assert!(
             !called.iter().any(|s| s == migrates),
@@ -705,7 +710,9 @@ fn pipeline_subcommands_the_scripts_call_leave_the_schema_version_alone() {
         .unwrap();
         for (table, _) in schema_versions(&db).into_iter().skip(1) {
             let rows: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| r.get(0))
+                .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| {
+                    r.get(0)
+                })
                 .unwrap();
             if rows > 1 {
                 conn.execute(

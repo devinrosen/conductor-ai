@@ -217,7 +217,9 @@ mod tests {
         let ctx = noop_ctx().with_repo_path("");
         let provider =
             ConductorScriptEnvProvider::new(None, vec![], Arc::new(Config::default()), None);
-        assert!(!provider.env(&ctx, None).contains_key("CONDUCTOR_BRANCH_BUILD"));
+        assert!(!provider
+            .env(&ctx, None)
+            .contains_key("CONDUCTOR_BRANCH_BUILD"));
         let provider = provider.with_branch_build(Some(PathBuf::from("/h/b/r/abc/conductor")));
         assert_eq!(
             provider
