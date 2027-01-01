@@ -275,19 +275,19 @@ fn pull_request_candidates_sql() -> String {
         "{tree}
          SELECT t.root, t.depth, 0, r.started_at, 0, {input}, p.remote_url
          FROM tree t
-         JOIN workflow_runs r ON r.id = t.id
-         JOIN workflow_runs o ON o.id = t.root
-         JOIN repos p ON p.id = o.repo_id
+         CROSS JOIN workflow_runs o ON o.id = t.root
+         CROSS JOIN workflow_runs r ON r.id = t.id
+         CROSS JOIN repos p ON p.id = o.repo_id
          WHERE r.repo_id = o.repo_id AND ({input}) IS NOT NULL
          UNION ALL
          SELECT t.root, t.depth, 1, COALESCE(s.ended_at, s.started_at), s.position, {output},
                 p.remote_url
          FROM tree t
-         JOIN workflow_runs r ON r.id = t.id
-         JOIN workflow_runs o ON o.id = t.root
-         JOIN repos p ON p.id = o.repo_id
-         JOIN workflow_run_steps s ON s.workflow_run_id = t.id
-         WHERE r.repo_id = o.repo_id AND s.role = 'script' AND s.status = 'completed'
+         CROSS JOIN workflow_runs o ON o.id = t.root
+         CROSS JOIN workflow_runs r ON r.id = t.id
+         CROSS JOIN repos p ON p.id = o.repo_id
+         CROSS JOIN workflow_run_steps s ON s.workflow_run_id = t.id
+         WHERE r.repo_id = o.repo_id AND +s.role = 'script' AND +s.status = 'completed'
            AND ({output}) IS NOT NULL"
     )
 }
