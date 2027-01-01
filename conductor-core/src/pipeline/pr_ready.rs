@@ -689,7 +689,11 @@ fn read_review(at: &At) -> Result<NextReview, String> {
             since.wrong("left out or null with a full review")
         };
     }
-    let Some(since) = since.value.and_then(Value::as_str).filter(|s| is_full_sha(s)) else {
+    let Some(since) = since
+        .value
+        .and_then(Value::as_str)
+        .filter(|s| is_full_sha(s))
+    else {
         return since.wrong("a commit of 40 characters");
     };
     let since = since.to_string();
