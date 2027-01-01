@@ -120,6 +120,11 @@ impl CommandEvents {
         self.open_wait
     }
 
+    /// How many bytes of the file have been read so far.
+    pub(super) fn offset(&self) -> u64 {
+        self.offset
+    }
+
     /// The events appended since the last poll, with at most [`POLL_MAX`] new bytes read. A
     /// file that can't be read is a problem the first time only.
     pub(super) fn poll(&mut self) -> Polled {

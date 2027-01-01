@@ -31,6 +31,9 @@ use regex_lite::Regex;
 use runkon_events::{ScriptEvent, StampedEvent};
 use runkon_flow::constants::{PROGRESS_DOING_MAX_CHARS, PROGRESS_LINE_MAX_BYTES, PROGRESS_MARKER};
 
+/// The most polls of a command's events file when it ends (64 KiB each).
+const END_POLLS: usize = 1024;
+
 use super::echo::{Echo, EchoFeed, HEADER_PREFIX};
 use super::events::{CommandEvents, Relay};
 use super::readers::clean_line;
@@ -381,7 +384,23 @@ impl Reporter {
         let Some(mut events) = events else {
             return;
         };
-        self.relay_events(&mut events);
+        // One poll reads at most 64 KiB, so poll until the file has nothing more. A writer that
+        // never stops can't keep this going: the number of polls is capped, with a warning.
+        let mut drained = false;
+        for _ in 0..END_POLLS {
+            let before = events.offset();
+            self.relay_events(&mut events);
+            if events.offset() == before {
+                drained = true;
+                break;
+            }
+        }
+        if !drained {
+            self.warn(&format!(
+                "verify: {}: the events file was not read to its end; later events were dropped",
+                self.name
+            ));
+        }
         if events.open_wait() {
             self.pass_on(&mut events, &StampedEvent::now(ScriptEvent::WaitClear));
         }

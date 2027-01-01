@@ -2,6 +2,7 @@
 //! when a line is printed, on made-up instants.
 
 use super::*;
+use runkon_events::EventWriter;
 
 /// A reporter with the real intervals, its sink and the time it starts at.
 fn reporter() -> (Reporter, SharedSink, Instant) {
@@ -392,4 +393,41 @@ fn a_reporter_prints_a_progress_event_in_place_of_its_own_line() {
         sink.take(),
         "<<<PROGRESS>>> {\"doing\":\"check\"}\n<<<PROGRESS>>> {\"doing\":\"UI tests\",\"done\":1,\"total\":3}\n"
     );
+}
+
+#[test]
+fn the_end_of_a_command_reads_its_events_file_to_the_end_and_clears_a_wait_left_in_the_rest() {
+    let d = tempfile::tempdir().unwrap();
+    let step = d.path().join("step.jsonl");
+    let (r, _sink, t0) = reporter();
+    let mut r = r.with_relay(runkon_events::Channel::new(&step, runkon_events::JSONL_1));
+    r.start("check", t0);
+    let events = CommandEvents::create(&d.path().join("1.log"), runkon_events::JSONL_1).unwrap();
+    let file = d.path().join("1.log.events");
+    // More than one poll (64 KiB) of progress events, then a wait that is never cleared.
+    let writer = runkon_events::JsonlWriter::new(&file);
+    let progress = StampedEvent::now(ScriptEvent::Progress {
+        doing: "x".repeat(200),
+        done: Some(1),
+        total: Some(2),
+    });
+    for _ in 0..600 {
+        writer.write(&progress).unwrap();
+    }
+    writer
+        .write(&StampedEvent::now(ScriptEvent::WaitPerson {
+            message: "look".into(),
+        }))
+        .unwrap();
+    assert!(std::fs::metadata(&file).unwrap().len() > 2 * 64 * 1024);
+    r.end_events(Some(events));
+    let text = std::fs::read_to_string(&step).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].contains("wait") && lines[0].contains("look"),
+        "{text}"
+    );
+    assert!(lines[1].contains("clear"), "{text}");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
