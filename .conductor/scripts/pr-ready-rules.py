@@ -478,7 +478,21 @@ def decide(facts: PrFacts) -> Decision:
         # base_contained is the last rule, and knows best what a merge needs.
         reviews = [outcome.review for outcome in winners if outcome.review]
         decision["review"] = reviews[-1] if reviews else None
+    if review is not None and fix_round(facts, pr, review, decision["ask"]):
+        decision["fix_round"] = True
     return decision
+
+
+def fix_round(facts: PrFacts, pr: Pr, review: Review, ask: List[Ask]) -> bool:
+    """prepare-merge's one iterate-pr round (#4655): the review is of the head itself, isn't All
+    Clear, and has blocking findings nobody accepted, and the gate won't ask a person about any of
+    them: an agent must not rewrite what a person decides about."""
+    covers = review["covers_head"]
+    if covers is None or covers["kind"] != "exact" or not review["blocking_findings"]:
+        return False
+    if not findings_block(facts, pr, review):
+        return False
+    return not any(question["kind"] in ("removed_test", "accepted_finding") for question in ask)
 
 
 # --- what follows, and what the gate asks ------------------------------------------------

@@ -44,6 +44,10 @@ pub struct Decision {
     /// accepted findings still cover the merged head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<NextReview>,
+    /// The review blocks with findings an agent may fix, and the merge gate asks a person about none
+    /// of them: prepare-merge runs its one iterate-pr round (#4655). Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_round: bool,
 }
 
 /// When rules disagree, the first of these wins.
@@ -243,6 +247,7 @@ fn refused(floor: Vec<FloorPoint>) -> Checked {
             reasons: reasons.collect(),
             ask: Vec::new(),
             review: None,
+            fix_round: false,
         },
         floor,
     }
@@ -494,6 +499,13 @@ impl<'a> At<'a> {
         }
     }
 
+    fn flag(&self) -> Result<bool, String> {
+        match self.value {
+            Some(Value::Bool(flag)) => Ok(*flag),
+            _ => self.wrong("true or false"),
+        }
+    }
+
     /// A text that says something.
     fn words(&self) -> Result<String, String> {
         match self.value {
@@ -539,7 +551,7 @@ impl<'a> Object<'a, '_> {
 }
 
 fn read_decision(at: &At) -> Result<Decision, String> {
-    let object = at.object(&["decision", "reasons", "ask", "review"])?;
+    let object = at.object(&["decision", "reasons", "ask", "review", "fix_round"])?;
     let decision = object
         .key("decision")
         .one_of(&DecisionKind::ALL, DecisionKind::name)?;
@@ -561,6 +573,10 @@ fn read_decision(at: &At) -> Result<Decision, String> {
             .optional("review")
             .map(|r| read_review(&r))
             .transpose()?,
+        fix_round: match object.optional("fix_round") {
+            Some(flag) => flag.flag()?,
+            None => false,
+        },
     };
     if decision.decision == DecisionKind::ReviewAgain && decision.review.is_none() {
         return Err("`review` is missing, which `review_again` needs".to_string());

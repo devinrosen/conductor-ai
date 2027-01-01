@@ -5,9 +5,9 @@
 #   needs_rereview, base_conflicts  the review has run: iterate-pr runs when it has a finding to fix
 #   none of them                    the head is as it was reviewed; nothing to do, and gh isn't called
 #
-# A finding to fix: the standing review is on the PR's head, isn't All Clear, lists blocking findings
-# that nobody accepted, and the merge gate won't ask a person about them. The merge check's own facts
-# and rules say so (lib-pr-facts.sh, lib-pr-ready.sh), so the gate's rule has no copy here: with
+# A finding to fix: the merge check's rules say so with `fix_round` on the decision (pr-ready-rules.py),
+# so the rule has no copy here. It holds when the standing review is on the PR's head, isn't All Clear,
+# lists blocking findings that nobody accepted, and the merge gate won't ask a person about them: with
 # ASK_SIGN_OFF it asks about removed or flipped tests (#4301) and about accepted findings whose code
 # changed (#4520), and an agent must not rewrite what a person decides about.
 #
@@ -93,11 +93,8 @@ for f in pr review acceptance; do
   [ -z "${why}" ] || fail "${why}"
 done
 
-if [ "$(fact '.acceptance == null and .review.covers_head.kind == "exact" and .review.overall_approved == false
-    and (.review.blocking_findings | length) > 0')" != true ]; then
-  finish '["new_head"]' "The review of the new head has no finding to fix."
-fi
-if [ "$(decided '[.ask[]? | select(.kind == "removed_test" or .kind == "accepted_finding")] | length')" -gt 0 ]; then
-  finish '["new_head"]' "The review of the new head is blocked only by findings the merge gate asks a person about; no fix round."
+# The merge check's rules say whether the review has a finding to fix (`fix_round`).
+if [ "$(decided '.fix_round // false')" != true ]; then
+  finish '["new_head"]' "The review of the new head has no finding to fix, or the merge gate asks a person about it; no fix round."
 fi
 finish '["new_head","fix_round"]' "The review of the new head has $(fact '.review.blocking_findings | length') blocking finding(s): one iterate-pr round fixes them."

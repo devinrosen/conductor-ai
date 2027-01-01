@@ -390,6 +390,21 @@ class TheFindings(RulesTest):
             "; blocking: reviewer (no file), reviewer a b:7, review-security c",
         )
 
+    def test_a_finding_an_agent_may_fix_gets_the_fix_round_4655(self) -> None:
+        got = self.refuses(blocked([finding("src/a.rs")]), "review_all_clear")
+        self.assertIs(got.get("fix_round"), True)
+
+    def test_no_fix_round_when_nothing_is_left_to_fix_4655(self) -> None:
+        self.assertNotIn("fix_round", self.ready(blocked(acceptance=accepted())))
+        self.assertNotIn("fix_round", self.refuses(blocked([]), "review_all_clear"))
+
+    def test_no_fix_round_for_findings_the_gate_asks_about_4655(self) -> None:
+        got = self.ready(blocked([removed_test()], earlier_acceptances=[None], request__ask_sign_off=True))
+        self.assertNotIn("fix_round", got)
+        # Without ask_sign_off nobody is asked, so a removed-test finding is a finding to fix.
+        got = self.refuses(blocked([removed_test()]), "review_all_clear")
+        self.assertIs(got.get("fix_round"), True)
+
     def test_accepted_findings_pass(self) -> None:
         self.ready(
             blocked(acceptance=accepted()), "reviewed on aaaaaaa, its findings accepted by devin"
