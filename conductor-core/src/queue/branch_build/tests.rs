@@ -72,12 +72,51 @@ fn the_texts_are_the_tickets() {
     );
     let failure = BuildFailure {
         first_error: "error[E0425]: cannot find value `x`".into(),
-        log: PathBuf::from("/h/branch-builds/conductor-ai/1a2b3c4d5e/build.log"),
+        log: Some(PathBuf::from(
+            "/h/branch-builds/conductor-ai/1a2b3c4d5e/build.log",
+        )),
     };
     assert_eq!(
         park_reason("release/0.53.3", "1a2b3c4d5e6f", &failure),
         "branch build of release/0.53.3 at 1a2b3c4 failed: error[E0425]: cannot find value `x` \
          (log: /h/branch-builds/conductor-ai/1a2b3c4d5e/build.log)"
+    );
+    let no_log = BuildFailure {
+        log: None,
+        ..failure
+    };
+    assert_eq!(
+        park_reason("release/0.53.3", "1a2b3c4d5e6f", &no_log),
+        "branch build of release/0.53.3 at 1a2b3c4 failed: error[E0425]: cannot find value `x`"
+    );
+}
+
+#[test]
+fn a_failure_whose_log_cannot_be_written_names_the_error_and_no_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("b");
+    let log = dir.join(LOG_FILE);
+    let ok = record_failure(&dir, "release/1", &log, "error: boom\n");
+    assert_eq!(ok.first_error, "error: boom");
+    assert_eq!(ok.log, Some(log.clone()));
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "error: boom\n\n");
+
+    // A file where the directory should be: nothing can be written.
+    let blocked = tmp.path().join("blocked");
+    std::fs::write(&blocked, "").unwrap();
+    let failure = record_failure(
+        &blocked,
+        "release/1",
+        &blocked.join(LOG_FILE),
+        "error: boom",
+    );
+    assert_eq!(failure.log, None);
+    assert!(
+        failure
+            .first_error
+            .starts_with("error: boom (log not written: "),
+        "{}",
+        failure.first_error
     );
 }
 

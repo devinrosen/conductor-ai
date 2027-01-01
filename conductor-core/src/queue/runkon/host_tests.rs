@@ -170,6 +170,8 @@ struct Fake {
     /// The head of each base and the build its `verify.toml` asks for (#4752); a base missing
     /// here has no branch on origin.
     build_heads: HashMap<String, crate::queue::branch_build::BaseHead>,
+    /// How many times a base's head was read from origin.
+    build_head_reads: usize,
     /// The files changed between two commits, by (from, to); a pair missing here fails.
     changed_files: HashMap<(String, String), Vec<String>>,
     /// Each build started: its base, commit and spec.
@@ -718,7 +720,9 @@ impl QueueLauncher for FakeLauncher {
         _: &Repo,
         base: &str,
     ) -> Result<Option<crate::queue::branch_build::BaseHead>> {
-        Ok(self.fake().build_heads.get(base).cloned())
+        let mut fake = self.fake();
+        fake.build_head_reads += 1;
+        Ok(fake.build_heads.get(base).cloned())
     }
 
     fn changed_files(&self, _: &Repo, from: &str, to: &str) -> Result<Vec<String>> {

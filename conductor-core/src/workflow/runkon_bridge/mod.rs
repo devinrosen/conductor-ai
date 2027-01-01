@@ -22,7 +22,6 @@ pub(super) use child_workflow_runner::{ConductorChildWorkflowRunner, FreshChildr
 pub(super) use item_providers::{
     RkReposItemProvider, RkTicketsItemProvider, RkWorkflowRunsItemProvider, RkWorktreesItemProvider,
 };
-pub use script_env::set_process_branch_build;
 pub(super) use script_env::ConductorScriptEnvProvider;
 
 /// Wraps conductor-core's `ClaudeAgentExecutor` behind the runkon-flow
@@ -217,10 +216,11 @@ pub(super) fn build_rk_script_env_provider(
     extra_plugin_dirs: Vec<String>,
     config: Arc<crate::config::Config>,
     owner: Option<String>,
+    branch_build: Option<std::path::PathBuf>,
 ) -> Arc<dyn runkon_flow::traits::script_env_provider::ScriptEnvProvider> {
     Arc::new(
         ConductorScriptEnvProvider::new(conductor_bin_dir, extra_plugin_dirs, config, owner)
-            .with_branch_build(script_env::process_branch_build()),
+            .with_branch_build(branch_build),
     )
 }
 

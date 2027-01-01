@@ -52,9 +52,9 @@ impl Fixture {
             sha.into(),
             BuildOutcome::Failed(BuildFailure {
                 first_error: "error[E0425]: cannot find value `x` in this scope".into(),
-                log: PathBuf::from(format!(
+                log: Some(PathBuf::from(format!(
                     "/home/.conductor/branch-builds/alpha/{sha}/build.log"
-                )),
+                ))),
             }),
         );
     }
@@ -191,6 +191,35 @@ fn a_repo_without_the_conductor_key_on_its_base_branch_never_gets_a_build() {
     f.settle();
     assert_eq!(f.state(1), QueueState::Running);
     assert!(f.builds().is_empty());
+}
+
+#[test]
+fn a_lane_that_never_builds_reads_its_head_less_often_than_one_that_does() {
+    use crate::queue::runner::READINESS_EVERY;
+    let every = READINESS_EVERY.as_secs() as i64;
+    // No key on the branch: the head is read once, not each minute, yet a merge reads it at once.
+    let f = Fixture::new(1);
+    f.main_at("a1", false);
+    f.settle();
+    let after_first = f.fake().build_head_reads;
+    assert!(after_first >= 1);
+    f.advance(every + 1);
+    f.poll();
+    f.advance(every + 1);
+    f.poll();
+    assert_eq!(f.fake().build_head_reads, after_first);
+    f.advance(every * 10);
+    f.poll();
+    assert_eq!(f.fake().build_head_reads, after_first + 1);
+    // A lane with a key reads it each READINESS_EVERY.
+    let f = Fixture::new(1);
+    f.main_at("a1", true);
+    f.built("a1");
+    f.settle();
+    let after_first = f.fake().build_head_reads;
+    f.advance(every + 1);
+    f.poll();
+    assert_eq!(f.fake().build_head_reads, after_first + 1);
 }
 
 #[test]

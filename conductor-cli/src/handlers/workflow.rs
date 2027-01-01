@@ -46,6 +46,7 @@ fn cli_resume_input<'a>(
         from_step: None,
         restart: false,
         conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
+        branch_build: None,
         event_sinks: vec![],
         db_path: None,
         shutdown: None,
@@ -328,7 +329,6 @@ fn launch_detached(config: &Config, notify_fd: i32) -> Result<()> {
             queue,
             branch_build,
         } => {
-            set_branch_build(branch_build);
             let params = conductor_core::workflow::WorkflowResumeStandalone {
                 usage_admission: spec_admission(usage_admission),
                 config: config.clone(),
@@ -339,6 +339,7 @@ fn launch_detached(config: &Config, notify_fd: i32) -> Result<()> {
                 restart: false,
                 db_path: db_path.clone(),
                 conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
+                branch_build,
                 shutdown: None,
                 event_sinks: vec![],
             };
@@ -350,25 +351,16 @@ fn launch_detached(config: &Config, notify_fd: i32) -> Result<()> {
             db_path,
             branch_build,
         } => {
-            set_branch_build(branch_build);
             let pending = conductor_core::workflow::PendingRunStart {
                 config: config.clone(),
                 run_id,
                 start,
                 db_path: db_path.clone(),
                 conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
+                branch_build,
             };
             crate::background::start_as_background_child(pending, db_path, notify_fd)
         }
-    }
-}
-
-/// The queue's build of the run's base branch (#4752), for the run's script steps as
-/// `CONDUCTOR_BRANCH_BUILD`.
-#[cfg(unix)]
-fn set_branch_build(branch_build: Option<std::path::PathBuf>) {
-    if let Some(path) = branch_build {
-        conductor_core::workflow::set_process_branch_build(path);
     }
 }
 

@@ -225,6 +225,7 @@ impl Staged {
             restart: false,
             db_path: Some(self.e.db_path.clone()),
             conductor_bin_dir: None,
+            branch_build: None,
             shutdown: None,
             event_sinks: vec![],
             usage_admission: crate::workflow::UsageAdmission::Skip,

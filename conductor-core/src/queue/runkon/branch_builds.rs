@@ -9,7 +9,7 @@
 //! 2. A failure whose parked item was retried, or left the queue, is forgotten, so the lane
 //!    builds again.
 //! 3. The branch's head and its `verify.toml` key are read when the lane is new, after a merge
-//!    into it or a forgotten failure, and every [`READINESS_EVERY`]. A build that counts for the
+//!    into it or a forgotten failure, and every [`READINESS_EVERY`] (a lane that doesn't build, ten times less often). A build that counts for the
 //!    head is kept (the same commit, or only files [`keeps_build`] allows changed since), else a
 //!    build starts. A lane whose branch has no key gets none.
 //! 4. After a failure, the first item that would start its run on the branch is parked with the
@@ -38,6 +38,9 @@ use crate::queue::QueueState;
 use crate::repo::Repo;
 
 type HostResult<T> = std::result::Result<T, QueueError>;
+
+/// A lane that doesn't build reads its head this many times less often than one that does.
+const OFF_READ_FACTOR: i32 = 10;
 
 /// A lane: its repo id and base branch.
 type LaneKey = (String, String);
@@ -138,6 +141,7 @@ impl BranchBuilds {
         self.lanes.retain(|key, _| keys.contains(key));
         let in_use = in_use(host, &snapshot);
         let every = chrono::Duration::seconds(READINESS_EVERY.as_secs() as i64);
+        let off_every = every * OFF_READ_FACTOR;
         for key in keys {
             let repo = match host.repo(conn, &key.0) {
                 Ok(repo) => repo,
@@ -150,7 +154,14 @@ impl BranchBuilds {
             let base = key.1.as_str();
             finish_build(host, lane, &repo, base, &in_use);
             forget_retried(lane, &snapshot);
-            let due = lane.due || lane.read_at.is_none_or(|t| now - t >= every);
+            // A lane that never builds (no key, or no such branch) reads its head, a fetch, less
+            // often; a merge into its branch still reads it at once.
+            let wait = if matches!(lane.build, Build::Off) {
+                off_every
+            } else {
+                every
+            };
+            let due = lane.due || lane.read_at.is_none_or(|t| now - t >= wait);
             if due && !matches!(lane.build, Build::Building { .. }) {
                 match host.launcher.branch_build_head(&repo, base) {
                     Ok(head) => {
@@ -326,7 +337,7 @@ fn decide(
             sha,
             failure: BuildFailure {
                 first_error: e.to_string(),
-                log: crate::queue::branch_build::builds_root().join(&repo.slug),
+                log: None,
             },
             parked: None,
         },

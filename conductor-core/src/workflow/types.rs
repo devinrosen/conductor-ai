@@ -574,6 +574,9 @@ pub struct WorkflowExecStandalone {
     pub triggered_by_hook: bool,
     /// Directory containing the conductor binary, injected into script step PATH.
     pub conductor_bin_dir: Option<std::path::PathBuf>,
+    /// The queue's build of the run's base branch, exported to script steps as
+    /// `CONDUCTOR_BRANCH_BUILD` (#4752).
+    pub branch_build: Option<std::path::PathBuf>,
     /// When true, bypass the WorkflowRunAlreadyActive guard. Part of: process-escape-hatch@1.0.0
     pub force: bool,
     /// Additional plugin directories passed via `--plugin-dir` CLI flag.
@@ -645,6 +648,7 @@ impl WorkflowExecStandalone {
             run_id_notify: None,
             triggered_by_hook: false,
             conductor_bin_dir: None,
+            branch_build: None,
             force: false,
             extra_plugin_dirs: vec![],
             db_path: None,
@@ -674,6 +678,9 @@ pub struct PendingRunStart {
     pub db_path: Option<std::path::PathBuf>,
     /// Directory containing the conductor binary, injected into script step PATH.
     pub conductor_bin_dir: Option<std::path::PathBuf>,
+    /// The queue's build of the run's base branch, exported to script steps as
+    /// `CONDUCTOR_BRANCH_BUILD` (#4752).
+    pub branch_build: Option<std::path::PathBuf>,
 }
 
 /// Owned inputs for [`resume_workflow_standalone`], avoiding lifetime issues
@@ -691,6 +698,9 @@ pub struct WorkflowResumeStandalone {
     pub db_path: Option<std::path::PathBuf>,
     /// Directory containing the conductor binary, injected into script step PATH.
     pub conductor_bin_dir: Option<std::path::PathBuf>,
+    /// The queue's build of the run's base branch, exported to script steps as
+    /// `CONDUCTOR_BRANCH_BUILD` (#4752).
+    pub branch_build: Option<std::path::PathBuf>,
     /// Shutdown signal for graceful cancellation. `None` means the run cannot
     /// be aborted externally.
     pub shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -720,6 +730,9 @@ pub struct WorkflowResumeInput<'a> {
     pub restart: bool,
     /// Directory containing the conductor binary, injected into script step PATH.
     pub conductor_bin_dir: Option<std::path::PathBuf>,
+    /// The queue's build of the run's base branch, exported to script steps as
+    /// `CONDUCTOR_BRANCH_BUILD` (#4752).
+    pub branch_build: Option<std::path::PathBuf>,
     /// Event sinks for run observability. Defaults to empty (no sinks).
     pub event_sinks: Vec<std::sync::Arc<dyn runkon_flow::events::EventSink>>,
     /// Database path. When `None`, falls back to `crate::config::db_path()`.

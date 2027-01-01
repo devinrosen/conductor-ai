@@ -1474,6 +1474,7 @@ fn build_rk_engine_components(
     follower: Arc<crate::pipeline::PinFollower>,
     pools: &TreePools,
     agent_bin: Option<std::path::PathBuf>,
+    branch_build: Option<std::path::PathBuf>,
 ) -> RkEngineComponents {
     let persistence: Arc<dyn runkon_flow::traits::persistence::WorkflowPersistence> = Arc::new(
         super::engine_store::ConductorPersistence::new(Arc::clone(shared_conn)),
@@ -1500,7 +1501,8 @@ fn build_rk_engine_components(
         .with_smoke(smoke.cloned())
         .with_pin_follower(Some(follower))
         .with_pools(pools.store.clone(), pools.places)
-        .with_agent_bin(agent_bin),
+        .with_agent_bin(agent_bin)
+        .with_branch_build(branch_build),
     );
     RkEngineComponents {
         persistence,
@@ -1778,6 +1780,7 @@ pub fn drive_pending_run(pending: &PendingRunStart) -> Result<Option<WorkflowRes
         let (mut params, setup) = pending_run_setup(&guard, config, &run)?;
         params.db_path = Some(db.clone());
         params.conductor_bin_dir = pending.conductor_bin_dir.clone();
+        params.branch_build = pending.branch_build.clone();
         (params, setup, recorded)
     };
     // The base the run recorded when it was created, not what `pipeline.toml` pins by now.
@@ -2258,6 +2261,7 @@ fn run_engine(
         follower.clone(),
         &pools,
         params.agent_bin.clone(),
+        params.branch_build.clone(),
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -2271,6 +2275,7 @@ fn run_engine(
         params.extra_plugin_dirs.clone(),
         Arc::new(config.clone()),
         Some(repo_owner.clone()),
+        params.branch_build.clone(),
     );
 
     let run_ctx = build_run_context(
@@ -2576,6 +2581,7 @@ fn resume_standalone(
         from_step: params.from_step.as_deref(),
         restart: params.restart,
         conductor_bin_dir: params.conductor_bin_dir.clone(),
+        branch_build: params.branch_build.clone(),
         event_sinks: params.event_sinks.clone(),
         db_path: Some(db),
         shutdown: params.shutdown.clone(),
@@ -2985,6 +2991,7 @@ fn resume_workflow_with(
         follower.clone(),
         &tree,
         None,
+        input.branch_build.clone(),
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -2998,6 +3005,7 @@ fn resume_workflow_with(
         vec![],
         Arc::new(config.clone()),
         Some(repo_owner.clone()),
+        input.branch_build.clone(),
     );
 
     let run_ctx = build_run_context(
@@ -4591,6 +4599,7 @@ mod tests {
             from_step,
             restart,
             conductor_bin_dir: None,
+            branch_build: None,
             event_sinks: vec![],
             db_path: Some(db_path),
             shutdown: None,
@@ -4812,6 +4821,7 @@ mod tests {
             restart,
             db_path: Some(db_path),
             conductor_bin_dir: None,
+            branch_build: None,
             shutdown: None,
             event_sinks: vec![],
         }

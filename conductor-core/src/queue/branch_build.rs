@@ -139,12 +139,15 @@ pub fn failed_reason(base: &str, parked: &str) -> String {
 
 /// The `parked_reason` of the item parked for the failed build of `base` at `sha`.
 pub fn park_reason(base: &str, sha: &str, failure: &BuildFailure) -> String {
-    format!(
-        "branch build of {base} at {} failed: {} (log: {})",
+    let head = format!(
+        "branch build of {base} at {} failed: {}",
         crate::queue::branch_suites::short_sha(sha),
-        failure.first_error,
-        failure.log.display()
-    )
+        failure.first_error
+    );
+    match &failure.log {
+        Some(log) => format!("{head} (log: {})", log.display()),
+        None => head,
+    }
 }
 
 /// The line of a build's log that says why it failed: the first that starts with `error`, else
@@ -272,7 +275,8 @@ pub fn changed_files(repo: &Repo, from: &str, to: &str) -> Result<Vec<String>> {
 pub struct BuildFailure {
     /// [`first_error_line`] of its log.
     pub first_error: String,
-    pub log: PathBuf,
+    /// The log file, or `None` when none was written.
+    pub log: Option<PathBuf>,
 }
 
 /// How a build ended.
@@ -338,8 +342,8 @@ impl PendingBuild for ThreadBuild {
             Ok(outcome) => Some(outcome),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => Some(BuildOutcome::Failed(BuildFailure {
-                first_error: "the build ended without a result".to_string(),
-                log: PathBuf::new(),
+                first_error: "the build thread ended without sending a result".to_string(),
+                log: None,
             })),
         }
     }
@@ -351,6 +355,25 @@ pub fn worktree_name(base: &str) -> String {
         "chore-build-conductor-{}",
         crate::queue::branch_suites::worktree_safe(base)
     )
+}
+
+/// Write the branch file and the log of a failed build into `dir`. When a write fails, the log
+/// isn't named and the error is added to `first_error`, so the parked reason says why.
+fn record_failure(dir: &Path, base: &str, log: &Path, text: &str) -> BuildFailure {
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(dir.join(BRANCH_FILE), format!("{base}\n")))
+        .and_then(|()| std::fs::write(log, format!("{text}\n")));
+    let first_error = first_error_line(text);
+    match written {
+        Ok(()) => BuildFailure {
+            first_error,
+            log: Some(log.to_path_buf()),
+        },
+        Err(e) => BuildFailure {
+            first_error: format!("{first_error} (log not written: {e})"),
+            log: None,
+        },
+    }
 }
 
 struct Job {
@@ -367,15 +390,8 @@ impl Job {
     fn run(self) -> BuildOutcome {
         let dir = build_dir(&self.root, &self.repo.slug, &self.sha);
         let log = dir.join(LOG_FILE);
-        let failed = |text: String| {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join(BRANCH_FILE), format!("{}\n", self.base));
-            let _ = std::fs::write(&log, format!("{text}\n"));
-            BuildOutcome::Failed(BuildFailure {
-                first_error: first_error_line(&text),
-                log: log.clone(),
-            })
-        };
+        let failed =
+            |text: String| BuildOutcome::Failed(record_failure(&dir, &self.base, &log, &text));
         let place = match ComputePlace::take(&self.db, &self.config, &self.repo.slug, &self.base) {
             Ok(place) => place,
             Err(e) => return failed(format!("error: taking a place in the compute pool: {e}")),
@@ -415,7 +431,7 @@ impl Job {
         if !status.success() {
             return Ok(BuildOutcome::Failed(BuildFailure {
                 first_error: first_error_line(&text),
-                log: log.to_path_buf(),
+                log: Some(log.to_path_buf()),
             }));
         }
         let Some(built) = executable_of(&String::from_utf8_lossy(&stdout), &self.spec.bin) else {
@@ -423,7 +439,7 @@ impl Job {
             std::fs::write(log, format!("{text}\n{why}\n"))?;
             return Ok(BuildOutcome::Failed(BuildFailure {
                 first_error: why,
-                log: log.to_path_buf(),
+                log: Some(log.to_path_buf()),
             }));
         };
         let binary = dir.join(BINARY);

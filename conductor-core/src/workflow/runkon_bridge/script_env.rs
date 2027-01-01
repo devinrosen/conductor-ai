@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::traits::script_env_provider::ScriptEnvProvider;
@@ -33,22 +33,6 @@ pub(crate) struct ConductorScriptEnvProvider {
     config: Arc<Config>,
     owner: Option<String>,
     branch_build: Option<PathBuf>,
-}
-
-/// The queue's build of the base branch of the run this process drives (#4752). Set once, by
-/// `workflow launch-detached`, before the run starts; its child workflows run in the same process
-/// and get it too.
-static BRANCH_BUILD: OnceLock<PathBuf> = OnceLock::new();
-
-/// Give the script steps of the runs this process drives `path` as `CONDUCTOR_BRANCH_BUILD`. Only
-/// the first call counts.
-pub fn set_process_branch_build(path: PathBuf) {
-    let _ = BRANCH_BUILD.set(path);
-}
-
-/// The build [`set_process_branch_build`] set, if any.
-pub(crate) fn process_branch_build() -> Option<PathBuf> {
-    BRANCH_BUILD.get().cloned()
 }
 
 impl ConductorScriptEnvProvider {
