@@ -165,6 +165,7 @@ conductor-core/src/workflow/manager/helpers.rs
 conductor-core/src/workflow/manager/lease.rs
 conductor-core/src/workflow/manager/lifecycle.rs
 conductor-core/src/workflow/manager/place.rs
+conductor-core/src/workflow/manager/pull_request_tests.rs
 conductor-core/src/workflow/manager/queries.rs
 conductor-core/src/workflow/manager/recovery.rs
 conductor-core/src/workflow/manager/steps.rs
