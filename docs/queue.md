@@ -1512,7 +1512,8 @@ either has `"none"`, else the fewer attempts and the shorter `longest`, each on 
 without `cost_cap_usd` leaves the mode's cap.
 
 **A repo without `[queue.agent]` allows agents nothing**, in every mode, and so does one whose
-`pipeline.toml` can't be read. conductor-ai's own policy has `night`'s values.
+`pipeline.toml` can't be read. conductor-ai's own policy has `night`'s values,
+except a `cost_cap_usd` of 30.
 
 ### What is checked
 
