@@ -55,6 +55,8 @@ const ASSIGNMENTS: &str = "/api/pool-assignments";
 const STEPS: &str = "/api/workflows/runs/{id}/steps";
 const MILESTONES: &str = "/api/milestones";
 const RUN_LIST: &str = "/api/workflows/runs";
+/// The run list with the stopped runs, which it leaves out by default.
+const STOPPED_RUNS: &str = "/api/workflows/runs?status=stopped";
 
 /// The most statements each route may run.
 const RUN_DETAIL_LIMIT: u64 = 25;
@@ -551,7 +553,7 @@ async fn the_run_list_runs_the_same_number_of_statements_for_replaced_runs() {
     let mut counts = Vec::new();
     for n in [1, 20] {
         let db = Db::new(|conn, _| replaced_runs(conn, n));
-        let list = db.get(RUN_LIST).await;
+        let list = db.get(STOPPED_RUNS).await;
         let runs = list.as_array().unwrap();
         assert_eq!(runs.len(), n as usize, "{list}");
         for run in runs {
