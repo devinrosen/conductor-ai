@@ -3670,6 +3670,24 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
   the step can be reported as [stalled](../docs/queue.md#slow-and-stalled-steps): keep a long
   command printing. A replacement `verify` may print such lines itself; without them the step
   shows only its name and time.
+
+  A command that never says what it is doing gets a warning (conductor 0.54.0+, #4619). In a
+  script step (`RUNKON_EVENT` set), a `[commands]` command (`build`, `test`, `device`, `lint`) or
+  a `[[test_when]]` suite that passed after running 60 seconds or longer without a `progress`
+  event, a valid progress line or nextest's counter gets one warning of verify's, which names it
+  and its time:
+
+  ```
+  WARNING: scripts/run-tests.sh ran 4m 10s and never said what it was doing: see "Progress" in pipeline/README.md
+  ```
+
+  A wait doesn't count, since it says why the command is quiet and not how far it is. When the
+  command printed only a progress line that isn't valid, the warning says so. A suite with
+  `repeat` gets at most one warning, with its longest run's time. It is a warning only: the
+  checks, `markers`, `failure_count`, the exit code and the fix loop are as without it. A command
+  that failed, timed out or was stopped gets none, and so does a run of verify by hand, where its
+  events go nowhere. There is no setting: add an `event progress` call or a progress line to the
+  command to make it go.
 - **Live output** (conductor 0.47.0+, #4472). The command copies its commands' output to its
   stderr as it comes, so the step's log can be followed while it runs; stdout stays the one
   FLOW_OUTPUT block, and each command's log keeps every byte as before. A line
