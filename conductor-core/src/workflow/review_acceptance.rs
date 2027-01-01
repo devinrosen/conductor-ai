@@ -343,7 +343,10 @@ fn scan_pr_gates<T>(
         conn,
         "",
         &[ITERATE_WORKFLOW, PREPARE_WORKFLOW],
-        &format!("{REPO_OF_RUN_SQL} = :id AND {} = :pr", nearest_stop_sql(STOP_PR_SQL)),
+        &format!(
+            "{REPO_OF_RUN_SQL} = :id AND {} = :pr",
+            nearest_stop_sql(STOP_PR_SQL)
+        ),
         named_params! { ":id": repo_id, ":pr": pr },
     )?;
     for gate in gates {
@@ -2263,7 +2266,10 @@ mod tests {
             others(&conn, n);
             counted(&mut conn, lookup)
         });
-        assert_eq!(one, fifty, "statements with 1 and with 50 gates of other PRs");
+        assert_eq!(
+            one, fifty,
+            "statements with 1 and with 50 gates of other PRs"
+        );
         assert_eq!(with_one, alone);
         assert_eq!(with_fifty, alone);
         alone
@@ -2289,7 +2295,12 @@ mod tests {
         for i in 0..n {
             let run = format!("q{i:02}");
             repo_run(conn, &run, "prepare-merge");
-            merge_stop(conn, &run, 24, &test_withheld_gate_output(8, OTHER_HEAD, true));
+            merge_stop(
+                conn,
+                &run,
+                24,
+                &test_withheld_gate_output(8, OTHER_HEAD, true),
+            );
             pushback_gate(conn, &run, 25, "completed", Some("devin"), true);
             let (id, started) = at(&run, 26);
             insert_test_merge_answer(conn, &id, &run, 26, &started, OTHER_HEAD);
@@ -2328,7 +2339,11 @@ mod tests {
         assert_eq!(signed_off_by(Ok(found)).run_id, "p1");
     }
 
-    type FindingsAnswers = (Vec<AcceptanceLookup>, Vec<AcceptedTest>, Vec<FindingAcceptance>);
+    type FindingsAnswers = (
+        Vec<AcceptanceLookup>,
+        Vec<AcceptedTest>,
+        Vec<FindingAcceptance>,
+    );
 
     /// The answers of the three findings lookups for PR #7 at [`HEAD`].
     fn findings_answers(conn: &Connection) -> FindingsAnswers {
