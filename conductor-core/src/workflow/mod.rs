@@ -142,7 +142,7 @@ pub use manager::queries::{
     list_workflow_runs_for_repo, list_workflow_runs_for_scope, list_workflow_runs_for_worktree,
     list_workflow_runs_page, list_workflow_runs_paginated, load_workflow_histories,
     load_workflow_history, plan_estimates_of_steps, resolve_run_context, run_list_slugs,
-    ticket_search_text, HistoriesAndWaits, ListSteps, RunListFlags, RunListSlugs,
+    ticket_search_text, HistoriesAndWaits, HistoryKey, ListSteps, RunListFlags, RunListSlugs,
     WorkflowRunListFilter,
 };
 pub(crate) use manager::queries::{

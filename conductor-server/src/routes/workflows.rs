@@ -239,7 +239,9 @@ pub struct WorkflowRunResponse {
     estimated_duration_ms: Option<i64>,
     /// Estimated working time left in the whole run in milliseconds, for in-progress runs.
     /// Includes the steps that haven't started. It stands still while the run waits. For the time
-    /// left in the current step, use `step_estimates` and the active step's `started_at`.
+    /// left in the current step, use `step_estimates` and the active step's `started_at`: a step's
+    /// estimate less the time since its `started_at`, without the waits since other than for an
+    /// outside source.
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_remaining_ms: Option<i64>,
     /// Confidence level for the remaining-time estimate.
@@ -252,10 +254,13 @@ pub struct WorkflowRunResponse {
     /// Upper bound (p75) of `estimated_remaining_ms`, covering the same steps.
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_remaining_high_ms: Option<i64>,
-    /// Per-step estimates of the working time for active runs (step_name → estimate), set whenever
-    /// the workflow has step history. A step's estimate less the time since its `started_at`,
-    /// without the time the run waited since, is the time left in that step. A step that only
-    /// waits, such as a gate for a person, has no estimate.
+    /// Per-step estimates for active runs (step_name → estimate): the usual time from a step's
+    /// start to its end, with its waits for an outside source (such as a step that waits for CI)
+    /// and without other waits, from the completed runs of the workflow in the run's repo. Set
+    /// whenever the workflow has step history in that repo. A step's estimate less the time since
+    /// its `started_at`, without the waits since other than for an outside source, is the time left
+    /// in that step. A step that only waits for something other than an outside source, such as a
+    /// gate for a person, has no estimate.
     #[serde(skip_serializing_if = "Option::is_none")]
     step_estimates: Option<HashMap<String, conductor_core::workflow::Estimate>>,
     /// What a person is asked to answer about the run, as on `GET /api/workflows/runs/{id}`.
@@ -678,8 +683,9 @@ fn run_responses(
     // ── Time estimation: workflow histories, and LLM estimates from the steps in hand ──
     let plan_estimates = conductor_core::workflow::plan_estimates_of_steps(&all_active_run_steps);
 
-    // The unique workflow names of the active runs
-    let mut active_workflow_names: Vec<&str> = runs
+    // The unique (repo, workflow) pairs of the active runs: a run's history is its workflow's in
+    // its repo.
+    let mut active_history_keys: Vec<(Option<&str>, &str)> = runs
         .iter()
         .filter(|r| {
             matches!(
@@ -687,17 +693,17 @@ fn run_responses(
                 WorkflowRunStatus::Running | WorkflowRunStatus::Pending
             )
         })
-        .map(|r| r.workflow_name.as_str())
+        .map(|r| (r.repo_id.as_deref(), r.workflow_name.as_str()))
         .collect();
-    active_workflow_names.sort_unstable();
-    active_workflow_names.dedup();
+    active_history_keys.sort_unstable();
+    active_history_keys.dedup();
 
-    // The histories of all the workflows, and the waits of the active runs, which don't count in
+    // The histories of all the pairs, and the waits of the active runs, which don't count in
     // the time a run has spent so far (owned keys: `runs` is consumed while they are still in
     // use). The estimates do without them rather than fail the list.
     let (histories, waits_by_run) = match conductor_core::workflow::load_workflow_histories(
         db,
-        &active_workflow_names,
+        &active_history_keys,
         &active_run_ids,
     ) {
         Ok(loaded) => (loaded.histories, loaded.waits),
@@ -767,7 +773,7 @@ fn run_responses(
                 step_estimates_out,
             ) = if is_active {
                 let history = histories
-                    .get(run.workflow_name.as_str())
+                    .get(&(run.repo_id.clone(), run.workflow_name.clone()))
                     .unwrap_or(&no_history);
                 let run_steps = all_active_run_steps.remove(&run.id).unwrap_or_default();
                 let estimation::RunEstimate {
@@ -4529,16 +4535,17 @@ mod list_page_tests {
             .collect();
         let plan_estimates =
             conductor_core::workflow::get_plan_estimates_for_runs(db, &active_run_ids).unwrap();
-        let names: std::collections::HashSet<&str> = runs
+        let keys: std::collections::HashSet<(Option<&str>, &str)> = runs
             .iter()
             .filter(is_active)
-            .map(|r| r.workflow_name.as_str())
+            .map(|r| (r.repo_id.as_deref(), r.workflow_name.as_str()))
             .collect();
-        let histories: HashMap<String, WorkflowHistory> = names
+        let histories: HashMap<conductor_core::workflow::HistoryKey, WorkflowHistory> = keys
             .into_iter()
-            .map(|name| {
-                let history = conductor_core::workflow::load_workflow_history(db, name).unwrap();
-                (name.to_owned(), history)
+            .map(|(repo, name)| {
+                let history =
+                    conductor_core::workflow::load_workflow_history(db, repo, name).unwrap();
+                ((repo.map(str::to_owned), name.to_owned()), history)
             })
             .collect();
         let no_history = WorkflowHistory::default();
@@ -4581,7 +4588,7 @@ mod list_page_tests {
                 let active = is_active(&&run);
                 let (duration, remaining, confidence, low, high, step_estimates) = if active {
                     let history = histories
-                        .get(run.workflow_name.as_str())
+                        .get(&(run.repo_id.clone(), run.workflow_name.clone()))
                         .unwrap_or(&no_history);
                     let run_steps = all_active_run_steps.remove(&run.id).unwrap_or_default();
                     let estimation::RunEstimate {

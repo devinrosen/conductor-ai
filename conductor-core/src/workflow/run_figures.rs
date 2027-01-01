@@ -432,8 +432,16 @@ fn store(conn: &Connection, run: &EndedRun, m: Measures, p: Percentiles) -> Resu
     Ok(())
 }
 
-/// A wait as it is stored: its start, and its end unless it is still open.
-type StoredWait = (String, Option<String>);
+/// A wait as it is stored.
+struct StoredWait {
+    /// Its start.
+    from: String,
+    /// Its end, unless it is still open.
+    to: Option<String>,
+    /// The step it belongs to, when it is that step's own wait for an outside source: a wait of
+    /// kind `external` in the run itself, with a step (see [`load_run_waits_by_step`]).
+    external_step: Option<String>,
+}
 
 /// Where the waits of a run are read from.
 #[derive(Clone, Copy)]
@@ -460,7 +468,16 @@ fn load_waits(
         conn,
         &waits_sql(sources),
         named_params! { ":runs": serde_json::json!(run_ids).to_string() },
-        |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
+        |r| {
+            Ok((
+                r.get(0)?,
+                StoredWait {
+                    from: r.get(1)?,
+                    to: r.get(2)?,
+                    external_step: r.get(3)?,
+                },
+            ))
+        },
     )?;
     let mut waits: HashMap<String, Vec<StoredWait>> = HashMap::new();
     for (root, wait) in rows {
@@ -471,7 +488,8 @@ fn load_waits(
 
 /// The query of [`load_waits`], for the JSON array of run IDs `:runs`. `CROSS JOIN` makes SQLite
 /// keep the order of the tables: with plain joins it reads all steps and waits, and a run list
-/// runs this on every poll.
+/// runs this on every poll. The fourth column is the step of a run's own wait for an outside
+/// source ([`StoredWait::external_step`]), `NULL` for every other wait.
 fn waits_sql(sources: WaitSources) -> String {
     let recorded = match sources {
         WaitSources::All => RECORDED_WAITS_SQL,
@@ -493,7 +511,7 @@ fn waits_sql(sources: WaitSources) -> String {
            FROM up CROSS JOIN workflow_runs r ON r.id = up.id
            WHERE r.parent_workflow_run_id IS NOT NULL
          )
-         SELECT tree.root, s.started_at, COALESCE(s.ended_at, r.ended_at)
+         SELECT tree.root, s.started_at, COALESCE(s.ended_at, r.ended_at), NULL
            FROM tree CROSS JOIN workflow_runs r ON r.id = tree.id
            CROSS JOIN workflow_run_steps s ON s.workflow_run_id = r.id
            WHERE s.started_at IS NOT NULL AND {person_gate}
@@ -504,16 +522,17 @@ fn waits_sql(sources: WaitSources) -> String {
 
 /// The part of [`waits_sql`] that reads the waits no step row shows.
 const RECORDED_WAITS_SQL: &str = "UNION ALL
-         SELECT tree.root, w.started_at, COALESCE(w.ended_at, r.ended_at)
+         SELECT tree.root, w.started_at, COALESCE(w.ended_at, r.ended_at),
+                CASE WHEN w.kind = 'external' AND tree.id = tree.root THEN w.step_id END
            FROM tree CROSS JOIN workflow_runs r ON r.id = tree.id
            CROSS JOIN workflow_run_waits w ON w.run_id = r.id
            WHERE w.kind != 'stopped' OR tree.id = tree.root
          UNION ALL
-         SELECT tree.root, u.started_at, COALESCE(u.ended_at, r.ended_at)
+         SELECT tree.root, u.started_at, COALESCE(u.ended_at, r.ended_at), NULL
            FROM tree CROSS JOIN workflow_runs r ON r.id = tree.id
            CROSS JOIN conductor_usage_waits u ON u.run_id = r.id
          UNION ALL
-         SELECT up.root, u.started_at, u.ended_at
+         SELECT up.root, u.started_at, u.ended_at, NULL
            FROM up CROSS JOIN conductor_usage_waits u ON u.run_id = up.id";
 
 /// The stored time of run `run_id`, or `None` with a warning when it can't be read.
@@ -533,12 +552,12 @@ fn read_waits(run_id: &str, stored: &[StoredWait]) -> Option<Vec<Wait>> {
     let read = |time: &str| read_time(run_id, time);
     stored
         .iter()
-        .map(|(from, to)| {
-            let to = match to {
+        .map(|wait| {
+            let to = match &wait.to {
                 Some(to) => Some(read(to)?),
                 None => None,
             };
-            Some((read(from)?, to))
+            Some((read(&wait.from)?, to))
         })
         .collect()
 }
@@ -576,14 +595,33 @@ pub fn load_run_waits(
     run_ids: &[&str],
     now: DateTime<Utc>,
 ) -> Result<HashMap<String, Vec<Interval>>> {
+    Ok(load_run_waits_by_step(conn, run_ids, now)?
+        .into_iter()
+        .map(|(id, waits)| (id, waits.into_iter().map(|(wait, _)| wait).collect()))
+        .collect())
+}
+
+/// A wait of a run, with the id of the step it belongs to when it is that step's own wait for an
+/// outside source: a wait of kind `external` in the run itself (not in a run below it) that runkon
+/// recorded against the step, such as a step's wait for CI in the `external` pool.
+pub(crate) type StepWait = (Interval, Option<String>);
+
+/// [`load_run_waits`], with each wait tagged as a [`StepWait`]: the same waits, from the same one
+/// query.
+pub(crate) fn load_run_waits_by_step(
+    conn: &Connection,
+    run_ids: &[&str],
+    now: DateTime<Utc>,
+) -> Result<HashMap<String, Vec<StepWait>>> {
     if run_ids.is_empty() {
         return Ok(HashMap::new());
     }
     Ok(load_waits(conn, run_ids, WaitSources::All)?
         .into_iter()
         .filter_map(|(id, stored)| {
-            let waits = read_waits(&id, &stored)?;
-            Some((id, close_waits(waits, now)))
+            let waits = close_waits(read_waits(&id, &stored)?, now);
+            let steps = stored.into_iter().map(|wait| wait.external_step);
+            Some((id, waits.into_iter().zip(steps).collect()))
         })
         .collect())
 }
@@ -1137,6 +1175,42 @@ mod tests {
         assert_eq!(waits["past"], spans(&[(5, 10)]));
         assert_eq!(waits["live"], spans(&[(20, 90)]), "open until now");
         assert!(load_run_waits(&conn, &[], now).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_runs_own_external_wait_is_tagged_with_its_step() {
+        let conn = setup_db();
+        ended_run(&conn, "r", 0, 60, None);
+        ended_run(&conn, "child", 30, 50, Some("r"));
+        let step_wait = |run: &str, kind: &str, step: Option<&str>, from: i64, to: i64| {
+            conn.execute(
+                "INSERT INTO workflow_run_waits \
+                 (id, run_id, step_id, kind, detail, started_at, ended_at) \
+                 VALUES (?1, ?2, ?3, ?4, 'agent', ?5, ?6)",
+                params![crate::new_id(), run, step, kind, at(from), at(to)],
+            )
+            .unwrap();
+        };
+        step_wait("r", "external", Some("s1"), 5, 15);
+        step_wait("r", "pool", Some("s1"), 1, 2);
+        step_wait("r", "external", None, 20, 25);
+        step_wait("child", "external", Some("c1"), 35, 40);
+
+        let now = WorkflowRun::parse_stored_time(&at(90)).unwrap();
+        let mut waits = load_run_waits_by_step(&conn, &["r"], now).unwrap()["r"].clone();
+        waits.sort_by_key(|(wait, _)| wait.start);
+        let time = |min| WorkflowRun::parse_stored_time(&at(min)).unwrap();
+        let tags: Vec<(i64, Option<&str>)> = waits
+            .iter()
+            .map(|(wait, step)| ((wait.start - time(0)).num_minutes(), step.as_deref()))
+            .collect();
+        assert_eq!(
+            tags,
+            [(1, None), (5, Some("s1")), (20, None), (35, None)],
+            "the pool wait, the untagged wait and the child's wait are no step's own"
+        );
+        let plain = load_run_waits(&conn, &["r"], now).unwrap();
+        assert_eq!(plain["r"].len(), 4, "the same waits without the tags");
     }
 
     thread_local! {

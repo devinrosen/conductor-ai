@@ -10417,7 +10417,7 @@
                 ]
               },
               "estimated_remaining_ms": {
-                "description": "Estimated working time left in the whole run in milliseconds, for in-progress runs.\nIncludes the steps that haven't started. It stands still while the run waits. For the time\nleft in the current step, use `step_estimates` and the active step's `started_at`.",
+                "description": "Estimated working time left in the whole run in milliseconds, for in-progress runs.\nIncludes the steps that haven't started. It stands still while the run waits. For the time\nleft in the current step, use `step_estimates` and the active step's `started_at`: a step's\nestimate less the time since its `started_at`, without the waits since other than for an\noutside source.",
                 "format": "int64",
                 "type": [
                   "integer",
@@ -10453,7 +10453,7 @@
                 "additionalProperties": {
                   "$ref": "#/components/schemas/Estimate"
                 },
-                "description": "Per-step estimates of the working time for active runs (step_name → estimate), set whenever\nthe workflow has step history. A step's estimate less the time since its `started_at`,\nwithout the time the run waited since, is the time left in that step. A step that only\nwaits, such as a gate for a person, has no estimate.",
+                "description": "Per-step estimates for active runs (step_name → estimate): the usual time from a step's\nstart to its end, with its waits for an outside source (such as a step that waits for CI)\nand without other waits, from the completed runs of the workflow in the run's repo. Set\nwhenever the workflow has step history in that repo. A step's estimate less the time since\nits `started_at`, without the waits since other than for an outside source, is the time left\nin that step. A step that only waits for something other than an outside source, such as a\ngate for a person, has no estimate.",
                 "propertyNames": {
                   "type": "string"
                 },
