@@ -940,7 +940,8 @@ mod tests {
     /// conductor-ai's own `[queue.agent]` (#4629) holds the old names of `fixes` under a marker
     /// that bump.sh turns into `fixes` in the 0.51.0 release commit. As it is, and with the
     /// marker applied as bump.sh applies it, it gives the same policy: `night`'s, so that an agent
-    /// may do here what it could before in every mode.
+    /// may do here what it could before in every mode. Only its cost cap may be higher: a machine
+    /// can raise its modes' own, and the lower one applies.
     #[test]
     fn conductor_ais_policy_is_nights_under_the_old_and_the_new_names() {
         use crate::queue::watch::{modes::built_in, Limits};
@@ -973,26 +974,27 @@ mod tests {
         let old = policy_of(&text).unwrap();
         let new = policy_of(&renamed).unwrap();
         assert_eq!(old, new);
-        // Night's limits, except the cost cap, which the file raises to $30.
+        let policy = old.over_off();
         assert_eq!(
-            old.over_off(),
             Limits {
-                cost_cap_usd: Some(30.0),
-                ..Limits::night()
-            }
+                cost_cap_usd: Limits::night().cost_cap_usd,
+                ..policy.clone()
+            },
+            Limits::night()
+        );
+        assert!(
+            policy.cost_cap_usd >= Limits::night().cost_cap_usd,
+            "{policy:?}"
         );
         assert_eq!(Limits::night().fixes, Some(fixes(1, 3600)));
-        // In each built-in mode, the limits in force are the mode's (with the policy's cap).
+        // In each built-in mode, the limits in force are the mode's, with the policy's cap when
+        // the mode has none.
         for mode in ["off", "day", "night"] {
             let mode_limits = built_in(mode).unwrap();
             assert_eq!(
                 mode_limits.stricter(&new.over_off()),
                 Limits {
-                    cost_cap_usd: if mode != "off" {
-                        Some(20.0)
-                    } else {
-                        Some(30.0)
-                    },
+                    cost_cap_usd: mode_limits.cost_cap_usd.or(policy.cost_cap_usd),
                     ..mode_limits
                 },
                 "{mode}"
