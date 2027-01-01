@@ -225,7 +225,11 @@ pub struct MilestoneTicketDetail {
 /// any.
 pub fn list_milestones(conn: &Connection) -> Result<MilestoneList> {
     // Before the read transaction: the queue's stores open transactions of their own.
-    let started = crate::queue::store::started_tickets(conn)?;
+    let in_milestones: HashSet<String> = store::all_ticket_ids(conn)?
+        .into_values()
+        .flat_map(|ids| ids.into_values())
+        .collect();
+    let started = crate::queue::store::started_tickets(conn, &in_milestones)?;
     // One read transaction, so that the answer doesn't mix the data of two syncs.
     let tx = conn.unchecked_transaction()?;
     let known = KnownRepos::read(&tx)?;

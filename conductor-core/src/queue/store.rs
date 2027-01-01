@@ -145,6 +145,23 @@ impl<'c> Stores<'c> {
         Ok(())
     }
 
+    /// The items of the tickets `ticket_ids`, in queue order, finished ones included. Only these
+    /// are read in full: the others' payloads are decoded and dropped, with no ticket names or
+    /// answers read for them.
+    pub(crate) fn rows_of_tickets(
+        &self,
+        conn: &Connection,
+        ticket_ids: &std::collections::HashSet<String>,
+    ) -> Result<Vec<Row>> {
+        let stored: Vec<_> = self
+            .queue
+            .list()?
+            .into_iter()
+            .filter(|s| decode(s).is_ok_and(|i| ticket_ids.contains(&i.payload.ticket_id)))
+            .collect();
+        read_rows(conn, &*self.queue, stored)
+    }
+
     /// Every item, in queue order.
     pub(crate) fn rows(&self, conn: &Connection) -> Result<Vec<Row>> {
         read_rows(conn, &*self.queue, self.queue.list()?)
@@ -600,11 +617,17 @@ pub(crate) fn unfinished_ticket_numbers(
 
 /// `(repo ID, ticket number)` of each ticket with a queue item that has started
 /// ([`QueueItem::has_started`]), finished items included, for a milestone's `worked_here`
-/// (#4716). A ticket whose source ID isn't a number is left out.
+/// (#4716). A ticket whose source ID isn't a number is left out. Only the items of the tickets
+/// `ticket_ids` (ticket row IDs) are read in full, and none when there are none, so the cost
+/// follows the milestones and not the queue's history.
 pub(crate) fn started_tickets(
     conn: &Connection,
+    ticket_ids: &std::collections::HashSet<String>,
 ) -> Result<std::collections::HashSet<(String, u64)>> {
-    Ok(list_items(conn)?
+    if ticket_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    Ok(views(Stores::on(conn)?.rows_of_tickets(conn, ticket_ids)?)
         .into_iter()
         .filter(QueueItem::has_started)
         .filter_map(|item| {

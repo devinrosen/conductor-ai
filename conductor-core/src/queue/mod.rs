@@ -686,7 +686,10 @@ impl QueueItem {
     /// began, and not when it was held or removed before that. The ready check's run isn't in
     /// `run_ids`, and a start-over forgets the run it replaced.
     pub fn has_started(&self) -> bool {
-        self.state == QueueState::Merged || !self.run_ids().is_empty()
+        self.state == QueueState::Merged
+            || self.workflow_run_id.is_some()
+            || self.prepare_run_id.is_some()
+            || self.merge_run_id.is_some()
     }
 
     /// [`Self::transient_retry_at`] in local time (`HH:MM`), for text; `None` unless it is set.
