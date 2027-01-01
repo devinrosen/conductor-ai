@@ -24,8 +24,8 @@ pub struct ErrorResponse {
     /// `queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or
     /// `queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,
     /// `queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or
-    /// `queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled or
-    /// refused) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being
+    /// `queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled,
+    /// refused or replaced) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being
     /// cancelled). A dismiss: `run_not_dismissable`. An answer to a Claude session's permission
     /// request, which only the session answers: `answered_in_session`. A `machine` key on a route
     /// that changes something: `role_not_allowed`.

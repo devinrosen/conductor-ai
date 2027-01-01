@@ -470,6 +470,89 @@ async fn test_list_runs_remaining_estimate_covers_unstarted_steps() {
     assert!((ms("estimated_duration_ms") - 41 * MIN).abs() <= 10);
 }
 
+/// The step estimates of a run come from its workflow's completed runs in its own repo (#4795):
+/// a `release` that takes 3 seconds in one repo says nothing about one that takes 10 minutes in
+/// another, and a repo without completed runs has none.
+#[tokio::test]
+async fn test_list_runs_step_estimates_are_of_the_runs_own_repo() {
+    let base = spawn_test_server_with_setup(|conn| {
+        seed_repo_and_worktree(conn);
+        for repo in ["r2", "r3"] {
+            conn.execute(
+                "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+                 VALUES (?1, ?1, '/tmp/' || ?1, '', '/tmp/ws', '2024-01-01T00:00:00Z')",
+                [repo],
+            )
+            .unwrap();
+        }
+        let parent = AgentManager::new(conn)
+            .create_run(Some("w1"), "workflow", None)
+            .unwrap()
+            .id;
+        let seed_run = |repo: &str, secs: Option<i64>| {
+            let run = conductor_core::workflow::create_workflow_run_with_targets(
+                conn,
+                "release",
+                None,
+                None,
+                Some(repo),
+                &parent,
+                false,
+                "manual",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let start = "2024-01-01T00:00:00Z";
+            let end = secs.map(|s| format!("2024-01-01T00:{:02}:{:02}Z", s / 60, s % 60));
+            let status = if end.is_some() { "completed" } else { "running" };
+            conn.execute(
+                "UPDATE workflow_runs SET status = ?1, started_at = ?2, ended_at = ?3 WHERE id = ?4",
+                rusqlite::params![status, start, end, run.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workflow_run_steps \
+                 (id, workflow_run_id, step_name, role, status, position, started_at, ended_at, iteration) \
+                 VALUES (?1, ?2, 'wait-for-checks', 'actor', ?3, 0, ?4, ?5, 0)",
+                rusqlite::params![format!("{}-0", run.id), run.id, status, start, end],
+            )
+            .unwrap();
+        };
+        for _ in 0..3 {
+            seed_run("r1", Some(3));
+            seed_run("r2", Some(600));
+        }
+        for repo in ["r1", "r2", "r3"] {
+            seed_run(repo, None);
+        }
+    })
+    .await;
+
+    let runs: Vec<serde_json::Value> =
+        reqwest::get(format!("{base}/api/workflows/runs?status=running"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    let of = |repo: &str| {
+        runs.iter()
+            .find(|run| run["repo_id"] == repo)
+            .unwrap_or_else(|| panic!("no run of {repo}: {runs:?}"))
+    };
+    let usual = |repo: &str| of(repo)["step_estimates"]["wait-for-checks"]["point_ms"].as_i64();
+    assert_eq!(usual("r1"), Some(3_000));
+    assert_eq!(usual("r2"), Some(600_000));
+    assert!(
+        of("r3").get("step_estimates").is_none(),
+        "no other repo's times: {}",
+        of("r3")
+    );
+}
+
 // ── JSON contract of the routes the iPhone app calls (#3805) ─────────
 //
 // Each test pins the status, the seeded values and the exact set of top-level keys. The app
@@ -575,6 +658,7 @@ const WORKFLOW_RUN_KEYS: &[&str] = &[
     "waited_ms",
     "waiting_since",
     "releases_milestone",
+    "replaced_by",
 ];
 
 /// The keys of a run in `GET /api/workflows/runs`: those of [`WORKFLOW_RUN_KEYS`] without

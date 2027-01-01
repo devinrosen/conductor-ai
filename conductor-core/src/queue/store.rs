@@ -163,6 +163,26 @@ impl<'c> Stores<'c> {
         read_rows(conn, &*self.queue, stored)
     }
 
+    /// The stored items whose payload `keep` holds for, in queue order, finished ones included,
+    /// as they are stored: nothing beyond the queue's own table is read. An item whose data
+    /// can't be read is logged and left out.
+    pub(crate) fn items_where(
+        &self,
+        keep: impl Fn(&ConductorItem) -> bool,
+    ) -> Result<Vec<RunkonItem>> {
+        let mut items = Vec::new();
+        for stored in self.queue.list()? {
+            match decode(&stored) {
+                Ok(item) if keep(&item.payload) => items.push(item),
+                Ok(_) => {}
+                Err(ReadError::Unreadable(e)) | Err(ReadError::Failed(e)) => {
+                    tracing::warn!("queue: leaving out item {}: {e}", stored.id);
+                }
+            }
+        }
+        Ok(items)
+    }
+
     /// Every item, in queue order.
     pub(crate) fn rows(&self, conn: &Connection) -> Result<Vec<Row>> {
         read_rows(conn, &*self.queue, self.queue.list()?)

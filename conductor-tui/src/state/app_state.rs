@@ -1413,6 +1413,7 @@ mod tests {
             refused: None,
             figures: Default::default(),
             releases_milestone: None,
+            replaced_by: None,
             waits_so_far: Default::default(),
         }
     }

@@ -112,7 +112,7 @@ These come from `runkon-stats`, and conductor has no copy of them:
 
 The rest stays in `conductor-core/src/workflow/`, because the crate's whole answers follow other rules or don't know conductor's tables:
 
-- `estimation.rs`: usual step times, the blend with a plan's `estimated_minutes`, and the time left. A step that overruns uses up only its own time, and a loop round is compared with the same round.
+- `estimation.rs`: usual step times, the blend with a plan's `estimated_minutes`, and the time left, from the completed runs of the workflow in the run's repo. A step's usual time counts its own waits for an outside source, such as for CI; the whole run and the time left leave every wait out. A step that overruns uses up only its own time, and a loop round is compared with the same round.
 - `run_figures.rs`: which waits a run had, the runs it is ranked among, and the stored columns.
 - `step_delay.rs`: the limits of `queue wait` with their fallback to all repos, the `[queue] stall_*` keys, the texts and `step_delay_reports`.
 - `run_stats.rs`: the sums of a run tree, whose cost is in `agent_runs`.
