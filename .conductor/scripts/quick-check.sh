@@ -17,8 +17,9 @@
 # one (#4170), and the flaky rerun of the tests changed since then. It keeps no verify result.
 #
 # Emits: the marker quick_passed, and the command's result: mode, reason, head, passed, checks,
-# failures. pr-body.sh writes the PR's ## Verification from it. Exit 0 with a result; 143 when
-# cancelled.
+# failures. pr-body.sh writes the PR's ## Verification from it. Exit 0 with a result; 143, with
+# no result, when a signal stopped the command or its probe (exit 143, 130 or 129: SIGTERM,
+# SIGINT or SIGHUP, #4767), so a shutdown never runs the full verify and its fix loop.
 #
 # Env: FEATURE_BASE_BRANCH (default main); VERIFY_CONFIG overrides the config path,
 # VERIFY_CONFIG_CONDUCTOR the command (tests).
@@ -52,7 +53,10 @@ esac
 cmd=()
 [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] || read -ra cmd <<< "${VERIFY_CONFIG_CONDUCTOR}"
 [ "${#cmd[@]}" -gt 0 ] || cmd=(conductor)
-if ! probe=$("${cmd[@]}" pipeline quick-check --help 2>&1); then
+prc=0
+probe=$("${cmd[@]}" pipeline quick-check --help 2>&1) || prc=$?
+case "${prc}" in 129 | 130 | 143) exit 143 ;; esac
+if [ "${prc}" -ne 0 ]; then
   case "${probe}" in
     *"unrecognized subcommand"*) why="\`${cmd[*]}\` has no \`pipeline quick-check\` (conductor older than 0.44.0)" ;;
     *) why="\`${cmd[*]}\` failed probing for \`pipeline quick-check\`: $(printf '%s' "${probe:0:300}" | tr '\r\n' '  ')" ;;
@@ -69,7 +73,7 @@ base="${FEATURE_BASE_BRANCH:-}"
 case "${base}" in "") base=main ;; esac
 rc=0
 out=$("${cmd[@]}" pipeline quick-check --base "${base}" --since "${since}") || rc=$?
-[ "${rc}" -ne 143 ] || exit 143
+case "${rc}" in 129 | 130 | 143) exit 143 ;; esac
 if [ "${rc}" -ne 0 ]; then
   echo "WARNING: quick-check: conductor pipeline quick-check exited ${rc}; running the full verify" >&2
   full "the quick check could not run (exit ${rc}; see the step's log)"

@@ -12,11 +12,16 @@ STUB_DIR=$(scratch_dir)
 export STUB_DIR
 mkdir -p "$STUB_DIR/bin"
 # tw-suite: appends $FEATURE_BASE_BRANCH to $STUB_DIR/calls; fails, with xcodebuild-style
-# output, on the call numbered in $STUB_DIR/fail_on.
+# output, on the call numbered in $STUB_DIR/fail_on; kills itself with SIGTERM, as a shutdown
+# stops it (#4767), on the call numbered in $STUB_DIR/term_on.
 cat > "$STUB_DIR/bin/tw-suite" <<'STUB'
 #!/usr/bin/env bash
 echo "${FEATURE_BASE_BRANCH:-unset}" >> "$STUB_DIR/calls"
 n=$(grep -c . "$STUB_DIR/calls")
+if [ -f "$STUB_DIR/term_on" ] && [ "$(cat "$STUB_DIR/term_on")" = "$n" ]; then
+  echo "Test Case '-[AppUITests.CardTests testCardHeight]' started."
+  kill -TERM $$
+fi
 if [ -f "$STUB_DIR/fail_on" ] && [ "$(cat "$STUB_DIR/fail_on")" = "$n" ]; then
   echo "Test Case '-[AppUITests.CardTests testCardHeight]' started."
   echo "/src/CardTests.swift:30: error: -[AppUITests.CardTests testCardHeight] : XCTAssertEqual failed"
@@ -42,7 +47,7 @@ calls() { paste -sd, - < "$STUB_DIR/calls" 2>/dev/null; }
 # (src/App.swift). Sets repo and FROM (the feature head, before any merge); cd's into it.
 new_repo() {
   local origin
-  rm -f "$STUB_DIR/calls" "$STUB_DIR/fail_on"
+  rm -f "$STUB_DIR/calls" "$STUB_DIR/fail_on" "$STUB_DIR/term_on"
   origin=$(scratch_dir)
   git init -q --bare "$origin" || die "git init --bare failed"
   repo=$(scratch_repo)
@@ -265,6 +270,25 @@ case "$last" in
   "FLOW_STOP: not merged: a path-triggered suite failed on ${HEAD_SHA:0:7} after the merge of main: test_when: tw-suite exited 65, failing tests: AppUITests.CardTests testCardHeight"*) ;;
   *) fail "last stderr line: $last" ;;
 esac
+
+case_begin "a suite stopped by SIGTERM exits 143 with no suites_failed or FLOW_STOP, in report and stop mode (#4767)"
+for mode in report stop; do
+  new_repo '[commands]
+
+[[test_when]]
+paths = ["ui/**"]
+run = "tw-suite"
+repeat = 3'
+  base_moves ui/NewTests.swift
+  echo 2 > "$STUB_DIR/term_on"
+  run_suites "$mode"
+  assert_exit 143
+  assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
+  assert_stdout_not_contains "suites_failed"
+  case "$STDERR" in *FLOW_STOP*) fail "$mode: a signal stopped the run: $STDERR" ;; esac
+  assert_stderr_contains "stopped by a signal (exited 143)"
+  assert_eq "main,main" "$(calls)" "$mode: suite runs (no run after the signal)"
+done
 
 case_begin "repeat = 3, failing on run 2: the summary says run 2 of 3"
 new_repo '[commands]

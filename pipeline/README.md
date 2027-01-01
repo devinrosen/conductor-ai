@@ -3574,7 +3574,11 @@ MiB (then `[output truncated after 64 MiB]`), read line by line with ANSI escape
 invalid UTF-8 replaced. A SIGTERM, SIGINT or SIGHUP to verify ends the running command's
 process group and exits 143 without a result. On Linux a command also dies when verify is
 killed outright (SIGKILL); macOS has no such link, so there a SIGKILL of verify leaves its
-command running.
+command running. `verify.sh`, `acceptance-checks.sh`, `quick-check.sh` and `merged-suites.sh` pass
+that on (#4767): when a signal stopped the command they run, its `--help` probe or a
+`[[test_when]]` suite (exit 143, 130 or 129), they exit 143 with no result too. So after a machine
+restart the queue resumes the check ([After a restart](../docs/queue.md#after-a-restart)) and no
+fix agent starts for it.
 
 ### The verify script's contract
 
@@ -3605,6 +3609,12 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
   with a line that says so. `post-verification.sh` starts no `fix-failed-verification` for a
   report whose failure shows a full disk (`lib-disk-full.sh`). An override that wraps the command
   must pass exit 75 on.
+- **A signal** (#4767). A replacement that catches SIGTERM (or SIGINT or SIGHUP), or whose command
+  a signal stopped, must exit 143 with no result: never a FLOW_OUTPUT with `has_failures`, and no
+  `FLOW_STOP`. The engine then waits before it records the step (runkon#527), so a shutdown that
+  stops the engine too leaves the step for a resume. A result with `has_failures` instead starts a
+  fix agent for a test that never failed, and the restart fails the queue item. The same holds for
+  any script step that prints an output.
   The object fits [`pipeline/verify-result.schema.json`](verify-result.schema.json): `markers`,
   `context`, `passed`, `checks` (`{name, status: pass|fail|skipped, summary, seconds}`),
   `failures`, `failure_count` and `stage` are required; `smokes`, `leaky`, `fix_checks`,

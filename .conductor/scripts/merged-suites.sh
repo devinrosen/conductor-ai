@@ -35,6 +35,9 @@
 #           merge that follows the gate: no fix attempt, since the person answered for the
 #           earlier head.
 # A config error (verify.toml or the plan) fails the step with no stop marker.
+# A suite stopped by SIGTERM, SIGINT or SIGHUP (exit 143, 130 or 129, #4767) makes the script
+# exit 143 in either mode, with no output, no suites_failed and no FLOW_STOP: the run was
+# interrupted, not failed, and a resume runs the step again.
 #
 # Always emits suite_report (empty unless report mode failed), suites_passed (a Markdown list of
 # the suites that passed, `- \`<check>\`: \`<command>\` (<summary>)`; empty when none ran) and
@@ -204,6 +207,12 @@ while [ "${i}" -lt "${tw_count}" ]; do
     continue
   fi
   FEATURE_BASE_BRANCH="${BASE}" tw_run "${name}" "${cmd}" "${tw_repeat[${i}]}" "${logs}" "$((i + 1))"
+  # A suite a signal stopped (a shutdown, #4767) is no failure: exit 143 with no result, so the
+  # engine leaves the step to a resume and no fix starts.
+  if [ "${TW_STATUS}" = "signal" ]; then
+    echo "merged-suites: ${name} ${TW_SUMMARY}; exiting 143 with no result" >&2
+    exit 143
+  fi
   if [ "${TW_STATUS}" = "pass" ]; then
     ran="${ran:+${ran}; }${name}: ${TW_SUMMARY}"
     passed_md="${passed_md:+${passed_md}

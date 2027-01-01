@@ -2080,6 +2080,118 @@ fn a_killed_engine_gives_one_resume() {
     }
 }
 
+/// A machine restart (#4767): the shutdown's SIGTERM ends the check step first, and the engine
+/// is stopped while it waits before recording that (runkon#527), so the step is left running. The
+/// runner that starts again resumes the run once, the item stays running, and nothing else starts:
+/// no fix run and no other item's run.
+#[test]
+fn a_check_step_and_its_engine_ended_by_a_signal_resume_at_the_step() {
+    let w = World::new(1);
+    let id = w.add("1");
+    w.settle();
+    let killed = w.run_of(&id);
+    assert!(w.engines.enter(&killed, "check"));
+    w.poll();
+
+    // The engine and the runner both go with the machine; a new runner starts after it.
+    w.engines.kill(&[&killed]);
+    w.driver.borrow().runner().shutdown(w.now.get()).unwrap();
+    let Started::Runner(next) = start_runner(&w.conn, &w.config, &w.engines) else {
+        panic!("the first runner stopped");
+    };
+    w.replace_driver(*next);
+    for _ in 0..10 {
+        w.wait(20);
+        w.reap();
+    }
+
+    assert_eq!(w.engines.resumes_of(&killed), [ResumeReason::Died]);
+    assert_eq!(w.counted_resumes(&killed), 1);
+    assert!(w.engines.is_live(&killed));
+    assert_eq!(w.status(&killed), WorkflowRunStatus::Running);
+    let item = w.item(&id);
+    assert_eq!(item.state, QueueState::Running);
+    assert_eq!(item.parked_reason, None);
+    let created = w.engines.state().created.clone();
+    assert_eq!(created.len(), 1, "only the item's own run: {created:?}");
+    assert_eq!(w.engines.state().resumes.len(), 1);
+}
+
+/// When the engine dies more often than `[general] auto_resume_limit` allows, the item is parked
+/// with a reason that says the run was interrupted (#4767), not as a failure of the ticket.
+#[test]
+fn an_item_whose_run_dies_past_the_limit_is_parked_as_interrupted() {
+    let w = World::new(1);
+    let id = w.add("1");
+    w.settle();
+    let run_id = w.run_of(&id);
+    assert!(w.engines.enter(&run_id, "check"));
+    let limit = w.config.general.auto_resume_limit;
+    assert!(limit > 0);
+
+    for death in 1..=limit {
+        w.engines.kill(&[&run_id]);
+        for _ in 0..10 {
+            w.wait(20);
+            w.reap();
+            if w.engines.is_live(&run_id) {
+                break;
+            }
+        }
+        assert!(
+            w.engines.is_live(&run_id),
+            "not resumed after death {death}"
+        );
+        assert_eq!(w.item(&id).state, QueueState::Running, "death {death}");
+    }
+    assert_eq!(w.counted_resumes(&run_id), limit);
+
+    w.engines.kill(&[&run_id]);
+    for _ in 0..10 {
+        w.wait(20);
+        w.reap();
+    }
+
+    let resumes = usize::try_from(limit).unwrap();
+    assert_eq!(w.engines.resumes_of(&run_id).len(), resumes);
+    assert!(!w.engines.is_live(&run_id));
+    let item = w.item(&id);
+    assert_eq!(item.state, QueueState::Parked);
+    let reason = format!("interrupted: run {run_id} died after {limit} resumes");
+    assert_eq!(item.parked_reason.as_deref(), Some(reason.as_str()));
+}
+
+/// A person's cancel isn't an interruption (#4767): the run ends cancelled, the item is parked
+/// with the cancel, and the runner never resumes it, also once its engine's lease ran out.
+#[test]
+fn a_persons_cancel_ends_the_run_and_is_not_resumed() {
+    let w = World::new(1);
+    let id = w.add("1");
+    w.settle();
+    let cancelled = w.run_of(&id);
+    assert!(w.engines.enter(&cancelled, "check"));
+    w.poll();
+
+    let outcome = crate::workflow::cancel_run(&w.conn, &cancelled, "Cancelled by user").unwrap();
+    assert_eq!(outcome, crate::workflow::CancelOutcome::Cancelled);
+    // Its engine sees the cancel and ends, without a write of its own.
+    w.engines.kill(&[&cancelled]);
+    for _ in 0..10 {
+        w.wait(20);
+        w.reap();
+    }
+
+    assert!(w.engines.resumes_of(&cancelled).is_empty());
+    assert_eq!(w.counted_resumes(&cancelled), 0);
+    assert!(!w.engines.is_live(&cancelled));
+    assert_eq!(w.status(&cancelled), WorkflowRunStatus::Cancelled);
+    let item = w.item(&id);
+    assert_eq!(item.state, QueueState::Parked);
+    let reason = item.parked_reason.unwrap_or_default();
+    assert!(reason.contains("cancelled"), "{reason}");
+    assert!(!reason.starts_with("interrupted:"), "{reason}");
+}
+
 /// The runs of one process renew their leases one after the other, so after its death they run
 /// out at different polls. That is still one death.
 #[test]

@@ -2297,9 +2297,18 @@ once its lease has run out, unless it is a queue item's run
   stored definition names. After a reboot the API server and `conductor workflow wait`
   see to it that one that waited for a place goes on, also without the queue's runner.
 - **When.** Once the leases of the run and of its child runs have run out, so one death is one resume.
+- **A check the shutdown stopped** (#4767). A step ended by SIGTERM, SIGINT or SIGHUP, or by a
+  script's exit 143, 130 or 129, is recorded only after a wait (runkon#527). When the shutdown stops
+  the engine in that wait, the step stays `running`, and the runner resumes the run from it: the
+  check runs again, and no fix step starts for it. The pipeline's check scripts (`verify.sh`,
+  `acceptance-checks.sh`, `quick-check.sh` and `merged-suites.sh`) exit 143 with no result when a
+  signal stopped their command, never `has_failures` or `suites_failed`, and so must a repo's own
+  ([pipeline/README.md](../pipeline/README.md#the-verify-scripts-contract)). A person's cancel
+  (`conductor workflow cancel`) is recorded at once and never resumed. Starting the runner after
+  the restart stays with #4597.
 - **How often.** At most `[general] auto_resume_limit` times (3 by default). After that the run is
-  failed and its item parked with `run <id> died after <n> resumes`. With `0` a run that died at a
-  step is failed at once. A resume whose process doesn't start counts as well.
+  failed and its item parked with `interrupted: run <id> died after <n> resumes`. With `0` a run
+  that died at a step is failed at once. A resume whose process doesn't start counts as well.
 - **A run that waited for a person is resumed at the same gate,** which keeps its step ID, so an
   answer still fits. Such a restart doesn't count towards the limit. The item stays `gated` (or
   `merging`) and takes no slot meanwhile.
@@ -3108,7 +3117,7 @@ An item that failed, needs a sign-off, is already fixed or waits behind another 
 
 | Lane | When |
 |---|---|
-| `run` | the ticket run failed (`failed at <step>: <error>`, or `<check> failed[ (+N more)]: <its first error line>` when verify's checks failed), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), couldn't start (`couldn't start: <error>`), stopped at an agent step's turn limit twice in a row (`stopped at its turn limit twice in a row at step <step> (...)`, see [A step stopped at its turn limit](#a-step-stopped-at-its-turn-limit)), or its engine died too often (`run <id> died after <n> resumes`) |
+| `run` | the ticket run failed (`failed at <step>: <error>`, or `<check> failed[ (+N more)]: <its first error line>` when verify's checks failed), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), couldn't start (`couldn't start: <error>`), stopped at an agent step's turn limit twice in a row (`stopped at its turn limit twice in a row at step <step> (...)`, see [A step stopped at its turn limit](#a-step-stopped-at-its-turn-limit)), or its engine died too often (`interrupted: run <id> died after <n> resumes`) |
 | `merge` | `verify-and-merge` refused (except a refusal by the verify recipe in `prepare-merge`, which hands the item off instead: [A merge the recipe refuses](#a-merge-the-recipe-refuses)), a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; an error that may pass fails it after 3 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880). A hold for a person to merge (`held`, see [Merges held for a person](#merges-held-for-a-person)) is stored as a merge park too |
 | `dependency` | an item it waits on failed, needs a sign-off, is already fixed or isn't ready (`waiting on <repo>#<n>`) |
 
