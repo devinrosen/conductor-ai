@@ -145,7 +145,9 @@ workflow ticket-to-pr {
     //
     // early_device (#4470): a `[[test_when]]` device entry with `run_early` runs that smaller
     // check here in place of `run`. Its pass isn't a pass of the stage: the result carries
-    // device_pending, and verify-at-approval runs `run` once the review approves.
+    // device_pending, and verify-at-approval runs `run` once the review approves. It also runs
+    // only the pipeline script tests near the change when verify.toml says
+    // script_tests_before_pr = "near" (#4773); CI runs the rest once the PR is open.
     call workflow verify {
       inputs {
         early_device = "true"

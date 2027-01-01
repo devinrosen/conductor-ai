@@ -16,6 +16,12 @@ templates = "conductor-core/templates"
 # the marker and the old line under it with the setting the marker names.
 checks_after_review = "quick"
 
+# Before the PR opens, ticket-to-pr's first verify runs only the pipeline script tests near the
+# change, and CI runs the rest (#4773). Near files would have caught 11 of the 13 first rounds
+# that failed in the script tests. An installed conductor older than 0.53.2 refuses the key, so
+# the 0.53.2 release commit turns it on (scripts/release/bump.sh).
+# Turn it on with the 0.53.2 release: script_tests_before_pr = "near"
+
 [features]
 conductor-core = ["test-helpers"]
 
@@ -48,7 +54,7 @@ generate-diagrams = ["repo=conductor-ai"]
 # reading the pipeline: a missing test here is a test a pipeline-only change no longer runs.
 
 [path_tests.".conductor/"]
-conductor-verify = "test(=pipeline::verify_config::tests::downstream_conductor_ai) | test(=pipeline::verify_run::tests::merged_suites_keeps_the_same_variables) | test(=pipeline::verify_run::script_select::tests::lib_gh_retry_in_the_real_tree_selects_few_files_including_every_one_that_names_it) | test(=pipeline::verify_plan::tests::a_change_in_conductor_base_tests_every_crate_that_depends_on_it) | test(/^pipeline::ci_steps::/)"
+conductor-verify = "test(=pipeline::verify_config::tests::downstream_conductor_ai) | test(=pipeline::verify_run::tests::merged_suites_keeps_the_same_variables) | test(=pipeline::verify_run::script_select::tests::lib_gh_retry_in_the_real_tree_selects_few_files_including_every_one_that_names_it) | test(=pipeline::verify_plan::tests::a_change_in_conductor_base_tests_every_crate_that_depends_on_it) | test(/^pipeline::ci_steps::/) | test(=pipeline::verify_run::script_near::tests::every_rule_check_exists)"
 conductor-core = "test(/^workflow::tests::(replaceable_verify|brief_prior_contexts|pipeline_markers|device_at_approval|ci_at_approval|staged_verify)::/) | test(=workflow::tests::hooks::the_base_workflows_call_hook_at_start_before_the_work) | test(=workflow::reviewer_convention::tests::base_reviewers_are_the_ones_review_pr_calls) | test(=workflow::batch_validate::tests::conductor_ai_reviewer_workflows_follow_the_convention) | test(/^queue::check::tests::/) | test(=pipeline::review_state::tests::reviewer_table_matches_lib_reviewers) | test(=pipeline::resources::tests::the_real_verify_workflow_puts_a_verify_device_pool_on_that_step_only) | test(=pipeline::resources::tests::only_merged_suites_of_prepare_merge_takes_the_device_pool) | test(=pipeline::resources::tests::the_external_steps_are_the_checks_waits_of_the_base_workflows) | test(/^pipeline::after_review::/) | test(/^settings_schema::/)"
 conductor-cli = "binary(all) & (test(=cli_tests::workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base) | test(=queue_contract::check_release_ready_reads_the_queue_status) | test(=pool_run::a_suite_of_merged_suites_uses_the_place_of_its_step))"
 

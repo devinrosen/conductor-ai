@@ -45,12 +45,14 @@ conductor workflow run release conductor-ai chore-release-X.Y.Z --wait --json
 |---|---|---|---|
 | Migration check, smokes, downstream smokes | yes: they need a copy of the database and the registered repos | no | no |
 | [Tests that depend on the version](development.md#tests-that-depend-on-the-version) | yes, on the release commit | yes, with the workspace tests | no |
-| Workspace build, clippy, format, Pipeline Scripts, Pipeline Base | no | yes | each one without a passed [`ran:` step](development.md#ci-and-branch-rules) |
+| Workspace build, clippy, format, Pipeline Base | no | yes | each one without a passed [`ran:` step](development.md#ci-and-branch-rules) |
+| Pipeline Scripts | no | yes | when the release runs on macOS, always; on Linux, only without a passed `ran:` step |
 | Workspace tests | no | yes | the ones missing from CI's list of passed tests, such as those only macOS compiles |
 
 - **CI must really have run a check.** A job that skipped its steps is green too, so `release-ci-checks` counts only a passed `ran:` step and the list of passed tests. When CI's report can't be read, every check runs on the machine. The log is `release-ci-checks.log` in the worktree's git directory.
 - **It still builds the tests on the machine,** to list them and compare the list with CI's.
 - **The build in CI is on Linux.** The smokes build conductor on macOS before the push.
+- **On macOS the pipeline script tests run on the machine after CI, although CI ran them** (#4773). CI runs on Linux only, and `ticket-to-pr`'s first verify may run only the script tests near the change ([`script_tests_before_pr`](../pipeline/README.md#the-script-tests-before-the-pr-script_tests_before_pr)), so this is the one full run with macOS's bash 3.2 and BSD tools in a release. A release that runs on a Linux machine has no macOS run. With `local_suite` nothing runs again, as for the other checks.
 - **`local_suite`:** for a release while CI is down, `--input local_suite=true` runs the full suite on the machine before the push, as `release-test-suite`:
 
   ```bash

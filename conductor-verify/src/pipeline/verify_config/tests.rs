@@ -1422,6 +1422,46 @@ fn after_review_rejections() {
     );
 }
 
+// --- script_tests_before_pr (#4773) -------------------------------------------------------
+
+#[test]
+fn script_tests_before_pr_is_affected_unless_near_in_either_mode() {
+    let c = ok("");
+    assert_eq!(c.script_tests_before_pr, ScriptTestsBeforePr::Affected);
+    assert!(c
+        .to_shell()
+        .contains("\nVC_SCRIPT_TESTS_BEFORE_PR='affected'\n"));
+    assert_eq!(
+        ok("script_tests_before_pr = \"affected\"").script_tests_before_pr,
+        ScriptTestsBeforePr::Affected
+    );
+    for rest in ["crates = [\"a\"]", "[commands]\nbuild = \"make\""] {
+        let c = ok(&format!("script_tests_before_pr = \"near\"\n{rest}"));
+        assert_eq!(c.script_tests_before_pr, ScriptTestsBeforePr::Near);
+        assert!(c
+            .to_shell()
+            .contains("\nVC_SCRIPT_TESTS_BEFORE_PR='near'\n"));
+        assert_eq!(
+            serde_json::to_value(&c).unwrap()["script_tests_before_pr"],
+            "near"
+        );
+    }
+}
+
+#[test]
+fn script_tests_before_pr_rejections() {
+    rejects(
+        "crates = [\"a\"]\nscript_tests_before_pr = \"all\"",
+        Some(2),
+        "script_tests_before_pr must be \"affected\" or \"near\", got `all`",
+    );
+    rejects(
+        "script_tests_before_pr = true",
+        Some(1),
+        "`script_tests_before_pr` must be a string",
+    );
+}
+
 // --- renamed settings (#4605) -------------------------------------------------------------
 
 /// The shell lines of `text`, for comparing an old and a new name's output.
@@ -1627,6 +1667,7 @@ VC_FIX_RUN_CHECKS='1'
 VC_ACCEPTANCE_PROBE_COPY=''
 VC_TEST_PATTERNS=''
 VC_AFTER_REVIEW='full'
+VC_SCRIPT_TESTS_BEFORE_PR='affected'
 _VC_CFG_CRATES=''
 _VC_CFG_CRATES_SET='0'
 "

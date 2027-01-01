@@ -59,6 +59,11 @@
 //! verifies a review fix and the head a base merge made ([`AfterReview`]). Whether the repo's CI
 //! can stand in for the full tests needs other files, so `conductor_core::pipeline::after_review` checks that.
 //!
+//! `script_tests_before_pr` (#4773), mode-neutral: `"affected"` (the default) or `"near"`, which
+//! pipeline script tests `ticket-to-pr`'s first verify runs before the PR opens
+//! ([`ScriptTestsBeforePr`]). `"near"` needs `checks_after_review = "quick"`, a rule
+//! `conductor_core::pipeline::after_review` checks.
+//!
 //! Renamed settings (#4605): `after_review` is the old name of `checks_after_review`, `[review]
 //! code = "all-except"` / `"listed"` of `files_are_code = "unless-listed"` / `"if-listed"`, and
 //! `[review] detect_diff = "full"` / `"scope"` of `pick_reviewers_from = "full-diff"` /
@@ -370,6 +375,27 @@ impl AfterReview {
     }
 }
 
+/// `script_tests_before_pr` (#4773): which pipeline script tests `ticket-to-pr`'s first verify,
+/// its fix rounds included, runs before the PR opens. Mode-neutral.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptTestsBeforePr {
+    /// Every file the change can affect, as any verify.
+    #[default]
+    Affected,
+    /// Only the files nearest to the change; CI runs the rest.
+    Near,
+}
+
+impl ScriptTestsBeforePr {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScriptTestsBeforePr::Affected => "affected",
+            ScriptTestsBeforePr::Near => "near",
+        }
+    }
+}
+
 /// `[acceptance]` (#4194): settings of the verify-acceptance agent. Mode-neutral: it works
 /// with and without `[commands]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -474,6 +500,7 @@ pub struct VerifyConfig {
     pub flaky: FlakySettings,
     pub output: OutputSettings,
     pub after_review: AfterReview,
+    pub script_tests_before_pr: ScriptTestsBeforePr,
 }
 
 impl Default for VerifyConfig {
@@ -499,6 +526,7 @@ impl Default for VerifyConfig {
             flaky: FlakySettings::default(),
             output: OutputSettings::default(),
             after_review: AfterReview::default(),
+            script_tests_before_pr: ScriptTestsBeforePr::default(),
         }
     }
 }
@@ -586,7 +614,7 @@ impl VerifyConfig {
     /// variable: verify.sh reads the entries, already matched, from `verify-plan`.
     /// `VC_TEST_PATTERNS` lists `[[test_pattern]]` as `path<TAB>pattern` lines, one per glob.
     /// `VC_ACCEPTANCE_PROBE_COPY` lists `[acceptance] probe_copy`, one path per line.
-    /// `VC_AFTER_REVIEW` is `full` or `quick`.
+    /// `VC_AFTER_REVIEW` is `full` or `quick`, `VC_SCRIPT_TESTS_BEFORE_PR` `affected` or `near`.
     pub fn to_shell(&self) -> String {
         let flag = |b: bool| String::from(if b { "1" } else { "0" });
         let pairs = |lists: &[KeyList]| {
@@ -671,6 +699,10 @@ impl VerifyConfig {
                     .join("\n"),
             ),
             ("VC_AFTER_REVIEW", self.after_review.as_str().to_string()),
+            (
+                "VC_SCRIPT_TESTS_BEFORE_PR",
+                self.script_tests_before_pr.as_str().to_string(),
+            ),
             (
                 "_VC_CFG_CRATES",
                 self.crates.as_deref().unwrap_or_default().join("\n"),
@@ -1025,6 +1057,19 @@ impl Builder<'_> {
                         return Err(self.src.err_at(
                             at,
                             format!("{name} must be \"full\" or \"quick\", got `{other}`"),
+                        ))
+                    }
+                };
+            }
+            "script_tests_before_pr" => {
+                let value = self.scalar("top", &name, value, at)?;
+                self.cfg.script_tests_before_pr = match value.as_str() {
+                    "affected" => ScriptTestsBeforePr::Affected,
+                    "near" => ScriptTestsBeforePr::Near,
+                    other => {
+                        return Err(self.src.err_at(
+                            at,
+                            format!("{name} must be \"affected\" or \"near\", got `{other}`"),
                         ))
                     }
                 };

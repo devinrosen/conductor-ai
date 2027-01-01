@@ -7,13 +7,18 @@
 //! The parser of verify.toml sees only that file's text, so the rule is here. `conductor
 //! pipeline verify-config`, `conductor pipeline quick-check` and `conductor workflow validate`
 //! apply it.
+//!
+//! `script_tests_before_pr = "near"` (#4773) leaves the pipeline script tests away from the
+//! change to CI before the PR opens. Only `checks_after_review = "quick"` makes the run wait for
+//! CI's result before it ends as approved, so "near" needs it; the rule is here so that the same
+//! callers refuse it.
 
 use std::path::{Path, PathBuf};
 
 use serde_yml::Value;
 
 use super::pin::read_pipeline_toml;
-use super::verify_config::{AfterReview, VerifyConfig, VERIFY_CONFIG_PATH};
+use super::verify_config::{AfterReview, ScriptTestsBeforePr, VerifyConfig, VERIFY_CONFIG_PATH};
 
 const WORKFLOWS: &str = ".github/workflows";
 /// The name prefix of a CI step that says which check its job ran (#4364).
@@ -32,9 +37,22 @@ pub fn repo_root_of(path: &Path) -> PathBuf {
     }
 }
 
-/// Why the repo at `root` can't have the `checks_after_review` of `cfg`; `None` when it can.
+/// Why the repo at `root` can't have the `checks_after_review` of `cfg`, or its
+/// `script_tests_before_pr`; `None` when it can.
 pub fn after_review_problem(root: &Path, cfg: &VerifyConfig) -> Option<String> {
+    let file = if cfg.config_file.is_empty() {
+        VERIFY_CONFIG_PATH
+    } else {
+        cfg.config_file.as_str()
+    };
     if cfg.after_review != AfterReview::Quick {
+        if cfg.script_tests_before_pr == ScriptTestsBeforePr::Near {
+            return Some(format!(
+                "{file}: script_tests_before_pr = \"near\" needs checks_after_review = \"quick\": \
+                 the script tests it leaves to CI are covered only when the run waits for CI \
+                 before it ends as approved"
+            ));
+        }
         return None;
     }
     let why = match read_pipeline_toml(root) {
@@ -60,11 +78,6 @@ pub fn after_review_problem(root: &Path, cfg: &VerifyConfig) -> Option<String> {
             }
             why
         }
-    };
-    let file = if cfg.config_file.is_empty() {
-        VERIFY_CONFIG_PATH
-    } else {
-        cfg.config_file.as_str()
     };
     Some(format!(
         "{file}: checks_after_review = \"quick\" leaves the full tests to CI, but {why}"
@@ -214,6 +227,33 @@ mod tests {
                 "{key}"
             );
             assert_eq!(problem(&format!("{key} = \"full\""), &[]), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn near_needs_quick() {
+        let ci = [(".github/workflows/ci.yml", CI)];
+        for config in [
+            "script_tests_before_pr = \"near\"",
+            "script_tests_before_pr = \"near\"\nchecks_after_review = \"full\"",
+            "script_tests_before_pr = \"near\"\nafter_review = \"full\"",
+        ] {
+            let p = problem(config, &ci).unwrap_or_else(|| panic!("{config} was accepted"));
+            assert!(
+                p.starts_with(
+                    ".conductor/verify.toml: script_tests_before_pr = \"near\" needs \
+                     checks_after_review = \"quick\""
+                ),
+                "{p}"
+            );
+        }
+        let near_quick = "script_tests_before_pr = \"near\"\nchecks_after_review = \"quick\"";
+        assert_eq!(problem(near_quick, &ci), None);
+        // With quick, quick's own rule still applies.
+        let p = problem(near_quick, &[]).unwrap();
+        assert!(p.contains("no workflow in .github/workflows"), "{p}");
+        for config in ["script_tests_before_pr = \"affected\"", ""] {
+            assert_eq!(problem(config, &[]), None, "{config}");
         }
     }
 

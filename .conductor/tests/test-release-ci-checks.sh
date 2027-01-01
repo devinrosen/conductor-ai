@@ -60,7 +60,15 @@ if [ "$1 $2" = "nextest list" ]; then
 fi
 if [ -f "$d/fails" ]; then case "$*" in *"$(cat "$d/fails")"*) echo "error: it broke" >&2; exit 101 ;; esac; fi
 STUB
-chmod +x "$BIN/gh" "$BIN/cargo"
+# uname: `uname -s` prints $STUB_DIR/uname, else Linux, so the cases run as on Linux on any
+# machine (#4773); any other call is the real one.
+REAL_UNAME=$(command -v uname)
+cat > "$BIN/uname" <<STUB
+#!/usr/bin/env bash
+if [ "\$*" = "-s" ]; then cat "\$STUB_DIR/uname" 2>/dev/null || echo Linux; exit 0; fi
+exec "$REAL_UNAME" "\$@"
+STUB
+chmod +x "$BIN/gh" "$BIN/cargo" "$BIN/uname"
 
 NAMES='cargo build --workspace
 cargo clippy -p conductor-base
@@ -166,6 +174,24 @@ assert_context_contains "format: CI (Job cargo fmt: "
 assert_context_contains "Pipeline Scripts: CI (Job pipeline script tests: "
 assert_context_contains "Pipeline Base: CI (Job pipeline base tests: "
 assert_jq '.release_gate_note == .context and (.context | contains("\n") | not)'
+
+case_begin "on macOS the pipeline script tests run here although CI ran them, and on Linux they don't (#4773)"
+setup
+echo Darwin > "$STUB_DIR/uname"
+checks
+assert_exit 0
+ran_here "run.sh FULL=no every file"
+assert_context_contains "Pipeline Scripts: this machine; macOS, CI ran it on Linux only"
+assert_context_contains "Pipeline Base: CI (Job pipeline base tests: "
+echo Linux > "$STUB_DIR/uname"
+checks
+assert_exit 0
+ran_here ""
+assert_context_contains "Pipeline Scripts: CI (Job pipeline script tests: "
+echo Darwin > "$STUB_DIR/uname"
+checks LOCAL_SUITE=true
+assert_exit 0
+assert_eq "" "$(cat "$STUB_DIR/local")" "local_suite on macOS: nothing runs here"
 
 case_begin "a skipped or missing ran: step runs that check here, and only that one"
 while IFS='|' read -r name label command <&3; do

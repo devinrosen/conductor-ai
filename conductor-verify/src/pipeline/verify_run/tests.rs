@@ -1644,6 +1644,7 @@ impl Scratch {
             defer,
             early,
             device_on_base: false,
+            before_pr: false,
             compute_places: ComputePlaces::of(2),
             passed_suites: None,
             run_id: None,
@@ -2342,6 +2343,7 @@ fn run_with_progress(cmds: &[&str]) -> (VerifyResult, Vec<String>) {
         defer: false,
         early: false,
         device_on_base: false,
+        before_pr: false,
         compute_places: ComputePlaces::of(2),
         passed_suites: None,
         run_id: None,
@@ -2469,6 +2471,7 @@ fn run_passed(sc: &Scratch, stage: Stage, record: &str, run_id: Option<&str>) ->
         defer: false,
         early: false,
         device_on_base: false,
+        before_pr: false,
         compute_places: ComputePlaces::of(2),
         passed_suites: Some(record.to_string()),
         run_id: run_id.map(str::to_string),
@@ -2626,6 +2629,7 @@ fn verify_all(sc: &Scratch) -> VerifyOutcome {
         defer: false,
         early: false,
         device_on_base: false,
+        before_pr: false,
         compute_places: ComputePlaces::of(2),
         passed_suites: None,
         run_id: None,
@@ -2704,6 +2708,7 @@ fn verify_test(sc: &Scratch, progress: Reporter, passed_suites: Option<&str>) ->
         defer: false,
         early: false,
         device_on_base: false,
+        before_pr: false,
         compute_places: ComputePlaces::of(2),
         passed_suites: passed_suites.map(str::to_string),
         run_id: None,
@@ -3096,6 +3101,7 @@ fn a_full_disk_stops_verify_with_the_same_command_with_the_copy() {
         defer: false,
         early: false,
         device_on_base: false,
+        before_pr: false,
         compute_places: ComputePlaces::of(2),
         passed_suites: None,
         run_id: None,
@@ -3145,4 +3151,201 @@ fn the_copy_of_100_mb_costs_little() {
         copied[2],
         load_avg_1m()
     );
+}
+
+// --- near script tests before the PR (#4773) ------------------------------------------------
+
+/// A scratch repo with pipeline script tests: `.conductor/scripts/a.sh` with its tests
+/// `test-a.sh` and `test-a-more.sh`, `test-b.sh` that runs `a.sh` and `helper.sh`, `test-c.sh`,
+/// and the rule check `test-script-lint.sh` when `rule_check`. Its run.sh logs
+/// `script-tests <files>`. `top` is put before the config.
+fn near_scratch(top: &str, rule_check: bool) -> Scratch {
+    let sc = Scratch::new();
+    sc.git(&["checkout", "-q", "main"]);
+    sc.write(
+        ".conductor/verify.toml",
+        &format!("{top}\n{}", sc.config_text("")),
+    );
+    sc.write(
+        ".conductor/tests/run.sh",
+        &format!(
+            "echo \"script-tests $*\" >> '{}'\necho 'passed: 1, failed: 0'\n",
+            sc.log.display()
+        ),
+    );
+    sc.write(".conductor/scripts/a.sh", "echo a\n");
+    sc.write(".conductor/scripts/helper.sh", "echo h\n");
+    sc.write(".conductor/tests/test-a.sh", "bash \"$SCRIPTS/a.sh\"\n");
+    sc.write(
+        ".conductor/tests/test-a-more.sh",
+        "bash \"$SCRIPTS/a.sh\"\n",
+    );
+    sc.write(
+        ".conductor/tests/test-b.sh",
+        "bash \"$SCRIPTS/a.sh\"\nbash \"$SCRIPTS/helper.sh\"\n",
+    );
+    sc.write(".conductor/tests/test-c.sh", "echo c\n");
+    if rule_check {
+        sc.write(".conductor/tests/test-script-lint.sh", "echo lint\n");
+    }
+    sc.commit("script tests");
+    sc.git(&["checkout", "-q", "feat"]);
+    sc.git(&["rebase", "-q", "main"]);
+    sc
+}
+
+const NEAR: &str = "script_tests_before_pr = \"near\"\nchecks_after_review = \"quick\"";
+
+/// `--stage test`, with or without `--before-pr`.
+fn run_test_stage(sc: &Scratch, before_pr: bool) -> VerifyResult {
+    let opts = VerifyOptions {
+        repo: sc.repo.clone(),
+        config: sc.repo.join(".conductor/verify.toml"),
+        config_display: ".conductor/verify.toml".to_string(),
+        base: "main".to_string(),
+        stage: Some(Stage::Test),
+        summary: false,
+        defer: false,
+        early: false,
+        device_on_base: false,
+        before_pr,
+        compute_places: ComputePlaces::of(2),
+        passed_suites: None,
+        run_id: None,
+    };
+    match run_verify_with(&HOST, &opts, Reporter::silent()) {
+        VerifyOutcome::Result(r) => *r,
+        other => panic!("verify ended {other:?}"),
+    }
+}
+
+/// The file lists run.sh got, one per run.
+fn script_runs(sc: &Scratch) -> Vec<String> {
+    std::fs::read_to_string(&sc.log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.strip_prefix("script-tests "))
+        .map(str::to_string)
+        .collect()
+}
+
+fn change(sc: &Scratch, path: &str) {
+    sc.write(path, "echo changed\n");
+    sc.commit("change");
+}
+
+#[test]
+fn before_the_pr_with_near_only_the_near_files_run_and_nothing_is_kept() {
+    let sc = near_scratch(NEAR, true);
+    change(&sc, ".conductor/scripts/a.sh");
+    let r = run_test_stage(&sc, true);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(
+        script_runs(&sc),
+        s(&["test-a-more.sh test-a.sh test-script-lint.sh"])
+    );
+    let c = check(&r, script_near::NAME);
+    assert_eq!(c.status, "pass");
+    assert!(
+        c.summary
+            .starts_with("3 near files passed; 1 left to CI; passed: 1, failed: 0; RUN_JOBS="),
+        "{}",
+        c.summary
+    );
+    assert!(
+        !r.checks.iter().any(|c| c.name == "pipeline script tests"),
+        "{:?}",
+        r.checks
+    );
+    let rec = sc.record(Stage::Test);
+    assert!(rec.memo.is_none(), "no stage memo");
+    assert!(rec.script_tests.is_none(), "no script memo");
+    let v = serde_json::to_value(&r).unwrap();
+    assert_eq!(
+        schema::check_result(&v, &source(), "verify-test", Some(Stage::Test)),
+        Ok(())
+    );
+}
+
+#[test]
+fn after_a_near_pass_a_verify_on_the_same_commit_runs_every_affected_file() {
+    let sc = near_scratch(NEAR, true);
+    change(&sc, ".conductor/scripts/a.sh");
+    run_test_stage(&sc, true);
+    let r = run_test_stage(&sc, false);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(
+        script_runs(&sc),
+        s(&[
+            "test-a-more.sh test-a.sh test-script-lint.sh",
+            "test-a-more.sh test-a.sh test-b.sh"
+        ])
+    );
+    assert_eq!(check(&r, "pipeline script tests").status, "pass");
+    assert!(sc.record(Stage::Test).memo.is_some(), "a full pass is kept");
+}
+
+#[test]
+fn without_the_setting_before_pr_changes_nothing() {
+    for top in ["", "script_tests_before_pr = \"affected\""] {
+        let sc = near_scratch(top, true);
+        change(&sc, ".conductor/scripts/a.sh");
+        let r = run_test_stage(&sc, true);
+        assert!(r.passed, "{}", r.context);
+        assert_eq!(
+            script_runs(&sc),
+            s(&["test-a-more.sh test-a.sh test-b.sh"]),
+            "{top}"
+        );
+        let c = check(&r, "pipeline script tests");
+        assert!(
+            c.summary.starts_with("passed: 1, failed: 0; 3 of "),
+            "{}",
+            c.summary
+        );
+        assert!(
+            sc.record(Stage::Test).memo.is_some(),
+            "{top}: the pass is kept"
+        );
+        // A later run on the same commit skips the stage, as before.
+        run_test_stage(&sc, true);
+        assert_eq!(script_runs(&sc).len(), 1, "{top}");
+    }
+}
+
+#[test]
+fn with_the_setting_a_verify_without_before_pr_runs_every_affected_file() {
+    let sc = near_scratch(NEAR, true);
+    change(&sc, ".conductor/scripts/a.sh");
+    let r = run_test_stage(&sc, false);
+    assert_eq!(script_runs(&sc), s(&["test-a-more.sh test-a.sh test-b.sh"]));
+    assert_eq!(check(&r, "pipeline script tests").status, "pass");
+    assert!(sc.record(Stage::Test).memo.is_some());
+}
+
+#[test]
+fn when_every_affected_file_is_near_the_check_runs_under_its_own_name() {
+    let sc = near_scratch(NEAR, true);
+    change(&sc, ".conductor/tests/test-c.sh");
+    let r = run_test_stage(&sc, true);
+    assert_eq!(script_runs(&sc), s(&["test-c.sh"]));
+    assert_eq!(check(&r, "pipeline script tests").status, "pass");
+    assert!(sc.record(Stage::Test).memo.is_some(), "a real pass is kept");
+}
+
+#[test]
+fn with_nothing_near_no_script_test_runs_and_nothing_is_kept() {
+    let sc = near_scratch(NEAR, false);
+    change(&sc, ".conductor/scripts/helper.sh");
+    let r = run_test_stage(&sc, true);
+    assert!(r.passed, "{}", r.context);
+    assert!(script_runs(&sc).is_empty(), "{:?}", script_runs(&sc));
+    let c = check(&r, script_near::NAME);
+    assert_eq!(
+        (c.status.as_str(), c.summary.as_str()),
+        ("skipped", "no near files; 1 left to CI")
+    );
+    assert!(sc.record(Stage::Test).memo.is_none());
+    run_test_stage(&sc, false);
+    assert_eq!(script_runs(&sc), s(&["test-b.sh"]));
 }

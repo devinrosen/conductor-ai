@@ -29,6 +29,12 @@
 #                        Ignored with VERIFY_STAGE other than device, VERIFY_SUMMARY, VERIFY_DEFER
 #                        and VERIFY_EARLY. A runner without `--device-on-base` runs the device
 #                        stage, with a warning.
+#   VERIFY_BEFORE_PR=true  ticket-to-pr's first verify and its fix rounds (`--before-pr`,
+#                        conductor 0.53.2 or later, #4773): with script_tests_before_pr = "near"
+#                        in verify.toml the pipeline script tests run only the files near the
+#                        change, and CI runs the rest. "1" too; only with VERIFY_STAGE test or
+#                        empty, and not with VERIFY_SUMMARY, VERIFY_DEFER or VERIFY_DEVICE_ON_BASE.
+#                        A runner without `--before-pr` runs every affected file, with a warning.
 #   VERIFY_PASSED_SUITES the `[[test_when]]` suites an earlier step of the same run passed
 #                        (merged-suites.sh's suites_passed_record, #4410), passed on as
 #                        `--passed-suites` (conductor 0.45.0 or later): the command reports each
@@ -59,7 +65,8 @@
 # Call sites: verify.wf runs it once per stage (verify-build, verify-lint, verify-test and
 # verify-device, with VERIFY_STAGE) and as `verify` with VERIFY_SUMMARY=1 and PRIOR_CONTEXTS
 # (#4115), verify-device with VERIFY_DEFER = {{defer_device}} (#4117) and VERIFY_EARLY =
-# {{early_device}} (#4470, ticket-to-pr's first verify passes "true"); device-pending.sh runs
+# {{early_device}} (#4470, ticket-to-pr's first verify passes "true"), verify-test with
+# VERIFY_BEFORE_PR = {{early_device}} too (#4773); device-pending.sh runs
 # it with VERIFY_STAGE=device and VERIFY_DEFER=true; merge-prepared.wf runs it as merged-build
 # with VERIFY_STAGE=build before merged-base-suites (#4595), then as `script verify` without
 # either, which runs every stage, with VERIFY_PASSED_SUITES = {{suites_passed_record}} (#4410)
@@ -96,6 +103,13 @@ case "${VERIFY_DEVICE_ON_BASE:-}" in
     case "${VERIFY_STAGE:-}" in "" | device) on_base=1 ;; esac
     [ "${VERIFY_SUMMARY:-}" != 1 ] || on_base=0
     [ "${defer}" -eq 0 ] && [ "${early}" -eq 0 ] || on_base=0
+    ;;
+esac
+before_pr=0
+case "${VERIFY_BEFORE_PR:-}" in
+  true | 1)
+    case "${VERIFY_STAGE:-}" in "" | test) before_pr=1 ;; esac
+    [ "${VERIFY_SUMMARY:-}" != 1 ] && [ "${defer}" -eq 0 ] && [ "${on_base}" -eq 0 ] || before_pr=0
     ;;
 esac
 passed_suites="${VERIFY_PASSED_SUITES:-}"
@@ -184,6 +198,15 @@ if [ "${on_base}" -eq 1 ]; then
   case "${PROBE_OUT}" in
     *--device-on-base*) args+=(--device-on-base) ;;
     *) echo "verify: \`${cmd[*]}\` has no \`pipeline verify --device-on-base\` (conductor older than 0.47.0); running the device stage instead of leaving it to the base branch" >&2 ;;
+  esac
+fi
+
+# VERIFY_BEFORE_PR needs `--before-pr` (conductor 0.53.2, #4773). An older runner runs every
+# affected pipeline script test, as before #4773.
+if [ "${before_pr}" -eq 1 ]; then
+  case "${PROBE_OUT}" in
+    *--before-pr*) args+=(--before-pr) ;;
+    *) echo "verify: \`${cmd[*]}\` has no \`pipeline verify --before-pr\` (conductor older than 0.53.2); running every affected pipeline script test" >&2 ;;
   esac
 fi
 
