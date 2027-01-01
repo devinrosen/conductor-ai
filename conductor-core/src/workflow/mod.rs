@@ -100,6 +100,7 @@ pub use manager::failure_chain::{
     run_chain_if_failed, run_failure_cause, run_failure_chain, run_stop_reason, stop_reason_in,
     FailureLink, LEGACY_STOP_MARKER, REFUSED_PREFIX,
 };
+pub(crate) use manager::failure_chain::{run_errors, runs_stopped_by_a_rejection};
 pub use manager::fan_out::{
     cancel_fan_out_items, get_existing_fan_out_item_ids, get_fan_out_items,
     get_fan_out_items_for_steps, insert_fan_out_item, insert_fan_out_item_with_context,
@@ -148,7 +149,7 @@ pub use manager::queries::{
 pub(crate) use manager::queries::{
     failed_root_runs_since, get_last_failed_steps, get_run_tree_unenriched,
     get_runs_with_ancestors, get_steps_by_ids, get_workflow_run_unenriched,
-    get_workflow_runs_unenriched, queue_root_runs,
+    get_workflow_runs_unenriched, queue_root_runs, recent_failed_root_runs, RecentFailedRun,
 };
 pub use manager::recovery::{
     delete_orphaned_pending_steps, delete_run, detect_stale_workflow_runs, end_replaced_children,

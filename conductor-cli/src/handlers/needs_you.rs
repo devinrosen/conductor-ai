@@ -3,8 +3,8 @@
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use conductor_core::config::Config;
-use conductor_core::needs_you::{needs_you, NeedsYou};
-use conductor_core::waits::{parse_since, Claim};
+use conductor_core::needs_you::{needs_you, NeedsYou, NeedsYouEntry};
+use conductor_core::waits::{parse_since, Claim, PersonRequestKind, Subject};
 use rusqlite::Connection;
 
 /// Print what needs a person. `--json` prints the body of `GET /api/needs-you`.
@@ -19,7 +19,7 @@ pub fn handle_needs_you(conn: &Connection, config: &Config, json: bool) -> Resul
 }
 
 /// One line per request, in the report's order (oldest first): how long it has waited, the
-/// kind's label, its subject, what it asks and any claim. `Nothing needs you.` when empty.
+/// kind's label, its subject, what it asks ([`asks`]) and any claim. `Nothing needs you.` when empty.
 pub(crate) fn render_needs_you(report: &NeedsYou, now: DateTime<Utc>) -> String {
     if report.requests.is_empty() {
         return "Nothing needs you.\n".to_string();
@@ -33,7 +33,7 @@ pub(crate) fn render_needs_you(report: &NeedsYou, now: DateTime<Utc>) -> String 
                 waited(&request.since, now),
                 request.kind.label().to_string(),
                 entry.subject_label(),
-                request.asks.clone(),
+                asks(entry),
                 request
                     .claim
                     .as_ref()
@@ -56,6 +56,19 @@ pub(crate) fn render_needs_you(report: &NeedsYou, now: DateTime<Utc>) -> String 
         out.push('\n');
     }
     out
+}
+
+/// What `entry` asks. A run that failed outside the queue (#4637) has no ticket to name it by, so
+/// it shows its workflow and why it failed.
+fn asks(entry: &NeedsYouEntry) -> String {
+    let (request, about) = (&entry.request, &entry.about);
+    match (&request.kind, &request.subject, &about.workflow) {
+        (PersonRequestKind::Failed, Subject::Run { .. }, Some(workflow)) => {
+            let why = about.run_error.as_ref().unwrap_or(&request.asks);
+            format!("{workflow}: {why}")
+        }
+        _ => request.asks.clone(),
+    }
 }
 
 /// How long a request has waited since `since`: `<1m`, `40m`, `2h 14m` or `1d 3h`; `?` when
@@ -109,10 +122,8 @@ fn until_time(until: &str, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conductor_core::needs_you::NeedsYouEntry;
     use conductor_core::needs_you::RequestAbout;
-    use conductor_core::waits::Subject;
-    use conductor_core::waits::{Claimant, PersonRequest, PersonRequestKind};
+    use conductor_core::waits::{Claimant, PersonRequest};
 
     fn now() -> DateTime<Utc> {
         parse_since("2026-12-16T12:00:00Z").unwrap()
@@ -228,6 +239,38 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert!(lines[0].starts_with("1h 0m  Gate      run-9  "), "{out}");
         assert!(lines[1].starts_with("1h 0m  Question  a1     "), "{out}");
+    }
+
+    #[test]
+    fn a_failed_run_shows_its_workflow_and_its_error() {
+        let failed = |run_error: Option<&str>| {
+            let about = RequestAbout {
+                workflow: Some("release".into()),
+                run_id: Some("run-9".into()),
+                run_error: run_error.map(str::to_string),
+                ..RequestAbout::default()
+            };
+            let subject = Subject::Run { id: "run-9".into() };
+            let since = "2026-12-16T11:00:00Z";
+            let request = entry(PersonRequestKind::Failed, since, subject, about, None);
+            render_needs_you(
+                &NeedsYou {
+                    requests: vec![request],
+                },
+                now(),
+            )
+        };
+        assert_eq!(
+            failed(Some("release not ready")),
+            "1h 0m  Failed  run-9  release: release not ready\n"
+        );
+        assert_eq!(
+            failed(None),
+            format!(
+                "1h 0m  Failed  run-9  release: {}\n",
+                PersonRequestKind::Failed.asks()
+            )
+        );
     }
 
     #[test]

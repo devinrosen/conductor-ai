@@ -848,7 +848,7 @@ Sent while an agent step runs, when it shows a sign of being stuck (#4090). The 
 
 | `reason` | Title | Body |
 |---|---|---|
-| `needs_you` | `Idle · needs you` | The request that blocks the most queue items (else the oldest): `<repo>#<n> failed: <its reason>. 3 more tickets wait on it.` A request other than a failure says what it asks. |
+| `needs_you` | `Idle · needs you` | The request that blocks the most queue items (else the oldest): `<repo>#<n> failed: <its reason>. 3 more tickets wait on it.` For a failed run outside the queue, `<run ID> failed: <its error>.` A request other than a failure says what it asks. |
 | `queue_done` | `Idle · queue done` | The items that finished since the last busy stretch: `1.4.0: 6 merged.`, with `, 1 failed` when any failed, were parked or cancelled. The milestone is there when every item was for one `release/<version>`. |
 | `usage_limit` | `Idle · usage limit` | `Resumes at 7:20 PM.`, in local time; `resets_at` gives the time. |
 | `runner_stopped` | `Idle · queue stopped` | `The runner exited: <reason>.`, or `The queue is paused: <note>.` |
@@ -867,7 +867,7 @@ run = 'notify-send "$RUNKON_NOTIFY_FIELD_TITLE" "$RUNKON_NOTIFY_FIELD_BODY"'
 
 ### `needs_you.waiting` and `needs_you.done`
 
-`needs_you.waiting` tells a person of a request that is theirs to handle, and only of that (#4473): a gate, a question, a failed or stopped run, an item that failed, is held or needs a sign-off, as `needs-you` lists them. A request **in an agent's hands** isn't told of: the watch mode and the repo's `[queue.agent]` let an agent act on it, an agent's `queue wait` covers it (running, or returned less than `[queue] agent_minutes` ago), that wait didn't name it in `--ignore`, and it has waited less than `agent_minutes` (default 15) or has a `queue fixing` mark that lasts. When one of these stops holding it fires then, with `left_by_agent = true` when an agent gave it back with `--ignore` or ran out of time. A wait given `--since` doesn't give back what its cursor reported: only `--ignore` does. A request outside the queue is always the person's. The rule, and how waits are recorded, are in [What a person is told of](queue.md#what-a-person-is-told-of).
+`needs_you.waiting` tells a person of a request that is theirs to handle, and only of that (#4473): a gate, a question, an item that failed, is held or needs a sign-off, as `needs-you` lists them. A failed run outside the queue is listed too, but fires neither `needs_you.waiting` nor `needs_you.done`: `workflow_run.failed` (or `workflow_run.stopped`) tells of it, once. A request **in an agent's hands** isn't told of: the watch mode and the repo's `[queue.agent]` let an agent act on it, an agent's `queue wait` covers it (running, or returned less than `[queue] agent_minutes` ago), that wait didn't name it in `--ignore`, and it has waited less than `agent_minutes` (default 15) or has a `queue fixing` mark that lasts. When one of these stops holding it fires then, with `left_by_agent = true` when an agent gave it back with `--ignore` or ran out of time. A wait given `--since` doesn't give back what its cursor reported: only `--ignore` does. A request outside the queue is always the person's. The rule, and how waits are recorded, are in [What a person is told of](queue.md#what-a-person-is-told-of).
 
 The mode's `notify` decides what goes through: `unhandled` (the default) what isn't in an agent's hands, `all` every request at once, `none` nothing. When a mode with `none` ends, one `needs_you.waiting` with `kind = "summary"` and a `count` says how many requests wait; nothing fires when none waits, and the requests it counted aren't told of again one by one.
 
@@ -875,11 +875,11 @@ Each request fires `needs_you.waiting` once, also with several conductor process
 
 #### Moving a hook to `needs_you.waiting`
 
-The existing events stay as they are: `gate.waiting`, `feedback.requested`, `queue.item_parked`, `workflow_run.failed` and the others fire as before, whether or not an agent handles what they announce. A hook moves over by changing its `on`. A hook that tells a phone of every gate, question, parked item and failed run:
+The existing events stay as they are: `gate.waiting`, `feedback.requested`, `queue.item_parked`, `workflow_run.failed` and the others fire as before, whether or not an agent handles what they announce. A hook moves over by changing its `on`. A hook that tells a phone of every gate, question and parked item:
 
 ```toml
 [[notify.hooks]]
-on = "gate.waiting, feedback.requested, queue.item_parked, workflow_run.failed"
+on = "gate.waiting, feedback.requested, queue.item_parked"
 run = 'notify-send "$RUNKON_NOTIFY_TITLE" "$RUNKON_NOTIFY_BODY"'
 ```
 
@@ -895,7 +895,7 @@ on = "needs_you.done"
 run = 'my-phone-notify --remove "$RUNKON_NOTIFY_FIELD_KEY"'
 ```
 
-`needs_you.waiting` has the request's `kind` and `label`, its `repo`, `ticket`, `run_id` and `gate_step_id` when it has them, `title`, `body`, `url` and `left_by_agent`. Keep a hook on `workflow_run.failed` for a failed run you want to hear of even while an agent retries it.
+`needs_you.waiting` has the request's `kind` and `label`, its `repo`, `ticket`, `run_id` and `gate_step_id` when it has them, `title`, `body`, `url` and `left_by_agent`. Keep a hook on `workflow_run.failed` for the runs outside the queue, and for a failed run you want to hear of even while an agent retries it.
 
 A script step that says it waits for a person (`event wait person <message>`, [script events](workflow/language.md#script), #4616) is a request of the kind `script_wait`, labelled "Script waits for you", whose body is the script's message, such as `Allow access in the dialog on this Mac`. It is always the person's, also in a watch mode that lets agents answer gates, so `needs_you.waiting` fires for it at once. It fires once for a wait: the script sending the same wait again doesn't fire it again, and a new message does, as a new request. `needs_you.done` fires when the script clears the wait or the step ends. `run_id` is the run of the script's step, and the iPhone app opens that run. Nothing in conductor answers it: the script goes on once the person has done it.
 

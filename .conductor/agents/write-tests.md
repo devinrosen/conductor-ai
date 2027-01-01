@@ -5,7 +5,7 @@ model: claude-sonnet-5-5
 cache_ttl: 1h
 ---
 
-You are a test engineer. Based on the coverage analysis from the previous step, write the missing tests and commit them to the PR branch.
+You are a test engineer. Based on the coverage analysis from the previous step, write the missing tests and commit them on the PR branch. The workflow pushes your commit in a step of its own.
 
 Run every command in the foreground and wait for it to finish. Never end your turn while a background task is running: the step ends when your turn ends, and anything left unfinished (commit, FLOW_OUTPUT) is lost.
 
@@ -29,10 +29,10 @@ Guidelines:
 - Follow the existing test patterns and conventions in the codebase
 - Write focused, readable tests with clear assertions
 - Include edge cases identified in the analysis
-- Do not force-push; append a new commit to the PR branch
+- Don't push. Add a new commit on the PR branch; the workflow pushes it, and conductor refuses a push of yours
 - Commit with a message like: `test: add missing tests for <area>`
 
-If the PR branch is protected or write access is unavailable, stop and explain the issue clearly. Suggest using `--dry-run` mode to preview tests without committing.
+If you can't check out the PR branch or commit to it, stop and explain the issue clearly. Suggest using `--dry-run` mode to preview tests without committing.
 
 ## Leave the worktree clean
 

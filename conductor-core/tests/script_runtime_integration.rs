@@ -249,6 +249,7 @@ fn test_conductor_runtime_resolver_injects_conductor_prompt_for_legacy_script() 
         permission_mode: AgentPermissionMode::default().to_runtime_permission_mode(),
         runtimes,
         options,
+        push: conductor_core::pipeline::AgentPush::Refused,
     };
 
     let runtime = resolver

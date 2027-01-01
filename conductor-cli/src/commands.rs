@@ -120,8 +120,8 @@ pub enum Commands {
         #[arg(long)]
         refresh: bool,
     },
-    /// What a person is asked to answer: open gates, failed or held queue items and agent
-    /// questions, oldest first
+    /// What a person is asked to answer: open gates, failed or held queue items, agent
+    /// questions and failed runs outside the queue, oldest first
     NeedsYou {
         /// Output JSON (the body of GET /api/needs-you)
         #[arg(long)]

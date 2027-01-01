@@ -331,7 +331,7 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   queue with `conductor_queue_wait` and handles what needs a person.
 - `conductor needs-you` (MCP: `conductor_needs_you`) lists what needs a person across repos:
   the queue's items at a gate, failed, held for sign-off, not ready or already fixed, with gates
-  on runs outside the queue and agent questions (see
+  and failed runs outside the queue and agent questions (see
   [What needs you](user-guides/getting-started-cli.md#what-needs-you)). A request that a gate asks
   has a `gate` object with the `run_id` and `step_id` to answer, `null` otherwise; it is the same
   object in an item's `person_request`.
@@ -1637,8 +1637,8 @@ again, as Claude Code sets it.
 ### What a person is told of
 
 A mode says what an agent **may** do, not that one is watching. So a person is told of a request
-(what `needs-you` lists: a gate, a question, a failed or stopped run, an item that failed, is held
-or needs a sign-off) unless it is **in an agent's hands** (#4473). It is while all of these hold:
+(what `needs-you` lists: a gate, a question, an item that failed, is held or needs a sign-off)
+unless it is **in an agent's hands** (#4473). It is while all of these hold:
 
 1. **Allowed:** the mode in force and the repo's `[queue.agent]` let an agent act on it, by the
    check in [What is checked](#what-is-checked): a gate needs its kinds in `answer_gates`, a
@@ -1655,8 +1655,10 @@ or needs a sign-off) unless it is **in an agent's hands** (#4473). It is while a
    lasts.
 
 When one of them stops holding, the request is the person's and they are told then. A request
-outside the queue has no watcher, so it is always the person's. In `off` an agent may do nothing,
-so everything is told of.
+outside the queue has no watcher, so it is always the person's. A failed run outside the queue is
+the exception: `needs-you` lists it, but `workflow_run.failed` already tells of it, so it gets no
+notice of its own and isn't in the count at the end of a mode (#4637). In `off` an agent may do
+nothing, so everything else is told of.
 
 **Recorded waits.** Every `queue wait`, from the CLI or the MCP tool, is recorded in the database
 (`queue_watches`): who started it (an agent for the MCP tool and the CLI under `CLAUDECODE=1`, else

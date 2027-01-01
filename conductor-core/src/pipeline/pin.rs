@@ -276,6 +276,11 @@ pub struct AgentsConfig {
     /// bool only.
     #[serde(default = "default_true")]
     pub short_cache: bool,
+    /// `[agents] can_push`: the agents that may push to GitHub (#4786), by the name their `call`
+    /// uses. Empty, the default: conductor refuses every agent step's push. Only the registered
+    /// checkout's file counts, so a PR can't allow its own agents.
+    #[serde(default)]
+    pub can_push: Vec<String>,
 }
 
 /// Written by hand: a derived `Default` would set `isolate` and `short_cache` to `false`, and
@@ -285,6 +290,7 @@ impl Default for AgentsConfig {
         Self {
             isolate: true,
             short_cache: true,
+            can_push: Vec::new(),
         }
     }
 }
@@ -1005,6 +1011,25 @@ mod tests {
         let msg = err_of("base = \"0.27.5\"\n[agents]\nisolated = false\n");
         assert!(msg.contains("pipeline.toml"), "{msg}");
         assert!(msg.contains("isolated"), "{msg}");
+    }
+
+    #[test]
+    fn agents_can_push_parses_and_defaults_to_empty() {
+        let can_push_of = |text: &str| {
+            parse_pipeline_toml(text, "t")
+                .unwrap()
+                .agents
+                .map(|a| a.can_push)
+        };
+        assert_eq!(
+            can_push_of("[agents]\ncan_push = [\"sync-docs\"]\n"),
+            Some(vec!["sync-docs".to_string()])
+        );
+        assert_eq!(can_push_of("[agents]\nisolate = false\n"), Some(vec![]));
+        assert!(AgentsConfig::default().can_push.is_empty());
+        let msg = err_of("[agents]\ncan_push = \"sync-docs\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("can_push"), "{msg}");
     }
 
     #[test]

@@ -337,6 +337,24 @@ pub struct ConductorRuntimeResolver {
     pub permission_mode: runkon_runtimes::PermissionMode,
     pub runtimes: std::collections::HashMap<String, runkon_runtimes::RuntimeConfig>,
     pub options: runkon_runtimes::RuntimeOptions,
+    /// Whether the agent may push to GitHub (#4786), for every runtime but `claude`: its
+    /// `conductor agent run` decides that itself.
+    pub push: crate::pipeline::AgentPush,
+}
+
+impl ConductorRuntimeResolver {
+    /// `env`, a runtime's own environment from the config, with the git settings of `push`. Git
+    /// settings in `env` are kept, else those of this process, which the runtime inherits.
+    fn with_push_env(
+        &self,
+        mut env: std::collections::HashMap<String, String>,
+    ) -> std::collections::HashMap<String, String> {
+        let push_env = crate::pipeline::push_env(self.push, |name| {
+            env.get(name).cloned().or_else(|| std::env::var(name).ok())
+        });
+        env.extend(push_env);
+        env
+    }
 }
 
 impl runkon_runtimes::RuntimeResolver for ConductorRuntimeResolver {
@@ -371,6 +389,7 @@ impl runkon_runtimes::RuntimeResolver for ConductorRuntimeResolver {
                 .get("gemini")
                 .map(|rc| rc.env.clone())
                 .unwrap_or_default();
+            let env = self.with_push_env(env);
             let gemini_opts = runkon_google::GeminiRuntimeOptions {
                 binary_path: binary,
                 env,
@@ -382,25 +401,26 @@ impl runkon_runtimes::RuntimeResolver for ConductorRuntimeResolver {
             };
             return Ok(Box::new(runkon_google::GeminiRuntime::new(gemini_opts)));
         }
+        // The other runtimes take their environment from their config entry, so the push settings go
+        // in there; only the overridden entry is in the map.
+        //
         // Maintain backward compat: runkon 0.7.0-alpha changed DEFAULT_SCRIPT_PROMPT_ENV from
         // "CONDUCTOR_PROMPT" to "FLOW_PROMPT". Inject the old default for script-type runtimes
         // that don't explicitly set prompt_env, so existing conductor workflow scripts that read
-        // $CONDUCTOR_PROMPT continue to work without config changes. Construction still goes
-        // through resolve_runtime, with only the overridden entry in the map.
+        // $CONDUCTOR_PROMPT continue to work without config changes.
         if let Some(rt) = self.runtimes.get(name) {
-            if rt.runtime_type.as_deref() == Some("script") && rt.prompt_env.is_none() {
-                let config = runkon_runtimes::RuntimeConfig {
-                    prompt_env: Some("CONDUCTOR_PROMPT".to_string()),
-                    ..rt.clone()
-                };
-                let runtimes = std::collections::HashMap::from([(name.to_string(), config)]);
-                return runkon_runtimes::runtime::resolve_runtime(
-                    name,
-                    self.permission_mode.clone(),
-                    &runtimes,
-                    &self.options,
-                );
+            let mut config = rt.clone();
+            if config.runtime_type.as_deref() == Some("script") && config.prompt_env.is_none() {
+                config.prompt_env = Some("CONDUCTOR_PROMPT".to_string());
             }
+            config.env = self.with_push_env(config.env);
+            let runtimes = std::collections::HashMap::from([(name.to_string(), config)]);
+            return runkon_runtimes::runtime::resolve_runtime(
+                name,
+                self.permission_mode.clone(),
+                &runtimes,
+                &self.options,
+            );
         }
         runkon_runtimes::runtime::resolve_runtime(
             name,
@@ -868,7 +888,69 @@ mod tests {
                 stall_threshold: None,
                 max_turns: None,
             },
+            push: crate::pipeline::AgentPush::Refused,
         }
+    }
+
+    /// Keeps the text of a completed run.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct CompletedSink(Mutex<Option<String>>);
+
+    #[cfg(unix)]
+    impl RuntimeEventSink for CompletedSink {
+        fn on_event(&self, _run_id: &str, event: RuntimeEvent) {
+            if let RuntimeEvent::Completed { result_text, .. } = event {
+                *self.0.lock().unwrap() = result_text;
+            }
+        }
+    }
+
+    /// What the `script` runtime `name` of `resolver` prints.
+    #[cfg(unix)]
+    fn script_output(resolver: &ConductorRuntimeResolver, name: &str) -> String {
+        let sink = Arc::new(CompletedSink::default());
+        let runtime = runkon_runtimes::RuntimeResolver::resolve(resolver, name).unwrap();
+        let request = runkon_runtimes::RuntimeRequest {
+            run_id: "run-push".to_string(),
+            effective_runtime: name.to_string(),
+            working_dir: std::env::temp_dir(),
+            event_sink: sink.clone(),
+            ..Default::default()
+        };
+        runtime.spawn_validated(&request).unwrap();
+        let _ = runtime.poll("run-push", None, Duration::from_secs(30));
+        let out = sink.0.lock().unwrap().clone();
+        out.expect("the script completes").trim().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_other_than_claude_gets_the_push_settings_on_top_of_its_own() {
+        let config = runkon_runtimes::RuntimeConfig {
+            runtime_type: Some("script".to_string()),
+            command: Some(
+                "echo \"$GIT_CONFIG_COUNT $GIT_CONFIG_VALUE_0 $GIT_CONFIG_KEY_1 $KEPT\""
+                    .to_string(),
+            ),
+            env: [
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "user.name"),
+                ("GIT_CONFIG_VALUE_0", "someone"),
+                ("KEPT", "yes"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into(),
+            ..Default::default()
+        };
+        let mut resolver = make_resolver([("own".to_string(), config)].into());
+        assert_eq!(
+            script_output(&resolver, "own"),
+            "4 someone url.agent-push-refused::.pushInsteadOf yes"
+        );
+        resolver.push = crate::pipeline::AgentPush::Allowed;
+        let out = script_output(&resolver, "own");
+        assert!(out.starts_with("1 someone "), "{out}");
     }
 
     #[test]

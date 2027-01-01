@@ -2535,6 +2535,7 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
                 "workflow",
                 "run_id",
                 "pr_number",
+                "run_error",
             ]],
         );
     }
@@ -2546,13 +2547,17 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
         abouts,
         [
             &json!({"repo": "test-repo", "ticket": null, "title": null, "url": null,
-                    "workflow": "check-wf", "run_id": "gate-run", "pr_number": 77}),
+                    "workflow": "check-wf", "run_id": "gate-run", "pr_number": 77,
+                    "run_error": null}),
             &json!({"repo": "test-repo", "ticket": "1", "title": "ticket 1", "url": null,
-                    "workflow": "check-wf", "run_id": failed_run, "pr_number": null}),
+                    "workflow": "check-wf", "run_id": failed_run, "pr_number": null,
+                    "run_error": null}),
             &json!({"repo": "test-repo", "ticket": "3", "title": "ticket 3", "url": null,
-                    "workflow": "ticket-to-pr", "run_id": null, "pr_number": null}),
+                    "workflow": "ticket-to-pr", "run_id": null, "pr_number": null,
+                    "run_error": null}),
             &json!({"repo": "test-repo", "ticket": null, "title": null, "url": null,
-                    "workflow": null, "run_id": null, "pr_number": null}),
+                    "workflow": null, "run_id": null, "pr_number": null,
+                    "run_error": null}),
         ]
     );
 }
