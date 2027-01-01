@@ -60,6 +60,7 @@ use super::runkon::mapping::runkon_option;
 use super::{clear_park, get_item, list_live_items, ParkedFrom, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
 use crate::github::parse_github_remote;
+use crate::notify::repo_hooks::shell_quote;
 use crate::pipeline::accepted_tests::short;
 pub use crate::refusals::{RetryRefusal, RetryRefusalReason};
 use crate::workflow::{WaitingOn, WorkflowRunStatus, WorkflowStepStatus, ROOTS_TREE_CTE};
@@ -767,7 +768,7 @@ fn merge_again_of(found: Option<&MergeFix>) -> (String, Option<HandStep>) {
             let to_drop = match fix {
                 Some((fix, _)) => format!(
                     "`git -C {} {RESET_ARGS} {}`",
-                    worktree.path,
+                    shell_quote(&worktree.path),
                     short(&fix.head_sha)
                 ),
                 None => "a reset of the worktree to the PR head".to_string(),
@@ -779,7 +780,11 @@ fn merge_again_of(found: Option<&MergeFix>) -> (String, Option<HandStep>) {
                      if the checks pass."
                 ),
                 Some(HandStep {
-                    command: format!("git -C {} {PUSH_ARGS}{}", worktree.path, worktree.branch),
+                    command: format!(
+                        "git -C {} {PUSH_ARGS}{}",
+                        shell_quote(&worktree.path),
+                        shell_quote(&worktree.branch)
+                    ),
                     does: format!(
                         "Pushes the local commits the PR lacks, so the merge checks can pass; \
                          then retry. To drop them instead: {to_drop}."
@@ -1706,7 +1711,25 @@ pub(super) fn close_issue(
 
 #[cfg(test)]
 mod advice_tests {
-    use super::{PUSH_ARGS, RESET_ARGS};
+    use super::{merge_again_of, MergeFix, WorktreeAt, PUSH_ARGS, RESET_ARGS};
+
+    /// A branch name or path with shell characters is one quoted word in the push command.
+    #[test]
+    fn push_advice_quotes_the_branch_and_the_path_4766() {
+        let found = MergeFix::Refused {
+            fix: None,
+            commits: Vec::new(),
+            worktree: WorktreeAt {
+                path: "/w/it's here".to_string(),
+                branch: "feat/x;touch$IFS/tmp/y".to_string(),
+            },
+        };
+        let (_, step) = merge_again_of(Some(&found));
+        assert_eq!(
+            step.unwrap().command,
+            format!("git -C '/w/it'\\''s here' {PUSH_ARGS}'feat/x;touch$IFS/tmp/y'")
+        );
+    }
 
     /// The refusal of `pr-ready-rules.py` and `queue show` give the same push and reset (#4766).
     #[test]
