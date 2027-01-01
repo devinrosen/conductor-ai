@@ -2838,11 +2838,11 @@ impl EventsRun {
 
 #[test]
 fn a_command_without_progress_is_warned_about_once_by_name() {
-    let run = run_quiet(&test_cmds(&["true".to_string()]), true);
+    let run = run_quiet(&test_cmds(&["echo hi".to_string()]), true);
     assert!(run.result().passed, "{}", run.result().context);
     assert_eq!(
         run.quiet_warnings(),
-        ["WARNING: true ran 0s and never said what it was doing: see \"Progress\" in pipeline/README.md"],
+        ["WARNING: echo hi ran 0s and never said what it was doing: see \"Progress\" in pipeline/README.md"],
         "{}",
         run.copy
     );
