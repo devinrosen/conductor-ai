@@ -7,7 +7,7 @@
 #
 # The first form:
 # Takes the newest check run named <check name> on <sha> (a re-run creates a new one, with a
-# higher id). With a <step name>, the result comes from the conclusion of the job's step whose
+# higher id), so a cancelled run with a newer one after it doesn't count (#4775). With a <step name>, the result comes from the conclusion of the job's step whose
 # name equals or starts with it: a job whose steps are all gated on a path filter reports
 # `success` even when it ran nothing, so only the step tells "ran and passed" from "skipped".
 #

@@ -1,0 +1,111 @@
+name: Build Cache
+
+# Saves the build caches that the jobs of ci.yml read (#4775). GitHub keeps a cache that a
+# pull_request run saves for that PR alone, so a PR can't use another's. A cache saved by a push
+# to a PR's base branch, or to main, the default branch, is one every PR of it can read. So this
+# workflow saves them on a push to main and release/**, and every Swatinem/rust-cache step in
+# ci.yml only reads (`save-if: false`), under one of the keys below:
+#
+#   clippy: Clippy
+#   test:   Test Build
+#   build:  Validate Workflows, Pipeline Scripts, Pipeline Base and Schema Diagram Sync
+#
+# Each job first looks its key up and ends without building when the cache for the current
+# Cargo.lock and toolchain is there. A new release branch has no cache of its own at first: its
+# PRs then read main's. A PR that changes Cargo.lock builds the changed dependencies in each of
+# its runs, since it saves nothing. That is the trade.
+#
+# The job names must not be those of ci.yml's jobs: these run on the release branch's head, which
+# is the release PR's head, and the rulesets require checks by name. rust-cache hashes the
+# CARGO*/RUST*/CC* variables into its key, so `env` is the same as ci.yml's. conductor-verify's
+# pipeline::ci_steps tests check all of it. docs/development.md, "CI and branch rules".
+
+on:
+  push:
+    branches: [main, "release/**"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# A newer push to the same branch replaces the build; a cancelled job saves nothing.
+concurrency:
+  group: build-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  clippy:
+    name: Build Cache (Clippy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust version
+        run: rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: lookup
+        with:
+          shared-key: clippy
+          lookup-only: true
+          save-if: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.lookup.outputs.cache-hit != 'true'
+        with:
+          shared-key: clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+        if: steps.lookup.outputs.cache-hit != 'true'
+
+  test:
+    name: Build Cache (Test Build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust version
+        run: rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: lookup
+        with:
+          shared-key: test
+          lookup-only: true
+          save-if: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.lookup.outputs.cache-hit != 'true'
+        with:
+          shared-key: test
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        if: steps.lookup.outputs.cache-hit != 'true'
+        with:
+          tool: nextest@0.9.152
+      # The archive of every crate's tests builds check-query-plans too, as Test Build's does.
+      - name: cargo nextest archive --workspace
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: cargo nextest archive --workspace --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst"
+
+  build:
+    name: Build Cache (Build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust version
+        run: rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: lookup
+        with:
+          shared-key: build
+          lookup-only: true
+          save-if: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.lookup.outputs.cache-hit != 'true'
+        with:
+          shared-key: build
+      # Each variant the reading jobs build, so each finds its artifacts.
+      - name: Build the workspace and the binaries the jobs run
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          cargo build --workspace
+          cargo build --bin conductor
+          cargo build --bin gen-schema-diagram
