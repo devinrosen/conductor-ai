@@ -738,24 +738,8 @@ impl Resumer {
                 ),
             ));
         }
-        if run.worktree_id.is_none() && run.repo_id.is_none() && run.ticket_id.is_none() {
-            return Err(refuse(
-                ResumeRefusal::NoTarget,
-                format!(
-                    "Workflow run '{}' was an ephemeral PR run with no registered worktree — \
-                     cannot resume.",
-                    run.id
-                ),
-            ));
-        }
-        if run.definition_snapshot.is_none() {
-            return Err(refuse(
-                ResumeRefusal::NoSnapshot,
-                format!(
-                    "Workflow run '{}' has no definition snapshot — cannot resume.",
-                    run.id
-                ),
-            ));
+        if let Some((reason, message)) = cannot_resume(&run) {
+            return Err(refuse(reason, message));
         }
         let admission = admit_run_resume_at(&conn, &self.config, &run, options.force, self.now)?;
         Ok(ResumeStart {
@@ -766,6 +750,34 @@ impl Resumer {
                 .unwrap_or_default(),
         })
     }
+}
+
+/// Why the run `run` can never be resumed, whatever its status: it has nowhere to run, or no
+/// snapshot of its workflow. `None` for a run that can. What a failed run offers (#4637) asks here
+/// too, so the offer and the resume agree.
+pub(crate) fn cannot_resume(
+    run: &crate::workflow::ConductorWorkflowRun,
+) -> Option<(ResumeRefusal, String)> {
+    if run.worktree_id.is_none() && run.repo_id.is_none() && run.ticket_id.is_none() {
+        return Some((
+            ResumeRefusal::NoTarget,
+            format!(
+                "Workflow run '{}' was an ephemeral PR run with no registered worktree — \
+                 cannot resume.",
+                run.id
+            ),
+        ));
+    }
+    if run.definition_snapshot.is_none() {
+        return Some((
+            ResumeRefusal::NoSnapshot,
+            format!(
+                "Workflow run '{}' has no definition snapshot — cannot resume.",
+                run.id
+            ),
+        ));
+    }
+    None
 }
 
 /// Whether `run` was just started or resumed and its engine hasn't taken it yet. runkon counts it

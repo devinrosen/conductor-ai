@@ -1,6 +1,10 @@
 use std::sync::Mutex;
 
 use super::*;
+use crate::notify::{
+    detect_workflow_terminal_transitions, fire_workflow_notification, NotificationCtx,
+    WorkflowNotificationArgs,
+};
 use crate::queue::watch::watchers;
 use crate::queue::watch::WatchModeTable;
 use crate::queue::Actor;
@@ -766,4 +770,91 @@ fn a_session_permission_fires_waiting_and_done_with_the_kind_permission() {
     let done_notices = done_notices_since(&conn, t0()).unwrap();
     assert_eq!(done_notices.len(), 1);
     assert_eq!(done_notices[0].kind, "permission");
+}
+
+/// Tell of every run that ended since the last call, as the TUI's and the server's pollers do.
+fn tell_of_ended_runs(
+    conn: &Connection,
+    config: &Config,
+    store: &Arc<RecordingStore>,
+    seen: &mut std::collections::HashMap<String, crate::workflow::WorkflowRunStatus>,
+    initialized: &mut bool,
+) {
+    let run = crate::workflow::get_workflow_run(conn, "release")
+        .unwrap()
+        .unwrap();
+    let ctx = NotificationCtx {
+        conn,
+        config: &config.notifications,
+        hooks: NotifyHooks::none(),
+        dedup_store: store.clone(),
+    };
+    for t in detect_workflow_terminal_transitions(std::iter::once(&run), seen, initialized) {
+        fire_workflow_notification(
+            &ctx,
+            &WorkflowNotificationArgs {
+                run_id: &t.run_id,
+                workflow_name: &t.workflow_name,
+                target_label: t.target_label.as_deref(),
+                succeeded: t.succeeded,
+                parent_workflow_run_id: t.parent_workflow_run_id.as_deref(),
+                repo_slug: &t.repo_slug,
+                branch: &t.branch,
+                duration_ms: t.duration_ms,
+                ticket_url: None,
+                error: t.error.as_deref(),
+                repo_id: t.repo_id.as_deref(),
+                worktree_id: t.worktree_id.as_deref(),
+            },
+        );
+    }
+}
+
+/// A run that failed outside the queue is listed (#4637), but only `workflow_run.failed` tells of
+/// it, once: no `needs_you.waiting`, no `needs_you.done`, and no place in a summary's count.
+#[test]
+fn a_failed_run_outside_the_queue_sends_workflow_run_failed_only() {
+    let conn = setup_db();
+    let config = config(Some(NotifyMode::None));
+    let (_, since, _checkout) = gated_item(&conn, &config);
+    run(&conn, "release", "release", "running", None);
+    let store = Arc::new(RecordingStore::default());
+    let mut n = notifier();
+    let (mut seen, mut initialized) = (std::collections::HashMap::new(), false);
+    tell_of_ended_runs(&conn, &config, &store, &mut seen, &mut initialized);
+    assert!(poll(&mut n, &conn, &config, &store, minutes(since, 1)).is_empty());
+
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'failed', error = 'boom' WHERE id = 'release'",
+        [],
+    )
+    .unwrap();
+    let ended = rfc3339(minutes(since, 2));
+    crate::test_helpers::set_test_wf_run_times(&conn, "release", &ended, Some(&ended));
+    let listed = |now: DateTime<Utc>| {
+        crate::needs_you::needs_you_at(&conn, &config, now, &alive)
+            .unwrap()
+            .requests
+            .iter()
+            .any(is_failed_run)
+    };
+    assert!(listed(minutes(since, 3)));
+    for at in [3, 4] {
+        tell_of_ended_runs(&conn, &config, &store, &mut seen, &mut initialized);
+        assert!(poll(&mut n, &conn, &config, &store, minutes(since, at)).is_empty());
+    }
+    assert_eq!(store.types(), ["failed"]);
+
+    // The mode that tells of nothing ends: the summary counts the gate only.
+    let table = config.watch_modes();
+    crate::queue::watch::modes::store_mode(&conn, &table, "off", None, minutes(since, 5)).unwrap();
+    let fired = poll(&mut n, &conn, &config, &store, minutes(since, 6));
+    assert_eq!(fired.len(), 1, "{fired:?}");
+    assert_eq!(fired[0].count, Some(1));
+
+    // Dismissed, it is gone from the list, and nothing says so.
+    crate::workflow::dismiss_run(&conn, "release", true).unwrap();
+    assert!(!listed(minutes(since, 7)));
+    assert!(poll(&mut n, &conn, &config, &store, minutes(since, 7)).is_empty());
+    assert_eq!(store.types(), ["failed", NEEDS_YOU_WAITING_EVENT_TYPE]);
 }

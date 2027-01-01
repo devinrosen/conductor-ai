@@ -791,6 +791,7 @@ mod description {
                     json!({ "action": "answer_on_ticket", "url": "https://example.com/1" }),
                 ),
                 (ActionKind::Reply, json!({ "action": "reply" })),
+                (ActionKind::Dismiss, json!({ "action": "dismiss" })),
             ],
         );
     }
