@@ -347,6 +347,22 @@ fn a_release_queued_behind_a_queued_release_starts_only_once_that_one_ships() {
 }
 
 #[test]
+fn the_release_watch_doesnt_ask_origin_about_a_release_the_queue_goes_into() {
+    let f = Fixture::new(0);
+    f.fake().unknown_releases.insert("0.2.0".into());
+    f.add_after_release(1, "release/0.2.0", "0.1.0");
+    f.add_after_release(2, "release/0.3.0", "0.2.0");
+    f.settle();
+    let probes = f.fake().known_probes.clone();
+    assert!(!probes.contains(&"0.2.0".to_string()), "{probes:?}");
+
+    // Once 0.2.0's item is gone, nothing in the queue goes into it, and origin is asked.
+    f.remove(1);
+    f.watch_again();
+    assert!(f.fake().known_probes.contains(&"0.2.0".to_string()));
+}
+
+#[test]
 fn queue_status_says_nothing_goes_into_a_release_whose_items_were_removed() {
     let f = Fixture::new(0);
     f.fake().unknown_releases.insert("0.2.0".into());

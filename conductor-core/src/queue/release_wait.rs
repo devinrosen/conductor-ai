@@ -252,10 +252,14 @@ pub fn waiting_text(version: &str, state: Option<&str>) -> String {
 /// `release/<version>` (#4742). Parked and failed items count; merged, closed, handed-off and
 /// cancelled ones don't. `queue add --after-release` takes such a release though origin doesn't
 /// know it yet.
-pub fn queue_goes_into(items: &[QueueItem], repo_id: &str, version: &str) -> bool {
+pub fn queue_goes_into<'a>(
+    items: impl IntoIterator<Item = &'a QueueItem>,
+    repo_id: &str,
+    version: &str,
+) -> bool {
     let branch = format!("{RELEASE_PREFIX}{version}");
     items
-        .iter()
+        .into_iter()
         .any(|i| i.repo_id == repo_id && !i.state.is_finished() && i.base_branch.trim() == branch)
 }
 

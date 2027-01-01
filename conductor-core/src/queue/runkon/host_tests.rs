@@ -136,6 +136,8 @@ struct Fake {
     release_prs: HashMap<String, ReleasePr>,
     /// The releases origin has neither the branch nor the tag of (#4742); any other is known.
     unknown_releases: HashSet<String>,
+    /// The versions the release watch asked origin about (#4742), in order.
+    known_probes: Vec<String>,
     /// The tags on a commit of the default branch, with that commit.
     tags_on_default: HashMap<String, String>,
     /// The branches that exist already, and what making sure of them finds; any other is created.
@@ -527,7 +529,9 @@ impl QueueLauncher for FakeLauncher {
     }
 
     fn release_known(&self, _: &Repo, version: &str) -> Result<bool> {
-        Ok(!self.fake().unknown_releases.contains(version))
+        let mut fake = self.fake();
+        fake.known_probes.push(version.to_string());
+        Ok(!fake.unknown_releases.contains(version))
     }
 
     fn tag_on_default(&self, _: &Repo, tag: &str) -> Result<Option<String>> {
