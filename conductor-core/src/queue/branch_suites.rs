@@ -989,7 +989,8 @@ pub fn status_rows_shown(
             out.left_out += 1;
             continue;
         }
-        out.rows.push(status_of(conn, &slug, &state, setting_at(&path))?);
+        out.rows
+            .push(status_of(conn, &slug, &state, setting_at(&path))?);
     }
     Ok(out)
 }

@@ -478,7 +478,9 @@ fn seed_base(conn: &Connection, repo_id: &str, base: &str, change: impl Fn(&mut 
 /// alpha's main held and beta's release/1.0 with a run going on, both current, and alpha's
 /// release/1.0 with nothing to do.
 fn bases_on_record(conn: &Connection) {
-    seed_base(conn, "r1", "main", |s| s.held_at = Some("2026-06-01T12:00:00Z".into()));
+    seed_base(conn, "r1", "main", |s| {
+        s.held_at = Some("2026-06-01T12:00:00Z".into())
+    });
     seed_base(conn, "r1", "release/1.0", |_| {});
     seed_base(conn, "r2", "release/1.0", |s| s.run_id = Some("run".into()));
 }
@@ -599,7 +601,10 @@ fn repo_and_base_narrow_the_bases_in_each_form() {
             bases(filter(&[], Some("release/1.0"), open), brief).unwrap(),
             ["beta release/1.0"]
         );
-        assert_eq!(bases(filter(&["alpha"], Some("release/1.0"), open), brief), None);
+        assert_eq!(
+            bases(filter(&["alpha"], Some("release/1.0"), open), brief),
+            None
+        );
     }
     // The text form's rows and count follow the scope too.
     let scoped = filter(&["alpha"], None, false)

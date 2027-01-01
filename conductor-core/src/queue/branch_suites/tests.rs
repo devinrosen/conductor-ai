@@ -350,7 +350,8 @@ fn status_rows_shown_lists_the_current_bases_and_counts_the_others_in_scope() {
     let current = status_rows_shown(&conn, SuitesShown::Current, only_old).unwrap();
     assert!(current.rows.is_empty());
     assert_eq!(current.left_out, 1);
-    let current = status_rows_shown(&conn, SuitesShown::Current, |_, b| b == "release/2.0").unwrap();
+    let current =
+        status_rows_shown(&conn, SuitesShown::Current, |_, b| b == "release/2.0").unwrap();
     assert_eq!(bases(&current), ["release/2.0"]);
     assert_eq!(current.left_out, 0);
     let all = status_rows_shown(&conn, SuitesShown::All, only_old).unwrap();

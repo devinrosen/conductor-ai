@@ -2940,7 +2940,10 @@ mod tests {
                 ..Default::default()
             };
             let text = status_of(&conn, &config, &request, &entries);
-            assert!(text.contains("\nDevice suites on base branches:\n"), "{text}");
+            assert!(
+                text.contains("\nDevice suites on base branches:\n"),
+                "{text}"
+            );
             assert!(text.contains("alpha main: "), "{text}");
             assert!(!text.contains("release/0.9"), "{text}");
             assert!(!text.contains("release/0.8"), "{text}");
@@ -3048,7 +3051,12 @@ mod tests {
 
         let all = StatusRequest {
             all: true,
-            ..request(&conn, &config, false, status_filter(&["alpha"], None, false))
+            ..request(
+                &conn,
+                &config,
+                false,
+                status_filter(&["alpha"], None, false),
+            )
         };
         let alpha = status_of(&conn, &config, &all, &entries);
         assert!(alpha.contains("alpha release/0.9: "), "{alpha}");

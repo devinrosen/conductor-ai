@@ -221,7 +221,8 @@ impl StatusView {
         if self.count_hidden {
             json["finished_hidden"] = hidden.into();
         }
-        self.filter.add_suites_to_json(conn, &mut json, self.suites_shown())?;
+        self.filter
+            .add_suites_to_json(conn, &mut json, self.suites_shown())?;
         Ok(json)
     }
 }
