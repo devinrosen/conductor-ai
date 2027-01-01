@@ -52,6 +52,10 @@
 //! and `wait clear` are passed on to the step's events file at once, and a wait the command
 //! leaves open is cleared when it ends. Outside a script step the commands get no events file.
 //!
+//! Quiet commands (#4619): in plain verify in a script step, a repo command (`[commands]` or a
+//! `[[test_when]]` suite) that passed after a minute or more without reporting progress gets
+//! one warning ([`quiet`]). The result doesn't change.
+//!
 //! Live output (#4472): each command's output is also copied to stderr as it comes, after a
 //! header line, every line prefixed with `| ` ([`echo`]), and verify's warnings are printed again
 //! after it. The spool files, the result and stdout don't change.
@@ -152,6 +156,7 @@ pub mod passed;
 mod progress;
 pub mod proof_tests;
 pub mod quick;
+mod quiet;
 pub mod readers;
 pub mod result;
 pub mod schema;
@@ -166,7 +171,7 @@ use conductor_base::disk::FullDiskScan;
 use conductor_base::queue_settings::DEFAULT_COMPUTE_PLACES;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::value::RawValue;
 
@@ -447,7 +452,7 @@ fn clean_at(repo: &Path, sha: &str) -> bool {
 
 /// Run verify as `opts` asks.
 pub fn run_verify(host: &VerifyHost, opts: &VerifyOptions) -> VerifyOutcome {
-    run_verify_with(host, opts, Reporter::stderr())
+    run_verify_with(host, opts, Reporter::stderr().watch_quiet_from_env())
 }
 
 /// [`run_verify`], with its progress lines going to `progress`.
@@ -892,10 +897,15 @@ fn summarize(
 
 /// `KIND: CMD` with `CMD` cut to 60 characters (59 and `…`), as `vc_cmd_label`.
 fn cmd_label(kind: &str, cmd: &str) -> String {
+    format!("{kind}: {}", cut60(cmd))
+}
+
+/// `cmd` cut to 60 characters: as it is, or its first 59 and `…`.
+fn cut60(cmd: &str) -> String {
     if cmd.chars().count() <= 60 {
-        format!("{kind}: {cmd}")
+        cmd.to_string()
     } else {
-        format!("{kind}: {}…", cmd.chars().take(59).collect::<String>())
+        format!("{}…", cmd.chars().take(59).collect::<String>())
     }
 }
 
@@ -2455,11 +2465,15 @@ impl Run<'_> {
             self.begin(&name);
             let t0 = Instant::now();
             let mut failure: Option<(String, PathBuf)> = None;
+            // Each passed run's time and progress, for the quiet-command warning (#4619).
+            let mut runs: Vec<(Duration, quiet::Quiet)> = Vec::new();
             for i in 1..=t.repeat {
                 let log = self.log("test-when");
                 let spec = Spec::bash(&command, &self.opts.repo, env.clone(), log.clone())
                     .with_timeout(self.timeout(t.timeout));
+                let r0 = Instant::now();
                 let ended = self.exec(&spec);
+                let ran = r0.elapsed();
                 if self.cancelled {
                     return;
                 }
@@ -2472,10 +2486,16 @@ impl Run<'_> {
                     failure = Some((summary, log));
                     break;
                 }
+                if let Some(q) = self.progress.last_quiet() {
+                    runs.push((ran, q));
+                }
             }
             let secs = t0.elapsed().as_secs();
             match failure {
                 None => {
+                    if let Some((ran, q)) = quiet::combined(&runs) {
+                        self.progress.warn_quiet(&command, ran, &q);
+                    }
                     let s = if t.repeat == 1 {
                         "ok".to_string()
                     } else {
@@ -2534,8 +2554,12 @@ impl Run<'_> {
         if self.cancelled {
             return false;
         }
-        let secs = t0.elapsed().as_secs();
+        let ran = t0.elapsed();
+        let secs = ran.as_secs();
         if ended.success() {
+            if let Some(q) = self.progress.last_quiet() {
+                self.progress.warn_quiet(cmd, ran, &q);
+            }
             rec.pass(name, "ok", secs);
             return true;
         }

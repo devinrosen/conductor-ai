@@ -431,3 +431,121 @@ fn the_end_of_a_command_reads_its_events_file_to_the_end_and_clears_a_wait_left_
     assert!(lines[1].contains("clear"), "{text}");
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
+
+// --- quiet commands (#4619) ------------------------------------------------------------------
+
+#[test]
+fn a_valid_own_line_or_nextests_counter_is_progress() {
+    let feed = fed("<<<PROGRESS>>> {\"doing\":\"UI tests\",\"done\":1,\"total\":3}\n");
+    assert_eq!(
+        lock(&feed).quiet(),
+        Quiet {
+            progressed: true,
+            invalid_line: false
+        }
+    );
+    let feed = fed(&pass(1, 3));
+    assert_eq!(
+        lock(&feed).quiet(),
+        Quiet {
+            progressed: true,
+            invalid_line: false
+        }
+    );
+    // Other output isn't.
+    let feed = fed("compiling\nrunning the suite\n");
+    assert_eq!(lock(&feed).quiet(), Quiet::default());
+}
+
+#[test]
+fn only_an_invalid_line_is_no_progress_and_is_recorded() {
+    let feed = fed("<<<PROGRESS>>> {\"done\":1}\nother\n");
+    assert_eq!(
+        lock(&feed).quiet(),
+        Quiet {
+            progressed: false,
+            invalid_line: true
+        }
+    );
+}
+
+/// What a reporter in a script step, judging quiet commands, sees of a command that wrote
+/// `events` to its events file.
+fn quiet_after_events(events: Vec<ScriptEvent>) -> Option<Quiet> {
+    let d = tempfile::tempdir().unwrap();
+    let step = d.path().join("step.jsonl");
+    let (r, _sink, t0) = reporter();
+    let mut r = r
+        .with_relay(runkon_events::Channel::new(&step, runkon_events::JSONL_1))
+        .with_quiet_after(Duration::ZERO);
+    r.start("check", t0);
+    let _feed = r.command();
+    let log = d.path().join("1.log");
+    let mut command_events = r.command_events(&log).unwrap();
+    let writer = runkon_events::JsonlWriter::new(d.path().join("1.log.events"));
+    for e in events {
+        writer.write(&StampedEvent::now(e)).unwrap();
+    }
+    r.relay_events(&mut command_events);
+    r.end_events(Some(command_events));
+    r.last_quiet()
+}
+
+#[test]
+fn a_progress_event_is_progress_and_a_wait_isnt() {
+    let progress = ScriptEvent::Progress {
+        doing: "UI tests".into(),
+        done: Some(1),
+        total: Some(3),
+    };
+    assert_eq!(
+        quiet_after_events(vec![progress]),
+        Some(Quiet {
+            progressed: true,
+            invalid_line: false
+        })
+    );
+    let waits = vec![
+        ScriptEvent::WaitPerson {
+            message: "Unlock".into(),
+        },
+        ScriptEvent::WaitClear,
+    ];
+    assert_eq!(quiet_after_events(waits), Some(Quiet::default()));
+    assert_eq!(quiet_after_events(Vec::new()), Some(Quiet::default()));
+}
+
+#[test]
+fn a_reporter_that_doesnt_judge_or_a_command_without_events_gives_nothing() {
+    // Off by default.
+    let (mut r, _sink, t0) = reporter();
+    r.start("check", t0);
+    let _feed = r.command();
+    assert_eq!(r.last_quiet(), None);
+    r.warn_quiet("slow.sh", Duration::from_secs(600), &Quiet::default());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    // On, but the command had no events file (no step relay): verify can't tell.
+    let (r, _sink, t0) = reporter();
+    let mut r = r.with_quiet_after(Duration::ZERO);
+    r.start("check", t0);
+    let _feed = r.command();
+    assert!(r
+        .command_events(std::path::Path::new("/nonexistent/1.log"))
+        .is_none());
+    assert_eq!(r.last_quiet(), None);
+}
+
+#[test]
+fn a_quiet_command_is_warned_about_once() {
+    let (r, _sink, _t0) = reporter();
+    let mut r = r.with_quiet_after(Duration::from_secs(60));
+    let quiet = Quiet::default();
+    r.warn_quiet("slow.sh", Duration::from_secs(59), &quiet);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    r.warn_quiet("slow.sh", Duration::from_secs(250), &quiet);
+    r.warn_quiet("slow.sh", Duration::from_secs(250), &quiet);
+    assert_eq!(
+        r.warnings,
+        ["WARNING: slow.sh ran 4m 10s and never said what it was doing: see \"Progress\" in pipeline/README.md"]
+    );
+}
