@@ -329,9 +329,11 @@ mod tests {
     #[test]
     fn a_failure_in_ci_goes_before_verifys_record_and_an_unfinished_step_doesnt() {
         let step = |r: &str| serde_json::json!({"result": r, "job": "J", "url": "https://x"});
-        let e = load(serde_json::json!({"head": HEAD, "verified": ["a", "b", "c", "d"],
+        let e = load(
+            serde_json::json!({"head": HEAD, "verified": ["a", "b", "c", "d"],
             "ci": {"checks": {"a": step("fail"), "b": step("pending"), "c": step("not_run"),
-                              "d": step("pass"), "pipeline base tests": step("fail")}}}));
+                              "d": step("pass"), "pipeline base tests": step("fail")}}}),
+        );
         assert!(matches!(e.verdict("a", true), Verdict::CiFailed(c) if c.url == "https://x"));
         assert_eq!(e.verdict("b", true), Verdict::Verified);
         assert_eq!(e.verdict("c", true), Verdict::Verified);

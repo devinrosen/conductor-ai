@@ -286,11 +286,7 @@ fn collect(
 }
 
 /// A failed check for each `ran:` step CI failed whose name isn't among `checks` (#4780).
-fn ci_only_failures(
-    run: &Run<'_>,
-    checks: &[AcceptanceCheck],
-    head: &str,
-) -> Vec<AcceptanceCheck> {
+fn ci_only_failures(run: &Run<'_>, checks: &[AcceptanceCheck], head: &str) -> Vec<AcceptanceCheck> {
     let Some(gate) = run.gate.as_ref() else {
         return Vec::new();
     };
