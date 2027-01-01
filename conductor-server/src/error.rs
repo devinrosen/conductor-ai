@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use conductor_core::error::ConductorError;
+use conductor_core::error::{ConductorError, ANSWERED_IN_SESSION_CODE};
 use conductor_core::queue::recheck::{RecheckRefusal, RecheckRefusalReason};
 use conductor_core::queue::{RetryRefusal, RetryRefusalReason};
 use conductor_core::usage::admission::AdmissionDecision;
@@ -26,8 +26,9 @@ pub struct ErrorResponse {
     /// `queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or
     /// `queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled or
     /// refused) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being
-    /// cancelled). A dismiss: `run_not_dismissable`. A `machine` key on a route that changes
-    /// something: `role_not_allowed`.
+    /// cancelled). A dismiss: `run_not_dismissable`. An answer to a Claude session's permission
+    /// request, which only the session answers: `answered_in_session`. A `machine` key on a route
+    /// that changes something: `role_not_allowed`.
     code: &'static str,
     /// What went wrong, in words for a person. The wording may change in any release.
     message: String,
@@ -226,6 +227,10 @@ impl IntoResponse for ApiError {
             }
             ApiError::Core(ConductorError::GateAnswerRefused(refusal)) => {
                 return gate_refusal_response(*refusal);
+            }
+            ApiError::Core(err @ ConductorError::AnsweredInSession { .. }) => {
+                let body = ErrorResponse::new(ANSWERED_IN_SESSION_CODE, err.to_string());
+                return (StatusCode::CONFLICT, axum::Json(body)).into_response();
             }
             ApiError::Core(ref err) => {
                 let status = match err {
@@ -536,6 +541,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_session_permission_is_a_409_answered_in_session() {
+        let err = ConductorError::AnsweredInSession { id: "f1".into() };
+        let (status, body) = body_json(ApiError::Core(err)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body,
+            error_body(
+                "answered_in_session",
+                conductor_core::error::ANSWERED_IN_SESSION_MESSAGE
+            )
+        );
     }
 
     #[test]

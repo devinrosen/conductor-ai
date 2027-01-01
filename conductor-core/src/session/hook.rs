@@ -38,6 +38,27 @@ const SUMMARY_SESSION_RESUMED: &str = "Session resumed";
 /// Placeholder for the NOT NULL `agent_runs.prompt` column until the first prompt arrives.
 pub(crate) const PLACEHOLDER_PROMPT: &str = "(interactive session)";
 
+/// The tags of text Claude Code itself sends as a prompt (#4802). A prompt that starts with one
+/// is recorded as a prompt event, but doesn't become the run's `prompt`, which clients show as
+/// the session's title.
+pub(crate) const CLAUDE_CODE_PROMPT_TAGS: &[&str] = &[
+    "system-reminder",
+    "task-notification",
+    "cross-session-message",
+];
+
+/// Whether `prompt`, after leading whitespace, starts with a tag of [`CLAUDE_CODE_PROMPT_TAGS`]:
+/// `<tag>` or `<tag ` with attributes.
+fn is_claude_code_text(prompt: &str) -> bool {
+    let Some(rest) = prompt.trim_start().strip_prefix('<') else {
+        return false;
+    };
+    CLAUDE_CODE_PROMPT_TAGS.iter().any(|tag| {
+        rest.strip_prefix(*tag)
+            .is_some_and(|after| after.starts_with('>') || after.starts_with(' '))
+    })
+}
+
 /// Why an unknown session's event is ignored when its `cwd` isn't one conductor tracks.
 const IGNORED_UNTRACKED_CWD: &str =
     "not in an active worktree, and not a session starting in a repo's main checkout";
@@ -587,10 +608,16 @@ fn on_user_prompt(conn: &Connection, mode: ApplyMode, ev: &HookEvent, run_id: &s
     let now = ev.received_at.as_str();
     dismiss_pending(conn, run_id, now)?;
     let prompt = ev.prompt.as_deref().unwrap_or("");
+    // Claude Code's own text keeps the run's title: an empty value keeps the stored prompt.
+    let title = if is_claude_code_text(prompt) {
+        ""
+    } else {
+        prompt
+    };
     conn.execute(
         "UPDATE agent_runs SET status = ?3, ended_at = NULL, idle_since = NULL, \
          prompt = CASE WHEN ?2 = '' THEN prompt ELSE ?2 END WHERE id = ?1",
-        params![run_id, prompt, AgentRunStatus::Running.as_str()],
+        params![run_id, title, AgentRunStatus::Running.as_str()],
     )?;
     insert_event_with(
         mode,
@@ -950,6 +977,64 @@ mod tests {
         assert_eq!(evs[0].0, "fix it");
         assert_eq!(evs[0].2, None);
         assert_eq!(evs[0].3["prompt_id"], "p1");
+    }
+
+    fn prompt(conn: &Connection, text: &str, at: &str) {
+        apply(conn, &ev("UserPromptSubmit", json!({ "prompt": text }), at));
+    }
+
+    #[test]
+    fn claude_codes_own_prompts_dont_replace_the_persons_title() {
+        let conn = setup_db();
+        start(&conn);
+        let texts = [
+            "fix it",
+            "<system-reminder>\nThe task tools haven't been used.\n</system-reminder>",
+            "<task-notification>\n<task-id>b1</task-id>\n</task-notification>",
+            "<cross-session-message from=\"s2\">hello</cross-session-message>",
+        ];
+        let times = [
+            "2026-11-02T10:00:01+00:00",
+            "2026-11-02T10:00:02+00:00",
+            "2026-11-02T10:00:03+00:00",
+            "2026-11-02T10:00:04+00:00",
+        ];
+        for (text, at) in texts.iter().zip(times) {
+            prompt(&conn, text, at);
+            assert_eq!(
+                run_col(&conn, "prompt").as_deref(),
+                Some("fix it"),
+                "{text}"
+            );
+            assert_eq!(run_status(&conn), "running", "{text}");
+        }
+        let recorded: Vec<String> = events(&conn, "prompt").into_iter().map(|e| e.0).collect();
+        assert_eq!(recorded, texts);
+    }
+
+    #[test]
+    fn a_first_prompt_of_claude_codes_keeps_the_placeholder_until_a_person_writes() {
+        let conn = setup_db();
+        start(&conn);
+        prompt(&conn, "  <system-reminder>note</system-reminder>", T1);
+        assert_eq!(
+            run_col(&conn, "prompt").as_deref(),
+            Some(PLACEHOLDER_PROMPT)
+        );
+        assert_eq!(run_status(&conn), "running");
+        prompt(&conn, "add a test", T2);
+        assert_eq!(run_col(&conn, "prompt").as_deref(), Some("add a test"));
+    }
+
+    #[test]
+    fn only_a_prompt_that_starts_with_a_known_tag_is_claude_codes() {
+        assert!(is_claude_code_text("<system-reminder>x"));
+        assert!(is_claude_code_text("\n<task-notification>x"));
+        assert!(is_claude_code_text("<cross-session-message from=\"a\">x"));
+        assert!(!is_claude_code_text("why does <system-reminder> show up?"));
+        assert!(!is_claude_code_text("<system-reminders>x"));
+        assert!(!is_claude_code_text("<div>x"));
+        assert!(!is_claude_code_text(""));
     }
 
     #[test]

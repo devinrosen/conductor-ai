@@ -937,6 +937,85 @@ async fn contract_feedback_list_and_respond() {
     assert_eq!(run["status"], "running", "the agent resumes");
 }
 
+/// A Claude session's permission request is listed as a `permission` with no actions, and an
+/// answer to it is refused with a 409 `answered_in_session` that changes nothing (#4802).
+#[tokio::test]
+async fn respond_to_a_session_permission_is_refused() {
+    let server = TestServer::spawn(|conn| {
+        seed_repo_and_worktree(conn);
+        conductor_core::test_helpers::make_session_permission_request(
+            conn,
+            "s1",
+            "/tmp/ws/feat-test",
+            "2027-01-01T18:02:11Z",
+        );
+    })
+    .await;
+    let conn = conductor_core::db::open_database(&server.db_path).unwrap();
+    let (run_id, feedback_id): (String, String) = conn
+        .query_row(
+            "SELECT run_id, id FROM feedback_requests WHERE status = 'pending'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+
+    let (status, body) = get_json(format!("{}/api/needs-you", server.base)).await;
+    assert_eq!(status, 200);
+    let requests = body["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1, "{body}");
+    assert_eq!(
+        requests[0]["request"],
+        json!({
+            "kind": "permission",
+            "asks": "A Claude session waits for a permission: answer it where the session runs.",
+            "who": "person",
+            "subject": { "type": "agent_run", "id": run_id },
+            "asker": { "type": "agent_run", "id": run_id },
+            "since": "2027-01-01T18:02:11Z",
+            "actions": [],
+            "claim": null,
+            "gate": null,
+        })
+    );
+
+    let (status, body) = post_json(
+        format!(
+            "{}/api/worktrees/w1/agent/feedback/{feedback_id}/respond",
+            server.base
+        ),
+        json!({ "response": "yes" }),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(
+        body,
+        json!({
+            "code": "answered_in_session",
+            "message": "This is a Claude session's permission request: answer it where the session runs. Dismiss it if the session no longer waits.",
+            "ids": [],
+            "error": "This is a Claude session's permission request: answer it where the session runs. Dismiss it if the session no longer waits.",
+        })
+    );
+
+    let (fb_status, response, run_status): (String, Option<String>, String) = conn
+        .query_row(
+            "SELECT f.status, f.response, a.status FROM feedback_requests f \
+             JOIN agent_runs a ON a.id = f.run_id WHERE f.id = ?1",
+            [&feedback_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(fb_status, "pending");
+    assert_eq!(response, None);
+    assert_eq!(run_status, "waiting_for_feedback");
+    let (_, body) = get_json(format!("{}/api/needs-you", server.base)).await;
+    assert_eq!(
+        body["requests"][0]["request"]["kind"], "permission",
+        "{body}"
+    );
+}
+
 /// A plain text request leaves `options` and `timeout_secs` out.
 #[tokio::test]
 async fn contract_feedback_without_options() {

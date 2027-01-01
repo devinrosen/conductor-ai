@@ -17,7 +17,8 @@ pub(crate) const AGENT_NOT_ALLOWED: &str = "agent_not_allowed";
 pub(crate) const AGENT_ISSUES_NOT_ALLOWED: &str = "agent_issues_not_allowed";
 
 /// A tool error for a core error: an agent's refusal gets the [`AGENT_NOT_ALLOWED`] or the
-/// [`AGENT_ISSUES_NOT_ALLOWED`] code.
+/// [`AGENT_ISSUES_NOT_ALLOWED`] code, and an answer to a Claude session's permission request the
+/// `answered_in_session` code (#4802).
 pub(crate) fn core_err(e: &conductor_core::error::ConductorError) -> CallToolResult {
     match e {
         conductor_core::error::ConductorError::QueueAgentRefused(_) => {
@@ -26,6 +27,10 @@ pub(crate) fn core_err(e: &conductor_core::error::ConductorError) -> CallToolRes
         conductor_core::error::ConductorError::AgentIssuesNotAllowed { .. } => {
             tool_err(format!("{AGENT_ISSUES_NOT_ALLOWED}: {e}"))
         }
+        conductor_core::error::ConductorError::AnsweredInSession { .. } => tool_err(format!(
+            "{}: {e}",
+            conductor_core::error::ANSWERED_IN_SESSION_CODE
+        )),
         _ => tool_err(e),
     }
 }

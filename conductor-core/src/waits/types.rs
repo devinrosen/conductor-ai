@@ -60,6 +60,10 @@ pub enum PersonRequestKind {
     /// the machine. `asks` is the script's message. Nothing in conductor answers it, so it has no
     /// actions; it ends when the script clears the wait, or the step ends.
     ScriptWait,
+    /// An interactive Claude Code session waits for a person to allow a tool (#4802). Only the
+    /// program the session runs in answers it, so it has no actions; it ends when the tool has
+    /// run, the person writes the next prompt or the session ends.
+    Permission,
 }
 
 /// What a person request asks for, in three broad groups. A short summary such as
@@ -79,7 +83,7 @@ impl PersonRequestGroup {
     /// build doesn't know is in [`Self::Decide`].
     pub fn of_kind(kind: &str) -> Self {
         match kind {
-            "question" | "not_ready" | "script_wait" => Self::Answer,
+            "question" | "not_ready" | "script_wait" | "permission" => Self::Answer,
             "failed" | "branch_suites_failed" => Self::Fix,
             _ => Self::Decide,
         }
@@ -112,6 +116,7 @@ impl PersonRequestKind {
             Self::Question => "question",
             Self::BranchSuitesFailed => "branch_suites_failed",
             Self::ScriptWait => "script_wait",
+            Self::Permission => "permission",
         }
     }
 
@@ -137,6 +142,7 @@ impl PersonRequestKind {
             Self::Question => "Question",
             Self::BranchSuitesFailed => "Device suites failed",
             Self::ScriptWait => "Script waits for you",
+            Self::Permission => "Permission",
         }
     }
 
@@ -180,6 +186,9 @@ impl PersonRequestKind {
                     .into()
             }
             Self::ScriptWait => "A script waits for you: see its log.".into(),
+            Self::Permission => {
+                "A Claude session waits for a permission: answer it where the session runs.".into()
+            }
         }
     }
 }
@@ -616,6 +625,7 @@ mod tests {
             AlreadyFixed,
             Question,
             ScriptWait,
+            Permission,
         ]
     }
 
@@ -994,6 +1004,7 @@ mod tests {
             ("question", Answer),
             ("branch_suites_failed", Fix),
             ("script_wait", Answer),
+            ("permission", Answer),
         ];
         for kind in crate::waits::test_support::every_kind() {
             let (_, want) = groups
@@ -1017,7 +1028,7 @@ mod tests {
                 assert_eq!(other, kind.as_str(), "{label} is used twice");
             }
         }
-        assert_eq!(seen.len(), 13);
+        assert_eq!(seen.len(), 14);
     }
 
     #[test]
