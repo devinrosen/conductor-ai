@@ -515,13 +515,23 @@ fn a_pr_has_one_run_and_a_release_is_never_cancelled() {
 
     let block = "concurrency:\n  group: ci-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n";
     let got = concurrency_problems(&replaced(&ci, block, ""), &release, &close);
-    assert!(got.iter().any(|p| p.contains("concurrency group")), "{got:?}");
+    assert!(
+        got.iter().any(|p| p.contains("concurrency group")),
+        "{got:?}"
+    );
     let got = concurrency_problems(
-        &replaced(&ci, "  cancel-in-progress: true\n", "  cancel-in-progress: false\n"),
+        &replaced(
+            &ci,
+            "  cancel-in-progress: true\n",
+            "  cancel-in-progress: false\n",
+        ),
         &release,
         &close,
     );
-    assert!(got.iter().any(|p| p.contains("cancel-in-progress")), "{got:?}");
+    assert!(
+        got.iter().any(|p| p.contains("cancel-in-progress")),
+        "{got:?}"
+    );
 
     let cancel = "concurrency:\n  group: x\n  cancel-in-progress: true\n\npermissions:\n";
     let cancelled = |yaml: &str| replaced(yaml, "\npermissions:\n", &format!("\n{cancel}"));
@@ -605,7 +615,9 @@ fn cache_problems(ci: &str, cache: &str) -> Vec<String> {
             j == job && is_lookup(s) && is_false(with_value(s, "save-if")) && shared_key(s) == key
         });
         if !looked_up {
-            problems.push(format!("build-cache.yml, {job}: `{key}` isn't looked up first"));
+            problems.push(format!(
+                "build-cache.yml, {job}: `{key}` isn't looked up first"
+            ));
         }
     }
     if cache_env(&ci) != cache_env(&cache) {
@@ -667,7 +679,10 @@ fn every_rust_cache_step_only_reads_a_cache_build_cache_saves() {
             "          shared-key: clippy-lookup\n          lookup-only: true\n",
         ),
     );
-    assert!(got.iter().any(|p| p.contains("`clippy` isn't looked up")), "{got:?}");
+    assert!(
+        got.iter().any(|p| p.contains("`clippy` isn't looked up")),
+        "{got:?}"
+    );
 }
 
 /// A `uses:` pinned to a full commit ID.
@@ -675,7 +690,9 @@ fn is_pinned(uses: &str) -> bool {
     uses.split_once('@').is_some_and(|(action, sha)| {
         !action.is_empty()
             && sha.len() == 40
-            && sha.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            && sha
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
     })
 }
 
@@ -693,11 +710,9 @@ fn build_cache_problems(cache: &str, ci: &str) -> Vec<String> {
     if workflow.get("permissions") != Some(&read) {
         problems.push(format!("permissions are {:?}", workflow.get("permissions")));
     }
-    let on = workflow.get("on").or_else(|| {
-        workflow
-            .as_mapping()
-            .and_then(|m| m.get(Value::Bool(true)))
-    });
+    let on = workflow
+        .get("on")
+        .or_else(|| workflow.as_mapping().and_then(|m| m.get(Value::Bool(true))));
     let branches: Vec<&str> = on
         .and_then(|o| o.get("push"))
         .and_then(|p| p.get("branches"))
