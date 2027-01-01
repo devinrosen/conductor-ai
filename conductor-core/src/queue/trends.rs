@@ -26,7 +26,10 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::cost::run_costs;
-use super::report::{self, read_milestone_from, report_of, window, Milestone, PoolWaitsRecorded};
+use super::report::{
+    self, read_milestone_from, report_of, sum_pool_waits, window, Milestone, PoolWaitTimes,
+    PoolWaitsRecorded,
+};
 use super::store::{Row, Stores};
 use super::QueueState;
 use crate::config::Config;
@@ -114,6 +117,12 @@ pub struct MilestoneTotals {
     /// rows worked, less its own pool waits, and then the sum over the tickets. Gates aren't
     /// steps here.
     pub steps_ms: BTreeMap<String, i64>,
+    /// How long the tickets waited for each pool: each ticket's `pool_waits` added up, and the
+    /// longest wait of any of them, as the report's `pool_waits` but over the merged tickets. Two
+    /// tickets that wait at once both count, so this can be more than the milestone's length.
+    /// The longest `waited_ms` first, then by name; `null` unless `pool_waits_recorded` is `all`.
+    #[serde(default)]
+    pub pool_waits: Option<Vec<PoolWaitTimes>>,
 }
 
 /// A merged ticket of a milestone.
@@ -137,6 +146,11 @@ pub struct TicketTrends {
     /// ticket"); `null` when it has none or the ticket is no longer known.
     #[serde(default)]
     pub kind: Option<TicketKind>,
+    /// How long its runs waited for each pool, as the report's ticket says: overlapping waits
+    /// count once, and not while a step of the ticket worked; `null` unless its pool waits were
+    /// recorded for all of its runs.
+    #[serde(default)]
+    pub pool_waits: Option<Vec<PoolWaitTimes>>,
 }
 
 /// A ticket's time by part. Each moment counts once, for the first of these that applies, in this
@@ -435,6 +449,7 @@ fn compute(
         cost_usd: 0.0,
         parts_ms: TimeParts::default(),
         steps_ms: BTreeMap::new(),
+        pool_waits: None,
     };
     let mut tickets = Vec::new();
     for ticket in found.tickets.iter().filter(|t| t.merged.is_some()) {
@@ -450,6 +465,12 @@ fn compute(
             *totals.steps_ms.entry(step).or_default() += ms;
         }
         let known = group.tickets.get(&ticket.id);
+        // The report's figures for the same ticket, so both say the same.
+        let pool_waits = report
+            .tickets
+            .iter()
+            .find(|t| t.ticket == ticket.source_id)
+            .and_then(|t| t.pool_waits.clone());
         tickets.push(TicketTrends {
             ticket: ticket.source_id.clone(),
             title: known.map(|(title, _)| title.clone()),
@@ -458,9 +479,15 @@ fn compute(
             run_ids: ticket.runs.clone(),
             parts_ms: times.parts,
             kind: None,
+            pool_waits,
         });
     }
     totals.cost_usd = round_cost(totals.cost_usd);
+    if report.pool_waits_recorded == PoolWaitsRecorded::All {
+        totals.pool_waits = Some(sum_pool_waits(
+            tickets.iter().filter_map(|t| t.pool_waits.as_deref()),
+        ));
+    }
 
     let span = window(&found.tickets, now);
     let last = found.tickets.iter().filter_map(|t| t.merged).max();

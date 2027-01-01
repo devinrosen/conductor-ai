@@ -15,7 +15,7 @@ use crate::error::{ConductorError, Result};
 
 /// The version of the computation, first in each fingerprint: bump it when the figures are worked
 /// out another way, so that rows of the old way aren't used.
-const FORMAT: &str = "v1";
+const FORMAT: &str = "v2";
 
 /// What the fingerprint holds of an item.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

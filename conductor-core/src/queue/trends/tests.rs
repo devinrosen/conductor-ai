@@ -172,6 +172,15 @@ fn step_times(entries: &[(&str, i64)]) -> BTreeMap<String, i64> {
         .collect()
 }
 
+/// A wait for the pool `agent` of `waited` minutes, the longest `longest`.
+fn agent_wait(waited: i64, longest: i64) -> PoolWaitTimes {
+    PoolWaitTimes {
+        pool: "agent".to_string(),
+        waited_ms: minutes(waited),
+        longest_ms: minutes(longest),
+    }
+}
+
 fn known_ticket(conn: &Connection, label: &str) -> (Option<String>, Option<String>) {
     let t = TicketSyncer::new(conn)
         .get_by_source_id("r1", label)
@@ -292,6 +301,7 @@ fn two_finished_milestones_with_a_known_answer() {
                 ("merge", 10),
                 ("verify", 15),
             ]),
+            pool_waits: Some(Vec::new()),
         },
         tickets: vec![
             TicketTrends {
@@ -302,6 +312,7 @@ fn two_finished_milestones_with_a_known_answer() {
                 run_ids: vec!["run-21".to_string(), "merge-21".to_string()],
                 parts_ms: parts(20, 10, 0, 0, 0, 5),
                 kind: None,
+                pool_waits: Some(Vec::new()),
             },
             TicketTrends {
                 ticket: "22".to_string(),
@@ -311,6 +322,7 @@ fn two_finished_milestones_with_a_known_answer() {
                 run_ids: vec!["run-22".to_string(), "merge-22".to_string()],
                 parts_ms: parts(10, 0, 0, 0, 0, 15),
                 kind: None,
+                pool_waits: Some(Vec::new()),
             },
         ],
     };
@@ -333,6 +345,7 @@ fn two_finished_milestones_with_a_known_answer() {
                 ("verify", 10),
                 ("wait-for-pr-checks", 10),
             ]),
+            pool_waits: Some(vec![agent_wait(5, 5)]),
         },
         tickets: vec![TicketTrends {
             ticket: "11".to_string(),
@@ -342,6 +355,7 @@ fn two_finished_milestones_with_a_known_answer() {
             run_ids: vec!["run-11".to_string(), "merge-11".to_string()],
             parts_ms: parts(20, 18, 10, 5, 10, 7),
             kind: None,
+            pool_waits: Some(vec![agent_wait(5, 5)]),
         }],
     };
     assert_eq!(got.milestones, vec![newest, oldest]);
@@ -420,6 +434,67 @@ fn two_tickets_that_wait_at_the_same_time_each_count_their_wait() {
         .unwrap()
         .unwrap();
     assert_eq!(report.waits_ms.pool, Some(0));
+}
+
+#[test]
+fn the_report_and_the_trends_give_the_same_pool_waits_for_a_ticket() {
+    let conn = overlapping();
+    // #31 also waits for `compute` after its gate, while no step of it works.
+    insert_run_wait(
+        &conn,
+        "run-31",
+        None,
+        "pool",
+        "compute",
+        at(50),
+        Some(at(60)),
+    );
+    let got = alpha(&conn).milestones.remove(0);
+    let report = milestone_report(&conn, &Config::default(), "alpha", "2.0.0", now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.tickets.len(), 2);
+    for ticket in &got.tickets {
+        let reported = report.tickets.iter().find(|t| t.ticket == ticket.ticket);
+        assert_eq!(
+            Some(&ticket.pool_waits),
+            reported.map(|t| &t.pool_waits),
+            "#{}",
+            ticket.ticket
+        );
+    }
+    // #31's wait for `agent` is in a step, which doesn't work while it waits; #32's is under
+    // its `implement`, so it took none of #32's time.
+    let compute = PoolWaitTimes {
+        pool: "compute".to_string(),
+        waited_ms: minutes(10),
+        longest_ms: minutes(10),
+    };
+    let both = Some(vec![agent_wait(10, 10), compute]);
+    assert_eq!(got.tickets[0].pool_waits, both);
+    assert_eq!(got.tickets[1].pool_waits, Some(Vec::new()));
+    assert_eq!(got.totals.pool_waits, both);
+    assert_eq!(report.pool_waits, got.totals.pool_waits);
+}
+
+#[test]
+fn pool_waits_not_recorded_for_all_runs_are_null() {
+    let conn = two_milestones();
+    // After #11's run started, before its merge run.
+    conn.execute(
+        "UPDATE runkon_flow_schema_versions SET applied_at = ?1 WHERE version = 9",
+        [at(20).format("%Y-%m-%d %H:%M:%S").to_string()],
+    )
+    .unwrap();
+    let got = alpha(&conn);
+    let (newest, oldest) = (&got.milestones[0], &got.milestones[1]);
+    assert_eq!(oldest.pool_waits_recorded, PoolWaitsRecorded::Some);
+    assert_eq!(oldest.totals.pool_waits, None);
+    assert_eq!(oldest.tickets[0].pool_waits, None);
+    assert_eq!(newest.totals.pool_waits, Some(Vec::new()));
+    let json = serde_json::to_value(oldest).unwrap();
+    assert!(json["totals"]["pool_waits"].is_null(), "{json}");
+    assert!(json["tickets"][0]["pool_waits"].is_null(), "{json}");
 }
 
 #[test]
@@ -861,7 +936,8 @@ fn a_second_request_reads_no_steps_and_a_new_item_or_run_works_a_milestone_out_a
 #[test]
 fn kept_figures_read_back_as_they_were_written() {
     let conn = two_milestones();
-    let first = alpha(&conn).milestones.remove(0);
+    let first = alpha(&conn).milestones.remove(1);
+    assert_eq!(first.totals.pool_waits, Some(vec![agent_wait(5, 5)]));
     let items: Vec<cache::ItemKey> = Vec::new();
     let print = cache::fingerprint(&items, &[]);
     cache::write(&conn, "r1", "x", &print, &first, now()).unwrap();
@@ -925,4 +1001,11 @@ fn a_cached_ticket_without_a_kind_still_reads() {
     });
     let ticket: TicketTrends = serde_json::from_value(json).unwrap();
     assert_eq!(ticket.kind, None);
+    assert_eq!(ticket.pool_waits, None);
+    let totals = serde_json::json!({
+        "cost_usd": 0.0, "steps_ms": {},
+        "parts_ms": { "agent": 0, "tests": 0, "ci": 0, "pool": 0, "person": 0, "other": 0 }
+    });
+    let totals: MilestoneTotals = serde_json::from_value(totals).unwrap();
+    assert_eq!(totals.pool_waits, None);
 }

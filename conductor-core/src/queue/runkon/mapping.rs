@@ -1128,7 +1128,7 @@ pub(in crate::queue) fn park_text(reason: &ParkReason, after: AfterLabel<'_>) ->
         ParkReason::Held { note } => note.clone(),
         ParkReason::RunDied {
             run_id, resumes, ..
-        } => format!("run {run_id} died after {resumes} resumes"),
+        } => format!("interrupted: run {run_id} died after {resumes} resumes"),
         _ => "parked for a reason this build doesn't know".to_string(),
     }
 }

@@ -1715,10 +1715,17 @@ fn all_tools() -> Vec<Tool> {
              overlap: `gate` (a person), `pool`, `external` (CI), `usage` (a usage limit) and \
              `stopped` (a failed or stopped run until its resume). `pool` is null, not 0, unless \
              `pool_waits_recorded` is `all` (else `some` or `none`): say it wasn't recorded. \
+             `pool_waits` lists the pools waited for, the longest `waited_ms` first, each with \
+             `pool`, `waited_ms` and `longest_ms` (the longest single wait), without the time a \
+             pool was held for a usage limit: each ticket's own waits added up, so two tickets \
+             that wait at once both count and it can be more than `waits_ms.pool`; `[]` when \
+             nothing waited, null unless `pool_waits_recorded` is `all`. \
              `idle` lists the stretches with nothing running (`from`, `to`, `label` says why, \
              `item` is the ticket it names or null; `unknown` when no record explains it). \
              `tickets` has `ticket`, `queued_at`, `started_at`, `merged_at` (each null when \
-             unknown) and `working_ms`. `chain` is the tickets that set the end, first to last: \
+             unknown), `working_ms` and `pool_waits` (its own runs' waits by pool, where \
+             overlapping waits count once and not while a step of the ticket worked; null unless \
+             recorded for all of its runs). `chain` is the tickets that set the end, first to last: \
              each blocked the next. Reads only the database. Same JSON as `conductor queue \
              milestone-report --json`.",
             schema(&[

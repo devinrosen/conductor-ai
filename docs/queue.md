@@ -1158,8 +1158,9 @@ runs are the ticket, prepare and merge runs, with all the runs below them:
 | `active_ms` | `running_ms` less the time in which the runs only waited |
 | `waits_ms` | The waits by kind: `gate` (a person), `pool` (a pool place), `external` (an outside source, such as CI), `usage` (a usage limit) and `stopped` (from the end of a failed or stopped run until it was resumed) |
 | `pool_waits_recorded` | `all`, `some` or `none` of the runs had their pool waits recorded |
+| `pool_waits` | Which pools the tickets waited for: `pool`, `waited_ms` and `longest_ms` for each, each ticket's own waits added up (see **Pools** below) |
 | `idle` | The stretches with nothing running: `from`, `to`, `label` and `item`, the ticket the label names |
-| `tickets` | `ticket`, `queued_at`, `started_at` (its first run), `merged_at` (the end of its merge run) and `working_ms`, in queue order |
+| `tickets` | `ticket`, `queued_at`, `started_at` (its first run), `merged_at` (the end of its merge run), `working_ms` and `pool_waits` (its own, see **Pools** below), in queue order |
 | `chain` | The tickets that set the end, first to last |
 
 - **Waits.** A wait in one run doesn't count while a step of another run works. The kinds can overlap:
@@ -1169,6 +1170,23 @@ runs are the ticket, prepare and merge runs, with all the runs below them:
   runs started before the database was upgraded, `waits_ms.pool` is `null` and the text says
   `not recorded`; it is never shown as 0. Those runs' `active_ms` and `working_ms` still contain the
   time they waited for a place.
+- **Pools** (`pool_waits`, #4681). `pool` is the pool's key, as in `/api/pools`. On a ticket,
+  `waited_ms` is how long its runs, child runs included, waited for that pool: overlapping waits
+  count once, time in which a step of the same ticket worked doesn't count, and neither does the
+  time the pool was held for a usage limit. `longest_ms` is the longest single wait, less its
+  usage-hold time. On the milestone, `waited_ms` is the sum over its tickets and `longest_ms` the
+  longest of them, so two tickets that wait at once both count: it can be more than
+  `waits_ms.pool`, and than `wall_ms`. The list has the longest `waited_ms` first, then by name, and
+  no pool whose waits took none of the ticket's time. It is `[]` when nothing waited, and `null`
+  unless the pool waits were recorded for all of the runs: the milestone's (`pool_waits_recorded`
+  is `all`), or the ticket's own. Under "Waits" the text shows the milestone's figures, and nothing
+  when the list is `[]` or `null`:
+
+  ```
+  Pools (each ticket's own waits, added up):
+    compute                4h00m, longest 58m00s
+    agent                  13m00s, longest 5m00s
+  ```
 - **A ticket's times.** `queued_at` is `null` for a ticket that left the queue. `merged_at` is `null`
   when the queue didn't merge its PR: it was closed as fixed, merged by a person, or isn't done.
 - **The chain** goes back from the ticket merged last. Each step takes, of the tickets that block it
@@ -1233,8 +1251,8 @@ item doesn't hold it back. The milestones are listed by their last merge, newest
 | `first_queued_at`, `last_merged_at` | When its first ticket was queued (or started, when that is earlier) and when its last merge ended |
 | `wall_ms`, `pool_waits_recorded`, `chain` | As in the report |
 | `merged_tickets` | How many of its tickets the queue merged |
-| `totals` | Over its merged tickets: `cost_usd`, `parts_ms` and `steps_ms`. Totals, not averages: divide by `merged_tickets` |
-| `tickets` | Each merged ticket, in queue order: `ticket` (its number), `title`, `url`, `cost_usd`, `run_ids` (its top-level runs), `parts_ms` and `kind` |
+| `totals` | Over its merged tickets: `cost_usd`, `parts_ms`, `steps_ms` and `pool_waits`. Totals, not averages: divide by `merged_tickets` |
+| `tickets` | Each merged ticket, in queue order: `ticket` (its number), `title`, `url`, `cost_usd`, `run_ids` (its top-level runs), `parts_ms`, `kind` and `pool_waits` |
 
 A ticket's `kind` is `bug`, `feature` or `upkeep` by [the table of kinds](#the-kind-of-a-ticket),
 from its labels or Jira issue type as they are now, also for figures that were kept: a label changed
@@ -1269,6 +1287,12 @@ on its own, over its own runs. So two tickets that wait for a pool at the same t
 wait in full, and the milestone's `totals.parts_ms.pool` is their sum. With several tickets going
 side by side, the report can show a few minutes of pool waits where the tickets waited for hours
 each.
+
+**Which pools they waited for** (`pool_waits`). A ticket's list is the report's for the same ticket
+(see **Pools** in the report), and `totals.pool_waits` adds up those of the merged tickets as
+`totals.parts_ms.pool` does: the sum of `waited_ms` and the longest `longest_ms` for each pool. It is
+`null` unless `pool_waits_recorded` is `all`. Figures kept before the field was added are worked out
+again.
 
 **Which script steps are `tests` and `ci`** is one table, by step name
 (`conductor-core/src/queue/trends/steps.rs`). The role decides first: only a script step is classed
@@ -2320,9 +2344,18 @@ once its lease has run out, unless it is a queue item's run
   stored definition names. After a reboot the API server and `conductor workflow wait`
   see to it that one that waited for a place goes on, also without the queue's runner.
 - **When.** Once the leases of the run and of its child runs have run out, so one death is one resume.
+- **A check the shutdown stopped** (#4767). A step ended by SIGTERM, SIGINT or SIGHUP, or by a
+  script's exit 143, 130 or 129, is recorded only after a wait (runkon#527). When the shutdown stops
+  the engine in that wait, the step stays `running`, and the runner resumes the run from it: the
+  check runs again, and no fix step starts for it. The pipeline's check scripts (`verify.sh`,
+  `acceptance-checks.sh`, `quick-check.sh` and `merged-suites.sh`) exit 143 with no result when a
+  signal stopped their command, never `has_failures` or `suites_failed`, and so must a repo's own
+  ([pipeline/README.md](../pipeline/README.md#the-verify-scripts-contract)). A person's cancel
+  (`conductor workflow cancel`) is recorded at once and never resumed. Starting the runner after
+  the restart stays with #4597.
 - **How often.** At most `[general] auto_resume_limit` times (3 by default). After that the run is
-  failed and its item parked with `run <id> died after <n> resumes`. With `0` a run that died at a
-  step is failed at once. A resume whose process doesn't start counts as well.
+  failed and its item parked with `interrupted: run <id> died after <n> resumes`. With `0` a run
+  that died at a step is failed at once. A resume whose process doesn't start counts as well.
 - **A run that waited for a person is resumed at the same gate,** which keeps its step ID, so an
   answer still fits. Such a restart doesn't count towards the limit. The item stays `gated` (or
   `merging`) and takes no slot meanwhile.
@@ -3131,7 +3164,7 @@ An item that failed, needs a sign-off, is already fixed or waits behind another 
 
 | Lane | When |
 |---|---|
-| `run` | the ticket run failed (`failed at <step>: <error>`, or `<check> failed[ (+N more)]: <its first error line>` when verify's checks failed), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), couldn't start (`couldn't start: <error>`), stopped at an agent step's turn limit twice in a row (`stopped at its turn limit twice in a row at step <step> (...)`, see [A step stopped at its turn limit](#a-step-stopped-at-its-turn-limit)), or its engine died too often (`run <id> died after <n> resumes`) |
+| `run` | the ticket run failed (`failed at <step>: <error>`, or `<check> failed[ (+N more)]: <its first error line>` when verify's checks failed), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), couldn't start (`couldn't start: <error>`), stopped at an agent step's turn limit twice in a row (`stopped at its turn limit twice in a row at step <step> (...)`, see [A step stopped at its turn limit](#a-step-stopped-at-its-turn-limit)), or its engine died too often (`interrupted: run <id> died after <n> resumes`) |
 | `merge` | `verify-and-merge` refused (except a refusal by the verify recipe in `prepare-merge`, which hands the item off instead: [A merge the recipe refuses](#a-merge-the-recipe-refuses)), a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; an error that may pass fails it after 3 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880). A hold for a person to merge (`held`, see [Merges held for a person](#merges-held-for-a-person)) is stored as a merge park too |
 | `dependency` | an item it waits on failed, needs a sign-off, is already fixed or isn't ready (`waiting on <repo>#<n>`) |
 
