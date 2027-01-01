@@ -51,6 +51,7 @@
   "nothing_to_ignore": [],
   "outcome": "parked",
   "remaining": 0,
+  "releases": [],
   "repos": [
     "beta"
   ],

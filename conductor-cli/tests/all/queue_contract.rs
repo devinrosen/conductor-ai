@@ -43,6 +43,9 @@ const UNSET_ONLY_IN_WAIT: &[&str] = &[
     // Empty unless a repo sets `[queue.branch_suites]` and a base branch has a run or a hold
     // (#4491), which the seeded queue has not; the host tests of branch suites cover it.
     "branch_suites",
+    // Empty unless the runner found a release ready to ship (#4748), which the seeded release
+    // isn't; `queue_wait_release_ready` in cli_tests and the core wait tests cover it.
+    "releases",
 ];
 
 fn unset_in_wait() -> Vec<&'static str> {

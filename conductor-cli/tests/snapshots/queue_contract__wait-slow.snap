@@ -51,6 +51,7 @@
   "nothing_to_ignore": [],
   "outcome": "slow",
   "remaining": 1,
+  "releases": [],
   "repos": [
     "epsilon"
   ],

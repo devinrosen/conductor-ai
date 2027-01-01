@@ -1,6 +1,6 @@
 //! Block until a queue item needs a person, a step takes longer than usual, an item costs more
-//! than a cap, the runner holds starts for the usage limit or for disk space, or nothing is left
-//! to run (#3794).
+//! than a cap, the runner holds starts for the usage limit or for disk space, nothing is left
+//! to run (#3794), or a release is ready to ship (#4748).
 //!
 //! One loop ([`wait_for_queue`]) backs both `conductor queue wait` and the
 //! `conductor_queue_wait` MCP tool. Each poll classifies one snapshot with [`evaluate`], in
@@ -8,9 +8,12 @@
 //! `parked`), nothing is left to run, an item is over the cost cap (`over_cost`, #3998), a step is
 //! stalled or slow, an agent step shows a sign of being stuck (`stuck`, #4090), the runner holds
 //! new starts for the usage limit (`usage_hold`, #3998), the
-//! runner holds new work for disk space (`disk_hold`, #4449), the runner is gone. A gate goes before a park because a live run, and the gate's own
-//! timeout, wait on it. A delayed step goes before a gone runner, which every call returns and which would hide
-//! it.
+//! runner holds new work for disk space (`disk_hold`, #4449), the runner is gone, a release is
+//! ready to ship (`release_ready`, #4748; see the `release` submodule). A gate goes before a park
+//! because a live run, and the gate's own timeout, wait on it. A delayed step goes before a gone
+//! runner, which every call returns and which would hide it. A ready release goes last, after
+//! `nothing_to_run` too: a wait for an empty queue still returns 0, with the ready releases in
+//! `releases`, which every result lists.
 //!
 //! `over_cost` is asked for with a cap ([`QueueWaitOptions::cost_cap`]): a `running`, `gated`,
 //! `preparing` or `merging` item whose runs, with their child runs, have recorded more than the
@@ -23,7 +26,8 @@
 //! ([`crate::workflow::step_delay`]), which stuck signs it has returned (#4090,
 //! [`crate::workflow::stuck_signs::claim`]), likewise, and the reset time of the last usage hold it reported
 //! ([`claim_usage_hold`]), so that a hold is reported once per reset time, whoever waits, and the
-//! start of the last disk space hold it reported ([`claim_disk_hold`]), likewise. It
+//! start of the last disk space hold it reported ([`claim_disk_hold`]), likewise, and the set of
+//! issues of each ready release it reported ([`release::claim_release`]), likewise. It
 //! records a report only when it returns it, so a wait that returns a gate uses up no report. It
 //! never calls [`refresh`](super::refresh), which asks `gh` and writes item states.
 //!
@@ -75,6 +79,7 @@
 
 mod ignore;
 mod need;
+mod release;
 mod since;
 
 use std::collections::HashSet;
@@ -87,6 +92,7 @@ use serde_json::{json, Value};
 
 use self::ignore::Ignores;
 use self::need::Noted;
+pub use self::release::ReadyRelease;
 use self::since::{CostNote, CursorBuilder, Seen};
 use super::after::waiting_after;
 use super::cost::{item_cost, over_cost_state};
@@ -132,6 +138,10 @@ pub enum QueueWaitOutcome {
     /// An agent step shows a sign of being stuck (#4090), such as no change to its worktree in
     /// many turns. It only warns: the agent goes on. Each sign is returned once, whoever waits.
     Stuck,
+    /// Every issue of a release the queue watches is closed and the release hasn't shipped
+    /// (#4748), by the runner's record of it. Returned once per release and set of issues,
+    /// whoever waits. A person starts the release.
+    ReleaseReady,
     /// A running step is past its usual time (#4003): `stalled` or `slow`.
     #[serde(untagged)]
     Delayed(DelayLevel),
@@ -154,6 +164,7 @@ impl QueueWaitOutcome {
             Self::DiskHold => 10,
             Self::BranchSuitesFailed => 11,
             Self::Stuck => 12,
+            Self::ReleaseReady => 13,
         }
     }
 
@@ -170,6 +181,7 @@ impl QueueWaitOutcome {
             Self::DiskHold => "disk_hold",
             Self::BranchSuitesFailed => "branch_suites_failed",
             Self::Stuck => "stuck",
+            Self::ReleaseReady => "release_ready",
         }
     }
 }
@@ -202,10 +214,12 @@ pub enum QueueWaitEvent {
     BranchSuitesFailed,
     /// [`QueueWaitOutcome::Stuck`].
     Stuck,
+    /// [`QueueWaitOutcome::ReleaseReady`].
+    ReleaseReady,
 }
 
 impl QueueWaitEvent {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Gate,
         Self::Parked,
         Self::Stalled,
@@ -217,6 +231,7 @@ impl QueueWaitEvent {
         Self::DiskHold,
         Self::BranchSuitesFailed,
         Self::Stuck,
+        Self::ReleaseReady,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -232,6 +247,7 @@ impl QueueWaitEvent {
             Self::DiskHold => "disk-hold",
             Self::BranchSuitesFailed => "branch-suites-failed",
             Self::Stuck => "stuck",
+            Self::ReleaseReady => "release-ready",
         }
     }
 
@@ -546,6 +562,10 @@ pub struct QueueWaitSummary {
     /// commit, the failing tests and the PRs merged since the last good commit. Empty for every
     /// other outcome.
     pub branch_suites: Vec<super::branch_suites::BranchSuitesStatus>,
+    /// The releases of the wait's repos that the runner last found ready to ship and not shipped
+    /// (#4748), for every outcome: those behind [`QueueWaitOutcome::ReleaseReady`], and any others
+    /// beside another outcome, already reported or not. Empty when there is none.
+    pub releases: Vec<ReadyRelease>,
     /// What this result reports, for [`QueueWaitOptions::since`] of the next wait (#4517). The
     /// caller passes it back unread.
     pub cursor: String,
@@ -1002,15 +1022,18 @@ fn report_disk_hold(conn: &Connection, runner: &RunnerStatus) -> Option<DiskHold
 /// Block until an item of `opts.repos` needs a person, none of them is left to run, one in flight
 /// costs more than `opts.cost_cap`, a step of one is slow or stalled and wasn't reported yet, the
 /// runner holds new starts for a usage limit or for disk space that wasn't reported yet, the
-/// runner is gone while some are left, or `opts.timeout` passes. Calls `on_progress` every `opts.progress_interval`.
+/// runner is gone while some are left, a release of them is ready to ship and wasn't reported
+/// yet, or `opts.timeout` passes. Calls `on_progress` every `opts.progress_interval`.
 ///
 /// An item over the cost cap is only reported, and is reported by every wait until it is retried,
-/// removed or the cap is raised. A usage hold is reported once per reset time, and a disk space
-/// hold once per hold, whoever waits.
+/// removed or the cap is raised. A usage hold is reported once per reset time, a disk space
+/// hold once per hold, and a ready release once per set of issues, whoever waits. Every result
+/// lists the ready releases in `releases`.
 ///
 /// Only the events of `opts.exit_on` end the wait (#4174); the timeout always does. A wait that
 /// leaves out `slow` or `stalled` doesn't use up the report of such a step, and one that leaves
-/// out `done` with no timeout goes on after the queue empties.
+/// out `done` with no timeout goes on after the queue empties. One that leaves out
+/// `release-ready` doesn't use up the report of a ready release.
 ///
 /// What the items of `opts.ignore` need a person for when the wait starts doesn't end it (#4302);
 /// anything else they need later does. The summary lists the ones that still wait, and names the
@@ -1159,10 +1182,29 @@ fn wait_with(
                 outcome = Some(QueueWaitOutcome::DiskHold);
             }
         }
+        // After everything else, `nothing_to_run` too (#4748). Only a returned report is recorded.
+        let mut readies = None;
+        if outcome.is_none() && opts.exit_on.contains(&QueueWaitEvent::ReleaseReady) {
+            let found = release::ready_releases(conn, &repos)?;
+            // Each is claimed, so that one result reports them all.
+            let claimed = found
+                .iter()
+                .filter(|ready| release::claim_release(conn, ready))
+                .count();
+            if claimed > 0 {
+                outcome = Some(QueueWaitOutcome::ReleaseReady);
+            }
+            readies = Some(found);
+        }
         if outcome.is_none() && timed_out {
             outcome = Some(QueueWaitOutcome::Timeout);
         }
         if let Some(outcome) = outcome {
+            let readies = match readies {
+                Some(found) => found,
+                None => release::ready_releases(conn, &repos)?,
+            };
+            let releases = release::with_start(conn, config, readies);
             let mut cursor = CursorBuilder::default();
             for w in items
                 .iter()
@@ -1220,6 +1262,7 @@ fn wait_with(
                 usage_hold,
                 disk_hold,
                 branch_suites,
+                releases,
                 cursor: cursor.encode(),
             });
         }
@@ -1372,6 +1415,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
         "usage_hold": s.usage_hold,
         "disk_hold": s.disk_hold,
         "branch_suites": s.branch_suites,
+        "releases": s.releases.iter().map(|r| &r.release).collect::<Vec<_>>(),
         "cursor": s.cursor,
     })
 }
@@ -1567,6 +1611,9 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
     for row in &s.branch_suites {
         out.push_str(&super::branch_suites::format_hold(row));
     }
+    for ready in &s.releases {
+        out.push_str(&release_line(ready));
+    }
     if s.outcome == QueueWaitOutcome::RunnerGone {
         let ended: Vec<String> = s
             .items
@@ -1583,6 +1630,26 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
         out.push_str("next: conductor queue run\n");
     }
     out
+}
+
+/// `<repo> <version> is ready to release: all its issues are closed. N tickets wait for it. Start
+/// the release: <commands>`, the last two parts only when they apply (#4748).
+fn release_line(ready: &ReadyRelease) -> String {
+    let r = &ready.release;
+    let mut line = format!(
+        "{} {} is ready to release: all its issues are closed.",
+        r.repo, r.version
+    );
+    match r.waiting.len() {
+        0 => {}
+        1 => line.push_str(" 1 ticket waits for it."),
+        n => line.push_str(&format!(" {n} tickets wait for it.")),
+    }
+    if let Some(start) = &ready.start {
+        line.push_str(&format!(" Start the release: {start}"));
+    }
+    line.push('\n');
+    line
 }
 
 #[cfg(test)]
@@ -1756,6 +1823,7 @@ mod tests {
             (QueueWaitOutcome::DiskHold, 10),
             (QueueWaitOutcome::BranchSuitesFailed, 11),
             (QueueWaitOutcome::Stuck, 12),
+            (QueueWaitOutcome::ReleaseReady, 13),
         ];
         for (outcome, code) in codes {
             assert_eq!(outcome.exit_code(), code);
@@ -4212,6 +4280,11 @@ mod tests {
             QueueWaitEvent::parse_list(&["disk-hold".into()]).unwrap(),
             [QueueWaitEvent::DiskHold]
         );
+        assert_eq!(QueueWaitEvent::ALL.len(), 12);
+        assert_eq!(
+            QueueWaitEvent::parse_list(&["release-ready".into()]).unwrap(),
+            [QueueWaitEvent::ReleaseReady]
+        );
         assert_eq!(QueueWaitOptions::default().cost_cap, None);
     }
 
@@ -4545,6 +4618,247 @@ mod tests {
         // That wait reported no hold: a runner that runs with it reports it.
         f.runner(0);
         assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::DiskHold);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // A release ready to ship (#4748)
+    // -----------------------------------------------------------------------------------
+
+    /// Item `spec` waits for release `version` to ship, as `queue add --after-release` queues it.
+    fn after_release(f: &Fixture, spec: &str, version: &str) {
+        edit_item(&f.conn, &f.id(spec), |item| {
+            item.after_release = Some(crate::queue::runkon::item::AfterRelease {
+                version: version.into(),
+                shipped: false,
+                open_at_ship: Vec::new(),
+                shipped_at: None,
+            });
+        })
+        .unwrap();
+    }
+
+    /// The runner last found release `version` of `repo` (of id `repo_id`) ready, with the issues
+    /// `members` and the tickets `waiting` that wait for it, and `shipped` or not.
+    fn ready_release(
+        f: &Fixture,
+        (repo_id, repo): (&str, &str),
+        version: &str,
+        members: &[&str],
+        waiting: &[&str],
+        shipped: bool,
+    ) {
+        crate::queue::seed_ready_release(
+            &f.conn,
+            crate::queue::release_wait::QueueRelease {
+                repo: repo.into(),
+                version: version.into(),
+                state: format!("no release PR from release/{version} into main yet"),
+                shipped,
+                ready: true,
+                open_issues: Vec::new(),
+                not_queued: Vec::new(),
+                waiting: waiting.iter().map(|w| w.to_string()).collect(),
+            },
+            repo_id,
+            members,
+        );
+    }
+
+    /// alpha's 0.30.0 is ready; alpha#2 and alpha#3, of 0.30.1, wait for it, and alpha#1 merged.
+    fn next_release_waits(f: &Fixture) {
+        f.set(QueueState::Merged, &["alpha#1"]);
+        after_release(f, "alpha#2", "0.30.0");
+        after_release(f, "alpha#3", "0.30.0");
+        ready_release(
+            f,
+            ("r1", "alpha"),
+            "0.30.0",
+            &["1"],
+            &["alpha#2", "alpha#3"],
+            false,
+        );
+    }
+
+    fn versions(s: &QueueWaitSummary) -> Vec<(String, String)> {
+        s.releases
+            .iter()
+            .map(|r| (r.release.repo.clone(), r.release.version.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_ready_release_ends_the_wait_while_the_next_releases_items_wait_for_it() {
+        let f = Fixture::new();
+        next_release_waits(&f);
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::ReleaseReady);
+        assert_eq!(s.outcome.exit_code(), 13);
+        assert_eq!(s.remaining, 2, "the items that wait for it are left to run");
+        assert!(s.items.is_empty());
+        assert_eq!(versions(&s), [("alpha".into(), "0.30.0".into())]);
+        let json = wait_json(&s);
+        assert_eq!(json["outcome"], "release_ready");
+        assert_eq!(json["releases"][0]["repo"], "alpha");
+        assert_eq!(json["releases"][0]["version"], "0.30.0");
+        assert_eq!(json["releases"][0]["ready"], true);
+        assert_eq!(json["releases"][0]["shipped"], false);
+        assert_eq!(
+            json["releases"][0]["waiting"],
+            json!(["alpha#2", "alpha#3"])
+        );
+        assert_eq!(
+            json["releases"][0]["state"],
+            "no release PR from release/0.30.0 into main yet"
+        );
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains(
+                "alpha 0.30.0 is ready to release: all its issues are closed. 2 tickets wait for \
+                 it.\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Start the release"),
+            "alpha has no release workflow: {text}"
+        );
+    }
+
+    #[test]
+    fn a_ready_release_is_reported_once_per_set_of_issues_whoever_waits() {
+        let f = Fixture::new();
+        next_release_waits(&f);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::ReleaseReady);
+        // Neither this watcher nor another gets it again; the result still lists it.
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(versions(&s), [("alpha".into(), "0.30.0".into())]);
+        assert_eq!(f.wait(&["alpha"]).outcome, QueueWaitOutcome::Timeout);
+
+        // An issue added to the milestone and closed: another set of issues, reported again.
+        ready_release(
+            &f,
+            ("r1", "alpha"),
+            "0.30.0",
+            &["1", "4"],
+            &["alpha#2", "alpha#3"],
+            false,
+        );
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::ReleaseReady);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+    }
+
+    #[test]
+    fn a_wait_that_leaves_out_release_ready_doesnt_end_on_it_or_use_up_its_report() {
+        let f = Fixture::new();
+        next_release_waits(&f);
+        let s = wait_for(&f, &NOT_SLOW);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(versions(&s), [("alpha".into(), "0.30.0".into())]);
+        let s = wait_for(&f, &[QueueWaitEvent::Gate, QueueWaitEvent::ReleaseReady]);
+        assert_eq!(s.outcome, QueueWaitOutcome::ReleaseReady);
+    }
+
+    #[test]
+    fn with_nothing_left_to_run_the_wait_returns_nothing_to_run_with_the_ready_release() {
+        let f = Fixture::new();
+        f.set(
+            QueueState::Merged,
+            &["alpha#1", "alpha#2", "alpha#3", "beta#9"],
+        );
+        ready_release(&f, ("r1", "alpha"), "0.30.0", &["1", "2", "3"], &[], false);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!(s.outcome.exit_code(), 0);
+        assert_eq!(versions(&s), [("alpha".into(), "0.30.0".into())]);
+        assert_eq!(wait_json(&s)["releases"][0]["version"], "0.30.0");
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains("alpha 0.30.0 is ready to release: all its issues are closed.\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_gate_or_a_failed_item_goes_before_a_ready_release_and_uses_up_no_report() {
+        let f = Fixture::new();
+        next_release_waits(&f);
+        f.gate("beta#9", "run1", "human_approval", false);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(versions(&s), [("alpha".into(), "0.30.0".into())]);
+
+        answer(&f, "run1");
+        f.park("beta#9", ParkedFrom::Run, None);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(versions(&s), [("alpha".into(), "0.30.0".into())]);
+
+        // Neither used up the report.
+        f.set(QueueState::Merged, &["beta#9"]);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::ReleaseReady);
+    }
+
+    #[test]
+    fn a_shipped_release_and_one_of_a_repo_the_wait_leaves_out_arent_reported() {
+        let f = Fixture::new();
+        ready_release(&f, ("r1", "alpha"), "0.29.0", &["1"], &[], true);
+        ready_release(&f, ("r2", "beta"), "2.0.0", &["9"], &["beta#9"], false);
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert!(s.releases.is_empty(), "{:?}", versions(&s));
+        assert_eq!(wait_json(&s)["releases"], json!([]));
+
+        // beta's is still to report, to a wait that covers beta.
+        let s = f.wait(&["beta"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::ReleaseReady);
+        assert_eq!(versions(&s), [("beta".into(), "2.0.0".into())]);
+    }
+
+    #[test]
+    fn the_text_names_the_start_of_the_release_when_the_repo_has_a_release_workflow() {
+        let f = Fixture::new();
+        let checkout = tempfile::tempdir().unwrap();
+        let workflows = checkout.path().join(".conductor/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("release.wf"),
+            "workflow release {\n  meta {\n    trigger = \"manual\"\n  }\n}\n",
+        )
+        .unwrap();
+        f.conn
+            .execute(
+                "UPDATE repos SET local_path = ?1 WHERE id = 'r1'",
+                [checkout.path().to_str().unwrap()],
+            )
+            .unwrap();
+        ready_release(&f, ("r1", "alpha"), "0.30.0", &["1"], &["alpha#2"], false);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::ReleaseReady);
+        assert_eq!(
+            s.releases[0].start.as_deref(),
+            Some(
+                "conductor worktree create alpha chore-release-0.30.0 --from release/0.30.0, \
+                 then conductor workflow run release alpha chore-release-0.30.0"
+            )
+        );
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains(
+                "alpha 0.30.0 is ready to release: all its issues are closed. 1 ticket waits for \
+                 it. Start the release: conductor worktree create alpha chore-release-0.30.0 \
+                 --from release/0.30.0, then conductor workflow run release alpha \
+                 chore-release-0.30.0\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            !wait_json(&s)["releases"][0]
+                .as_object()
+                .unwrap()
+                .contains_key("start"),
+            "an entry has the shape of `queue status --json`"
+        );
     }
 
     #[test]
