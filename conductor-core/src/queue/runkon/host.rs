@@ -381,6 +381,22 @@ pub(super) struct HostState {
     /// What was last read of each unstarted ticket's labels and author (#4600), for its start
     /// holds.
     start_reads: HashMap<ItemId, StartRead>,
+    /// The build of conductor of each base branch (#4752), by repo id and base, as the driver's
+    /// pass found it: why a new run waits, and the build runs get.
+    pub(super) branch_builds: HashMap<(String, String), LaneBuildView>,
+    /// The build each item's last run started or resumed with, by item id, which pruning keeps.
+    pub(super) build_users: HashMap<String, PathBuf>,
+}
+
+/// What the start check and the launches read of a base branch's build (#4752).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LaneBuildView {
+    /// Why a new run on the branch doesn't start: its build runs, or failed. `None` starts it.
+    pub hold: Option<String>,
+    /// The item parked for the failed build, which the hold doesn't name.
+    pub parked: Option<ItemId>,
+    /// The build that runs started and resumed on the branch get.
+    pub ready: Option<PathBuf>,
 }
 
 /// What was last read of a ticket's labels and author (#4600).
@@ -2790,6 +2806,51 @@ impl ConductorQueueHost {
             .cloned()
     }
 
+    /// Why `item`'s ticket run may not start yet for its base branch's build of conductor
+    /// (#4752): the build runs, or it failed and another item was parked for it. Only a run that
+    /// hasn't started is held.
+    fn branch_build_hold(&self, item: &RunkonItem, phase: &PhaseDef) -> Option<String> {
+        if phase.name.as_str() != RUN_PHASE || item.payload.runs.run.is_some() {
+            return None;
+        }
+        let payload = &item.payload;
+        let state = self.state();
+        let view = state
+            .branch_builds
+            .get(&(payload.repo_id.clone(), payload.base_branch.clone()))?;
+        if view.parked == Some(item.id) {
+            return None;
+        }
+        view.hold.clone()
+    }
+
+    /// The build of `repo_id`'s `base` that a run started or resumed now gets (#4752).
+    pub(super) fn branch_build_for(&self, repo_id: &str, base: &str) -> Option<PathBuf> {
+        self.state()
+            .branch_builds
+            .get(&(repo_id.to_string(), base.to_string()))
+            .and_then(|view| view.ready.clone())
+    }
+
+    /// [`Self::branch_build_for`] the item whose run `run_id` is, noted as that item's build.
+    fn branch_build_of_run(&self, conn: &Connection, run_id: &str) -> Option<PathBuf> {
+        let snapshot = self.snapshot(conn).ok()?;
+        let view = snapshot.views.iter().find(|v| {
+            [
+                v.workflow_run_id.as_deref(),
+                v.prepare_run_id.as_deref(),
+                v.merge_run_id.as_deref(),
+                v.check.as_ref().and_then(|c| c.run_id.as_deref()),
+            ]
+            .contains(&Some(run_id))
+        })?;
+        let path = self.branch_build_for(&view.repo_id, &view.base_branch)?;
+        self.state()
+            .build_users
+            .insert(view.id.clone(), path.clone());
+        Some(path)
+    }
+
     /// Why `item`'s ticket doesn't start yet (#4600): it has the label `needs-triage`, or its
     /// author isn't trusted. Only a GitHub ticket of an item that hasn't started is held, before
     /// its check or its ticket run. Its labels and author are read every [`READINESS_EVERY`]
@@ -3081,6 +3142,11 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         // pipeline base needs a newer conductor waits for it to be installed (#3819), before
         // either its check or its run starts it.
         if let Some(reason) = self.release_hold(item, phase) {
+            return Ok(StartGate::NotYet { reason });
+        }
+        // While its base branch's build of conductor runs, or after it failed, no new run starts
+        // on the branch (#4752). A run that started goes on with the build it had.
+        if let Some(reason) = self.branch_build_hold(item, phase) {
             return Ok(StartGate::NotYet { reason });
         }
         let conn = self.conn()?;
@@ -3395,13 +3461,22 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
 
     fn start_run(
         &self,
-        _item: &RunkonItem,
+        item: &RunkonItem,
         _phase: &PhaseDef,
         run_id: &str,
         start: &RunStart,
     ) -> HostResult<()> {
         let conn = self.conn_to_start()?;
-        self.launcher.start_run(&conn, run_id, start).map_err(|e| {
+        let build = self.branch_build_for(&item.payload.repo_id, &item.payload.base_branch);
+        if let Some(path) = &build {
+            self.state()
+                .build_users
+                .insert(item.id.to_string(), path.clone());
+        }
+        let started = self
+            .launcher
+            .start_run(&conn, run_id, start, build.as_deref());
+        started.map_err(|e| {
             StartProblem::Failed {
                 message: format!("starting run {run_id}: {e}"),
                 may_pass: true,
@@ -3429,8 +3504,9 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             tracing::info!("queue: run {run_id} still runs; the retry starts no second process");
             return Ok(());
         }
+        let build = self.branch_build_of_run(&conn, run_id);
         self.launcher
-            .resume_run(&conn, run_id, resume)
+            .resume_run(&conn, run_id, resume, build.as_deref())
             .map_err(host_error)
     }
 

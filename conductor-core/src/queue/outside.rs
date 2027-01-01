@@ -693,7 +693,8 @@ impl<'a> OutsideServer<'a> {
                 start_place: None,
                 gate_place: None,
             };
-            match self.launcher.resume_run(conn, &root, &resume) {
+            // A run started outside the queue has no base branch build (#4752).
+            match self.launcher.resume_run(conn, &root, &resume, None) {
                 Ok(()) => {
                     self.failures.remove(&root);
                     tracing::info!("run {root} has a place in the pool {pool} and goes on");

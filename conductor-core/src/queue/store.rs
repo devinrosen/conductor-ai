@@ -604,16 +604,24 @@ pub(crate) fn list_live_items(conn: &Connection) -> Result<Vec<QueueItem>> {
     live_items_on(&Stores::on(conn)?, conn)
 }
 
+/// `(repo ID, what `project` picks)` of each queue item that isn't finished.
+fn unfinished_pairs(
+    conn: &Connection,
+    project: impl Fn(QueueItem) -> (String, String),
+) -> Result<std::collections::HashSet<(String, String)>> {
+    Ok(list_live_items(conn)?
+        .into_iter()
+        .filter(|item| !item.state.is_finished())
+        .map(project)
+        .collect())
+}
+
 /// `(repo ID, ticket number)` of each ticket with a queue item that isn't finished, for
 /// `conductor plan` (#4581). The number is the ticket's source ID, as the item has it.
 pub(crate) fn unfinished_ticket_numbers(
     conn: &Connection,
 ) -> Result<std::collections::HashSet<(String, String)>> {
-    Ok(list_live_items(conn)?
-        .into_iter()
-        .filter(|item| !item.state.is_finished())
-        .map(|item| (item.repo_id, item.ticket_source_id))
-        .collect())
+    unfinished_pairs(conn, |item| (item.repo_id, item.ticket_source_id))
 }
 
 /// `(repo ID, base branch)` of each queue item that isn't finished: a base with one is current
@@ -621,11 +629,7 @@ pub(crate) fn unfinished_ticket_numbers(
 pub(crate) fn unfinished_bases(
     conn: &Connection,
 ) -> Result<std::collections::HashSet<(String, String)>> {
-    Ok(list_live_items(conn)?
-        .into_iter()
-        .filter(|item| !item.state.is_finished())
-        .map(|item| (item.repo_id, item.base_branch))
-        .collect())
+    unfinished_pairs(conn, |item| (item.repo_id, item.base_branch))
 }
 
 /// `(repo ID, ticket number)` of each ticket with a queue item that has started

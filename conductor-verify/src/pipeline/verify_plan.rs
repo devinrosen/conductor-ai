@@ -693,7 +693,7 @@ pub const CROSS_STAGE_CHECKS: &[&str] = &["verify config", "conductor database s
 ///
 /// | Stage    | Cargo mode                                                     | Command mode |
 /// |----------|----------------------------------------------------------------|--------------|
-/// | `lint`   | `cargo fmt`, `cargo clippy -p <crate>`                         | `lint: …` |
+/// | `lint`   | `cargo fmt`, `cargo clippy -p <crate>`, `pipeline command order` | `lint: …`, `pipeline command order` |
 /// | `build`  | `test targets compile`, `pending snapshots`, `cargo build` (`--bin <X>` or the fallback, #4205), `conductor workflow validate` | `build`, validate |
 /// | `test`   | `cargo nextest -p <crate>` (with `-E <filter>` for a `[path_tests]` crate), `flaky tests`, script tests, smokes, `[[test_when]]` | `test: …`, script tests, smokes, `[[test_when]]` |
 /// | `device` | `[[test_when]]` with `stage = "device"`                        | `device: …`, those `[[test_when]]` |
@@ -705,7 +705,7 @@ pub fn stage_of(check: &str, plan: &VerifyPlan) -> Option<Stage> {
         return None;
     }
     match check {
-        "cargo fmt" => return Some(Stage::Lint),
+        "cargo fmt" | super::command_order::CHECK_NAME => return Some(Stage::Lint),
         "cargo build"
         | "build"
         | "test targets compile"

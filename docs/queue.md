@@ -92,7 +92,9 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   counts; both are `null` otherwise.
   - **Held starts** (#4098). The runner can hold the next start of an item, its ticket check, run
     or merge, for a reason of its own: `waiting for a place in check`, `alpha#5's run just ended`,
-    `the new main is being brought into the approved PRs`, or what the usage check said. WAITS ON
+    `the new main is being brought into the approved PRs`, `building conductor from
+    release/0.53.3` and `the build of release/0.53.3 failed; waiting for conductor-ai#123's retry`
+    ([A build of the base branch](#a-build-of-the-base-branch)), or what the usage check said. WAITS ON
     shows the reason (after `its check that the ticket is ready:` for a check, and before `, then
     resume from step <step>` for a resume), and the item's `wait` in `--json`,
     `conductor_queue_status` and `GET /api/queue` is `{"resource": {"kind": "start_held",
@@ -2711,6 +2713,64 @@ base_branch = "release/*"
 - A paused queue starts no run of the suites. A run going on when the queue is paused goes on.
 
 Tests: `conductor-core/src/queue/runkon/host_tests/branch_suites.rs`.
+
+### A build of the base branch
+
+A repo that builds its own conductor takes its pipeline scripts from the branch a run works on, and
+its `conductor` from the last release. A ticket whose scripts call a `conductor pipeline`
+subcommand that its base branch has and the release lacks, or that answers differently there,
+would fail at its review or its merge. So the queue keeps a build of conductor of each base branch
+of such a repo, and the scripts ask it first (#4752).
+
+- **Which repos.** The base branch's `.conductor/verify.toml` has the key `conductor` in the form
+  `cargo run [flags] --bin <bin> [--]` (conductor-ai's `cargo run -q --bin conductor --`). The
+  queue reads it from `origin/<base>`, never from a PR: a PR that changes the key changes neither
+  what is built nor what runs. No other repo gets a build, and nothing changes for it.
+- **When.** Before the next item on a branch starts, when there is no build that counts for the
+  branch's head: the runner reads the head of `origin/<base>` when a lane first has items, after
+  each merge into it, and every minute. A build counts for a later head when every file changed
+  in between is under `.conductor/`, `docs/` or `.github/`, or is a `*.md` file. Any other file
+  means a new build: a list of what the binary is built from could miss one, and cargo compiles
+  only what changed.
+- **Where.** `cargo build [flags] --bin <bin>` in the worktree `chore-build-conductor-<base>`, which
+  keeps its `target/` between builds, on a thread of the runner holding a place in the
+  [`compute` pool](#the-compute-pool) (`build conductor <repo> <base>`). The binary goes to
+  `~/.conductor/branch-builds/<repo>/<commit>/conductor`, with the build's `build.log` and a
+  `branch` file beside it. Only the newest build of each branch is kept, with any that a running
+  item started with, and none once the branch is gone. A restarted runner finds a kept build again.
+- **While it builds,** no new ticket run starts on that branch: those items show the held start
+  `building conductor from release/0.53.3`. An item that already runs goes on with the build it
+  started with, and its checks, merge and resumes are never held.
+- **When it fails,** the next item on that branch that would start its run is parked as an item
+  whose run failed: `parked`, `parked_from` `run`, with the usual `queue.item_parked` notice and
+  the `parked_reason`
+
+  ```
+  branch build of release/0.53.3 at 1a2b3c4 failed: <the first error line> (log: <path of the log file>)
+  ```
+
+  The branch's other items show the held start `the build of release/0.53.3 failed; waiting for
+  conductor-ai#123's retry`. `conductor queue retry <ticket>` of the parked item builds again.
+  When that item leaves the queue, or the branch gets a new commit, the runner tries a build again
+  by itself, and so does a restarted runner.
+- **What the runs get.** The queue passes the build's path to the runs it starts and resumes, and
+  their script steps, child workflows' too, get it as `CONDUCTOR_BRANCH_BUILD`.
+  `lib-pipeline-conductor.sh` and `verify.sh` ask it first for `conductor pipeline …`, fall back to
+  the installed conductor when it is unset or can't be started, and name in the step's log the
+  binary that answered. `VERIFY_CONFIG_CONDUCTOR` still wins over both
+  ([pipeline README](../pipeline/README.md#the-oldest-conductor-a-base-runs-on-min_conductor)).
+- **What the build may run.** Only `conductor pipeline` subcommands, and no script calls `bump` or
+  `smoke`, the two that open the database for writing. The others open no database or open it
+  read-only, which never migrates it, so a base branch with a new migration can't lock out the
+  installed binaries. The workflow engine, the queue and everything that records a run stay the
+  installed conductor.
+- **The order of the tickets.** The build is of the base branch, so a script can call a command
+  only once it has merged: [docs/milestones.md](milestones.md#changing-a-milestone) has the rule,
+  and verify's `pipeline command order` check fails a PR whose scripts call a subcommand new in it.
+
+The build's state lives in the runner's memory; nothing new is stored. Tests:
+`conductor-core/src/queue/runkon/host_tests/branch_builds.rs` and
+`conductor-core/src/queue/branch_build/tests.rs`.
 
 ### Finishing without merging
 

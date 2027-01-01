@@ -469,8 +469,12 @@ pub fn classify_run(conn: &Connection, run_id: &str) -> Result<RunEnd> {
 /// The worktree a base's suites run in: `test-branch-suites-<base>`, with every character a
 /// worktree name can't have as `-`.
 pub fn worktree_name(base: &str) -> String {
-    let base: String = base
-        .chars()
+    format!("test-branch-suites-{}", worktree_safe(base))
+}
+
+/// `base` with every character a worktree name can't have as `-`.
+pub fn worktree_safe(base: &str) -> String {
+    base.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@') {
                 c
@@ -478,8 +482,7 @@ pub fn worktree_name(base: &str) -> String {
                 '-'
             }
         })
-        .collect();
-    format!("test-branch-suites-{base}")
+        .collect()
 }
 
 /// Create or reuse the base's worktree ([`worktree_name`]) and bring it to `at`, else to the
@@ -492,11 +495,24 @@ pub fn prepare_worktree(
     base: &str,
     at: Option<&str>,
 ) -> Result<(crate::worktree::Worktree, String)> {
+    prepare_worktree_named(conn, config, repo, &worktree_name(base), base, at)
+}
+
+/// [`prepare_worktree`] with the worktree `name`, which must have one of the worktree prefixes
+/// (`test-`, `chore-`, …) so that its slug is the name. The queue's build of a base branch uses
+/// it too (#4752).
+pub fn prepare_worktree_named(
+    conn: &Connection,
+    config: &Config,
+    repo: &Repo,
+    name: &str,
+    base: &str,
+    at: Option<&str>,
+) -> Result<(crate::worktree::Worktree, String)> {
     use crate::worktree::{WorktreeCreateOptions, WorktreeManager, WorktreeStatus};
-    let name = worktree_name(base);
     let manager = WorktreeManager::new(conn, config);
     let existing = manager
-        .get_by_slug(&repo.id, &name)
+        .get_by_slug(&repo.id, name)
         .ok()
         .filter(|wt| matches!(wt.status, WorktreeStatus::Active) && Path::new(&wt.path).exists());
     let worktree = match existing {
@@ -504,7 +520,7 @@ pub fn prepare_worktree(
         None => {
             let (wt, warnings) = manager.create(
                 &repo.slug,
-                &name,
+                name,
                 WorktreeCreateOptions {
                     from_branch: Some(base.to_string()),
                     from_remote_base: true,
@@ -512,7 +528,7 @@ pub fn prepare_worktree(
                 },
             )?;
             for w in warnings {
-                tracing::warn!("queue: the device suites' worktree of {base}: {w}");
+                tracing::warn!("queue: the worktree {name} of {base}: {w}");
             }
             wt
         }

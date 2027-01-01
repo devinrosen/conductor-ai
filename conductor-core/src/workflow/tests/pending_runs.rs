@@ -92,6 +92,7 @@ fn pending(e: &Env, run_id: &str, agent_pool: Option<PoolKey>) -> PendingRunStar
         },
         db_path: Some(e.db_path.clone()),
         conductor_bin_dir: None,
+        branch_build: None,
     }
 }
 
@@ -105,6 +106,7 @@ pub(super) fn resume_params(e: &Env, run_id: &str) -> WorkflowResumeStandalone {
         restart: false,
         db_path: Some(e.db_path.clone()),
         conductor_bin_dir: None,
+        branch_build: None,
         shutdown: None,
         event_sinks: Vec::new(),
         usage_admission: Default::default(),

@@ -144,6 +144,35 @@ release), then retry
 
 There is no bash fallback for a subcommand the binary lacks: the refusal is the contract.
 
+**conductor-ai itself (#4752).** conductor-ai's runs take their scripts from the branch they work
+on, not from a released base, so `min_conductor` doesn't keep them together with the installed
+binary. Two things do instead:
+
+- **The queue keeps a build of each base branch** of a repo whose base branch's `verify.toml`
+  has the key `conductor` in the form `cargo run [flags] --bin <bin> [--]`, and gives its path to
+  the runs it starts and resumes as `CONDUCTOR_BRANCH_BUILD`. `lib-pipeline-conductor.sh` and
+  `verify.sh` ask it first (**How scripts call `conductor pipeline`** under [Hooks](#hooks)),
+  so a subcommand the base branch has answers as the base branch does, whether the installed
+  conductor lacks it or answers differently. When, where and how it builds:
+  [docs/queue.md](../docs/queue.md#a-build-of-the-base-branch).
+- **A command merges before the scripts that call it.** The build is of the base branch, never of
+  the PR: that is code under review (#3755). So one ticket adds a `conductor pipeline` subcommand
+  or changes what it does, and a later one, blocked by it, makes the scripts call it
+  ([docs/milestones.md](../docs/milestones.md)). Verify's check `pipeline command order` fails a
+  PR whose changed `.conductor/scripts/*` file calls a subcommand that the PR's
+  `docs/cli/pipeline.md` has and the merge base's lacks:
+
+  ```
+  pipeline command order: review-body is new in this PR and submit-review.sh already calls it. Merge the command first, and the scripts that call it in a ticket of their own.
+  ```
+
+  A repo without `docs/cli/pipeline.md` (every repo but conductor-ai) gets no such check. A
+  changed command, or one a script names through a variable, isn't seen: the rule is for the
+  person who splits the tickets.
+
+Other repos keep `min_conductor`, and nothing changes for them: the queue builds nothing there,
+and `CONDUCTOR_BRANCH_BUILD` is never set.
+
 To ask for a raise with a release, add a comment line `Raise it to "X.Y.Z" with the X.Y.Z
 release: <reason>` to `pipeline/base.toml` (the phrase on one line) and leave `min_conductor` as
 it is. `scripts/release/bump.sh X.Y.Z` makes the raise in the release commit: it sets
@@ -1784,8 +1813,14 @@ merge check's rules](#the-merge-checks-rules).
 `changed`, `review-state`, `posted-reviews`, `review-scope`, `pr-facts`, `pr-ready-check`, `review-body`, `review-result`,
 `hook-context`, `commit-message`, `pr-body`, `review-acceptance`, `removed-tests` and `accepted-tests` subcommands go through
 `pipeline_conductor` in `lib-pipeline-conductor.sh`. It runs `VERIFY_CONFIG_CONDUCTOR`
-(word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
-`verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the
+(word-split) when that is set. Else, for a `pipeline` subcommand, it asks `CONDUCTOR_BRANCH_BUILD`
+first when that is set and executable: the queue's build of the run's base branch (#4752), which
+conductor sets on a run's script steps. When that binary can't be started (exit 126 or 127) or
+has no such subcommand, the installed `conductor` answers, and then the
+`VERIFY_CONFIG_CONDUCTOR_FALLBACK` binaries as before. With `CONDUCTOR_BRANCH_BUILD` set, one
+stderr line in the step's log names the binary that answered (`pipeline-conductor: pipeline
+review-body answered by /home/me/.conductor/branch-builds/conductor-ai/1a2b3c4…/conductor`). It
+never runs the `conductor` key of `verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the
 subcommand is missing (an older conductor, or none), so it can fail closed or fall back as
 described above. One exception is `lib-pin-change.sh`, which runs `conductor pipeline fetch`
 directly with the installed `conductor`, so `VERIFY_CONFIG_CONDUCTOR` doesn't apply to it.
@@ -3701,8 +3736,10 @@ and one without its stage with how to fix the script:
 verify result from .conductor/scripts/verify.py (repo layer) has no stage but verify-build asked for "build": the script doesn't know about stages and may have run every check. Pass VERIFY_STAGE / --stage through to conductor pipeline verify, or set "stage" in its result.
 ```
 
-`verify.sh` runs `VERIFY_CONFIG_CONDUCTOR` (word-split) when it is set, else `conductor`, never
-the checkout's own build or the file's `conductor` key (#3755). With a conductor older than
+`verify.sh` runs `VERIFY_CONFIG_CONDUCTOR` (word-split) when it is set, else
+`CONDUCTOR_BRANCH_BUILD` when that is executable and has `pipeline verify` (the queue's build of
+the base branch, #4752; the log line `verify: pipeline verify answered by …` names which binary
+runs), else `conductor`, never the checkout's own build or the file's `conductor` key (#3755). With a conductor older than
 0.38.0, which has no `pipeline verify`, it prints one line naming 0.38.0 and exits non-zero
 (`min_conductor` already keeps the base off older conductors). A missing or broken binary is
 one failing `verify runner` check instead.

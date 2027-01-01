@@ -37,7 +37,9 @@ pub mod smoke;
 pub mod text_scrub;
 pub mod verify_run;
 
-pub use conductor_verify::pipeline::{env_value, setting_names, verify_config, verify_plan};
+pub use conductor_verify::pipeline::{
+    command_order, env_value, setting_names, verify_config, verify_plan,
+};
 
 pub use accepted_findings::{
     same_finding, state_at as accepted_findings_at, EndedFinding, FindingsState,

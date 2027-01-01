@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use runkon_flow::traits::run_context::RunContext;
@@ -24,11 +25,14 @@ use crate::github_app::{resolve_named_app_token, TokenResolution};
 ///    repo root plus its config dir, e.g. `<repo>/.conductor`) and, when the
 ///    run resolved a pinned base, `CONDUCTOR_PIPELINE_BASE` (the base cache's
 ///    config dir). Scripts find sibling libraries through them (`lib-path.sh`).
+/// 4. `CONDUCTOR_BRANCH_BUILD`, when the queue gave the run a build of its base branch (#4752):
+///    `lib-pipeline-conductor.sh` and `verify.sh` ask it first for `conductor pipeline …`.
 pub(crate) struct ConductorScriptEnvProvider {
     conductor_bin_dir: Option<std::path::PathBuf>,
     extra_plugin_dirs: Vec<String>,
     config: Arc<Config>,
     owner: Option<String>,
+    branch_build: Option<PathBuf>,
 }
 
 impl ConductorScriptEnvProvider {
@@ -43,7 +47,14 @@ impl ConductorScriptEnvProvider {
             extra_plugin_dirs,
             config,
             owner,
+            branch_build: None,
         }
+    }
+
+    /// With `branch_build` exported as `CONDUCTOR_BRANCH_BUILD` on every script step.
+    pub(crate) fn with_branch_build(mut self, branch_build: Option<PathBuf>) -> Self {
+        self.branch_build = branch_build;
+        self
     }
 }
 
@@ -73,6 +84,13 @@ impl ScriptEnvProvider for ConductorScriptEnvProvider {
             env.insert(
                 "CONDUCTOR_PIPELINE_BASE".to_string(),
                 base.join(config_dir).display().to_string(),
+            );
+        }
+
+        if let Some(build) = &self.branch_build {
+            env.insert(
+                crate::queue::branch_build::ENV.to_string(),
+                build.display().to_string(),
             );
         }
 
@@ -175,6 +193,24 @@ mod tests {
         assert_eq!(
             env.get("CONDUCTOR_PIPELINE_BASE").map(String::as_str),
             Some(expected_base.to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn test_env_exports_the_branch_build_when_the_queue_gave_one() {
+        let ctx = noop_ctx().with_repo_path("");
+        let provider =
+            ConductorScriptEnvProvider::new(None, vec![], Arc::new(Config::default()), None);
+        assert!(!provider
+            .env(&ctx, None)
+            .contains_key("CONDUCTOR_BRANCH_BUILD"));
+        let provider = provider.with_branch_build(Some(PathBuf::from("/h/b/r/abc/conductor")));
+        assert_eq!(
+            provider
+                .env(&ctx, None)
+                .get("CONDUCTOR_BRANCH_BUILD")
+                .map(String::as_str),
+            Some("/h/b/r/abc/conductor")
         );
     }
 

@@ -50,8 +50,10 @@
 #
 # Output: the command's FLOW_OUTPUT block on stdout, exit 0 whether or not the checks passed.
 #
-# The command is VERIFY_CONFIG_CONDUCTOR (word-split), else `conductor`: in a workflow script
-# step, the running binary. Never the checkout's own build, and never verify.toml's `conductor`
+# The command is VERIFY_CONFIG_CONDUCTOR (word-split), else CONDUCTOR_BRANCH_BUILD when it is
+# executable and has `pipeline verify` (the queue's build of the base branch, #4752), else
+# `conductor`: in a workflow script step, the running binary. With CONDUCTOR_BRANCH_BUILD set,
+# one stderr line names the binary that answers (`verify: pipeline verify answered by …`). Never the checkout's own build, and never verify.toml's `conductor`
 # key: both are code under review (lib-pipeline-conductor.sh, #3755). The smoke-workflows script
 # is found here with lib_path, so a repo's override of it applies, and passed as
 # VERIFY_SMOKE_SCRIPT (or the lookup's error as VERIFY_SMOKE_LOOKUP_ERROR).
@@ -151,8 +153,15 @@ has_verify() {
   return 2
 }
 
-has_verify "${cmd[@]}"
-probe=$?
+build="${CONDUCTOR_BRANCH_BUILD:-}"
+if [ -n "${build}" ] && [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] && [ -f "${build}" ] \
+   && [ -x "${build}" ] && has_verify "${build}"; then
+  cmd=("${build}")
+  probe=0
+else
+  has_verify "${cmd[@]}"
+  probe=$?
+fi
 if [ "${probe}" -eq 2 ]; then
   echo "verify: ${PROBE_ERR}" >&2
   runner_fail "${PROBE_ERR}"
@@ -173,6 +182,9 @@ elif [ "${probe}" -eq 1 ]; then
   fi
   cmd=("${found}")
 fi
+
+[ -z "${build}" ] || [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || echo "verify: pipeline verify answered by ${cmd[*]}" >&2
 
 # VERIFY_DEFER needs `--defer` (conductor 0.39.0, #4117). An older runner runs the device stage
 # instead, as before #4117, so a machine not yet upgraded keeps verifying.

@@ -620,6 +620,147 @@ fn workflow_validate_static_leaves_database_untouched() {
     }
 }
 
+/// The schema versions of the database at `db`: conductor's and each runkon store's.
+fn schema_versions(db: &std::path::Path) -> Vec<(String, Option<i64>)> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut out = vec![(
+        "conductor".to_string(),
+        conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM _conductor_meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .ok(),
+    )];
+    let mut stmt = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' \
+             AND name GLOB 'runkon_*_schema_versions' ORDER BY name",
+        )
+        .unwrap();
+    let tables: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|t| t.unwrap())
+        .collect();
+    for t in tables {
+        let v = conn
+            .query_row(&format!("SELECT MAX(version) FROM \"{t}\""), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        out.push((t, v));
+    }
+    out
+}
+
+/// #4752: the queue's build of a base branch answers the `conductor pipeline` subcommands the
+/// scripts call, and that build may have a newer schema than the real database. So each of them
+/// leaves a database one schema version older than the binary as it found it: conductor's and
+/// the runkon stores' versions, and the file's bytes. `bump` and `smoke`, which migrate, are
+/// called by no script.
+#[cfg(unix)]
+#[test]
+fn pipeline_subcommands_the_scripts_call_leave_the_schema_version_alone() {
+    use conductor_core::pipeline::command_order::{pipeline_subcommands, script_calls, CLI_DOC};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let known = pipeline_subcommands(&std::fs::read_to_string(root.join(CLI_DOC)).unwrap());
+    let mut called: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(root.join(".conductor/scripts")).unwrap() {
+        let path = entry.unwrap().path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for sub in script_calls(&text) {
+            if known.contains(&sub) && !called.contains(&sub) {
+                called.push(sub);
+            }
+        }
+    }
+    called.sort();
+    assert!(
+        called.len() > 10,
+        "the scan found the scripts' calls: {called:?}"
+    );
+    for migrates in ["bump", "smoke"] {
+        assert!(
+            !called.iter().any(|s| s == migrates),
+            "a script calls `pipeline {migrates}`, which opens the database for writing"
+        );
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    for args in [&["repo", "list"][..], &["queue", "status"][..]] {
+        let _ = conductor_cmd(home.path())
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+    }
+    let db = home.path().join("conductor.db");
+    {
+        // The binary is the newer build: every version one older than it knows.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "journal_mode", "delete").unwrap();
+        conn.execute(
+            "UPDATE _conductor_meta SET value = CAST(CAST(value AS INTEGER) - 1 AS TEXT) \
+             WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        for (table, _) in schema_versions(&db).into_iter().skip(1) {
+            let rows: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            if rows > 1 {
+                conn.execute(
+                    &format!(
+                        "DELETE FROM \"{table}\" WHERE version = (SELECT MAX(version) FROM \"{table}\")"
+                    ),
+                    [],
+                )
+                .unwrap();
+            }
+        }
+    }
+    let versions = schema_versions(&db);
+    let bytes = std::fs::read(&db).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(work.path())
+        .status()
+        .unwrap()
+        .success());
+    for sub in &called {
+        // What runs a check runs only its plan or its summary here.
+        let extra: &[&str] = match sub.as_str() {
+            "verify" => &["--summary"],
+            "acceptance-checks" => &["--part", "checks", "--list"],
+            _ => &[],
+        };
+        let mut cmd = conductor_cmd(home.path());
+        cmd.current_dir(work.path())
+            .env("PRIOR_CONTEXTS", "[]")
+            .args(["pipeline", sub.as_str()])
+            .args(extra);
+        let out = output_and_wait_for_all(cmd, std::time::Duration::from_secs(120));
+        assert_eq!(
+            schema_versions(&db),
+            versions,
+            "`pipeline {sub}` changed a schema version: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            std::fs::read(&db).unwrap() == bytes,
+            "`pipeline {sub}` changed the database: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[test]
 fn workflow_diagram_draws_a_file_as_mermaid_and_json() {
     let fixture = setup_valid_workflow_fixture();

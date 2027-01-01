@@ -995,6 +995,7 @@ fn every_check_belongs_to_exactly_one_stage() {
         ("cargo fmt".into(), Stage::Lint),
         ("cargo clippy -p conductor-core".into(), Stage::Lint),
         ("lint: swiftlint lint".into(), Stage::Lint),
+        ("pipeline command order".into(), Stage::Lint),
         ("cargo build".into(), Stage::Build),
         ("build".into(), Stage::Build),
         ("test targets compile".into(), Stage::Build),
