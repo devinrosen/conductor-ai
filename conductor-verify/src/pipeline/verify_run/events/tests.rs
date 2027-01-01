@@ -31,7 +31,10 @@ fn the_file_is_made_empty_beside_the_log_and_named_in_the_variables() {
     assert_eq!(std::fs::read(&file).unwrap(), b"");
     let [(k1, v1), (k2, v2)] = events.vars();
     assert_eq!((k1, v1), ("RUNKON_EVENTS_FILE", file.into_os_string()));
-    assert_eq!((k2, v2), ("RUNKON_EVENTS_FORMAT", OsString::from("jsonl-1")));
+    assert_eq!(
+        (k2, v2),
+        ("RUNKON_EVENTS_FORMAT", OsString::from("jsonl-1"))
+    );
 }
 
 #[test]
@@ -95,7 +98,11 @@ fn a_malformed_event_is_a_problem_and_the_next_one_is_still_read() {
     );
     let got = events.poll();
     assert_eq!(got.problems.len(), 1, "{:?}", got.problems);
-    assert!(got.problems[0].contains("could not be read"), "{:?}", got.problems);
+    assert!(
+        got.problems[0].contains("could not be read"),
+        "{:?}",
+        got.problems
+    );
     assert_eq!(got.events.len(), 1);
     assert!(events.open_wait());
 }
@@ -112,7 +119,9 @@ fn a_file_gone_is_a_problem() {
 
 #[test]
 fn a_relay_to_a_relative_file_is_refused() {
-    let err = Relay::new(Channel::new("events.jsonl", JSONL_1)).err().unwrap();
+    let err = Relay::new(Channel::new("events.jsonl", JSONL_1))
+        .err()
+        .unwrap();
     assert!(err.contains("absolute"), "{err}");
     let d = tempfile::tempdir().unwrap();
     let relay = Relay::new(Channel::new(d.path().join("step.jsonl"), JSONL_1)).unwrap();

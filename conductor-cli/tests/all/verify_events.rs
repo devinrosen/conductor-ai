@@ -108,9 +108,11 @@ fn verify_passes_on_the_progress_and_the_wait_of_a_command_and_clears_the_wait()
     assert_eq!(step["script_wait"]["kind"], "person", "{step}");
     assert_eq!(step["script_wait"]["message"], MESSAGE, "{step}");
     let progress = json!({"doing": "UI tests", "done": 1, "total": 3});
-    wait_for("the command's progress is the step's", START_TIMEOUT, || {
-        (shown_step(home.path(), &run_id)["progress"] == progress).then_some(())
-    });
+    wait_for(
+        "the command's progress is the step's",
+        START_TIMEOUT,
+        || (shown_step(home.path(), &run_id)["progress"] == progress).then_some(()),
+    );
     // Verify's own line doesn't replace it while the command runs (its repeat is after 30 s).
     std::thread::sleep(std::time::Duration::from_secs(3));
     let step = shown_step(home.path(), &run_id);
@@ -129,7 +131,11 @@ fn verify_passes_on_the_progress_and_the_wait_of_a_command_and_clears_the_wait()
     // Let verify and its last command end, before the checkout goes.
     std::fs::write(dir.path().join("go2"), "").unwrap();
     wait_for("the run ends", START_TIMEOUT, || {
-        let status = get_workflow_run(&conn, &run_id).unwrap().unwrap().run.status;
+        let status = get_workflow_run(&conn, &run_id)
+            .unwrap()
+            .unwrap()
+            .run
+            .status;
         (!matches!(
             status,
             WorkflowRunStatus::Pending | WorkflowRunStatus::Running

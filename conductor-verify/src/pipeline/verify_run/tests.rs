@@ -2607,8 +2607,8 @@ fn a_wait_left_open_is_cleared_when_the_command_times_out() {
         .with_relay(runkon_events::Channel::new(&step, runkon_events::JSONL_1));
     progress.start("check", Instant::now());
     let cmd = format!(r#"{EV}ev '"kind":"wait_person","message":"Unlock"'; sleep 30"#);
-    let spec = Spec::bash(&cmd, d.path(), exec::clean_env(), d.path().join("1.log"))
-        .with_timeout(Some(1));
+    let spec =
+        Spec::bash(&cmd, d.path(), exec::clean_env(), d.path().join("1.log")).with_timeout(Some(1));
     let ended = exec::run_watched(&spec, &mut progress).unwrap();
     assert_eq!(ended, Ended::TimedOut { secs: 1 });
     assert_eq!(
@@ -2724,7 +2724,12 @@ fn a_malformed_event_is_a_warning_and_changes_no_result() {
             "{}",
             with.copy
         );
-        assert_eq!(without.event_warnings(), Vec::<&str>::new(), "{}", without.copy);
+        assert_eq!(
+            without.event_warnings(),
+            Vec::<&str>::new(),
+            "{}",
+            without.copy
+        );
         let (w, wo) = (with.result(), without.result());
         assert_eq!(w.markers, wo.markers, "exit {exit}");
         assert_eq!(w.passed, wo.passed, "exit {exit}");
