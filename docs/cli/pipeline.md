@@ -646,11 +646,11 @@ Options:
 ```text
 Collect the facts about the PR checked out here that decide whether it can merge, and print them as one line of JSON (#4730).
 
-It decides nothing. `--input` holds what the caller read from GitHub: a JSON object with `pr`, `default_branch`, `reviews`, `checks`, `base_fetch` and `replies` (or null), each as `exit`, `stdout` and `stderr` of the command that read it; `delivery`, `trusted_bots`, `recipe_path` and `pipeline_file_pattern`; `ticket`, `run_id`, `shown_run_id` and `signed_off_sha`, each of which can be null; and `request`, the step's nine true-or-false inputs.
+It decides nothing. `--input` holds what the caller read from GitHub: a JSON object with `pr`, `default_branch`, `reviews`, `checks`, `base_fetch` and `replies` (or null), each as `exit`, `stdout` and `stderr` of the command that read it; `delivery`, `trusted_bots`, `recipe_path` and `pipeline_file_pattern`; `ticket`, `run_id` and `signed_off_sha`, each of which can be null; and `request`, the step's nine true-or-false inputs.
 
 Prints `pr`, `local_head`, `verify_recipe`, `verify_recipe_path`, `review`, `acceptance`, `acceptance_gap`, `sign_off`, `gate_sign_off`, `github_approval`, `answered_by`, `earlier_acceptances`, `ended_acceptances`, `checks`, `pipeline_files`, `base`, `request` and `unreadable`, as pipeline/pr-facts.schema.json describes them. A fact that can't be read is null and `unreadable` names it, with the reason. A null fact it doesn't name means that there is none. Fetch the base branch first.
 
-Reads the git history of the current directory and, with a `run_id` or a `shown_run_id`, conductor's database, opened read-only. Calls no GitHub and changes nothing.
+Reads the git history of the current directory and, with a `run_id`, conductor's database, opened read-only. Calls no GitHub and changes nothing.
 
 Exit status: 0 for any answer, 1 when the input can't be read (the reason on stderr), 2 for a wrong call.
 

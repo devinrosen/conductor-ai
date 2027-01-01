@@ -708,6 +708,17 @@ assert_exit 1
 assert_stderr_contains "not All Clear"
 assert_stderr_contains "blocking: review-architecture src/a.rs:10"
 refusal_names_no_message
+# The same after prepare-merge's one fix round, with and without a conflict before it (#4655): the
+# refusal starts no second round.
+for post in false true; do
+  run_recheck recheck-after-rereview POST_CONFLICT=$post
+  assert_exit 1
+  assert_stop_marker
+  assert_eq "" "$STDOUT" "a refusal emits no markers"
+  assert_stderr_contains "last conductor review (${fix:0:7}) is not All Clear"
+  assert_stderr_contains "blocking: review-architecture src/a.rs:10"
+  refusal_names_no_message
+done
 echo "[$(blocked_review "$head" "[$BF1]"), $(review 2 MEMBER COMMENTED "$fix" "$(review_body true)" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
 run_ready WAIT_FOR_CHECKS=false
 assert_exit 0

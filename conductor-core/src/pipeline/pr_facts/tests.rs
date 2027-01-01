@@ -129,7 +129,6 @@ impl Checkout {
             pipeline_file_pattern: pipeline_file_pattern(),
             ticket: None,
             run_id: None,
-            shown_run_id: None,
             signed_off_sha: None,
             request: Request {
                 confirm: false,
@@ -343,7 +342,7 @@ fn the_input_needs_every_key_and_no_other() {
         "pr": read, "default_branch": read, "reviews": read, "delivery": "comment",
         "checks": read, "replies": null, "base_fetch": read, "trusted_bots": "",
         "recipe_path": RECIPE, "pipeline_file_pattern": "x", "ticket": null, "run_id": null,
-        "shown_run_id": null, "signed_off_sha": null,
+        "signed_off_sha": null,
         "request": {
             "confirm": false, "ask_sign_off": false, "after_gate": false, "auto_rereview": false,
             "signed_off": false,
@@ -1240,8 +1239,6 @@ fn a_gap_says_why_nobody_can_have_accepted() {
         facts.acceptance_gap.unwrap()
     };
     let open = Database::Open(&conn);
-    let resolved = gap(&|input| input.request.after_conflict = true, &open);
-    assert!(resolved.starts_with("after a conflict an agent resolved, the review on the"));
     assert_eq!(
         gap(&|input| input.run_id = None, &open),
         "no acceptance can be looked up without a workflow run ID and the reviewed commit"
@@ -1290,6 +1287,30 @@ fn a_sign_off_has_what_it_covers_and_the_run_that_asked() {
             run_id: "earlier".to_string(),
         })
     );
+}
+
+#[test]
+fn after_a_resolved_conflict_an_acceptance_counts_and_an_earlier_sign_off_does_not() {
+    let repo = Checkout::new();
+    let head = repo.head();
+    let conn = with_run(setup_db());
+    accept(&conn, &head);
+    post_acceptance(&conn);
+    sign_off(&conn, &head);
+    let db = Database::Open(&conn);
+    let blocked = content(false, vec![shown_finding()]);
+    let mut input = repo.input_with(&review(&head, &blocked));
+    input.run_id = Some("now".to_string());
+    for after_conflict in [false, true] {
+        input.request.after_conflict = after_conflict;
+        let facts = collect(repo.path(), &input, &db).facts;
+        assert_eq!((facts.acceptance_gap, facts.unreadable), (None, vec![]));
+        assert_eq!(facts.acceptance.unwrap().commit, head);
+        assert_eq!(facts.sign_off.is_none(), after_conflict);
+    }
+    let notes = sign_off_notes(&repo, &db, &|input| input.request.after_conflict = true);
+    let why = "one given before an agent resolved the conflict with the base doesn't cover";
+    assert!(notes[0].contains(why), "{notes:?}");
 }
 
 #[test]
@@ -1452,7 +1473,7 @@ fn with_earlier_review(repo: &Checkout, db: &Database, also: &str, message: &str
     earlier["submitted_at"] = json!("2026-01-01T00:00:00Z");
     let mut input = repo.input();
     input.reviews = answer(&json!([earlier, review(&repo.head(), &blocked)]));
-    input.shown_run_id = Some("now".to_string());
+    input.run_id = Some("now".to_string());
     // Nobody has replied: the replies were fetched and are empty.
     input.replies = Some(answer(&json!({ "replies": [] })));
     collect(repo.path(), &input, db)
@@ -1500,7 +1521,7 @@ fn a_failed_lookup_of_earlier_acceptances_is_only_a_note() {
     let broken = Database::Unreadable("broken".to_string());
     let collected = with_earlier_review(&repo, &broken, &earlier, "m");
     assert_eq!(collected.facts.earlier_acceptances, [None]);
-    assert_eq!(collected.facts.unreadable, []);
+    assert_eq!(names_of(&collected.facts), ["acceptance", "sign_off"]);
     let note = "could not look up earlier acceptances of the sign-off findings (conductor's \
                 database can't be read: broken); the gate won't name one.";
     assert_eq!(collected.notes, [note]);
@@ -1509,7 +1530,7 @@ fn a_failed_lookup_of_earlier_acceptances_is_only_a_note() {
 /// The facts and notes for the run `now` about a review of the head, blocked by `findings`.
 fn blocked_at_head(repo: &Checkout, db: &Database, findings: Vec<serde_json::Value>) -> Collected {
     let mut input = repo.input_with(&review(&repo.head(), &content(false, findings)));
-    input.shown_run_id = Some("now".to_string());
+    input.run_id = Some("now".to_string());
     collect(repo.path(), &input, db)
 }
 
@@ -1558,7 +1579,7 @@ fn an_acceptance_that_ended_is_given_with_what_changed() {
     for (ask, after) in [(false, false), (true, true)] {
         let blocked = content(false, vec![shown_finding()]);
         let mut input = repo.input_with(&review(&repo.head(), &blocked));
-        input.shown_run_id = Some("now".to_string());
+        input.run_id = Some("now".to_string());
         input.request.ask_sign_off = ask;
         input.request.after_gate = after;
         let facts = collect(repo.path(), &input, &db).facts;
@@ -1572,7 +1593,7 @@ fn a_failed_lookup_of_an_ended_acceptance_is_only_a_note() {
     let broken = Database::Unreadable("broken".to_string());
     let collected = blocked_at_head(&repo, &broken, vec![shown_finding()]);
     assert_eq!(collected.facts.ended_acceptances, [None]);
-    assert_eq!(collected.facts.unreadable, []);
+    assert_eq!(names_of(&collected.facts), ["acceptance", "sign_off"]);
     let note = "could not look up earlier acceptances of the findings (conductor's database can't \
                 be read: broken); the gate won't ask about them.";
     assert!(collected.notes.contains(&note.to_string()));

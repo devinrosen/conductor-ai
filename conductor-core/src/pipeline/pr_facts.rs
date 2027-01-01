@@ -93,10 +93,6 @@ pub struct Input {
     /// The workflow run that asks. Its repo is searched for acceptances and sign-offs.
     #[serde(deserialize_with = "nullable")]
     pub run_id: Option<String>,
-    /// The run whose repo is searched for the acceptances that are only shown to a person, when it
-    /// isn't `run_id`: a recheck that must not accept anything leaves that one out.
-    #[serde(deserialize_with = "nullable")]
-    pub shown_run_id: Option<String>,
     /// The head a person signed off at this run's own merge gate; `null` when nobody was asked.
     #[serde(deserialize_with = "nullable")]
     pub signed_off_sha: Option<String>,
@@ -161,6 +157,8 @@ pub struct Request {
     pub auto_rereview: bool,
     pub wait_for_checks: bool,
     pub defer_base: bool,
+    /// An agent resolved a conflict with the base in this run: an earlier run's sign-off of the
+    /// review pipeline's changes doesn't count.
     pub after_conflict: bool,
     pub dry_run: bool,
 }
@@ -484,9 +482,8 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
         run_id: input.run_id.as_deref().filter(|id| !id.is_empty()),
         pr: pr.as_ref(),
     };
-    let after_conflict = input.request.after_conflict;
     let accepted = standing.clone().and_then(|s| match s {
-        Some((standing, review)) => asked.acceptance(&standing, &review, after_conflict),
+        Some((standing, review)) => asked.acceptance(&standing, &review),
         None => Ok(people::Answer::NotAsked),
     });
     // Without a review there is nothing to accept, so a failed lookup is no gap.
@@ -501,7 +498,7 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
         gaps.known::<()>("acceptance.covers_head", Err(why.to_string()));
     }
 
-    let signed = asked.sign_off();
+    let signed = asked.sign_off(input.request.after_conflict);
     let mut sign_off_gap = gap_of(&signed, "looking it up failed");
     let sign_off = gaps
         .known("sign_off", signed)
@@ -547,18 +544,10 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
     let answered_by = gaps.known("answered_by", answered);
     let (earlier_acceptances, ended_acceptances) = match (standing, &history) {
         (Ok(Some((standing, review))), Ok(history)) if acceptance.is_none() => {
-            let shown = people::Asked {
-                run_id: input
-                    .shown_run_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .or(asked.run_id),
-                ..asked
-            };
             let request = &input.request;
             (
-                shown.earlier_acceptances(&standing, &review, request, history, &mut notes),
-                shown.ended_acceptances(&review, request, history, &mut notes),
+                asked.earlier_acceptances(&standing, &review, request, history, &mut notes),
+                asked.ended_acceptances(&review, request, history, &mut notes),
             )
         }
         (Ok(Some((_, review))), _) => {

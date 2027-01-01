@@ -441,7 +441,7 @@ so_refused() {
 }
 
 # run_recheck STEP [ENV=VAL...] — run check-pr-ready.sh with the env STEP has in prepare-merge.wf.
-# The inputs take their defaults; the ticket and the run ID have no value in a fixture. The extra
+# The inputs take their defaults, and {{post_conflict}} is as without a conflict; the ticket and the run ID have no value in a fixture. The extra
 # values override them.
 run_recheck() {
   local step="$1" wf="$REPO_ROOT/.conductor/workflows/prepare-merge.wf" env_line pair name value
@@ -454,9 +454,9 @@ run_recheck() {
     name="${pair%% =*}"
     value="${pair#*\"}"
     value="${value%\"}"
-    case "$name" in TICKET_SOURCE_ID | WORKFLOW_RUN_ID | SHOWN_RUN_ID) continue ;; esac
+    case "$name" in TICKET_SOURCE_ID | WORKFLOW_RUN_ID) continue ;; esac
     case "$value" in
-      "{{confirm}}" | "{{sign_off}}" | "{{ask_sign_off}}" | "{{dry_run}}") value=false ;;
+      "{{confirm}}" | "{{sign_off}}" | "{{ask_sign_off}}" | "{{dry_run}}" | "{{post_conflict}}") value=false ;;
       *"{{"*) fail "$wf: $step has no fixture value for $name = $value" ;;
     esac
     args+=("$name=$value")

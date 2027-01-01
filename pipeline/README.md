@@ -1018,9 +1018,9 @@ otherwise: `quick-check`, `verify`, `verify-build`, `verify-lint`, `verify-test`
 `resolved-suites` ([docs/queue.md](../docs/queue.md#the-compute-pool)).
 
 The base's steps that wait for CI checks take a place in the `external` pool, which has no limit
-(#4274): `wait-for-merged-checks`, `wait-for-ci-merged-checks`, `wait-for-refused-checks`, `wait-for-pr-checks`,
+(#4274): `wait-for-merged-checks`, `wait-for-ci-merged-checks`, `wait-for-refused-checks`,
 `wait-for-pending-checks`, `wait-for-device-checks`, `wait-for-approval-checks`, `wait-for-fix-checks`,
-`wait-for-note-fix-checks`, `wait-for-rereview-checks`, `wait-for-start-conflict-checks`,
+`wait-for-note-fix-checks`, `wait-for-rereview-checks`,
 `wait-for-acceptance-checks`, `wait-for-fixed-checks` (#4400), `wait-for-approval-results`,
 `wait-for-merged-results` (#4617), `wait-for-criterion-checks`,
 `wait-for-fixed-criterion-checks` (#4521) and `wait-for-release-checks`
@@ -1302,14 +1302,15 @@ the review (#4407). A file the branch added that the resolution renames within i
 renumbered migration, is not a deletion: it is listed as `<old> (renamed to <new>)` and refused
 only when more than 20 lines are lost between the two (#4539).
 
-**One fix round.** When that review has a blocking finding, `prepare-merge` calls
-`iterate-pr` once, right after `resolve-base-conflict` (inside it the call would pass the
-workflow depth limit of 5) (`skip_start_hook = "true"`). It reuses the review just posted, fixes the
-findings and reviews the fix; its re-reviews keep the file limit through `review-scope.sh`'s
-`review_paths`. The run then waits for the checks and rechecks: an All Clear review on the new
-head goes on to merge, and anything else (iterate-pr's round cap, a finding accepted at its review
-stop, a failure) stops the run as before, since neither a sign-off nor accepted findings cover an
-agent's resolution.
+**One fix round.** When that review has a blocking finding, `prepare-merge` calls `iterate-pr` once
+(`skip_start_hook = "true"`), as after any other new review
+([The way back to a clean review](../docs/workflow/verify-and-merge.md#the-way-back-to-a-clean-review),
+#4655). It reuses the review just posted, fixes the findings and reviews the fix; its re-reviews keep
+the file limit through `review-scope.sh`'s `review_paths`. The run then waits for the checks and
+rechecks. An All Clear review on the new head goes on to merge, and so does one whose findings a
+person accepted at iterate-pr's review stop. A finding still open stops the run. Findings accepted
+before the conflict hold while the resolution leaves their files alone; a sign-off given before it
+doesn't cover the resolution.
 
 The scripts take `REVIEW_REREVIEW_AFTER_CONFLICT` from the environment first, then the worktree's
 `pipeline.toml`, then the repo's. Any other value fails `check-pr-ready` with an error naming

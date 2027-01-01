@@ -310,6 +310,7 @@ fn any_other_decision_passes_unchanged() {
             "decision": "review_again", "reasons": [{"rule": "a", "text": "b"}],
             "review": {"kind": "incremental", "since": OTHER},
         }),
+        json!({"decision": "refuse", "reasons": [{"rule": "a", "text": "b"}], "fix_round": true}),
         json!({
             "decision": "bring_in_base", "reasons": [{"rule": "a", "text": "b"}, {"rule": "c", "text": "d"}],
             "review": {"kind": "full"},
@@ -323,6 +324,15 @@ fn any_other_decision_passes_unchanged() {
     let covered =
         r#"{"decision":"bring_in_base","reasons":[{"rule":"a","text":"b"}],"review":null}"#;
     assert_eq!(check(&draft, &run(covered)).floor, []);
+    // fix_round false is the same as a field that is left out, and only true or false is one.
+    let no_round = r#"{"decision":"refuse","reasons":[{"rule":"a","text":"b"}],"fix_round":false}"#;
+    let checked = check(&draft, &run(no_round));
+    assert_eq!(checked.floor, []);
+    assert!(!checked.decision.fix_round);
+    let wrong = r#"{"decision":"refuse","reasons":[{"rule":"a","text":"b"}],"fix_round":"yes"}"#;
+    assert!(check(&draft, &run(wrong)).floor[0]
+        .message
+        .contains("`fix_round` must be true or false"));
 }
 
 // --- the rules' answer -------------------------------------------------------------------

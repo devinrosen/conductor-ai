@@ -2071,9 +2071,9 @@ does, it takes a place in the built-in `external` pool (#4274). The pool has no 
 a place at once, and nobody waits for one. It only shows who waits on what.
 
 - **Which steps.** The pipeline base's checks waits: `wait-for-merged-checks`, `wait-for-ci-merged-checks` and
-  `wait-for-refused-checks` (merge-prepared), `wait-for-pr-checks`, `wait-for-pending-checks`,
+  `wait-for-refused-checks` (merge-prepared), `wait-for-pending-checks`,
   `wait-for-device-checks`, `wait-for-fix-checks`, `wait-for-note-fix-checks`,
-  `wait-for-rereview-checks`, `wait-for-start-conflict-checks`, `wait-for-acceptance-checks`
+  `wait-for-rereview-checks`, `wait-for-acceptance-checks`
   and `wait-for-criterion-checks` (prepare-merge), `wait-for-fixed-checks` and
   `wait-for-fixed-criterion-checks` (reverify-acceptance-fix), `wait-for-approval-checks`
   (ci-at-approval) and `wait-for-release-checks` (release), and the waits for CI's results

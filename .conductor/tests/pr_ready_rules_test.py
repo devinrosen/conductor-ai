@@ -390,6 +390,21 @@ class TheFindings(RulesTest):
             "; blocking: reviewer (no file), reviewer a b:7, review-security c",
         )
 
+    def test_a_finding_an_agent_may_fix_gets_the_fix_round_4655(self) -> None:
+        got = self.refuses(blocked([finding("src/a.rs")]), "review_all_clear")
+        self.assertIs(got.get("fix_round"), True)
+
+    def test_no_fix_round_when_nothing_is_left_to_fix_4655(self) -> None:
+        self.assertNotIn("fix_round", self.ready(blocked(acceptance=accepted())))
+        self.assertNotIn("fix_round", self.refuses(blocked([]), "review_all_clear"))
+
+    def test_no_fix_round_for_findings_the_gate_asks_about_4655(self) -> None:
+        got = self.ready(blocked([removed_test()], earlier_acceptances=[None], request__ask_sign_off=True))
+        self.assertNotIn("fix_round", got)
+        # Without ask_sign_off nobody is asked, so a removed-test finding is a finding to fix.
+        got = self.refuses(blocked([removed_test()]), "review_all_clear")
+        self.assertIs(got.get("fix_round"), True)
+
     def test_accepted_findings_pass(self) -> None:
         self.ready(
             blocked(acceptance=accepted()), "reviewed on aaaaaaa, its findings accepted by devin"
@@ -731,21 +746,25 @@ class TheBase(RulesTest):
             "branch conflicts with main; run rebase-and-fix",
         )
         self.refuses(
-            blocked(base=self.CONFLICTS, acceptance=accepted()),
+            blocked(base=self.CONFLICTS, acceptance=accepted(), request__auto_rereview=False),
             "base_contained",
-            "branch conflicts with main; run rebase-and-fix; the accepted findings don't cover a "
-            "conflict resolved by an agent, run iterate-pr",
+            "branch conflicts with main; run rebase-and-fix",
         )
 
-    def test_accepted_removed_tests_can_be_asked_about_again(self) -> None:
-        document = blocked(
-            [removed_test()],
-            base=self.CONFLICTS,
-            acceptance=accepted(),
-            request__ask_sign_off=True,
-        )
-        got = self.check(document, "bring_in_base", "base_contained")
-        self.assertEqual(got["review"], {"kind": "resolution", "since": HEAD})
+    def test_accepted_findings_do_not_keep_an_agent_from_resolving_a_conflict_4655(self) -> None:
+        for findings in ([finding()], [removed_test()], [finding(), removed_test()]):
+            for ask in (False, True):
+                changes: Json = {"acceptance": accepted(), "request__ask_sign_off": ask}
+                document = blocked(findings, base=self.CONFLICTS, **changes)
+                got = self.check(document, "bring_in_base", "base_contained")
+                self.assertEqual(got["review"], {"kind": "resolution", "since": HEAD})
+                # The acceptance covers a plain merge, so that needs no review.
+                got = self.check(
+                    blocked(findings, base=self.BEHIND, **changes),
+                    "bring_in_base",
+                    "base_contained",
+                )
+                self.assertIsNone(got["review"])
 
     def test_githubs_report_of_a_conflict_4075(self) -> None:
         """#4075: a merge is tried where one is allowed, and GitHub's report decides elsewhere."""
