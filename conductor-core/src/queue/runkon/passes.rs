@@ -638,7 +638,9 @@ impl QueueDriver {
         now: DateTime<Utc>,
         _report: &mut DriverReport,
     ) -> HostResult<()> {
-        forget_gone_commands(conn, now).map(|_| ()).map_err(host_error)
+        forget_gone_commands(conn, now)
+            .map(|_| ())
+            .map_err(host_error)
     }
 
     /// Act on the base check in flight, if any, and start no other. False once there is none: a

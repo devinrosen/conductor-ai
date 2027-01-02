@@ -979,7 +979,9 @@ mod tests {
             let pools = list["pools"].as_array().unwrap().iter();
             let mut holders = pools.flat_map(|pool| pool["holders"].as_array().unwrap());
             let found = holders.find(|h| h["holder"]["id"] == id.as_str());
-            found.cloned().unwrap_or_else(|| panic!("no holder {id}: {list}"))
+            found
+                .cloned()
+                .unwrap_or_else(|| panic!("no holder {id}: {list}"))
         };
 
         let tool: Value = serde_json::from_str(&text(&tool_queue_pool_list(&c))).unwrap();

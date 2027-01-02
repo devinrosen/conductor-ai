@@ -547,7 +547,9 @@ impl Db {
         for (side, has_place) in [("holders", true), ("waiters", false)] {
             let entries = pool[side].as_array().cloned().unwrap_or_default();
             let is_it = |e: &serde_json::Value| {
-                ["id", "run_id", "item_id"].iter().any(|k| e["holder"][*k] == id)
+                ["id", "run_id", "item_id"]
+                    .iter()
+                    .any(|k| e["holder"][*k] == id)
             };
             if let Some(entry) = entries.into_iter().find(is_it) {
                 return (entry, has_place);
@@ -558,7 +560,9 @@ impl Db {
 
     /// The row kept for the holder `id`.
     fn row_of(&self, id: &str) -> Option<PoolCommand> {
-        pool_commands::commands_of(&self.conn, &[id]).unwrap().remove(id)
+        pool_commands::commands_of(&self.conn, &[id])
+            .unwrap()
+            .remove(id)
     }
 }
 
@@ -609,7 +613,10 @@ fn a_command_in_a_queue_items_run_has_its_item_and_command_waiting_and_holding()
     assert_eq!(holding["item_id"], item.as_str(), "{holding}");
     assert_eq!(holding["command"], want, "{holding}");
     // Renewing the place keeps them.
-    assert_eq!(ticket.keep_when(after(later, 20), true).unwrap(), Kept::Kept);
+    assert_eq!(
+        ticket.keep_when(after(later, 20), true).unwrap(),
+        Kept::Kept
+    );
     let (renewed, _) = db.entry_of(&id, after(later, 20));
     assert_eq!(renewed["command"], want);
     assert_eq!(renewed["item_id"], item.as_str());
@@ -702,7 +709,11 @@ fn runs_and_queue_items_have_no_command_and_a_command_without_a_row_has_null() {
     }
     // A command an older conductor started: nothing is known about it.
     let (older, _) = db.entry_of(older.id(), now);
-    assert_eq!(older.get("command"), Some(&serde_json::Value::Null), "{older}");
+    assert_eq!(
+        older.get("command"),
+        Some(&serde_json::Value::Null),
+        "{older}"
+    );
     assert!(older.get("item_id").is_none(), "{older}");
 }
 
@@ -768,7 +779,11 @@ fn a_killed_commands_row_goes_once_its_lease_ran_out_and_the_cleanup_ran() {
     assert_eq!(start(&mut next, later), Turn::HasPlace);
     assert_eq!(db.row_of(&killed_id), None, "the poll forgot it");
     assert!(db.row_of(&holder_id(&next)).is_some());
-    assert_eq!(db.row_of("01ABOUTTOASK"), None, "older than the lease by then");
+    assert_eq!(
+        db.row_of("01ABOUTTOASK"),
+        None,
+        "older than the lease by then"
+    );
 
     pool_commands::record(&db.conn, "01ABOUTTOASK", &command, later).unwrap();
     assert_eq!(forget_gone_commands(&db.conn, after(later, 30)).unwrap(), 0);

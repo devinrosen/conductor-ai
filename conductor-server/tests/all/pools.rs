@@ -732,7 +732,10 @@ async fn the_pool_list_says_which_run_and_item_a_command_is_for() {
     let fixture = fx::seed_at(&conn, now);
     fx::pools_at(&conn, &fixture, now);
     let item = fixture.item(fx::RUNNING).to_string();
-    let run = conductor_core::queue::get_item(&conn, &item).unwrap().workflow_run_id.unwrap();
+    let run = conductor_core::queue::get_item(&conn, &item)
+        .unwrap()
+        .workflow_run_id
+        .unwrap();
     let state = AppState::new(conn, Config::default(), path.clone(), 64);
     let db = Db {
         dir,
@@ -760,7 +763,9 @@ async fn the_pool_list_says_which_run_and_item_a_command_is_for() {
         let pools = list["pools"].as_array().unwrap().iter();
         let mut holders = pools.flat_map(|pool| pool["holders"].as_array().unwrap());
         let found = holders.find(|h| h["holder"]["id"] == id.as_str());
-        found.cloned().unwrap_or_else(|| panic!("no holder {id}: {list}"))
+        found
+            .cloned()
+            .unwrap_or_else(|| panic!("no holder {id}: {list}"))
     };
 
     let addr = db.serve(&[], None).await;

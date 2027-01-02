@@ -391,7 +391,9 @@ fn add_command(openapi: &mut utoipa::openapi::OpenApi) {
         return;
     };
     let command = AnyOfBuilder::new()
-        .item(Ref::from_schema_name(conductor_core::queue::pool_commands::PoolCommand::name()))
+        .item(Ref::from_schema_name(
+            conductor_core::queue::pool_commands::PoolCommand::name(),
+        ))
         .item(ObjectBuilder::new().schema_type(Type::Null))
         .description(Some(
             "For a holder of `kind` `process` only, a command started with `conductor queue pool \
@@ -1778,7 +1780,10 @@ mod tests {
         let schemas = &doc["components"]["schemas"];
         let command = &schemas["HolderView"]["properties"]["command"];
         let shapes = command["anyOf"].as_array().expect("command is an anyOf");
-        assert_eq!(shapes[0]["$ref"], "#/components/schemas/PoolCommand", "{command}");
+        assert_eq!(
+            shapes[0]["$ref"], "#/components/schemas/PoolCommand",
+            "{command}"
+        );
         assert_eq!(shapes[1]["type"], "null", "{command}");
         assert!(command["description"].as_str().unwrap().contains("process"));
         for field in ["program", "purpose", "run_id", "step"] {
