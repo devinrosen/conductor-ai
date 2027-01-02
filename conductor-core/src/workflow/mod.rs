@@ -66,13 +66,6 @@ pub use batch_validate::{
 // Re-export all public types and functions to preserve existing import paths.
 pub use constants::{STEP_ROLE_FOREACH, STEP_ROLE_WORKFLOW};
 pub use runkon_flow::constants::FLOW_OUTPUT_INSTRUCTION;
-/// Returns the list of variable keys that the workflow engine injects automatically
-/// from run context (ticket and repo metadata, plus `workflow_run_id`).
-///
-/// Use this instead of importing `ENGINE_INJECTED_KEYS` directly.
-pub fn injected_variable_keys() -> &'static [&'static str] {
-    engine_keys::ENGINE_INJECTED_KEYS
-}
 
 pub use coordinator::{
     apply_workflow_input_defaults, check_required_workflow_inputs, create_pending_run,
@@ -102,10 +95,10 @@ pub use manager::failure_chain::{
 };
 pub(crate) use manager::failure_chain::{run_errors, runs_stopped_by_a_rejection};
 pub use manager::fan_out::{
-    cancel_fan_out_items, get_existing_fan_out_item_ids, get_fan_out_items,
-    get_fan_out_items_for_steps, insert_fan_out_item, insert_fan_out_item_with_context,
-    refresh_fan_out_counters, reset_running_items_without_child_run, set_fan_out_total,
-    skip_fan_out_items_by_item_ids, update_fan_out_item_running, update_fan_out_item_terminal,
+    cancel_fan_out_items, get_existing_fan_out_item_ids, get_fan_out_items, insert_fan_out_item,
+    insert_fan_out_item_with_context, refresh_fan_out_counters,
+    reset_running_items_without_child_run, set_fan_out_total, skip_fan_out_items_by_item_ids,
+    update_fan_out_item_running, update_fan_out_item_terminal,
 };
 pub use manager::gate_plan::{
     read_gate_plan, resolve_gate_plan_target, GatePlan, GatePlanTarget, GATE_PLAN_MAX_BYTES,
@@ -129,22 +122,20 @@ pub use manager::queries::{
     active_run_counts_by_repo, count_running_root_runs, effective_run_statuses,
     find_step_by_name_and_iteration, find_waiting_gate, find_waiting_gates_for_runs,
     get_active_chain_for_run, get_active_run_for_worktree, get_active_steps_for_runs,
-    get_completed_run_timelines, get_current_step_attempts_for_runs, get_list_steps_for_runs,
-    get_plan_estimates_for_runs, get_progress_steps_for_runs, get_step_by_id,
-    get_step_summaries_and_attempts_for_runs, get_step_summaries_for_runs, get_steps_for_runs,
+    get_completed_run_timelines, get_list_steps_for_runs, get_plan_estimates_for_runs,
+    get_progress_steps_for_runs, get_step_by_id, get_step_summaries_for_runs, get_steps_for_runs,
     get_workflow_run, get_workflow_run_ids_for_agent_runs, get_workflow_run_status,
     get_workflow_spike_baseline, get_workflow_spike_baseline_at, get_workflow_steps,
-    is_run_cancelled, is_workflow_cancelled, list_active_non_worktree_workflow_runs,
-    list_active_workflow_runs, list_active_workflow_runs_for_repo, list_all_waiting_gate_steps,
-    list_all_workflow_runs, list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
-    list_pending_usage_resumes, list_root_workflow_runs, list_runs_by_status, list_workflow_runs,
+    is_run_cancelled, is_workflow_cancelled, list_active_workflow_runs,
+    list_active_workflow_runs_for_repo, list_all_waiting_gate_steps, list_all_workflow_runs,
+    list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
+    list_pending_usage_resumes, list_runs_by_status, list_workflow_runs,
     list_workflow_runs_by_repo_id, list_workflow_runs_by_repo_id_filtered,
     list_workflow_runs_filtered, list_workflow_runs_filtered_paginated,
-    list_workflow_runs_for_repo, list_workflow_runs_for_scope, list_workflow_runs_for_worktree,
-    list_workflow_runs_page, list_workflow_runs_paginated, load_workflow_histories,
-    load_workflow_history, plan_estimates_of_steps, resolve_run_context, run_list_slugs,
-    ticket_search_text, HistoriesAndWaits, HistoryKey, ListSteps, RunListFlags, RunListSlugs,
-    WorkflowRunListFilter,
+    list_workflow_runs_for_scope, list_workflow_runs_for_worktree, list_workflow_runs_page,
+    list_workflow_runs_paginated, load_workflow_histories, load_workflow_history,
+    plan_estimates_of_steps, resolve_run_context, run_list_slugs, ticket_search_text,
+    HistoriesAndWaits, HistoryKey, ListSteps, RunListFlags, RunListSlugs, WorkflowRunListFilter,
 };
 pub(crate) use manager::queries::{
     approved_gate_root_runs, failed_root_runs_since, get_last_failed_steps,
@@ -210,9 +201,8 @@ pub use smoke::{
     SmokeResult, SmokeStop, SmokeStopKind, SmokeStopPoint, UnresolvedEnvInput, SMOKE_REASON_PREFIX,
 };
 pub use step_attempts::{
-    compute_step_attempts, run_definition_snapshot, step_attempts_for_run,
-    step_attempts_for_run_or_empty, step_attempts_for_steps, step_attempts_from_snapshot,
-    step_attempts_or_empty, AttemptKind, RetryAttempt, StepAttempt,
+    compute_step_attempts, run_definition_snapshot, step_attempts_for_steps,
+    step_attempts_from_snapshot, step_attempts_or_empty, AttemptKind, RetryAttempt, StepAttempt,
 };
 pub use step_delay::{
     running_scripts, DelayLevel, LimitSource, RunningStep, StepDelay, StepLimit, StepLimits,

@@ -17,14 +17,14 @@ use crate::state::AppState;
 /// Stream live events, as server-sent events.
 ///
 /// Each message has an event name and a JSON `data` line, `{"event": <name>, "data": {…}}`. The
-/// names are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,
-/// `workflow_step_status_changed`, `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`,
-/// `queue_changed`, `pools_changed`, `milestones_changed`, `idle_changed` and `repos_changed`.
+/// names are `feedback_requested`, `workflow_run_status_changed`, `workflow_step_status_changed`,
+/// `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`, `queue_changed`,
+/// `pools_changed`, `milestones_changed`, `idle_changed` and `repos_changed`.
 ///
 /// `feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as
-/// `GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A
-/// gate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is
-/// asked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and
+/// `GET /api/needs-you` gives it, such as `merge_sign_off` (always `permission` for feedback: a
+/// Claude session's permission request). A gate that waits on a resource (`pr_checks`,
+/// `quality_gate`) has a `null` `kind`: nobody is asked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and
 /// `pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.
 ///
 /// `milestones_changed` says when to fetch `/api/milestones` again: a sync with GitHub found

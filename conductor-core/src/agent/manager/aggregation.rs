@@ -159,41 +159,6 @@ impl<'a> AgentManager<'a> {
         Ok(phases)
     }
 
-    /// Returns cumulative completed-run token totals per worktree. Workflow rollup rows are
-    /// left out (see [`crate::usage::counted_agent_run`]); their steps are counted.
-    ///
-    /// Only `completed` runs are included so the caller can safely add live-run
-    /// tokens on top without double-counting.
-    ///
-    /// Returns `worktree_id -> (total_input_tokens, total_output_tokens)`.
-    pub fn totals_by_worktree(&self) -> Result<HashMap<String, (i64, i64)>> {
-        let sql = format!(
-            "SELECT a.worktree_id, \
-                    COALESCE(SUM(a.input_tokens), 0) AS total_input_tokens, \
-                    COALESCE(SUM(a.output_tokens), 0) AS total_output_tokens \
-             FROM agent_runs a \
-             WHERE a.status = 'completed' \
-               AND a.worktree_id IS NOT NULL \
-               AND {} \
-             GROUP BY a.worktree_id",
-            crate::usage::counted_agent_run("a")
-        );
-        let mut stmt = self.conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>("worktree_id")?,
-                row.get::<_, i64>("total_input_tokens")?,
-                row.get::<_, i64>("total_output_tokens")?,
-            ))
-        })?;
-        let mut map = HashMap::new();
-        for row in rows {
-            let (wt_id, input, output) = row?;
-            map.insert(wt_id, (input, output));
-        }
-        Ok(map)
-    }
-
     /// Returns counts of active agent runs (running / waiting_for_feedback / idle) per repo_id.
     /// Repos with no active runs are absent from the map.
     pub fn active_run_counts_by_repo(&self) -> Result<HashMap<String, ActiveAgentCounts>> {
@@ -233,82 +198,6 @@ mod tests {
     use super::super::AgentManager;
 
     #[test]
-    fn test_totals_by_worktree_empty() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        let totals = mgr.totals_by_worktree().unwrap();
-        assert!(totals.is_empty());
-    }
-
-    #[test]
-    fn test_totals_by_worktree() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        // Two completed runs on w1
-        let run1 = mgr.create_run(Some("w1"), "Task 1", None).unwrap();
-        mgr.update_run_completed(
-            &run1.id,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(1000),
-            Some(500),
-            None,
-            None,
-        )
-        .unwrap();
-
-        let run2 = mgr.create_run(Some("w1"), "Task 2", None).unwrap();
-        mgr.update_run_completed(
-            &run2.id,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(600),
-            Some(300),
-            None,
-            None,
-        )
-        .unwrap();
-
-        // One completed run on w2
-        let run3 = mgr.create_run(Some("w2"), "Task 3", None).unwrap();
-        mgr.update_run_completed(
-            &run3.id,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(400),
-            Some(200),
-            None,
-            None,
-        )
-        .unwrap();
-
-        // A running (non-completed) run on w1 — must NOT be included
-        let _run4 = mgr.create_run(Some("w1"), "In progress", None).unwrap();
-
-        let totals = mgr.totals_by_worktree().unwrap();
-        assert_eq!(totals.len(), 2);
-
-        let (in1, out1) = totals["w1"];
-        assert_eq!(in1, 1600);
-        assert_eq!(out1, 800);
-
-        let (in2, out2) = totals["w2"];
-        assert_eq!(in2, 400);
-        assert_eq!(out2, 200);
-    }
-
-    #[test]
     fn test_active_run_counts_by_repo() {
         let conn = setup_db();
         let mgr = AgentManager::new(&conn);
@@ -321,9 +210,12 @@ mod tests {
         let _run1 = mgr.create_run(Some("w1"), "Task 1", None).unwrap();
         let _run2 = mgr.create_run(Some("w1"), "Task 2", None).unwrap();
         let run3 = mgr.create_run(Some("w2"), "Task 3", None).unwrap();
-        // Set run3 to waiting_for_feedback via request_feedback
-        mgr.request_feedback(&run3.id, "What should I do?", None)
-            .unwrap();
+        // Set run3 to waiting_for_feedback
+        conn.execute(
+            "UPDATE agent_runs SET status = 'waiting_for_feedback' WHERE id = ?1",
+            [&run3.id],
+        )
+        .unwrap();
 
         // Also create a completed run — should not appear in counts
         let run4 = mgr.create_run(Some("w1"), "Task 4", None).unwrap();
@@ -774,8 +666,6 @@ mod tests {
         assert_eq!(ticket.total_duration_ms, 3500);
         assert_eq!(ticket.total_input_tokens, 350);
         assert_eq!(ticket.total_output_tokens, 35);
-
-        assert_eq!(mgr.totals_by_worktree().unwrap()["w1"], (350, 35));
 
         let phases = mgr.worktree_cost_phases("w1").unwrap();
         assert_eq!(

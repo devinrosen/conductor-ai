@@ -3,23 +3,13 @@ use std::process::Command;
 use rusqlite::Connection;
 
 use super::manager::AgentManager;
-use super::status::{AgentRunStatus, FeedbackStatus};
+use super::status::AgentRunStatus;
 use crate::config::Config;
 use crate::tickets::TicketSyncer;
 use crate::worktree::WorktreeManager;
 
 /// Prefix used for the parent run prompt when launching a PR review swarm.
 pub const PR_REVIEW_SWARM_PROMPT_PREFIX: &str = "PR review swarm";
-
-/// Standard feedback protocol appended to every agent prompt.
-///
-/// Defined once here so both the ephemeral and worktree code paths use the
-/// exact same wording — a single edit propagates everywhere.
-const FEEDBACK_PROTOCOL: &str = "**Feedback protocol:** If you need human input to continue \
-     (e.g. a decision, clarification, or approval), output \
-     `[NEEDS_FEEDBACK] <your question>` as a standalone line. \
-     The conductor will pause your run and surface the question to \
-     the user. When they respond, your run will resume with their answer.";
 
 /// Run `git log --oneline -10` in `worktree_path` and return the commit lines.
 ///
@@ -45,8 +35,8 @@ fn git_recent_commits(worktree_path: &str) -> Vec<String> {
 /// Build a startup context block to prepend to the agent prompt.
 ///
 /// Pulls worktree info, linked ticket, recent commits, and prior run summaries
-/// from the database. Always includes the feedback protocol so agents know how
-/// to request human input mid-run.
+/// from the database. Empty when there is nothing to say: an ephemeral run outside a git
+/// repository.
 pub fn build_startup_context(
     conn: &Connection,
     config: &Config,
@@ -58,13 +48,12 @@ pub fn build_startup_context(
 
     // For ephemeral runs (no worktree), skip worktree-specific context
     let Some(wt_id) = worktree_id else {
-        // Still include commits + feedback protocol below
+        // Only the commits.
         let commit_lines = git_recent_commits(worktree_path);
         if !commit_lines.is_empty() {
             let formatted: Vec<String> = commit_lines.iter().map(|l| format!("- {l}")).collect();
             sections.push(format!("**Recent commits:**\n{}", formatted.join("\n")));
         }
-        sections.push(FEEDBACK_PROTOCOL.to_string());
         return sections.join("\n\n---\n\n");
     };
 
@@ -105,30 +94,6 @@ pub fn build_startup_context(
                     last_run.status, truncated
                 ));
             }
-
-            // Include feedback Q&A from the prior run
-            if let Ok(feedback_list) = mgr.list_feedback_for_run(&last_run.id) {
-                let responded: Vec<_> = feedback_list
-                    .iter()
-                    .filter(|f| f.status == FeedbackStatus::Responded && f.response.is_some())
-                    .collect();
-                if !responded.is_empty() {
-                    let lines: Vec<String> = responded
-                        .iter()
-                        .map(|f| {
-                            format!(
-                                "- **Q:** {}\n  **A:** {}",
-                                f.prompt,
-                                f.response.as_deref().unwrap_or("")
-                            )
-                        })
-                        .collect();
-                    sections.push(format!(
-                        "**Feedback from prior run:**\n{}",
-                        lines.join("\n")
-                    ));
-                }
-            }
         }
     }
 
@@ -142,9 +107,9 @@ pub fn build_startup_context(
         ));
     }
 
-    // Always include the feedback protocol so agents know how to request input.
-    sections.push(FEEDBACK_PROTOCOL.to_string());
-
+    if sections.is_empty() {
+        return String::new();
+    }
     format!("## Session Context\n\n{}", sections.join("\n\n"))
 }
 
@@ -164,12 +129,9 @@ mod tests {
     fn test_build_startup_context_ephemeral_no_commits() {
         let conn = setup_conn();
         // Ephemeral run (no worktree_id). Use a non-git path so git_recent_commits
-        // returns empty — only the feedback protocol section should be present.
+        // returns empty — nothing is left to say.
         let ctx = build_startup_context(&conn, &Config::default(), None, "run-1", "/tmp");
-        assert!(
-            ctx.contains("[NEEDS_FEEDBACK]"),
-            "feedback protocol must be included"
-        );
+        assert_eq!(ctx, "");
         // No worktree/ticket sections for ephemeral runs.
         assert!(!ctx.contains("**Worktree:**"));
         assert!(!ctx.contains("**Ticket:**"));
@@ -184,7 +146,6 @@ mod tests {
         // "w1" is the test worktree with branch "feat/test" (from setup_db).
         let ctx = build_startup_context(&conn, &Config::default(), Some("w1"), &run.id, "/tmp");
         assert!(ctx.contains("**Worktree:** feat/test"));
-        assert!(ctx.contains("[NEEDS_FEEDBACK]"));
         // No ticket linked in the test fixture.
         assert!(!ctx.contains("**Ticket:**"));
     }
@@ -327,5 +288,92 @@ mod tests {
         assert!(ctx.contains(&"x".repeat(500)));
         assert!(ctx.contains('…'));
         assert!(!ctx.contains(&"x".repeat(501)));
+    }
+
+    /// What would tell an agent that it can ask a person and wait for the answer. Spelled in
+    /// pieces, so that a search of the sources for the marker finds only the test that an agent
+    /// printing it goes on (#4829).
+    const ASKS_TO_WAIT: [&str; 4] = [
+        concat!("[NEEDS", "_"),
+        "Feedback protocol",
+        concat!("conductor_submit", "_agent"),
+        "pause your run",
+    ];
+
+    fn tells_it_can_ask(text: &str) -> Option<&'static str> {
+        ASKS_TO_WAIT.into_iter().find(|s| text.contains(s))
+    }
+
+    /// Every file under `dir`, recursively.
+    fn files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files_under(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn no_prompt_conductor_builds_tells_an_agent_it_can_ask_and_wait() {
+        let conn = setup_conn();
+        let mgr = AgentManager::new(&conn);
+
+        // A prior run of the worktree with an answered question, as agents asked before 0.56.0.
+        let prior = mgr.create_run(Some("w1"), "do the thing", None).unwrap();
+        mgr.update_run_completed(
+            &prior.id,
+            None,
+            Some("Prior run finished."),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO feedback_requests (id, run_id, prompt, response, status, created_at, \
+             responded_at, feedback_type) VALUES ('fb1', ?1, 'Which base?', 'main', 'responded', \
+             '2026-12-30T10:00:00Z', '2026-12-30T10:01:00Z', 'text')",
+            [&prior.id],
+        )
+        .unwrap();
+        let current = mgr.create_run(Some("w1"), "follow-up", None).unwrap();
+
+        // Outside a git repository: a commit subject may name the marker.
+        let worktree =
+            build_startup_context(&conn, &Config::default(), Some("w1"), &current.id, "/tmp");
+        let ephemeral = build_startup_context(&conn, &Config::default(), None, "run-1", "/tmp");
+        assert!(worktree.contains("Prior run finished."), "{worktree}");
+        for ctx in [&worktree, &ephemeral] {
+            assert_eq!(tells_it_can_ask(ctx), None, "{ctx}");
+            assert!(!ctx.contains("Which base?"), "{ctx}");
+        }
+
+        // The prompts, agents and templates that conductor's workflows give agents.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let mut files = Vec::new();
+        for dir in [
+            ".conductor/agents",
+            ".conductor/prompts",
+            "pipeline/base-overrides/prompts",
+            "conductor-core/templates",
+        ] {
+            files_under(&root.join(dir), &mut files);
+        }
+        assert!(files.len() > 10, "{files:?}");
+        for file in files {
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            assert_eq!(tells_it_can_ask(&text), None, "{}", file.display());
+        }
     }
 }

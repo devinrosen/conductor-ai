@@ -13,7 +13,7 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 |---|---|---|---|---|---|
 | GET | `/api/agent/runs` | List the agent runs of all repos, newest first: 50 by default and at most 500. | reads | `machine` or `person` | this machine only |
 | GET | `/api/agent/runs/{id}` | Get one agent run. | reads | `machine` or `person` | this machine only |
-| GET | `/api/agent/runs/{id}/feedback` | List the questions an agent run has asked, with their answers. | reads | `machine` or `person` | this machine only |
+| GET | `/api/agent/runs/{id}/feedback` | List an agent run's feedback requests, with their answers. | reads | `machine` or `person` | this machine only |
 | GET | `/api/agent/runs/{id}/timeline` | Show where an agent run's time goes. | reads | `machine` or `person` | this machine only |
 | GET | `/api/caller` | Say which key the caller holds, and its role. | reads | `machine` or `person` | this machine only |
 | GET | `/api/debug/timings` | What the requests since the server started cost, per route, and who asked. | reads | `machine` or `person` | this machine only |
@@ -77,7 +77,6 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | GET | `/api/workflows/runs/{id}/steps` | List a workflow run's steps, with their attempt numbers. | reads | `machine` or `person` | this machine only |
 | GET | `/api/workflows/runs/{id}/steps/{step_name}/log` | Read the log of a workflow run's step. | reads | `machine` or `person` | this machine only |
 | GET | `/api/worktrees/{id}` | Get one worktree. | reads | `machine` or `person` | this machine only |
-| POST | `/api/worktrees/{id}/agent/feedback/{feedback_id}/respond` | Answer an agent's pending question, which resumes the agent. | **changes** | `person` | **no one** |
 | GET | `/health` | Check that the server is up, and which build it is. | reads | no key | anyone who can reach the server |
 
 ## Error codes

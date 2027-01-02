@@ -12,11 +12,11 @@ use crate::queue::readiness::{ORIGIN_GITHUB_BODY, ORIGIN_GITHUB_RELATION};
 use crate::repo::slug_by_id;
 use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
 
-use super::query::{map_ticket_row, query_dep_pairs, TICKET_COLS, TICKET_COLS_BARE};
+use super::query::{map_ticket_row, TICKET_COLS, TICKET_COLS_BARE};
 use super::unresolved::{self, BlockerRef, UnresolvedBlocker, UnresolvedCause};
 use super::{
-    ticket_not_found, ReadyTicket, Ticket, TicketDependencies, TicketFilter, TicketInput,
-    TicketLabel, VALID_TICKET_STATES,
+    ticket_not_found, ReadyTicket, Ticket, TicketFilter, TicketInput, TicketLabel,
+    VALID_TICKET_STATES,
 };
 
 pub struct TicketSyncer<'a> {
@@ -666,17 +666,6 @@ impl<'a> TicketSyncer<'a> {
         )
     }
 
-    /// Return the most recent `synced_at` timestamp for tickets in a repo.
-    /// Returns `None` when no tickets exist for the repo (i.e. never synced).
-    pub fn latest_synced_at(&self, repo_id: &str) -> Result<Option<String>> {
-        let ts: Option<String> = self.conn.query_row(
-            "SELECT MAX(synced_at) AS max_synced_at FROM tickets WHERE repo_id = :repo_id",
-            named_params! { ":repo_id": repo_id },
-            |row| row.get("max_synced_at"),
-        )?;
-        Ok(ts)
-    }
-
     /// List tickets, optionally filtered by repo.
     ///
     /// Results are sorted by issue number descending (highest first).
@@ -1074,29 +1063,6 @@ impl<'a> TicketSyncer<'a> {
         )
     }
 
-    /// Fetch all label rows grouped by ticket_id.
-    /// Returns a `HashMap<ticket_id, Vec<TicketLabel>>` in a single query,
-    /// avoiding N+1 per-ticket queries.
-    pub fn get_all_labels(&self) -> Result<HashMap<String, Vec<TicketLabel>>> {
-        let all = query_collect(
-            self.conn,
-            "SELECT ticket_id, label, color FROM ticket_labels ORDER BY ticket_id, label",
-            [],
-            |row| {
-                Ok(TicketLabel {
-                    ticket_id: row.get("ticket_id")?,
-                    label: row.get("label")?,
-                    color: row.get("color")?,
-                })
-            },
-        )?;
-        let mut map: HashMap<String, Vec<TicketLabel>> = HashMap::new();
-        for lbl in all {
-            map.entry(lbl.ticket_id.clone()).or_default().push(lbl);
-        }
-        Ok(map)
-    }
-
     /// The tickets that block `ticket_id`, each with the origin of its edge
     /// (`declared`, `github_relation` or `github_body`), ordered by source id.
     pub fn get_blocker_origins(&self, ticket_id: &str) -> Result<Vec<(Ticket, String)>> {
@@ -1111,32 +1077,6 @@ impl<'a> TicketSyncer<'a> {
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
-    }
-
-    /// Batch-loads dependencies for all tickets in two queries (one per dep_type).
-    /// Returns `ticket_id → TicketDependencies`. Used by the TUI background
-    /// poller to avoid N+1 queries.
-    pub fn get_all_dependencies(&self) -> Result<HashMap<String, TicketDependencies>> {
-        let blocks_rows = query_dep_pairs(self.conn, "blocks")?;
-        let parent_rows = query_dep_pairs(self.conn, "parent_of")?;
-
-        let mut map: HashMap<String, TicketDependencies> = HashMap::new();
-
-        // blocks_rows: (from_id=blocker, to_id=blocked, from_ticket=blocker, to_ticket=blocked)
-        // → to_id's blocked_by list gets the blocker; from_id's blocks list gets the blocked
-        for (from_id, to_id, from_ticket, to_ticket) in blocks_rows {
-            map.entry(to_id).or_default().blocked_by.push(from_ticket);
-            map.entry(from_id).or_default().blocks.push(to_ticket);
-        }
-
-        // parent_rows: (from_id=parent, to_id=child, from_ticket=parent, to_ticket=child)
-        // → to_id's parent gets the parent ticket; from_id's children list gets the child
-        for (from_id, to_id, from_ticket, to_ticket) in parent_rows {
-            map.entry(to_id).or_default().parent = Some(from_ticket);
-            map.entry(from_id).or_default().children.push(to_ticket);
-        }
-
-        Ok(map)
     }
 
     /// Batch-loads `blocks` edges for a specific set of ticket IDs.

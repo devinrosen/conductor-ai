@@ -146,68 +146,6 @@ crate::impl_sql_enum!(StepStatus);
 /// Default error message used when the agent reports an error without a message.
 pub const DEFAULT_AGENT_ERROR_MSG: &str = "Claude reported an error";
 
-/// Protocol marker that agents emit to request human feedback.
-pub const FEEDBACK_MARKER: &str = "[NEEDS_FEEDBACK] ";
-
-/// Maximum allowed length (in bytes) for feedback prompts and responses.
-pub const FEEDBACK_MAX_LEN: usize = 10_240; // 10 KB
-
-/// If `text` is a feedback request line, return the prompt portion.
-pub fn parse_feedback_marker(text: &str) -> Option<&str> {
-    text.strip_prefix(FEEDBACK_MARKER)
-}
-
-/// Parsed result of a `[NEEDS_FEEDBACK]` marker that may contain structured JSON.
-#[derive(Debug, Clone)]
-pub struct ParsedFeedbackMarker {
-    pub prompt: String,
-    pub feedback_type: FeedbackType,
-    pub options: Option<Vec<super::types::FeedbackOption>>,
-    pub timeout_secs: Option<i64>,
-}
-
-/// Parse a `[NEEDS_FEEDBACK]` line into a structured result.
-///
-/// If the text after the marker is valid JSON with a `type` field, it is treated
-/// as a structured feedback request. Otherwise it is treated as plain text
-/// (backward-compatible).
-pub fn parse_feedback_marker_structured(text: &str) -> Option<ParsedFeedbackMarker> {
-    let payload = text.strip_prefix(FEEDBACK_MARKER)?;
-    let trimmed = payload.trim();
-
-    // Try to parse as structured JSON
-    if trimmed.starts_with('{') {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if let Some(type_str) = v.get("type").and_then(|t| t.as_str()) {
-                let feedback_type = type_str.parse::<FeedbackType>().unwrap_or_default();
-                let prompt = v
-                    .get("prompt")
-                    .and_then(|p| p.as_str())
-                    .unwrap_or(payload)
-                    .to_string();
-                let options: Option<Vec<super::types::FeedbackOption>> = v
-                    .get("options")
-                    .and_then(|o| serde_json::from_value(o.clone()).ok());
-                let timeout_secs = v.get("timeout_secs").and_then(|t| t.as_i64());
-                return Some(ParsedFeedbackMarker {
-                    prompt,
-                    feedback_type,
-                    options,
-                    timeout_secs,
-                });
-            }
-        }
-    }
-
-    // Plain text fallback
-    Some(ParsedFeedbackMarker {
-        prompt: payload.to_string(),
-        feedback_type: FeedbackType::Text,
-        options: None,
-        timeout_secs: None,
-    })
-}
-
 /// Status of a human-in-the-loop feedback request.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,59 +307,5 @@ mod tests {
                 "RunStatus::{input:?} must map to AgentRunStatus::{expected:?}"
             );
         }
-    }
-
-    #[test]
-    fn parse_structured_plain_text() {
-        let parsed = parse_feedback_marker_structured("[NEEDS_FEEDBACK] What should I do?");
-        let parsed = parsed.unwrap();
-        assert_eq!(parsed.prompt, "What should I do?");
-        assert_eq!(parsed.feedback_type, FeedbackType::Text);
-        assert!(parsed.options.is_none());
-        assert!(parsed.timeout_secs.is_none());
-    }
-
-    #[test]
-    fn parse_structured_confirm_json() {
-        let input = r#"[NEEDS_FEEDBACK] {"type":"confirm","prompt":"Create this issue?"}"#;
-        let parsed = parse_feedback_marker_structured(input).unwrap();
-        assert_eq!(parsed.prompt, "Create this issue?");
-        assert_eq!(parsed.feedback_type, FeedbackType::Confirm);
-        assert!(parsed.options.is_none());
-    }
-
-    #[test]
-    fn parse_structured_single_select_json() {
-        let input = r#"[NEEDS_FEEDBACK] {"type":"single_select","prompt":"Pick priority","options":[{"value":"p0","label":"P0"},{"value":"p1","label":"P1"}],"timeout_secs":60}"#;
-        let parsed = parse_feedback_marker_structured(input).unwrap();
-        assert_eq!(parsed.prompt, "Pick priority");
-        assert_eq!(parsed.feedback_type, FeedbackType::SingleSelect);
-        let opts = parsed.options.unwrap();
-        assert_eq!(opts.len(), 2);
-        assert_eq!(opts[0].value, "p0");
-        assert_eq!(opts[1].label, "P1");
-        assert_eq!(parsed.timeout_secs, Some(60));
-    }
-
-    #[test]
-    fn parse_structured_invalid_json_falls_back() {
-        let input = "[NEEDS_FEEDBACK] {invalid json here}";
-        let parsed = parse_feedback_marker_structured(input).unwrap();
-        assert_eq!(parsed.prompt, "{invalid json here}");
-        assert_eq!(parsed.feedback_type, FeedbackType::Text);
-    }
-
-    #[test]
-    fn parse_structured_json_without_type_falls_back() {
-        let input = r#"[NEEDS_FEEDBACK] {"prompt":"no type field"}"#;
-        let parsed = parse_feedback_marker_structured(input).unwrap();
-        // No `type` field → treated as plain text
-        assert_eq!(parsed.prompt, r#"{"prompt":"no type field"}"#);
-        assert_eq!(parsed.feedback_type, FeedbackType::Text);
-    }
-
-    #[test]
-    fn parse_structured_no_marker() {
-        assert!(parse_feedback_marker_structured("plain text").is_none());
     }
 }

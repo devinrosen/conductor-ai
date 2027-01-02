@@ -176,7 +176,6 @@ Every route of `docs/api/routes.md` in `release/0.47.0`, once. The generated tab
 | `/api/workflows/runs/{id}/steps` | GET | yes | yes |
 | `/api/workflows/runs/{id}/steps/{step_name}/log` | GET | yes | yes |
 | `/api/worktrees/{id}` | GET | yes | yes |
-| `/api/worktrees/{id}/agent/feedback/{feedback_id}/respond` | POST | no | yes |
 
 Not in the generated table: `/api/docs` and `/api/openapi.json` need a key of either role, as they need the token today. `GET /api/caller` is for both.
 
@@ -203,7 +202,7 @@ On a server with keys:
 | Someone with a stolen `machine` key who can reach the server | Read everything until it is revoked | Change anything |
 | A web page in the owner's browser | Nothing: it has no key, and the origin check stays | |
 
-"Everything the API offers" includes resuming a run and answering an agent's question. A stolen `person` key can therefore steer an agent, which does run commands.
+"Everything the API offers" includes resuming a run. A stolen `person` key can therefore steer an agent, which does run commands.
 
 ## Moving from the single token
 

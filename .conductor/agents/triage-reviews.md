@@ -120,8 +120,8 @@ Read `file` at the area around `line` to understand what the code actually does 
 Scan the full context history above for prior `triage-reviews` step entries (i.e. earlier iterations of this same workflow loop). For each, parse `structured_output.triaged[]` and count entries that match this finding (same `file`, `line`, and `reviewer`) classified as `pushback`.
 
 - If the count is **>= 2**: do NOT push back again. Instead:
-  - Note in your reasoning: `[NEEDS_FEEDBACK] Finding <reviewer> at <file>:<line> has been pushed back on twice with no resolution. Human judgment required before proceeding.`
-  - Classify this finding as `address` (safe default while awaiting human input).
+  - Note in your reasoning that the finding of <reviewer> at <file>:<line> has been pushed back on twice with no resolution, so it is addressed now.
+  - Classify this finding as `address`.
   - Continue to the next finding.
 
 #### 2c. Apply reviewer-specific hard rules
@@ -175,6 +175,6 @@ After processing all findings, emit your output. The JSON has top-level `context
 
 `triaged` has exactly one `source: "finding"` entry for each item in `blocking_findings`, with the finding's `file`, `line` and `reviewer`, plus the change-request entries. Leave none out, whatever the gate feedback names: the workflow checks after triage that every blocking finding has an entry, runs triage once more for the ones that don't, and fails the run if any are still missing.
 
-The workflow derives `has_to_address` from `triaged`: it is set when **any** entry has `outcome: "address"` (including findings escalated to `[NEEDS_FEEDBACK]` that defaulted to address). You only have to classify correctly; never set markers yourself.
+The workflow derives `has_to_address` from `triaged`: it is set when **any** entry has `outcome: "address"` (including findings pushed back on twice, which are addressed). You only have to classify correctly; never set markers yourself.
 
 (Empty / missing `blocking_findings` is handled in step 1's "Halting on missing data" section above — do not duplicate that path here.)

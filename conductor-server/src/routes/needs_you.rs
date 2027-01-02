@@ -22,8 +22,8 @@ use crate::state::AppState;
 ///
 /// The same requests the wait model collects: gates on runs outside the queue that wait for a
 /// person, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or
-/// already fixed), agent questions, Claude sessions' permission requests (kind `permission`, with
-/// no actions: only the session answers one), and runs outside the queue that failed. Requests
+/// already fixed), Claude sessions' permission requests (kind `permission`, with no actions:
+/// only the session answers one), and runs outside the queue that failed. Requests
 /// with the same `since` keep that order.
 ///
 /// A failed run outside the queue has the kind `failed` and a `run` subject. It is a top-level run

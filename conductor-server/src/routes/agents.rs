@@ -1,8 +1,7 @@
-use crate::recorded::RequestCaller;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use conductor_core::agent::{
     AgentManager, AgentRun, AgentRunStatus, CurrentCommand, FeedbackRequest, StepTimeline,
@@ -10,10 +9,7 @@ use conductor_core::agent::{
 };
 use conductor_core::error::{ConductorError, Result as CoreResult};
 
-use conductor_core::queue::{ActionRecord, QueueActionKind};
-
 use crate::error::{ApiError, ErrorResponse};
-use crate::events::ConductorEvent;
 use crate::routes::paging::Page;
 use crate::state::AppState;
 
@@ -305,10 +301,11 @@ fn agent_run_timeline_at(
     Ok(run_timeline(&run, state.timelines.load(&run, now)?, now))
 }
 
-// ── Feedback (human-in-the-loop) ──────────────────────────────────────
+// ── Feedback requests ─────────────────────────────────────────────────
 
-/// List the questions an agent run has asked, with their answers.
+/// List an agent run's feedback requests, with their answers.
 ///
+/// They are a Claude session's permission requests, and the questions agents asked before 0.56.0.
 /// An unknown run ID gives an empty list.
 #[utoipa::path(
     get,
@@ -330,85 +327,6 @@ pub async fn get_agent_run_feedback_by_run_id(
     let mgr = AgentManager::new(&db);
     let feedback = mgr.list_feedback_for_run(&run_id)?;
     Ok(Json(feedback))
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SubmitFeedbackBody {
-    pub response: String,
-}
-
-/// Answer an agent's pending question, which resumes the agent.
-///
-/// A Claude session's permission request is refused with a 409 `answered_in_session`, and
-/// nothing changes: only the session answers it.
-#[utoipa::path(
-    post,
-    path = "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
-    params(
-        ("id" = String, Path, description = "Worktree ID"),
-        ("feedback_id" = String, Path, description = "Feedback request ID"),
-    ),
-    request_body(content = SubmitFeedbackBody, description = "Feedback response"),
-    responses(
-        (status = 200, description = "Updated feedback request", body = FeedbackRequest),
-        (status = 400, description = "The feedback request belongs to another worktree, or the body is not valid JSON", body = ErrorResponse),
-        (status = 404, description = "Feedback request not found", body = ErrorResponse),
-        (status = 409, description = "The request is a Claude session's permission request, which only the session answers: `answered_in_session`. Nothing was changed.", body = ErrorResponse),
-        (status = 415, description = "The request has no JSON `Content-Type`", body = ErrorResponse),
-        (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = ErrorResponse),
-        (status = 500, description = "The feedback request is no longer pending, or an internal error", body = ErrorResponse),
-    ),
-    tag = "agents",
-)]
-pub async fn submit_feedback(
-    State(state): State<AppState>,
-    RequestCaller(caller): RequestCaller,
-    Path((worktree_id, feedback_id)): Path<(String, String)>,
-    Json(body): Json<SubmitFeedbackBody>,
-) -> Result<Json<FeedbackRequest>, ApiError> {
-    let db = state.db.lock().await;
-    let mgr = AgentManager::new(&db);
-
-    // Verify the feedback belongs to this worktree
-    verify_feedback_ownership(&mgr, &feedback_id, &worktree_id)?;
-
-    let feedback = mgr.submit_feedback(&feedback_id, &body.response)?;
-    // The answer itself isn't copied (#4536).
-    let detail = format!("{} of agent run {}", feedback.id, feedback.run_id);
-    let record = ActionRecord::default().with_detail(detail);
-    crate::recorded::record_on(&db, &caller, QueueActionKind::AgentAnswer, record);
-
-    state.events.emit(ConductorEvent::FeedbackSubmitted {
-        run_id: feedback.run_id.clone(),
-        worktree_id: worktree_id.clone(),
-        feedback_id: feedback.id.clone(),
-    });
-
-    Ok(Json(feedback))
-}
-
-/// Verify that a feedback request belongs to the given worktree (via its run).
-fn verify_feedback_ownership(
-    mgr: &AgentManager,
-    feedback_id: &str,
-    worktree_id: &str,
-) -> Result<(), ApiError> {
-    let fb = mgr.get_feedback(feedback_id)?.ok_or_else(|| {
-        ApiError::Core(ConductorError::FeedbackNotFound {
-            id: feedback_id.to_string(),
-        })
-    })?;
-    let run = mgr.get_run(&fb.run_id)?.ok_or_else(|| {
-        ApiError::Core(ConductorError::AgentRunNotFound {
-            id: fb.run_id.clone(),
-        })
-    })?;
-    if run.worktree_id.as_deref() != Some(worktree_id) {
-        return Err(ApiError::Core(ConductorError::Agent(
-            "feedback request does not belong to this worktree".into(),
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

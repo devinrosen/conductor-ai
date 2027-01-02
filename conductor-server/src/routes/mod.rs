@@ -49,14 +49,10 @@ pub fn api_router() -> Router<AppState> {
             "/api/agent/runs/{id}/timeline",
             get(agents::get_agent_run_timeline),
         )
-        // Agent feedback (human-in-the-loop)
+        // The feedback requests of an agent run: Claude sessions' permission requests
         .route(
             "/api/agent/runs/{id}/feedback",
             get(agents::get_agent_run_feedback_by_run_id),
-        )
-        .route(
-            "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
-            post(agents::submit_feedback),
         )
         // Milestone queue; `queue_routes` has the queue itself and its changes
         .route(

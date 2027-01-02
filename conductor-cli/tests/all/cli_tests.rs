@@ -7155,7 +7155,6 @@ mod agent_run_prompt {
     };
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Child, Output, Stdio};
-    use std::time::{Duration, Instant};
 
     /// Prints the result event of a successful run.
     const RESULT_OK: &str = r#"echo '{"type":"result","result":"ok"}'"#;
@@ -7348,52 +7347,38 @@ mod agent_run_prompt {
         assert_eq!(fx.plan_rows(&earlier), plan_before);
     }
 
+    /// Agents' questions were removed (#4829): an agent from an older pipeline base that prints
+    /// the marker goes on as if it had printed any other line.
     #[test]
-    fn an_answered_question_resumes_the_session_and_completes() {
-        let fx = Fixture::with_claude(&format!(
-            r#"case "$*" in *--resume*) {RESULT_OK}; exit 0;; esac
-cat > /dev/null
-echo '{{"type":"system","subtype":"init","session_id":"sess-new"}}'
-echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"[NEEDS_FEEDBACK] Which one?"}}]}}}}'
-echo '{{"type":"result","result":"asked"}}'"#
-        ));
-        let (run_id, mut child, mut placeholder) = fx.spawn(None, "pick one", &[]);
-
-        let conn = fx.conn();
-        let mgr = AgentManager::new(&conn);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let request = loop {
-            let pending = mgr.pending_feedback_for_run(&run_id).unwrap();
-            if pending.is_some() || Instant::now() > deadline {
-                break pending;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        match &request {
-            Some(fb) => {
-                mgr.submit_feedback(&fb.id, "the second").unwrap();
-            }
-            None => child.kill().unwrap(),
-        }
-        let out = child.wait_with_output().unwrap();
-        placeholder.kill().unwrap();
-        placeholder.wait().unwrap();
-
-        let request = request.unwrap_or_else(|| {
-            panic!(
-                "no feedback request; stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            )
-        });
-        assert_eq!(request.prompt, "Which one?");
-        fx.assert_run(&run_id, &out, "completed", "ok");
-        let calls = fx.calls();
-        assert_eq!(calls.len(), 2, "{calls:?}");
-        assert!(!calls[0].contains("--resume"), "{calls:?}");
-        assert!(
-            calls[1].starts_with("-p the second --resume sess-new"),
-            "{calls:?}"
+    fn a_feedback_marker_is_an_ordinary_line_and_the_run_completes() {
+        let fx = Fixture::with_claude(
+            r#"cat > /dev/null
+echo '{"type":"system","subtype":"init","session_id":"sess-new"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"[NEEDS_FEEDBACK] Which base?"}]}}'
+echo '{"type":"result","result":"asked"}'"#,
         );
+        let (run_id, out) = fx.run(None, "pick one", &[]);
+
+        fx.assert_run(&run_id, &out, "completed", "asked");
+        let requests: i64 = fx
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM feedback_requests WHERE run_id = ?1",
+                [&run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(requests, 0);
+        let calls = fx.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let texts: Vec<String> = AgentManager::new(&fx.conn())
+            .list_events_for_run(&run_id)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "text")
+            .map(|e| e.summary)
+            .collect();
+        assert_eq!(texts, ["[NEEDS_FEEDBACK] Which base?"]);
     }
 
     /// Runs the agent `step` in a worktree whose own `pipeline.toml` allows everything, with
@@ -9676,14 +9661,12 @@ fn needs_you_lists_every_open_request() {
     let agent = mgr
         .create_run(Some(worktree_id.as_str()), "fix it", None)
         .unwrap();
-    let feedback = mgr
-        .request_feedback(&agent.id, "Which base?", None)
-        .unwrap();
-    conn.execute(
-        "UPDATE feedback_requests SET created_at = '2026-12-16T11:00:00Z' WHERE id = ?1",
-        [&feedback.id],
-    )
-    .unwrap();
+    conductor_core::test_helpers::insert_pending_request(
+        &conn,
+        &agent.id,
+        "Allow Bash?",
+        "2026-12-16T11:00:00Z",
+    );
 
     let out = conductor_cmd(home.path())
         .args(["needs-you", "--json"])
@@ -9704,7 +9687,7 @@ fn needs_you_lists_every_open_request() {
     assert_eq!(requests[0]["request"]["who"], "person");
     assert_eq!(requests[0]["request"]["claim"]["note"], "lint");
     assert_eq!(requests[0]["about"]["ticket"], "8");
-    assert_eq!(requests[1]["request"]["kind"], "question");
+    assert_eq!(requests[1]["request"]["kind"], "permission");
     assert_eq!(requests[1]["about"]["ticket"], "7");
 
     let out = conductor_cmd(home.path())
@@ -9721,7 +9704,7 @@ fn needs_you_lists_every_open_request() {
     assert_eq!(lines.len(), 2, "{text}");
     for (line, kind, subject) in [
         (lines[0], PersonRequestKind::Failed, "r#8"),
-        (lines[1], PersonRequestKind::Question, "r#7"),
+        (lines[1], PersonRequestKind::Permission, "r#7"),
     ] {
         let label_at = line.find(kind.label()).unwrap_or_else(|| panic!("{line}"));
         let subject_at = line.find(subject).unwrap_or_else(|| panic!("{line}"));

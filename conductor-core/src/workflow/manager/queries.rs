@@ -14,7 +14,7 @@ use super::helpers::{
 use super::wait::{ANCESTORS_OF_CTE, RUN_TREE_CTE};
 use crate::workflow::constants::{
     CONDUCTOR_METRICS_COLUMNS, CONDUCTOR_RUN_EXTRA, FAILED_OR_STOPPED_SQL, RUN_COLUMNS,
-    STEP_COLUMNS_WITH_PREFIX, TERMINAL_RUN_STATUSES_SQL,
+    STEP_COLUMNS_WITH_PREFIX,
 };
 use crate::workflow::estimation::{
     CompletedRunTimeline, TimelineStep, WorkflowHistory, HISTORY_RUN_LIMIT,
@@ -1444,24 +1444,6 @@ pub fn list_workflow_runs_paginated(
     )
 }
 
-/// List recent root workflow runs (those with no parent workflow run) across all
-/// worktrees, ordered by started_at DESC.  Used in the TUI per-worktree slot so that
-/// the root run wins over any concurrently-active child run.
-pub fn list_root_workflow_runs(
-    conn: &Connection,
-    limit: usize,
-) -> Result<Vec<ConductorWorkflowRun>> {
-    query_runs(
-        conn,
-        &format!(
-            "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
-                 WHERE parent_workflow_run_id IS NULL AND {NOT_DRY_RUN} \
-                 ORDER BY started_at DESC LIMIT :limit"
-        ),
-        named_params! { ":limit": limit as i64 },
-    )
-}
-
 /// How many root workflow runs are `running` now, dry runs left out. A root run stays `running`
 /// while a child of it waits at a gate, so it counts then too.
 pub fn count_running_root_runs(conn: &Connection) -> Result<u32> {
@@ -1474,38 +1456,6 @@ pub fn count_running_root_runs(conn: &Connection) -> Result<u32> {
         [],
         |r| r.get(0),
     )?)
-}
-
-/// List active (running or waiting) and recently-terminated root workflow runs that have no
-/// associated worktree (`worktree_id IS NULL`).  These are repo- or ticket-targeted
-/// workflows (e.g. `label-all-tickets`) that the TUI status bar would otherwise
-/// never show.
-///
-/// Recently-terminated runs (ended within the last 60 seconds) are included so that the
-/// terminal-transition detector has at least one poll tick to observe the
-/// `running → completed/failed` flip and fire the corresponding notification.
-pub fn list_active_non_worktree_workflow_runs(
-    conn: &Connection,
-    limit: i64,
-) -> Result<Vec<ConductorWorkflowRun>> {
-    query_runs(
-        conn,
-        &format!(
-            "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
-                 WHERE parent_workflow_run_id IS NULL \
-                   AND {NOT_DRY_RUN} \
-                   AND worktree_id IS NULL \
-                   AND (\
-                       status IN ('running', 'waiting') \
-                       OR (\
-                           status IN ({TERMINAL_RUN_STATUSES_SQL}) \
-                           AND ended_at >= datetime('now', '-60 seconds')\
-                       )\
-                   ) \
-                 ORDER BY started_at DESC LIMIT :limit"
-        ),
-        named_params! { ":limit": limit },
-    )
 }
 
 /// Walk the active child chain starting from `root_run_id` and return the
@@ -1556,35 +1506,6 @@ pub fn list_workflow_runs_for_scope(
         Some(wt_id) => list_workflow_runs(conn, wt_id),
         None => list_all_workflow_runs(conn, global_limit),
     }
-}
-
-/// List recent workflow runs for a specific repo, ordered by started_at DESC.
-/// Includes runs from all worktrees belonging to the repo, plus any repo-targeted runs.
-/// Matches via `workflow_runs.repo_id` OR via the repo's worktrees, since worktree-targeted
-/// runs may have `repo_id = NULL` and are only linked to the repo through `worktrees.repo_id`.
-///
-/// The inner statement chooses the runs by id, so only those are read and sorted whole: a row is
-/// about 10 KB. The `+` keeps SQLite from walking the index on `started_at` for the outer order.
-pub fn list_workflow_runs_for_repo(
-    conn: &Connection,
-    repo_id: &str,
-    limit: usize,
-) -> Result<Vec<ConductorWorkflowRun>> {
-    query_runs(
-        conn,
-        &format!(
-            "SELECT * FROM workflow_runs \
-             WHERE id IN ( \
-                 SELECT id FROM workflow_runs \
-                 WHERE (repo_id = :repo_id \
-                        OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = :repo_id)) \
-                   AND {NOT_DRY_RUN} \
-                 ORDER BY started_at DESC, rowid LIMIT :limit \
-             ) \
-             ORDER BY +started_at DESC, rowid"
-        ),
-        named_params! { ":repo_id": repo_id, ":limit": limit as i64 },
-    )
 }
 
 /// List workflow runs filtered by a set of statuses and scoped to a single repo.
@@ -1944,7 +1865,6 @@ fn get_active_chains_for_runs_batch(
 
 /// The first running step of a leaf run.
 struct RunningStep {
-    step_id: String,
     step_name: String,
     iteration: i64,
 }
@@ -1963,7 +1883,7 @@ fn get_running_steps_for_leaf_runs(
     let placeholders = sql_placeholders(leaf_ids.len());
     // `+status`: look the steps up by run, not by status (#4339).
     let sql = format!(
-        "SELECT id, workflow_run_id, step_name, iteration \
+        "SELECT workflow_run_id, step_name, iteration \
              FROM workflow_run_steps \
              WHERE workflow_run_id IN ({placeholders}) AND +status = 'running' \
              ORDER BY workflow_run_id, position ASC"
@@ -1979,10 +1899,6 @@ fn get_running_steps_for_leaf_runs(
         let run_id: String = row.get("workflow_run_id")?;
         // Take only the first (lowest-position) row per run_id.
         map.entry(run_id).or_insert_with(|| {
-            let step_id: String = row.get("id").unwrap_or_else(|e| {
-                tracing::warn!("row.get('id') failed: {e}");
-                String::new()
-            });
             let step_name: String = row.get("step_name").unwrap_or_else(|e| {
                 tracing::warn!("row.get('step_name') failed: {e}");
                 String::new()
@@ -1992,13 +1908,20 @@ fn get_running_steps_for_leaf_runs(
                 0
             });
             RunningStep {
-                step_id,
                 step_name,
                 iteration,
             }
         });
     }
     Ok(map)
+}
+
+/// A completed step of a run: its row id, its name and its start and end times.
+struct TimedStep {
+    id: String,
+    name: String,
+    started: DateTime<Utc>,
+    ended: DateTime<Utc>,
 }
 
 /// Fetch the currently-running step for each of the given (root) workflow run IDs.
@@ -2016,39 +1939,8 @@ pub fn get_step_summaries_for_runs(
     conn: &Connection,
     run_ids: &[&str],
 ) -> Result<HashMap<String, WorkflowStepSummary>> {
-    step_summaries_impl(conn, run_ids, false).map(|(summaries, _)| summaries)
-}
-
-/// [`get_step_summaries_for_runs`] plus the attempt label of each root's running step (see
-/// [`get_current_step_attempts_for_runs`]), resolving the active chains and running steps
-/// once instead of once per function.
-pub fn get_step_summaries_and_attempts_for_runs(
-    conn: &Connection,
-    run_ids: &[&str],
-) -> Result<(
-    HashMap<String, WorkflowStepSummary>,
-    HashMap<String, crate::workflow::StepAttempt>,
-)> {
-    step_summaries_impl(conn, run_ids, true)
-}
-
-type StepSummaries = HashMap<String, WorkflowStepSummary>;
-type StepAttempts = HashMap<String, crate::workflow::StepAttempt>;
-/// A completed step of a run: its row id, its name and its start and end times.
-struct TimedStep {
-    id: String,
-    name: String,
-    started: DateTime<Utc>,
-    ended: DateTime<Utc>,
-}
-
-fn step_summaries_impl(
-    conn: &Connection,
-    run_ids: &[&str],
-    with_attempts: bool,
-) -> Result<(StepSummaries, StepAttempts)> {
     if run_ids.is_empty() {
-        return Ok((HashMap::new(), HashMap::new()));
+        return Ok(HashMap::new());
     }
 
     // 1. Fetch workflow names for the root runs (single query).
@@ -2080,9 +1972,6 @@ fn step_summaries_impl(
 
     // Re-assemble WorkflowStepSummary entries.
     let mut map: HashMap<String, WorkflowStepSummary> = HashMap::new();
-    let mut attempts_map: StepAttempts = HashMap::new();
-    // Each leaf run's labels, computed once however many roots share it.
-    let mut by_leaf: HashMap<String, StepAttempts> = HashMap::new();
     for root_id in run_ids {
         let Some(root_name) = root_names.get(*root_id) else {
             continue;
@@ -2094,27 +1983,9 @@ fn step_summaries_impl(
 
         if let Some(RunningStep {
             step_name,
-            step_id,
             iteration,
-            ..
         }) = steps_map.get(leaf_id)
         {
-            if with_attempts {
-                let attempts = match by_leaf.entry(leaf_id.to_string()) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        // Best effort: a failed label lookup leaves this leaf unlabelled
-                        // and must not discard the step summaries.
-                        let attempts =
-                            crate::workflow::step_attempts_for_run_or_empty(conn, e.key());
-                        e.insert(attempts)
-                    }
-                };
-                if let Some(a) = attempts.get(step_id) {
-                    attempts_map.insert(root_id.to_string(), *a);
-                }
-            }
-
             // For single-level (no children), expose an empty vec to keep
             // existing rendering unchanged. Otherwise build:
             // root_name + child names excluding the leaf (which owns the step).
@@ -2141,7 +2012,7 @@ fn step_summaries_impl(
             );
         }
     }
-    Ok((map, attempts_map))
+    Ok(map)
 }
 
 /// The run that owns the current step of `root_id`: the deepest active child run in
@@ -2155,19 +2026,6 @@ fn leaf_run_id<'a>(
         .and_then(|chain| chain.last())
         .map(|(id, _)| id.as_str())
         .unwrap_or(root_id)
-}
-
-/// The attempt label of the currently-running step for each of the given (root) run IDs.
-///
-/// Resolves the running step the same way as [`get_step_summaries_for_runs`] (the deepest
-/// active child run, else the root) and labels it from that run's own definition and rows
-/// (see [`crate::workflow::step_attempts_for_run`]). Keyed by root run id; a root whose
-/// running step can run only once, or that has no running step, is absent.
-pub fn get_current_step_attempts_for_runs(
-    conn: &Connection,
-    run_ids: &[&str],
-) -> Result<HashMap<String, crate::workflow::StepAttempt>> {
-    step_summaries_impl(conn, run_ids, true).map(|(_, attempts)| attempts)
 }
 
 /// Lightweight cancellation check — queries only the status column.
@@ -2588,61 +2446,6 @@ mod tests {
         crate::test_helpers::create_test_conn_fk_off()
     }
 
-    #[test]
-    fn list_active_non_worktree_returns_running_run() {
-        let conn = setup_db();
-        // foreign_keys = OFF so the parent_run_id FK is not enforced; value just needs to be non-null
-        conn.execute(
-            "INSERT INTO workflow_runs \
-             (id, workflow_name, worktree_id, parent_run_id, status, started_at) \
-             VALUES ('run-active', 'test-workflow', NULL, 'dummy-ar', 'running', datetime('now', '-10 seconds'))",
-            [],
-        )
-        .unwrap();
-        let runs = super::list_active_non_worktree_workflow_runs(&conn, 10).unwrap();
-        assert!(
-            runs.iter().any(|r| r.id == "run-active"),
-            "active running run should be returned"
-        );
-    }
-
-    #[test]
-    fn list_active_non_worktree_returns_recently_completed_run() {
-        let conn = setup_db();
-        conn.execute(
-            "INSERT INTO workflow_runs \
-             (id, workflow_name, worktree_id, parent_run_id, status, started_at, ended_at) \
-             VALUES ('run-recent', 'test-workflow', NULL, 'dummy-ar', 'completed', \
-                     datetime('now', '-10 seconds'), datetime('now', '-5 seconds'))",
-            [],
-        )
-        .unwrap();
-        let runs = super::list_active_non_worktree_workflow_runs(&conn, 10).unwrap();
-        assert!(
-            runs.iter().any(|r| r.id == "run-recent"),
-            "recently-completed run (ended 5s ago) should be returned"
-        );
-    }
-
-    #[test]
-    fn list_active_non_worktree_excludes_old_completed_run() {
-        let conn = setup_db();
-        // ended_at = 120 seconds ago → outside the 60 s window
-        conn.execute(
-            "INSERT INTO workflow_runs \
-             (id, workflow_name, worktree_id, parent_run_id, status, started_at, ended_at) \
-             VALUES ('run-old', 'test-workflow', NULL, 'dummy-ar', 'completed', \
-                     datetime('now', '-200 seconds'), datetime('now', '-120 seconds'))",
-            [],
-        )
-        .unwrap();
-        let runs = super::list_active_non_worktree_workflow_runs(&conn, 10).unwrap();
-        assert!(
-            !runs.iter().any(|r| r.id == "run-old"),
-            "completed run ended 120s ago should NOT be returned"
-        );
-    }
-
     /// Regression test for #2130: get_plan_estimates_for_runs previously used
     /// `prepare_cached` which panics with variable-length IN clauses. Verify
     /// that querying multiple run IDs in a single call works correctly.
@@ -2964,43 +2767,6 @@ mod tests {
         );
         assert_eq!(cache_read, None);
         assert_eq!(cache_creation, None);
-    }
-
-    /// Regression test for #2757: `list_workflow_runs_for_repo` previously interpolated
-    /// `LIMIT {limit}` directly into the SQL string, defeating `prepare_cached`.
-    /// Verify that the named-param binding works, the limit is respected, and calling
-    /// the function multiple times (exercising `prepare_cached`) does not panic.
-    #[test]
-    fn list_workflow_runs_for_repo_respects_limit() {
-        let conn = setup_db();
-        let repo_id = "repo-2757";
-
-        for i in 0..5u8 {
-            conn.execute(
-                "INSERT INTO workflow_runs \
-                 (id, workflow_name, worktree_id, parent_run_id, status, started_at, repo_id) \
-                 VALUES (:id, 'test-wf', NULL, 'dummy-ar', 'completed', \
-                         datetime('now', :offset), :repo_id)",
-                rusqlite::named_params! {
-                    ":id": format!("run-2757-{i}"),
-                    ":offset": format!("-{i} seconds"),
-                    ":repo_id": repo_id,
-                },
-            )
-            .unwrap();
-        }
-
-        // Limit smaller than total — result must be capped.
-        let runs = super::list_workflow_runs_for_repo(&conn, repo_id, 2).unwrap();
-        assert_eq!(runs.len(), 2, "limit=2 should return exactly 2 runs");
-
-        // Second call reuses the prepared statement; must not panic.
-        let runs_all = super::list_workflow_runs_for_repo(&conn, repo_id, 10).unwrap();
-        assert_eq!(runs_all.len(), 5, "limit=10 should return all 5 runs");
-
-        // Unknown repo → empty result, not an error.
-        let empty = super::list_workflow_runs_for_repo(&conn, "no-such-repo", 10).unwrap();
-        assert!(empty.is_empty(), "unknown repo_id should return empty vec");
     }
 
     fn failed_step_id(conn: &Connection, run: &str) -> Option<String> {

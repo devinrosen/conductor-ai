@@ -312,7 +312,7 @@ const GATE_PENDING_FIELDS: &[EventField] = &[
 ];
 
 const FEEDBACK_FIELDS: &[EventField] = &[
-    f("run_id", "The agent run that asked"),
+    f("run_id", "The session's agent run"),
     f("feedback_id", "Feedback request ID"),
     PROMPT_PREVIEW,
     f("repo_slug", "Repository slug, resolved from the agent run"),
@@ -775,7 +775,7 @@ pub const EVENTS: &[EventSpec] = &[
     },
     EventSpec {
         name: FEEDBACK_REQUESTED,
-        description: "An agent asked for feedback and is blocked on the answer",
+        description: "A Claude session (RFC 021) waits for a person to allow a tool. Only sessions' permission requests fire it; agents of workflow steps no longer ask (0.56.0, #4829)",
         is_workflow: false,
         fields: FEEDBACK_FIELDS,
     },

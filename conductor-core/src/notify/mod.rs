@@ -28,7 +28,7 @@ pub use conductor_idle::{
     CONDUCTOR_IDLE_EVENT_TYPE,
 };
 pub use dedup::{notification_claimed, try_claim_notification, SqliteDedupStore};
-pub use event::{build_synthetic_event, build_synthetic_for_pattern};
+pub use event::build_synthetic_event;
 pub use gates::*;
 pub use needs_you::{
     needs_you_done_event, needs_you_summary_event, needs_you_waiting_event, NeedsYouFired,

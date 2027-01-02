@@ -373,7 +373,7 @@ Every push also has `server_ref` when the device registered one. `request` is th
 - `conductor://queue/items/<id>`: a queue item;
 - `conductor://runs/<run_id>/gates/<step_id>`: a gate;
 - `conductor://runs/<run_id>`: another request of a run;
-- `conductor://agent-runs/<id>`: an agent's question;
+- `conductor://agent-runs/<id>`: a Claude session's permission request;
 - `conductor://queue`: anything else, and an idle spell for any reason but `needs_you`.
 
 ### Compressed answers
