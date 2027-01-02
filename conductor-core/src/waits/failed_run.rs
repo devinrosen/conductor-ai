@@ -6,6 +6,8 @@
 //!
 //! - a newer top-level run exists in its worktree, whatever that one's status: someone has seen
 //!   the work since;
+//! - a newer run of its queue item replaced it, also when the item is done (#4799): its resume
+//!   would be refused;
 //! - it was dismissed;
 //! - it ended because a person rejected its gate;
 //! - it refused on purpose (`refused: …`), or waits for a usage limit to reset;
@@ -21,8 +23,8 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::queue::{
-    branch_suites, list_live_items, resume_points, run_ops::cannot_resume, QueueItem, RetryAction,
-    CHECK_WORKFLOW,
+    branch_suites, list_live_items, replaced::replacements, resume_points, run_ops::cannot_resume,
+    QueueItem, RetryAction, CHECK_WORKFLOW,
 };
 use crate::workflow::{
     recent_failed_root_runs, refusal_in, run_errors, runs_stopped_by_a_rejection,
@@ -79,6 +81,9 @@ impl WaitSource for FailedRunSource<'_> {
             }
         };
         failed.retain(|f| !items.have(f));
+        let runs: Vec<&ConductorWorkflowRun> = failed.iter().map(|f| &f.run).collect();
+        let replaced = replacements(conn, &runs)?;
+        failed.retain(|f| !replaced.contains_key(&f.run.id));
         let refused = refused_runs(conn, &failed)?;
         failed.retain(|f| !refused.contains(&f.run.id));
         let ids: Vec<String> = failed.iter().map(|f| f.run.id.clone()).collect();
