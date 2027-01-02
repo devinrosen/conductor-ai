@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # prune-cargo-target.sh — delete old build units from the shared cargo target dir's debug/
-# profile (#3685). build.sh, restart.sh, install-cli.sh and trace.sh share
+# profile (#3685). build.sh and install-cli.sh share
 # CARGO_TARGET_DIR=~/.conductor/cargo-target (#2271), and without this nothing ever removes
 # an old build from it: it reached 27 GB, one set of artifacts per version and feature
-# combination. build.sh runs it before `cargo build`, so restart.sh gets it too.
+# combination. build.sh runs it before `cargo build`.
 #
 #   scripts/prune-cargo-target.sh [--days N] [--dry-run] [--target-dir DIR]
 #
@@ -15,8 +15,8 @@
 # deps/libfoo-<hash>.rlib, deps/foo-<hash>, build/foo-<hash>/, .fingerprint/foo-<hash>/,
 # incremental/foo-<hash>/. A unit is recent when any file under any of its entries changed in
 # the last N days; every entry of a unit that isn't recent is deleted, so a unit is never
-# half-deleted. Entries without a hash, the top-level binaries (debug/conductor-tui, which
-# restart.sh execs), debug/examples and release/ are never touched.
+# half-deleted. Entries without a hash, the top-level binaries (debug/conductor),
+# debug/examples and release/ are never touched.
 #
 # The deletion runs while holding cargo's own flock on debug/.cargo-lock, so a build that
 # starts meanwhile waits for it. When a build already holds the lock, the prune prints a skip

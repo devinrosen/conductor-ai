@@ -216,11 +216,11 @@ pub(crate) fn recover_stuck_steps(
 }
 
 /// Open a write connection from `db_path`, construct the SQLite persistence,
-/// and run `recover_stuck_steps`. Use this from binary crates (TUI, web)
-/// instead of constructing `SqliteWorkflowPersistence` directly.
+/// and run `recover_stuck_steps`. Use this from binary crates (the API
+/// server's reaper) instead of constructing `SqliteWorkflowPersistence` directly.
 ///
-/// The TUI background poll uses a separate write connection from the read
-/// `conn` to avoid mutex contention inside `SqliteWorkflowPersistence`.
+/// The write connection is separate from the read `conn`, to avoid mutex
+/// contention inside `SqliteWorkflowPersistence`.
 pub fn recover_stuck_steps_from_db(read_conn: &Connection, db_path: &Path) -> Result<usize> {
     let write_conn = open_database(db_path)?;
     // `open_database` has run runkon-flow's migration of the workflow tables (#4418), so the

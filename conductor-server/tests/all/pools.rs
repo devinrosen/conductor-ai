@@ -24,7 +24,7 @@ use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher, Poo
 use conductor_core::server_keys;
 use conductor_core::test_helpers::open_test_db_file;
 use conductor_core::test_helpers::queue_fixture as fx;
-use conductor_server::auth::{KeyCheck, NO_KEY_MESSAGE, SERVER_HAS_NO_KEY};
+use conductor_server::auth::{KeyCheck, SERVER_HAS_NO_KEY};
 use conductor_server::checks::with_checks;
 use conductor_server::events::ConductorEvent;
 use conductor_server::fallback::app_router;
@@ -158,16 +158,6 @@ fn other() -> SocketAddr {
     SocketAddr::from(([192, 168, 1, 100], 4000))
 }
 
-/// The body of the 401 of a server that never had a key.
-fn no_key_body() -> Value {
-    json!({
-        "code": SERVER_HAS_NO_KEY,
-        "message": NO_KEY_MESSAGE,
-        "ids": [],
-        "error": NO_KEY_MESSAGE,
-    })
-}
-
 /// The answer of `app` to `method path` from `peer` (none: nothing says where it comes from),
 /// under `localhost:3000`, with `headers`, and with `body` as JSON if any.
 async fn call(
@@ -178,35 +168,10 @@ async fn call(
     headers: &[(&str, &str)],
     body: Option<&Value>,
 ) -> axum::response::Response {
-    let mut request = Request::builder()
-        .method(method.clone())
-        .uri(path)
-        .header("host", "localhost:3000");
-    for (name, value) in headers {
-        request = request.header(*name, *value);
-    }
-    let body = match body {
-        Some(body) => {
-            request = request.header("content-type", "application/json");
-            Body::from(body.to_string())
-        }
-        None => Body::empty(),
-    };
-    let mut request = request.body(body).unwrap();
-    if let Some(peer) = peer {
-        request.extensions_mut().insert(ConnectInfo(peer));
-    }
-    app.clone().oneshot(request).await.unwrap()
-}
-
-/// `response` is the 401 of a server that never had a key: `WWW-Authenticate: Bearer` and the
-/// `server_has_no_key` body.
-async fn assert_no_key_refused(response: axum::response::Response, case: &str) {
-    assert_eq!(response.status(), 401, "{case}");
-    assert_eq!(response.headers()["www-authenticate"], "Bearer", "{case}");
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let body: Value = serde_json::from_slice(&body).unwrap_or_else(|e| panic!("{case}: {e}"));
-    assert_eq!(body, no_key_body(), "{case}");
+    let mut all = vec![("host", "localhost:3000")];
+    all.extend_from_slice(headers);
+    let body = body.map(Value::to_string);
+    common::send_request(app, method.as_str(), path, peer, &all, body.as_deref()).await
 }
 
 /// The IDs of the queue's items, in their order.
@@ -277,7 +242,7 @@ async fn a_pool_change_without_a_key_is_refused_from_anywhere_and_a_read_answere
         let response = call(&app, &method, path, peer, &[], Some(&size)).await;
         let case = format!("{method} {path} from {peer:?}");
         if expected == 401 {
-            assert_no_key_refused(response, &case).await;
+            common::assert_no_key_refusal(response, &case).await;
         } else {
             assert_eq!(response.status(), expected, "{case}");
         }
@@ -445,7 +410,7 @@ async fn a_queue_change_needs_a_key_in_use_from_any_machine() {
     for peer in [Some(here), Some(other), None] {
         for (status, body) in change_queue(&open, &open_db.item, peer, &[host]).await {
             assert_eq!(status, 401, "{peer:?}: {body}");
-            assert_eq!(json_of(&body), no_key_body(), "{peer:?}");
+            assert_eq!(json_of(&body), common::no_key_body(), "{peer:?}");
         }
     }
     assert!(!paused(&open_db));
@@ -1051,7 +1016,7 @@ async fn an_assignment_without_a_key_is_refused_from_anywhere_and_the_list_answe
         let response = call(&app, &method, path, peer, &[], body).await;
         let case = format!("{method} {path} from {peer:?}");
         if expected == 401 {
-            assert_no_key_refused(response, &case).await;
+            common::assert_no_key_refusal(response, &case).await;
         } else {
             assert_eq!(response.status(), expected, "{case}");
         }
@@ -1297,11 +1262,12 @@ async fn a_server_that_never_had_a_key_takes_no_change_and_answers_only_this_mac
         (Method::POST, "/api/nope"),
     ] {
         let response = ask(&app, &method, path, None).await;
-        assert_no_key_refused(response, &format!("{method} {path} from this machine")).await;
+        common::assert_no_key_refusal(response, &format!("{method} {path} from this machine"))
+            .await;
     }
     for path in ["/api/repos", "/api/openapi.json", "/api/pools", "/api/nope"] {
         let response = call(&app, &Method::GET, path, Some(other()), &[], None).await;
-        assert_no_key_refused(response, &format!("GET {path} from another machine")).await;
+        common::assert_no_key_refusal(response, &format!("GET {path} from another machine")).await;
     }
     let health = call(&app, &Method::GET, "/health", Some(other()), &[], None).await;
     assert_eq!(health.status(), 200, "/health from another machine");
@@ -1330,12 +1296,12 @@ async fn pools_queue_and_events_follow_the_no_key_table_from_this_machine_and_el
         drop(response);
 
         let response = call(&app, &Method::GET, path, Some(other()), &[], None).await;
-        assert_no_key_refused(response, &format!("GET {path} from another machine")).await;
+        common::assert_no_key_refusal(response, &format!("GET {path} from another machine")).await;
 
         for header in forwarding {
             let response = call(&app, &Method::GET, path, Some(here()), &[header], None).await;
             let case = format!("GET {path} from loopback with {header:?}");
-            assert_no_key_refused(response, &case).await;
+            common::assert_no_key_refusal(response, &case).await;
         }
     }
 }
@@ -1355,7 +1321,8 @@ async fn pool_and_queue_changes_are_refused_without_a_key_also_from_this_machine
         (Method::POST, "/api/queue/move", &moved),
     ] {
         let response = call(&app, &method, path, Some(here()), &[], Some(body)).await;
-        assert_no_key_refused(response, &format!("{method} {path} from this machine")).await;
+        common::assert_no_key_refusal(response, &format!("{method} {path} from this machine"))
+            .await;
     }
     assert_eq!(db.agent_places(), 1);
     assert_eq!(queue_order(&db.state.db_path), before);
@@ -1373,7 +1340,7 @@ async fn the_caller_is_open_server_only_to_this_machine() {
     assert_eq!(body, json!({"kind": "open_server"}));
 
     let response = call(&app, &Method::GET, "/api/caller", Some(other()), &[], None).await;
-    assert_no_key_refused(response, "GET /api/caller from another machine").await;
+    common::assert_no_key_refusal(response, "GET /api/caller from another machine").await;
 }
 
 /// On a server with keys the pool and queue routes answer as before #4538: a machine key's

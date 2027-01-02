@@ -46,7 +46,6 @@ jobs:
       verify: ${{ steps.filter.outputs.verify }}
       core: ${{ steps.filter.outputs.core }}
       cli: ${{ steps.filter.outputs.cli }}
-      tui: ${{ steps.filter.outputs.tui }}
       server: ${{ steps.filter.outputs.server }}
       workflows: ${{ steps.filter.outputs.workflows }}
       migrations: ${{ steps.filter.outputs.migrations }}
@@ -71,7 +70,6 @@ jobs:
               - 'conductor-verify/**'
               - 'conductor-core/**'
               - 'conductor-cli/**'
-              - 'conductor-tui/**'
               - 'conductor-server/**'
               - 'plugin/**'
               - '.claude-plugin/**'
@@ -141,14 +139,6 @@ jobs:
               - '.claude-plugin/**'
               - '.conductor/scripts/check-release-ready.sh'
               - '.conductor/scripts/merged-suites.sh'
-              - 'conductor-core/**'
-              - 'conductor-verify/**'
-              - 'conductor-base/**'
-              - 'Cargo.lock'
-            tui:
-              - '.config/**'
-              - 'rust-toolchain.toml'
-              - 'conductor-tui/**'
               - 'conductor-core/**'
               - 'conductor-verify/**'
               - 'conductor-base/**'
@@ -271,9 +261,6 @@ jobs:
       - name: "ran: cargo clippy -p conductor-cli"
         if: needs.changes.outputs.rust == 'true'
         run: echo "ran on this commit"
-      - name: "ran: cargo clippy -p conductor-tui"
-        if: needs.changes.outputs.rust == 'true'
-        run: echo "ran on this commit"
       - name: "ran: cargo clippy -p conductor-server"
         if: needs.changes.outputs.rust == 'true'
         run: echo "ran on this commit"
@@ -321,7 +308,6 @@ jobs:
           VERIFY: ${{ needs.changes.outputs.verify }}
           CORE: ${{ needs.changes.outputs.core }}
           CLI: ${{ needs.changes.outputs.cli }}
-          TUI: ${{ needs.changes.outputs.tui }}
           SERVER: ${{ needs.changes.outputs.server }}
         run: |
           pkgs=()
@@ -329,7 +315,6 @@ jobs:
           if [ "$VERIFY" = true ]; then pkgs+=(-p conductor-verify); fi
           if [ "$CORE" = true ]; then pkgs+=(-p conductor-core); fi
           if [ "$CLI" = true ]; then pkgs+=(-p conductor-cli); fi
-          if [ "$TUI" = true ]; then pkgs+=(-p conductor-tui); fi
           if [ "$SERVER" = true ]; then pkgs+=(-p conductor-server); fi
           if [ "$RUST" != true ] || [ ${#pkgs[@]} -eq 0 ]; then
             echo "No crate tests to run for this change set."
@@ -340,7 +325,7 @@ jobs:
           cargo nextest archive "${pkgs[@]}" --archive-file nextest-archive.tar.zst
           echo "has_tests=true" >> "$GITHUB_OUTPUT"
           # Every crate's tests run, so Query Plans can tell a stale exception.
-          if [ ${#pkgs[@]} -eq 12 ]; then echo "full=true" >> "$GITHUB_OUTPUT"; fi
+          if [ ${#pkgs[@]} -eq 10 ]; then echo "full=true" >> "$GITHUB_OUTPUT"; fi
           # The archive of conductor-core's tests built check-query-plans too. Otherwise build it
           # with the same packages, so that few crates are compiled again.
           if [ "$CORE" != true ]; then

@@ -2,7 +2,6 @@ flowchart TD
     subgraph Triggers["Triggers"]
         WS["Web: Startup"]
         WP["Web: every 30s"]
-        TP["TUI: every 30s (throttled)"]
         CC["CLI: before agent run cmd"]
     end
 
@@ -32,10 +31,8 @@ flowchart TD
 
     WS -->|"1. reap_orphaned_runs\n2. reap_orphaned_workflow_runs\n3. reap_orphaned_script_steps\n4. reap_finalization_stuck\n5. reap_stale (if configured)"| AM
     WS --> WM
-    WP -->|"same methods"| AM
+    WP -->|"reap_orphaned_runs\nrecover_stuck_steps_from_db\nreap_orphaned_workflow_runs\nreap_orphaned_script_steps\nreap_finalization_stuck\nreap_stale (if configured)"| AM
     WP --> WM
-    TP -->|"reap_orphaned_runs\nrecover_stuck_steps\nreap_orphaned_workflow_runs\nreap_orphaned_script_steps\nreap_finalization_stuck"| AM
-    TP --> WM
     CC -->|"reap_orphaned_runs only"| AM
 
     ROA --> FCWF

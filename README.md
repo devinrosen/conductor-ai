@@ -14,11 +14,11 @@ Conductor handles that overhead. It gives you one place to see all your repos, w
 
 **Key things it does:**
 - Manages git worktrees for you — create, push, PR, delete — with branch naming handled automatically
-- Runs agent workflows (pre-defined sequences of Claude tasks) against a worktree, PR, or ticket with a single keypress
+- Runs agent workflows (pre-defined sequences of Claude tasks) against a worktree, PR, or ticket with a single command
 - Syncs GitHub issues so your tickets live next to your code, not in a separate browser tab
 - Lets multiple workflows run in parallel without you babysitting them
 
-**Interfaces:** The primary interface is a TUI (terminal UI), with a CLI for scripting. There's also an API server (`conductor server run`), which the iPhone app talks to.
+**Interfaces:** Claude Code through the MCP server (`conductor mcp serve`), the CLI for setup and scripts, and the Mac and iPhone apps, which talk to the API server (`conductor server run`).
 
 **What it is:** Local-first, no cloud, no account. Runs on your machine, your Claude API key stays yours.
 
@@ -50,16 +50,15 @@ cargo fmt --all                                          # Auto-format
 
 ## Install
 
-After running `./build.sh`, install the binaries to `~/.cargo/bin`:
+After running `./build.sh`, install the binary to `~/.cargo/bin`:
 
 ```bash
 cargo install --path conductor-cli
-cargo install --path conductor-tui
 ```
 
-The installed `conductor` binary is also the conductor MCP server (`conductor mcp serve`) and the API server (`conductor server run`), so after pulling, reinstall it. An MCP server from 0.52.1 on switches to the new build by itself, on the same connection; an older one needs `/mcp reconnect conductor` in Claude Code once. `./install-cli.sh` does the install, reusing `./build.sh`'s target dir. It works even when the installed binary is too old to have `conductor dev reinstall`. `./restart.sh` (pull, build, launch the TUI) doesn't install anything, but it warns when the installed CLI wasn't built from `HEAD`.
+The installed `conductor` binary is also the conductor MCP server (`conductor mcp serve`) and the API server (`conductor server run`), so after pulling, reinstall it. An MCP server from 0.52.1 on switches to the new build by itself, on the same connection; an older one needs `/mcp reconnect conductor` in Claude Code once. `./install-cli.sh` does the install, reusing `./build.sh`'s target dir. It works even when the installed binary is too old to have `conductor dev reinstall`. It also uninstalls an old TUI, which was removed in 0.56.0 and can't open a newer database.
 
-To rebuild and reinstall the CLI and TUI from your checkout in one step, run `conductor dev reinstall` (add `--check` to only report, `--force` to proceed while workflow runs are active). It then lists the running conductor processes (TUI, MCP servers, API server) that still run the old build and need a restart. `conductor dev processes` shows the same list at any time, and `conductor --version` / `conductor-tui --version` print the embedded git commit.
+To rebuild and reinstall the CLI from your checkout in one step, run `conductor dev reinstall` (add `--check` to only report, `--force` to proceed while workflow runs are active). It then lists the running conductor processes (MCP servers, API server) that still run the old build and need a restart. `conductor dev processes` shows the same list at any time, and `conductor --version` prints the embedded git commit.
 
 During development you can skip the install step and use `cargo run --bin <name>` instead (see examples below).
 
@@ -80,14 +79,7 @@ cargo run --bin conductor -- repo list
 
 Every command, argument and option is in the [CLI reference](docs/cli/README.md), generated from the `--help` text.
 
-### TUI
-
-Interactive terminal UI for browsing repos, worktrees, and tickets. Supports launching Claude agent sessions.
-
-```bash
-conductor-tui                        # After install
-cargo run --bin conductor-tui        # Without installing
-```
+To see what is going on: `conductor queue status`, `conductor needs-you`, `conductor workflow list` and `show`, and `conductor worktree list`. With `--server <name>`, `queue status` and `needs-you` read another machine.
 
 ### API server
 
@@ -133,12 +125,11 @@ For full details on the DSL grammar, constructs, structured output, and design t
 
 ## Configuration
 
-- **Themes** — TUI color customization via built-in themes (`nord`, `gruvbox`, `catppuccin_mocha`) or custom base16 files dropped into `~/.conductor/themes/`. See [docs/user-guides/themes.md](docs/user-guides/themes.md).
 - **Notification hooks** — fire shell commands or HTTP webhooks on workflow events. See [docs/examples/hooks/](docs/examples/hooks/).
 
 ## Architecture
 
-Six crates in a Cargo workspace:
+Five crates in a Cargo workspace:
 
 | Crate | Role |
 |---|---|
@@ -146,10 +137,9 @@ Six crates in a Cargo workspace:
 | **conductor-verify** | Library with the code behind `conductor pipeline verify` (`verify.toml`, the plan of the checks, their runner) |
 | **conductor-core** | Library with all domain logic (repos, worktrees, tickets, agents, workflows) |
 | **conductor-cli** | Thin CLI binary using clap, also the MCP server and the API server |
-| **conductor-tui** | Terminal UI using ratatui + crossterm |
 | **conductor-server** | Library with the API server, using axum |
 
-Data lives in `~/.conductor/` — a single SQLite database and per-repo worktree directories. No daemon or background process; the CLI and TUI link directly against `conductor-core`.
+Data lives in `~/.conductor/` — a single SQLite database and per-repo worktree directories. No daemon or background process; the CLI and the API server link directly against `conductor-core`.
 
 For the layers, the runkon engine crates and how a workflow run executes, see [docs/architecture.md](docs/architecture.md).
 
