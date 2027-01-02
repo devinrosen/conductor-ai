@@ -572,6 +572,8 @@ const REPO_KEYS: &[&str] = &[
     "created_at",
     "model",
     "allow_agent_issue_creation",
+    "has_workflows",
+    "unfinished_queue_items",
 ];
 
 const WORKTREE_KEYS: &[&str] = &[
@@ -4661,11 +4663,9 @@ async fn removed_routes_answer_the_json_404() {
     let server = TestServer::spawn(seed_repo_and_worktree).await;
     let client = reqwest::Client::new();
     for (method, path) in [
-        ("DELETE", "/api/repos/r1"),
         ("PATCH", "/api/repos/r1/model"),
         ("PATCH", "/api/repos/r1/settings"),
         ("GET", "/api/github/orgs"),
-        ("GET", "/api/github/repos"),
         ("GET", "/api/repos/r1/prs"),
         ("GET", "/api/worktrees"),
         ("GET", "/api/repos/r1/worktrees/w1"),
@@ -4750,7 +4750,6 @@ async fn removed_methods_on_kept_paths_answer_405() {
     let server = TestServer::spawn(seed_repo_and_worktree).await;
     let client = reqwest::Client::new();
     for (method, path) in [
-        ("POST", "/api/repos"),
         ("POST", "/api/repos/r1/worktrees"),
         ("DELETE", "/api/worktrees/w1"),
         ("POST", "/api/workflows/runs"),
@@ -4793,13 +4792,13 @@ async fn a_wrong_method_answers_the_error_shape_and_keeps_allow() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 405);
-    assert_eq!(resp.headers()["allow"], "GET,HEAD");
+    assert_eq!(resp.headers()["allow"], "GET,HEAD,POST");
     let body: Value = resp.json().await.unwrap();
     assert_eq!(
         body,
         error_body(
             "method_not_allowed",
-            "PUT isn't allowed on /api/repos. Allowed: GET, HEAD."
+            "PUT isn't allowed on /api/repos. Allowed: GET, HEAD, POST."
         )
     );
 }

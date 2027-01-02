@@ -97,7 +97,7 @@ fn repo_unregister_refuses_a_repo_in_use_and_says_what_it_deleted() {
     {
         let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
         conductor_core::queue::edit_item(&conn, &item, |i| {
-            i.state = conductor_core::queue::QueueState::Cancelled;
+            i.state = conductor_core::queue::QueueState::Merged;
         })
         .unwrap();
     }

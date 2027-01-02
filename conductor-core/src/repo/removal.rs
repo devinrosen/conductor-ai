@@ -92,12 +92,28 @@ pub fn removal(
     visibility: &dyn VisibilitySource,
 ) -> Result<RepoRemoval> {
     let (repo_id, remote_url) = find(conn, slug)?;
+    let queue = queue_blockers(conn, &repo_id)?;
+    removal_with(conn, repo_id, remote_url, slug, visibility, queue)
+}
+
+/// [`removal`] with the blockers from the queue read already: the queue's store opens a
+/// transaction of its own, so it can't be read inside one.
+fn removal_with(
+    conn: &Connection,
+    repo_id: String,
+    remote_url: String,
+    slug: &str,
+    visibility: &dyn VisibilitySource,
+    queue: Vec<RemovalBlocker>,
+) -> Result<RepoRemoval> {
     let private = crate::github::parse_github_remote(&remote_url)
         .and_then(|(owner, name)| visibility.known(&owner, &name))
         .map(|v| v == RepoVisibility::Private);
+    let mut blockers = queue;
+    blockers.extend(run_blockers(conn, &repo_id)?);
     Ok(RepoRemoval {
         deletes: counts(conn, &repo_id)?,
-        blockers: removal_blockers(conn, &repo_id)?,
+        blockers,
         repo_id,
         slug: slug.to_string(),
         private,
@@ -116,8 +132,10 @@ pub fn remove_repo(
     slug: &str,
     visibility: &dyn VisibilitySource,
 ) -> Result<RepoRemoval> {
+    let (repo_id, remote_url) = find(conn, slug)?;
+    let queue = queue_blockers(conn, &repo_id)?;
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let removal = removal(&tx, slug, visibility)?;
+    let removal = removal_with(&tx, repo_id, remote_url, slug, visibility, queue)?;
     if !removal.blockers.is_empty() {
         return Err(ConductorError::RepoInUse(Box::new(RepoInUse {
             slug: removal.slug,
@@ -158,8 +176,8 @@ fn counts(conn: &Connection, repo_id: &str) -> Result<RemovalCounts> {
 
 /// The work of the repo `repo_id` that keeps it from being removed: its queue items that aren't
 /// finished, and its workflow and agent runs that haven't ended.
-fn removal_blockers(conn: &Connection, repo_id: &str) -> Result<Vec<RemovalBlocker>> {
-    let mut blockers: Vec<RemovalBlocker> = crate::queue::list_live_items(conn)?
+fn queue_blockers(conn: &Connection, repo_id: &str) -> Result<Vec<RemovalBlocker>> {
+    Ok(crate::queue::list_live_items(conn)?
         .into_iter()
         .filter(|item| item.repo_id == repo_id && !item.state.is_finished())
         .map(|item| RemovalBlocker::QueueItem {
@@ -167,8 +185,12 @@ fn removal_blockers(conn: &Connection, repo_id: &str) -> Result<Vec<RemovalBlock
             state: item.state.to_string(),
             id: item.id,
         })
-        .collect();
+        .collect())
+}
 
+/// The workflow and agent runs of the repo `repo_id` that haven't ended.
+fn run_blockers(conn: &Connection, repo_id: &str) -> Result<Vec<RemovalBlocker>> {
+    let mut blockers = Vec::new();
     let unended: Vec<String> = [
         "pending",
         "running",
@@ -374,10 +396,8 @@ mod tests {
         assert_nothing_changed(&conn, &before);
 
         // Once it is finished, the repo goes, and the item with it.
-        crate::queue::edit_item(&conn, &item, |i| {
-            i.state = crate::queue::QueueState::Cancelled
-        })
-        .unwrap();
+        crate::queue::edit_item(&conn, &item, |i| i.state = crate::queue::QueueState::Merged)
+            .unwrap();
         remove_repo(&conn, "test-repo", &none()).unwrap();
         let live = crate::queue::list_live_items(&conn).unwrap();
         assert!(live.iter().all(|i| i.repo_id != "r1"), "{live:?}");
