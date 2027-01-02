@@ -240,7 +240,7 @@ mod tests {
             body,
             error_body(
                 "method_not_allowed",
-                "PUT isn't allowed on /api/repos. Allowed: GET, HEAD."
+                "PUT isn't allowed on /api/repos. Allowed: GET, HEAD, POST."
             )
         );
     }

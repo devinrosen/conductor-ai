@@ -99,8 +99,14 @@ empty is an `anyOf` with `null`; one that is left out when empty is not in `requ
         crate::routes::events::event_stream,
         // Who is calling
         crate::routes::caller::get_caller,
-        // Repos
+        // Repos, and adding and removing them (#4586)
         crate::routes::repos::list_repos,
+        crate::routes::repos::add_repo,
+        crate::routes::repos::list_adding,
+        crate::routes::repos::get_removal,
+        crate::routes::repos::remove_repo,
+        crate::routes::repos::github_owners,
+        crate::routes::repos::github_repos,
         // Worktrees
         crate::routes::worktrees::list_worktrees,
         crate::routes::worktrees::get_worktree,

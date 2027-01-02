@@ -280,6 +280,10 @@ pub enum QueueActionKind {
     PushDeviceAdd,
     /// A device's registration for push notices removed.
     PushDeviceRemove,
+    /// A repo added (#4586): its add started (`detail`: the name and the source).
+    RepoAdd,
+    /// A repo removed (#4586; `repo_id`, and `detail`: its name).
+    RepoRemove,
 }
 
 impl QueueActionKind {
@@ -809,6 +813,8 @@ mod tests {
             (AgentAnswer, "agent_answer"),
             (PushDeviceAdd, "push_device_add"),
             (PushDeviceRemove, "push_device_remove"),
+            (RepoAdd, "repo_add"),
+            (RepoRemove, "repo_remove"),
         ];
         for (kind, name) in kinds {
             assert_eq!(kind.name(), name);

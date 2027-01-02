@@ -14,6 +14,7 @@ mod recap_statements;
 mod recorded_changes;
 mod releases_milestone;
 mod replaced_by;
+mod repos;
 mod statement_counts;
 
 conductor_core::isolate_test_home!();

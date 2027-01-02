@@ -247,13 +247,42 @@ pub fn list_github_orgs() -> Result<Vec<String>> {
 /// Pass `None` for the authenticated user's personal repos, or `Some("orgname")` for an org.
 /// Returns up to 200 repos.
 pub fn discover_github_repos(owner: Option<&str>) -> Result<Vec<DiscoveredRepo>> {
+    discover_github_repos_up_to(owner, 200)
+}
+
+/// Refuse a GitHub owner that isn't a plain account or organisation name (letters, digits,
+/// `-`, `_`, `.`), so that `gh` can't read it as a flag (`--json`, `-q`).
+pub fn validate_github_owner(owner: &str) -> Result<()> {
+    let plain = !owner.is_empty()
+        && !owner.starts_with('-')
+        && owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if plain {
+        Ok(())
+    } else {
+        Err(ConductorError::InvalidInput(format!(
+            "`{owner}` isn't a GitHub account or organisation name"
+        )))
+    }
+}
+
+/// [`discover_github_repos`], up to `limit` repos.
+pub fn discover_github_repos_up_to(
+    owner: Option<&str>,
+    limit: usize,
+) -> Result<Vec<DiscoveredRepo>> {
+    if let Some(o) = owner {
+        validate_github_owner(o)?;
+    }
+    let limit = limit.to_string();
     let mut args = vec!["repo", "list"];
     if let Some(o) = owner {
         args.push(o);
     }
     args.extend([
         "--limit",
-        "200",
+        &limit,
         "--json",
         "name,nameWithOwner,description,url,sshUrl,defaultBranchRef,isPrivate",
     ]);
@@ -1866,6 +1895,22 @@ pub fn upsert_sticky_comment(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn github_owner_that_gh_could_read_as_a_flag_is_refused() {
+        for bad in ["", "--json", "-q", "a b", "acme/x", "a;b", "--template=x"] {
+            assert!(validate_github_owner(bad).is_err(), "{bad:?}");
+            assert!(
+                discover_github_repos_up_to(Some(bad), 1).is_err(),
+                "{bad:?}"
+            );
+        }
+        for ok in ["acme", "my-org", "a_b", "a.b", "Sam99"] {
+            assert!(validate_github_owner(ok).is_ok(), "{ok:?}");
+        }
+    }
+
     #[test]
     fn gh_error_summary_drops_usage_block() {
         let stderr = "invalid argument \"[\\\"bug\\\"\" for \"-l, --label\" flag\n\nCreate an issue on GitHub.\n\nUSAGE\n  gh issue create\n";
@@ -1886,8 +1931,6 @@ mod tests {
     fn gh_error_summary_leading_blank_lines() {
         assert_eq!(gh_error_summary("\n\nboom\n\nusage"), "boom");
     }
-
-    use super::*;
 
     #[test]
     fn rewrite_github_remote_keeps_form() {

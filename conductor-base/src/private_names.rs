@@ -60,6 +60,12 @@ pub trait VisibilitySource {
     fn refresh(&self, owner: &str, name: &str) -> RepoVisibility {
         self.visibility(owner, name)
     }
+
+    /// The visibility as far as it is known already, without asking anyone (#4586): `None` when
+    /// it isn't known, or only as [`RepoVisibility::Unknown`].
+    fn known(&self, _owner: &str, _name: &str) -> Option<RepoVisibility> {
+        None
+    }
 }
 
 /// One cached visibility.
@@ -204,6 +210,14 @@ impl VisibilitySource for GhVisibility {
 
     fn refresh(&self, owner: &str, name: &str) -> RepoVisibility {
         GhVisibility::refresh(self, owner, name)
+    }
+
+    /// From the cache only, never `gh`: an expired entry isn't known.
+    fn known(&self, owner: &str, name: &str) -> Option<RepoVisibility> {
+        let key = cache_key(owner, name);
+        let seen = self.seen.borrow().get(&key).copied();
+        seen.or_else(|| self.cached(&key))
+            .filter(|v| *v != RepoVisibility::Unknown)
     }
 }
 
@@ -648,6 +662,13 @@ impl VisibilitySource for FixedVisibility {
             .copied()
             .unwrap_or(RepoVisibility::Unknown)
     }
+
+    fn known(&self, owner: &str, name: &str) -> Option<RepoVisibility> {
+        self.0
+            .get(&cache_key(owner, name))
+            .copied()
+            .filter(|v| *v != RepoVisibility::Unknown)
+    }
 }
 
 #[cfg(test)]
@@ -998,5 +1019,36 @@ mod tests {
         let src = GhVisibility::with_fetch(path, fetch).with_clock(t0);
         assert_eq!(src.visibility("a", "b"), RepoVisibility::Private);
         assert_eq!(calls.get(), 1);
+    }
+
+    /// What a removal shows comes from the cache and never runs `gh` (#4586).
+    #[test]
+    fn known_reads_only_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vis.json");
+        let old = (t0() - Duration::hours(VISIBILITY_TTL_HOURS + 1)).to_rfc3339();
+        let now = t0().to_rfc3339();
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"a/private": {{"private": true, "checked_at": "{now}"}},
+                    "a/public": {{"private": false, "checked_at": "{now}"}},
+                    "a/failed": {{"private": false, "unknown": true, "checked_at": "{now}"}},
+                    "a/old": {{"private": true, "checked_at": "{old}"}}}}"#
+            ),
+        )
+        .unwrap();
+        let (fetch, calls) = counting(Some(true));
+        let src = GhVisibility::with_fetch(path, fetch).with_clock(t0);
+        assert_eq!(src.known("a", "private"), Some(RepoVisibility::Private));
+        assert_eq!(src.known("A", "Public"), Some(RepoVisibility::Public));
+        assert_eq!(src.known("a", "failed"), None);
+        assert_eq!(src.known("a", "old"), None);
+        assert_eq!(src.known("a", "never"), None);
+        assert_eq!(calls.get(), 0);
+
+        let fixed = FixedVisibility::default().with("a/b", RepoVisibility::Private);
+        assert_eq!(fixed.known("a", "b"), Some(RepoVisibility::Private));
+        assert_eq!(fixed.known("a", "c"), None);
     }
 }

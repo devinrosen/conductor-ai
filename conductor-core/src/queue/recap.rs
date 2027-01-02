@@ -1000,6 +1000,8 @@ fn action_word(kind: QueueActionKind) -> &'static str {
         QueueActionKind::AgentAnswer => "answered an agent's question",
         QueueActionKind::PushDeviceAdd => "registered a device for push notices",
         QueueActionKind::PushDeviceRemove => "removed a device from push notices",
+        QueueActionKind::RepoAdd => "added a repo",
+        QueueActionKind::RepoRemove => "removed a repo",
     }
 }
 

@@ -4,6 +4,7 @@ use axum::Json;
 use conductor_core::error::{ConductorError, ANSWERED_IN_SESSION_CODE};
 use conductor_core::queue::recheck::{RecheckRefusal, RecheckRefusalReason};
 use conductor_core::queue::{RetryRefusal, RetryRefusalReason};
+use conductor_core::refusals::{RemovalBlocker, RepoInUse};
 use conductor_core::usage::admission::AdmissionDecision;
 use conductor_core::workflow::{GateRefusal, GateRefusalReason, OpenGate};
 use serde::Serialize;
@@ -28,7 +29,9 @@ pub struct ErrorResponse {
     /// refused or replaced) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being
     /// cancelled). A dismiss: `run_not_dismissable`. An answer to a Claude session's permission
     /// request, which only the session answers: `answered_in_session`. A `machine` key on a route
-    /// that changes something: `role_not_allowed`.
+    /// that changes something: `role_not_allowed`. A removal of a repo in use: `repo_in_use`. An
+    /// add of a repo whose name or remote is registered: `repo_already_registered`; one that is
+    /// being added: `repo_being_added`.
     code: &'static str,
     /// What went wrong, in words for a person. The wording may change in any release.
     message: String,
@@ -45,6 +48,15 @@ pub struct ErrorResponse {
     /// answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     waiting_gates: Option<Vec<OpenGate>>,
+    /// What keeps the repo from being removed. Only on the 409 `repo_in_use`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    blockers: Option<Vec<RemovalBlocker>>,
+    /// The registered repo the name or the remote belongs to. Only on the 409
+    /// `repo_already_registered`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    repo_id: Option<String>,
 }
 
 /// The code of an error by its status, for every error that has no code of its own. The one
@@ -115,6 +127,8 @@ impl ErrorResponse {
             ids: Vec::new(),
             admission: None,
             waiting_gates: None,
+            blockers: None,
+            repo_id: None,
         }
     }
 
@@ -132,7 +146,22 @@ impl ErrorResponse {
         self.waiting_gates = Some(gates);
         self
     }
+
+    pub(crate) fn with_blockers(mut self, blockers: Vec<RemovalBlocker>) -> Self {
+        self.blockers = Some(blockers);
+        self
+    }
+
+    pub(crate) fn with_repo_id(mut self, repo_id: String) -> Self {
+        self.repo_id = Some(repo_id);
+        self
+    }
 }
+
+/// The code of a 409 for an add of a repo that is being added (#4586).
+pub(crate) const REPO_BEING_ADDED: &str = "repo_being_added";
+/// The code of the 409 for an add of a repo whose name or remote is registered.
+pub(crate) const REPO_ALREADY_REGISTERED: &str = "repo_already_registered";
 
 /// A refused gate answer (#3822). For a gate that was already answered, `error` is only who
 /// answered and when, which the iPhone app shows as it is; the waiting gates are beside it.
@@ -200,14 +229,19 @@ pub enum ApiError {
     UnprocessableEntity(String),
     /// 501 Not Implemented: what the route needs isn't configured on this server.
     NotImplemented(String),
+    /// 502 Bad Gateway: a program the route asks (`gh`) failed; the message is its own.
+    Upstream(String),
+}
+
+/// A 409 with `body`.
+fn conflict(body: ErrorResponse) -> Response {
+    (StatusCode::CONFLICT, axum::Json(body)).into_response()
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
-            ApiError::Conflict(body) => {
-                return (StatusCode::CONFLICT, axum::Json(body)).into_response();
-            }
+            ApiError::Conflict(body) => return conflict(*body),
             ApiError::Core(ConductorError::QueueRetryRefused(refusal)) => {
                 return retry_refusal_response(*refusal);
             }
@@ -221,6 +255,25 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             ApiError::UnprocessableEntity(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg),
             ApiError::NotImplemented(msg) => (StatusCode::NOT_IMPLEMENTED, msg),
+            ApiError::Upstream(msg) => {
+                tracing::warn!(error = %msg, "upstream failed");
+                (StatusCode::BAD_GATEWAY, msg)
+            }
+            ApiError::Core(ConductorError::RepoInUse(refusal)) => {
+                let message = refusal.message();
+                tracing::warn!("repo removal refused: {message}");
+                return conflict(
+                    ErrorResponse::new(RepoInUse::CODE, message).with_blockers(refusal.blockers),
+                );
+            }
+            ApiError::Core(ref err @ ConductorError::RepoAlreadyExists { ref repo_id, .. }) => {
+                let message = err.to_string();
+                tracing::warn!("repo add refused: {message}");
+                return conflict(
+                    ErrorResponse::new(REPO_ALREADY_REGISTERED, message)
+                        .with_repo_id(repo_id.clone()),
+                );
+            }
             ApiError::Internal(msg) => {
                 tracing::error!(error = %msg, "internal request error");
                 (StatusCode::INTERNAL_SERVER_ERROR, msg)
@@ -243,8 +296,7 @@ impl IntoResponse for ApiError {
                     | ConductorError::AgentRunNotFound { .. }
                     | ConductorError::FeedbackNotFound { .. } => StatusCode::NOT_FOUND,
                     ConductorError::PathNotAllowed { .. } => StatusCode::FORBIDDEN,
-                    ConductorError::RepoAlreadyExists { .. }
-                    | ConductorError::WorktreeAlreadyExists { .. }
+                    ConductorError::WorktreeAlreadyExists { .. }
                     | ConductorError::IssueSourceAlreadyExists { .. }
                     | ConductorError::TicketAlreadyLinked
                     | ConductorError::WorkflowRunAlreadyActive { .. }
@@ -404,6 +456,41 @@ mod tests {
             let (given, body) = body_json(err).await;
             assert_eq!((given, body), (status, expected));
         }
+    }
+
+    /// The refusals of the repo routes (#4586) carry what the client acts on beside the text.
+    #[tokio::test]
+    async fn repo_refusals_carry_their_blockers_or_repo_and_gh_failures_are_a_502() {
+        let refusal = RepoInUse {
+            slug: "my-app".into(),
+            blockers: vec![RemovalBlocker::AgentRun {
+                id: "a1".into(),
+                status: "running".into(),
+            }],
+        };
+        let message = refusal.message();
+        let (status, body) =
+            body_json(ApiError::Core(ConductorError::RepoInUse(Box::new(refusal)))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let mut expected = error_body("repo_in_use", &message);
+        expected["blockers"] = json!([{"kind": "agent_run", "id": "a1", "status": "running"}]);
+        assert_eq!(body, expected);
+
+        let taken = ConductorError::RepoAlreadyExists {
+            slug: "my-app".into(),
+            repo_id: "r1".into(),
+            remote: Some("https://github.com/acme/my-app".into()),
+        };
+        let message = taken.to_string();
+        let (status, body) = body_json(ApiError::Core(taken)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let mut expected = error_body(REPO_ALREADY_REGISTERED, &message);
+        expected["repo_id"] = json!("r1");
+        assert_eq!(body, expected);
+
+        let (status, body) = body_json(ApiError::Upstream("gh: not logged in".into())).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body, error_body("upstream_failed", "gh: not logged in"));
     }
 
     #[tokio::test]
