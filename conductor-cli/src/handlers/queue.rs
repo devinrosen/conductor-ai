@@ -796,7 +796,8 @@ fn brief_lines(rows: &[StatusRow], painter: Painter) -> Vec<String> {
         .collect()
 }
 
-/// The runner's lines above the status table.
+/// The runner's lines above the status table, as the tests read them (no run waits at a gate).
+#[cfg(test)]
 pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
     render_runner_with(r, now, &|_| false)
 }

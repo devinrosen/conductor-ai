@@ -249,7 +249,7 @@ impl QueueLauncher for CliQueueLauncher {
         self.admit(conn, config, release_wait::RELEASE_WORKFLOW, repo)?;
         let worktree =
             match release_queue::prepare_release_worktree(conn, config, repo, request.version)? {
-                ReleaseWorktree::Ready(worktree) => worktree,
+                ReleaseWorktree::Ready(worktree) => *worktree,
                 ReleaseWorktree::Refused { reason } => return Ok(ReleaseStart::Refused { reason }),
             };
         let inputs = [("version".to_string(), request.version.to_string())]

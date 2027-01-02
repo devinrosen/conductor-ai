@@ -594,7 +594,7 @@ pub enum WorktreeCheck {
 /// What [`prepare_release_worktree`] gives.
 #[derive(Debug, Clone)]
 pub enum ReleaseWorktree {
-    Ready(Worktree),
+    Ready(Box<Worktree>),
     /// The worktree exists but can't be used; nothing in it was touched.
     Refused {
         reason: String,
@@ -689,7 +689,9 @@ pub fn prepare_release_worktree(
         }
     };
     match check_worktree(Path::new(&worktree.path), &name, &branch)? {
-        WorktreeCheck::AtTip | WorktreeCheck::FastForwarded => Ok(ReleaseWorktree::Ready(worktree)),
+        WorktreeCheck::AtTip | WorktreeCheck::FastForwarded => {
+            Ok(ReleaseWorktree::Ready(Box::new(worktree)))
+        }
         WorktreeCheck::Refused(reason) => Ok(ReleaseWorktree::Refused { reason }),
     }
 }
