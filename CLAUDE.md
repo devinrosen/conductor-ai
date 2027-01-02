@@ -7,10 +7,10 @@ Guidance for Claude Code in this repository: the commands, the rules and the con
 ```bash
 cargo build                    # Build all crates
 cargo build --release          # Release build
-cargo build --bin conductor    # One binary: conductor or conductor-tui
+cargo build --bin conductor    # The conductor binary only
 
 # Progressive testing: only test what you touched (much faster dev loop)
-cargo test -p conductor-core              # or conductor-base, conductor-verify, conductor-cli, conductor-tui, conductor-server
+cargo test -p conductor-core              # or conductor-base, conductor-verify, conductor-cli, conductor-server
 cargo test -p conductor-core --lib agent  # one module within a crate
 cargo test -p conductor-core <test_name>  # a single test by name
 
@@ -36,7 +36,6 @@ There is no Makefile or justfile. Each worktree has its own `target/`. Why not t
 - **conductor-verify:** library crate with the code behind `conductor pipeline verify`, on top of conductor-base. What it needs from core is passed in as a `VerifyHost`.
 - **conductor-core:** library crate with all domain logic. Everything else lives here. It re-exports the basic modules and verify, so the other crates use `conductor_core::` paths.
 - **conductor-cli:** thin binary wrapping core with clap subcommands. The installed `conductor` is also the MCP server and the API server (`conductor server run`).
-- **conductor-tui:** TUI binary using ratatui and crossterm.
 - **conductor-server:** library crate with the axum API server, the `/api` routes and live events behind the iPhone app. It serves no pages.
 
 The `runkon-*` workflow engine crates come from crates.io and live in [runkon/runkon](https://github.com/runkon/runkon).
@@ -81,22 +80,11 @@ Background: [Test isolation](docs/development.md#test-isolation).
 
 ### Schema compatibility
 
-A binary refuses to open a database whose schema version is newer than it knows. That covers conductor's own schema and those of runkon-queue and runkon-pool, which keep tables in the same file with versions of their own. The first binary with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, TUI, API server and the `conductor` that workflow script steps call.
+A binary refuses to open a database whose schema version is newer than it knows. That covers conductor's own schema and those of runkon-queue and runkon-pool, which keep tables in the same file with versions of their own. The first binary with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, the API server and the `conductor` that workflow script steps call.
 
 - **Never run a new-migration branch's build against the real home.** A branch that only moves to a runkon with a newer schema is one too. Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset ([it wins](docs/architecture.md#schema-compatibility)).
 - Upgrade all installed binaries together.
 - **Don't drop the unused tables and columns:** `conversations`, `agent_runs.conversation_id`, `agent_run_steps`, `agent_runs.plan`, `push_subscriptions`. Dropping `conversations` makes every insert into `agent_runs` fail. [Why each stays](docs/architecture.md#unused-tables-and-columns-that-stay).
-
-### Never block the TUI main thread
-
-The TUI renders on a single thread, so any synchronous blocking call freezes the UI. Blocking means anything in `conductor-core` that calls `std::process::Command` (all git operations, `gh`, dependency installs), large file reads (agent logs) and slow DB queries. The required pattern:
-
-1. Clone `self.bg_tx` and the data the thread needs.
-2. Show a non-dismissable `Modal::Progress`.
-3. Do the work in `std::thread::spawn`, with its own database connection, and send an `Action::…Complete { result }`. Send errors back; don't `unwrap()`.
-4. Handle that action on the main thread: clear the modal, then show the status message or `Modal::Error`.
-
-Code and reference implementations: [docs/tui-threading.md](docs/tui-threading.md#diagram-3--canonical-blocking-op-handoff).
 
 ## CI
 
@@ -134,7 +122,7 @@ The next milestone can be queued before the current release ships: `conductor qu
 4. **Release commit:** `scripts/release/bump.sh X.Y.Z` makes `release: X.Y.Z`, the last commit on the branch. It refuses a `[patch]` or a git dependency without a `tag` or `rev`. If a change must land after it, drop the release commit, merge the change and run `bump.sh` again (it prints the steps), then force-push the branch before the release PR merges. When `pipeline/base.toml` asks for a `min_conductor` raise, `bump.sh` makes it in the release commit; don't raise it by hand before the bump.
 5. **Release PR:** `release/X.Y.Z` → `main`, **rebase-merged**. Its description becomes the release notes. The Release workflow then tags `vX.Y.Z`.
 6. **Finish:** run `scripts/release/finish.sh X.Y.Z` from the main checkout, then do the manual steps it prints.
-7. **On another machine or checkout,** run `./install-cli.sh` after pulling (an MCP server from 0.52.1 on switches to the new build by itself; reconnect an older one with `/mcp`), or, from this machine, run `scripts/release/upgrade-remote.sh <host>` (or `--all`) for each remote. `./restart.sh` only rebuilds the TUI.
+7. **On another machine or checkout,** run `./install-cli.sh` after pulling (an MCP server from 0.52.1 on switches to the new build by itself; reconnect an older one with `/mcp`), or, from this machine, run `scripts/release/upgrade-remote.sh <host>` (or `--all`) for each remote.
 
 ### Pipeline base
 

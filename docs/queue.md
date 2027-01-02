@@ -1206,7 +1206,7 @@ It shows as a field, not a state: `stuck_signs` on the item in `queue status --j
 its `detail` in `GET /api/queue`: `sign`, `run_id`, `step_name`, `iteration`, `step_id`, `agent_run_id`, `detail`,
 `turn` and `seen_at`, left out when there is none), a `Stuck:` line under the item in the text,
 `stuck_signs` in `GET /api/workflows/runs/{id}`, a `stuck (no_change):` line under the step in
-`conductor workflow show`, and a warning on the step's row in the TUI's run view. When the item is
+`conductor workflow show`. When the item is
 then parked at its second turn-limit stop in a row (#4089), the reason ends with
 `; seen: <what was seen>`.
 
@@ -1517,7 +1517,7 @@ agent did them, their time, their note and, for a change over the API, the serve
 
 | `kind` | The action |
 |---|---|
-| `gate_approve`, `gate_reject` | A gate answered: `workflow gate-approve`, `gate-reject` or `gate-feedback`, the MCP tool, the web route or the TUI. The feedback is the note |
+| `gate_approve`, `gate_reject` | A gate answered: `workflow gate-approve`, `gate-reject` or `gate-feedback`, the MCP tool or the web route. The feedback is the note |
 | `approve` | `queue approve`; `detail` says what it did (`start_anyway`, `pass_over` or `sign_off`) |
 | `retry` | `queue retry` and the web retries; `detail` is the retry (`resume`, `start_over`, `close_as_fixed`, `use_finished_run`, ...) and its `after:` ticket |
 | `fixing`, `fixing_clear` | `queue fixing` setting the mark (its note is the note) and clearing it |
@@ -1540,14 +1540,14 @@ agent did them, their time, their note and, for a change over the API, the serve
 - The CLI records an agent when `CLAUDECODE=1` is set, as it is in a Claude Code session, and a
   person otherwise. `--actor person` or `--actor agent` on `queue approve`, `retry`, `recheck`,
   `fixing` and `workflow gate-approve`, `gate-reject` and `gate-feedback` wins over the variable.
-- The web routes and the TUI record a person.
+- The web routes record a person.
 - **A change over the API** (#4536) adds exactly one row when it succeeds, and a refused one none:
   a call with a `machine` key, one the route refuses, one that fails. A change that core records
   already (a gate answer, a retry, a fixing mark, a recheck) still has its one row, with the key;
   the route adds no second one. A record that fails is logged and the change stands.
 - The row has the key's id (`key_id`, as `conductor server key list` shows it) and a copy of its
   name at the time (`key_name`). Revoking the key, or a new key with its name, changes no old row.
-  A row from the CLI, the TUI, MCP or a server without keys has both `NULL`.
+  A row from the CLI, MCP or a server without keys has both `NULL`.
 - runkon's routes (the queue's and the pools') name the key as their actor, where they named `web`
   before; on a server without keys they still say `web`.
 - What the runner and workflows do on their own (a gate a resolver answers, a retry the runner
@@ -1658,7 +1658,7 @@ except a `cost_cap_usd` of 30.
 The caller is a person or an agent, as [What happened since](#what-happened-since) records it, with
 one difference: `CLAUDECODE=1` limits the CLI even with `--actor person`, which changes only what is
 recorded. `--actor agent` limits it too. An MCP tool is always an agent's. The CLI outside an
-agent's shell, the TUI and the web routes are a person's and are never limited.
+agent's shell and the web routes are a person's and are never limited.
 
 | Action (CLI, MCP) | Needs |
 |---|---|
@@ -1763,8 +1763,8 @@ own message.
 An unknown value is an error in the config that names the table and the key.
 
 The notices are the hook events `needs_you.waiting` and `needs_you.done`
-([Notification hooks](notification-hooks.md#moving-a-hook-to-needs_youwaiting)), fired by the TUI
-and the API server. `needs_you.waiting` fires once per request, also with several conductor
+([Notification hooks](notification-hooks.md#moving-a-hook-to-needs_youwaiting)), fired by the API server
+only. `needs_you.waiting` fires once per request, also with several conductor
 processes running and after a restart, with `left_by_agent` when an agent ignored it or ran out of
 time; `needs_you.done` fires once when a request told of is answered or gone. `GET /api/needs-you`
 gives each request a `handling` (`in_agent_hands`, `until`, `left_by_agent`, `reason`), and
@@ -1915,7 +1915,7 @@ together. The code is in `conductor-core/src/queue/runkon/`:
 `host.rs` answers runkon's questions, `passes.rs` does what it has no question for, `mapping.rs`
 translates an item, and `run_loop.rs` is the runner's process.
 
-**Reading the queue** (#4147). `queue status`, the MCP tools, the TUI and `GET /api/queue` read it
+**Reading the queue** (#4147). `queue status`, the MCP tools and `GET /api/queue` read it
 through `runkon-ops`, in one place: `read_queue` in `conductor-core/src/queue/ops.rs`. runkon lists
 the items and decides the waits that are the queue's own; conductor adds what only it knows and
 words the result (`item_wait.rs`). An item shows one wait, the first of these that applies:
@@ -1969,7 +1969,7 @@ The items, the runner and the pools are in `runkon_queue_*` and `runkon_pool_*` 
 
 **What wakes the runner** (#4130). The runner polls as soon as something is written that can let
 work start: a run ends or suspends for a place, a place is given back, a gate is answered (from the
-CLI, MCP, the API or the TUI), an item is added, retried, moved or let go from a hold
+CLI, MCP or the API), an item is added, retried, moved or let go from a hold
 (`queue hold --clear` too), a pause or a usage hold is cleared, a pool is resized, or
 `queue stop` is asked. Each of these raises a counter in the database (`runkon_wake`) in the same
 transaction as the write, and the runner reads it ten times a second while it waits. Two polls
@@ -2083,7 +2083,7 @@ agents at work.
   [Who gets the next place](#who-gets-the-next-place).
 - **The answer to a gate and its note are recorded straight away** (#3801). A ticket run goes on to
   its next agent step, and waits there if no slot is free. When the pool is full at the time of the
-  answer, the reply to it (CLI, MCP, API and TUI) says that the run is waiting for a slot.
+  answer, the reply to it (CLI, MCP and API) says that the run is waiting for a slot.
 - **A suspended run needs a runner.** Without one it stays `waiting`; start it with
   `conductor queue run`. A run that finds a free place goes on without a runner.
 - **Waiting for a slot is free of side effects.** No process runs, nothing reaps the run, and the
@@ -2423,7 +2423,7 @@ give_back_slot_after = "2m"
 
 ## Resuming a queue item's run
 
-`conductor workflow resume`, `conductor_resume_run`, the TUI and the API resume a run that isn't in
+`conductor workflow resume`, `conductor_resume_run` and the API resume a run that isn't in
 the queue themselves. The current run of a queue item is the queue runner's (#4149): asking to resume
 it, or a child run of it, is the same as `conductor queue retry <ticket>` with a resume.
 
@@ -2454,7 +2454,7 @@ it, or a child run of it, is the same as `conductor queue retry <ticket>` with a
 ## After a restart
 
 A run whose engine died, in a reboot or a crash, is resumed by the queue runner, and by nothing
-else: the TUI and the API server don't resume runs any more (#4021). Start the runner after a reboot
+else: the API server doesn't resume runs any more (#4021). Start the runner after a reboot
 (`conductor queue run`), or let its launchd agent start it at login
 ([Start the runner after a reboot](#start-the-runner-after-a-reboot)). Until then a dead run stays as it is, `running` or `waiting`;
 `conductor workflow wait` reports it as stalled, and `conductor workflow resume` resumes it by hand
@@ -2626,7 +2626,7 @@ throughout; the rules below are the same for it, with `approved` in place of `pr
 ### Cleaning up after a merge
 
 When an item is `merged`, by the queue or outside it, the runner removes its worktree: the folder,
-the local branch and the remote branch (#4352). It needs neither the API server nor the TUI for
+the local branch and the remote branch (#4352). It doesn't need the API server for
 that. The rules are those of `conductor worktree cleanup`: only a worktree whose PR merged, with
 nothing in it that isn't in the PR, and with no live run.
 
@@ -2638,7 +2638,7 @@ nothing in it that isn't in the PR, and with no live run.
   stays, and `conductor worktree leftovers` lists it with the reason.
 - **Never the item's problem.** A failed cleanup is only in the runner's log. The item stays
   `merged`, and `queue status` shows no error.
-- **Not stored.** What a stopped runner hadn't cleaned is left to the API server, the TUI or
+- **Not stored.** What a stopped runner hadn't cleaned is left to the API server or
   `conductor worktree cleanup`.
 
 `[general] auto_cleanup_merged_branches = false` turns it off. The runner reads its config when it
@@ -3199,8 +3199,8 @@ retried, and fails after 3 attempts.
 check before the merge, the run asks at its `human_review` gate, with what to check in the
 prompt ([docs](workflow/verify-and-merge.md#criteria-that-need-a-person), #3778). A sign-off is
 asked in the same gate, and so is a removed or flipped test that nothing cites a decision for. The
-`gate.waiting` notification is sent by the TUI and the API server, not by the queue runner, so
-one of them must be running for it to arrive.
+`gate.waiting` notification is sent by the API server, not by the queue runner, so
+it must be running for it to arrive.
 
 ### When a blocker counts as done
 
@@ -3289,7 +3289,7 @@ so a PR a person approved on GitHub meanwhile merges without further ado.
 **At the gate (#3846).** The queue passes `ask_sign_off=true` to a `verify-and-merge` that declares
 that input (template 1.9.0, pipeline base 0.31.0). The run then verifies the PR and asks at its
 `human_review` gate, together with any criterion that needs a person. The prompt links the PR and
-names its head and the changed pipeline files. Answer it like any gate: in the iPhone app, the TUI,
+names its head and the changed pipeline files. Answer it like any gate: in the iPhone app,
 with `conductor workflow gate-approve --ticket <repo>#<n> --step-id <step_id>` or
 `conductor_approve_gate`.
 
@@ -3301,8 +3301,8 @@ with `conductor workflow gate-approve --ticket <repo>#<n> --step-id <step_id>` o
   commit stops the merge, and so does a base conflict whose resolution changed a review-pipeline
   file. The item fails, and `queue retry` asks again
   ([details](workflow/verify-and-merge.md#sign-off)).
-- **The notification is `gate.waiting`,** not `queue.item_parked`. The TUI and the API server send
-  it, so one of them must be running; `queue status` and `queue wait` show the gate either way.
+- **The notification is `gate.waiting`,** not `queue.item_parked`. The API server sends
+  it, so it must be running; `queue status` and `queue wait` show the gate either way.
 - Approving at `iterate-pr`'s review stop or pushback gate accepts findings. It isn't this sign-off.
   Neither is approving a gate that asked only about removed or flipped tests.
 
@@ -3621,7 +3621,7 @@ An agent step has a limit of turns: its `max_turns` in the `.wf` file, else `[ag
 
 - **The first stop goes on by itself,** in a new attempt of the step, in a new session that starts
   from the worktree. It isn't a failure: the step shows the stopped attempt as `continued after N
-  turns` (`workflow show`, the TUI, `workflow wait`), and nothing is notified. It is one of the
+  turns` (`workflow show`, `workflow wait`), and nothing is notified. It is one of the
   step's `retries`, so it needs `retries` of 1 or more: with `retries = 0` the first stop fails the
   step, like any failure, and a different failure in between starts the count again.
 - **A second stop in a row fails the run,** whatever `retries` are left. The item is parked from
@@ -4045,7 +4045,7 @@ tables (#4021), and 0.36.0 drops the old ones (#4033). The first 0.35.x binary t
    `sqlite3 ~/.conductor/conductor.db ".backup '$HOME/.conductor/conductor-0.34.db'"`. A plain copy of
    the file misses what is still in `conductor.db-wal`.
 4. **Upgrade all binaries together,** as for any migration
-   ([schema compatibility](architecture.md#schema-compatibility)), restart the API server and the TUI,
+   ([schema compatibility](architecture.md#schema-compatibility)), restart the API server
    and reconnect the MCP server.
 5. **Start the runner:** `conductor queue run`, then `conductor queue resume`.
 

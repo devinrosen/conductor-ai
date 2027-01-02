@@ -4136,7 +4136,7 @@ bot_name = "my-bot"
     #[test]
     fn test_save_preserves_user_web_push_section() {
         // Removing `web_push` from Config must NOT strip a user's existing [web_push]
-        // section from disk when other binaries (conductor-cli, conductor-tui) call
+        // section from disk when other binaries (conductor-cli, the API server) call
         // save_config without knowledge of the field.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");

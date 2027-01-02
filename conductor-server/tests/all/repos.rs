@@ -10,9 +10,6 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::ConnectInfo;
-use axum::http::Request;
 use conductor_core::config::Config;
 use conductor_core::github::DiscoveredRepo;
 use conductor_core::repo::{GithubDirectory, GithubOwners};
@@ -20,14 +17,13 @@ use conductor_core::test_helpers::{
     bare_remote_with_commit, insert_test_repo, make_machine_key, make_person_key, StubGithub,
     StubTicketFetch, TestDb,
 };
-use conductor_server::auth::{with_auth, KeyCheck, NO_KEY_MESSAGE, SERVER_HAS_NO_KEY};
+use conductor_server::auth::{with_auth, KeyCheck};
 use conductor_server::events::ConductorEvent;
 use conductor_server::fallback::app_router;
 use conductor_server::state::AppState;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
-use tower::ServiceExt;
 
 const LOCALHOST: &str = "127.0.0.1:4000";
 
@@ -108,22 +104,17 @@ impl Server {
         body: Option<Value>,
         auth: Option<&str>,
     ) -> (u16, Value) {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", LOCALHOST)
-            .header("content-type", "application/json");
+        let mut headers = vec![("host", LOCALHOST)];
         if let Some(auth) = auth.or(self.auth.as_deref()) {
-            request = request.header("authorization", auth);
+            headers.push(("authorization", auth));
         }
-        let mut request = request
-            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
-            .unwrap();
         let peer: SocketAddr = peer.parse().unwrap();
-        request.extensions_mut().insert(ConnectInfo(peer));
         let keys = KeyCheck::open(&self.db_path()).unwrap();
         let app = with_auth(app_router(), keys).with_state(self.state.clone());
-        let response = app.oneshot(request).await.unwrap();
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        let response =
+            crate::common::send_request(&app, method, path, Some(peer), &headers, Some(&body))
+                .await;
         let status = response.status().as_u16();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -683,8 +674,15 @@ async fn without_a_key_no_one_may_add_or_remove() {
         ] {
             let (status, body) = server.send_from(peer, method, path, body, None).await;
             assert_eq!(status, 401, "{method} {path} from {peer}: {body}");
-            let refused = (SERVER_HAS_NO_KEY, NO_KEY_MESSAGE);
-            assert_eq!(code_and_message(&body), refused, "{method} {path}");
+            let refused = crate::common::no_key_body();
+            assert_eq!(
+                code_and_message(&body),
+                (
+                    refused["code"].as_str().unwrap(),
+                    refused["message"].as_str().unwrap()
+                ),
+                "{method} {path}"
+            );
         }
     }
     assert_eq!(server.slugs(), ["my-app"]);

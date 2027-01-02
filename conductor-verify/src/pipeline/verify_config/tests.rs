@@ -1758,7 +1758,6 @@ fn downstream_conductor_ai() {
             "conductor-verify",
             "conductor-core",
             "conductor-cli",
-            "conductor-tui",
             "conductor-server"
         ]))
     );
@@ -1783,7 +1782,6 @@ fn downstream_conductor_ai() {
                     "conductor-verify",
                     "conductor-core",
                     "conductor-cli",
-                    "conductor-tui",
                     "conductor-server"
                 ]
             ),
@@ -1794,7 +1792,6 @@ fn downstream_conductor_ai() {
                     "conductor-verify",
                     "conductor-core",
                     "conductor-cli",
-                    "conductor-tui",
                     "conductor-server"
                 ]
             ),
@@ -1805,7 +1802,6 @@ fn downstream_conductor_ai() {
                     "conductor-verify",
                     "conductor-core",
                     "conductor-cli",
-                    "conductor-tui",
                     "conductor-server"
                 ]
             ),
@@ -1815,7 +1811,6 @@ fn downstream_conductor_ai() {
                     "conductor-verify",
                     "conductor-core",
                     "conductor-cli",
-                    "conductor-tui",
                     "conductor-server"
                 ]
             ),

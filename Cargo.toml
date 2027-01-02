@@ -4,7 +4,6 @@ members = [
     "conductor-verify",
     "conductor-core",
     "conductor-cli",
-    "conductor-tui",
     "conductor-server",
 ]
 resolver = "2"

@@ -48,7 +48,7 @@ source "$(lib_path lib-check-text.sh)" || exit 1
 # shellcheck source=lib-dirty-tree.sh
 source "$(lib_path lib-dirty-tree.sh)" || exit 1
 
-CRATES="conductor-base conductor-verify conductor-core conductor-cli conductor-tui conductor-server"
+CRATES="conductor-base conductor-verify conductor-core conductor-cli conductor-server"
 SECTION_START="<!-- release-ci-checks -->"
 SECTION_END="<!-- /release-ci-checks -->"
 

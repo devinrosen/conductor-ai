@@ -2,7 +2,7 @@
 
 ### All reviewers
 
-conductor-ai is a Rust workspace: `conductor-base` (the basic modules under core: errors, config, database connection and migrations, git, `gh`; it uses no other conductor crate), `conductor-verify` (the code behind `conductor pipeline verify`, on top of `conductor-base`; it doesn't know core, which passes in what it needs as a `VerifyHost`), `conductor-core` (all domain logic, a library that re-exports both), `conductor-cli`, `conductor-tui` and `conductor-server` (thin consumers of core; `conductor-server` is the API server behind the iPhone app, a library that `conductor server run` runs, and has no pages). It is library-first, with SQLite storage, and the tool manages git repos and spawns AI agents.
+conductor-ai is a Rust workspace: `conductor-base` (the basic modules under core: errors, config, database connection and migrations, git, `gh`; it uses no other conductor crate), `conductor-verify` (the code behind `conductor pipeline verify`, on top of `conductor-base`; it doesn't know core, which passes in what it needs as a `VerifyHost`), `conductor-core` (all domain logic, a library that re-exports both), `conductor-cli` and `conductor-server` (thin consumers of core; `conductor-server` is the API server behind the iPhone app, a library that `conductor server run` runs, and has no pages). It is library-first, with SQLite storage, and the tool manages git repos and spawns AI agents.
 
 When the diff touches `.conductor/` or `pipeline/`, the pipeline base's contract (hooks, overrides, `exclude`, `min_conductor`) is in `pipeline/README.md`. Read the section that covers the changed file.
 
@@ -10,7 +10,7 @@ When the diff touches `.conductor/` or `pipeline/`, the pipeline base's contract
 
 - Design pattern misuse or missed opportunities, especially the manager pattern used throughout conductor-core
 - API surface consistency across manager structs (RepoManager, WorktreeManager, AgentManager, etc.)
-- Crate boundary violations: conductor-core should be a clean library; CLI/TUI/web are thin consumers; binary crates must not reach into internal DB logic
+- Crate boundary violations: conductor-core should be a clean library; the CLI and the API server are thin consumers; binary crates must not reach into internal DB logic
 - One function for each action (`docs/interfaces.md`): a changed or new action in `conductor-cli/src/handlers/`, `conductor-cli/src/mcp/tools/` or `conductor-server/src/` that checks a rule, calls several managers or does a follow-up itself, instead of calling one function in `conductor-core`. Blocking when the diff adds a copy of steps another interface has, or puts a rule into one interface only. Name the function to use or to make. Not for reads, for reading input and asking a person, or for an older action whose behaviour the diff doesn't change
 - Which language a pipeline piece belongs in (`pipeline/README.md`, "Which language a piece belongs in"): mechanism in Rust as a `conductor pipeline` command, a policy choice as a TOML setting, a policy rule in Python 3.9+ with the standard library only, glue in short bash. Flag new policy logic written in bash under `.conductor/scripts/`, and a script that grows towards its limit with policy. A bash script there has at most 200 lines of code (`scripts/check-script-size.sh`); flag any raised limit or new entry in `scripts/script-size-limits.txt`, since a limit is never raised and no script is added
 - MCP tool classification: when a tool is added to `conductor-cli/src/mcp/tools/mod.rs`, or moved between `READ_ONLY_TOOLS` and `OTHER_TOOLS`, check its handler (one hop) for subprocess (`std::process::Command`, `gh`, `git`) or network calls. A tool that makes them must not be in `READ_ONLY_TOOLS`, because those tools run under the database-only timeout
@@ -25,7 +25,7 @@ When the diff touches `.conductor/` or `pipeline/`, the pipeline base's contract
 
 ### Test coverage
 
-- New public functions or methods in conductor-core without unit tests; new SQLite queries or DB interactions without tests; new CLI/TUI/web behavior without a test
+- New public functions or methods in conductor-core without unit tests; new SQLite queries or DB interactions without tests; new CLI or API server behavior without a test
 - Do NOT ask for tests for shell scripts outside `.conductor/scripts/` (release scripts, root scripts, git hooks): they have no test harness
 - Rust test markers are `#[test]`, `#[cfg(test)]` and `#[tokio::test]`; search existing tests with `git grep -n '<function_name>' -- '*tests*.rs' '*/tests/*'`, and check the file's inline `mod tests`
 
