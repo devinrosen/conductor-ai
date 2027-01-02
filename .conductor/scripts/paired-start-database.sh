@@ -84,10 +84,10 @@ if [ -f "${REAL_CONFIG}" ]; then
 fi
 
 # reading — the schema versions, quick_check and the counts of the copy, one "key value" a line.
-# Out of WAL mode first: `sqlite3 -readonly` can't open a WAL database no process holds open.
+# Out of WAL mode first, for `sqlite3 -readonly` (db_copy_out_of_wal).
 reading() {
   local versions t n
-  sqlite3 "${COPY}" 'PRAGMA journal_mode = DELETE' >> "${LOG}" 2>&1 < /dev/null
+  db_copy_out_of_wal "${COPY}" >> "${LOG}" 2>&1
   versions=$(unset CONDUCTOR_DB_PATH; CONDUCTOR_HOME="${COPY_HOME}" real_schema_versions) \
     || { echo "error the schema versions can't be read: ${versions}"; return; }
   printf '%s\n' "${versions}" | sed 's/^/schema /'

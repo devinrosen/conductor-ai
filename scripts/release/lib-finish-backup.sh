@@ -2,7 +2,7 @@
 # lib-finish-backup.sh — finish.sh's backup of the installed conductor before the install, and
 # its trial of the new build's migration on a copy of the database (#4698). Sourced by
 # finish.sh after the pull, with lib-branch-home.sh (real_db_path, real_schema_versions,
-# schema_version_of, schema_changes). Uses finish.sh's die, v (the version being installed) and
+# schema_version_of, schema_changes, db_copy_out_of_wal). Uses finish.sh's die, v (the version being installed) and
 # backup_keep (FINISH_BACKUP_KEEP, checked at startup).
 #
 # The backup of version P (the installed conductor's) goes to <root>/P, where <root> is
@@ -27,7 +27,10 @@
 #   make_backup            — makes the backup; stops before the install when it or its check fails.
 #   run_trial NEW          — opens a copy of the database with the new build in a scratch
 #                            CONDUCTOR_HOME under the root (CONDUCTOR_DB_PATH unset), runs
-#                            quick_check on it and removes it; stops when either fails.
+#                            quick_check on it and removes it; stops when either fails. It
+#                            takes the copy out of WAL mode (db_copy_out_of_wal) before each
+#                            reading of its schema versions, so a read-only sqlite3 can open it
+#                            (#4813); a failed reading names sqlite's reason, and the run goes on.
 #   prune_backups          — after a clean install and database check: keeps the newest
 #                            backup_keep folders with the mark and removes the older ones.
 #   dry_run_backup PREV    — prints what the above would do; writes and builds nothing.
@@ -194,7 +197,7 @@ trial_fail() {
 }
 
 run_trial() {
-  local new=$1 err before after changes check
+  local new=$1 err before after changes check why=
   trial_dir=$(mktemp -d "$bk_root/.trial-${bk_dir##*/}.XXXXXX") \
     || die "could not create a scratch folder for the migration trial in $bk_root; nothing is installed"
   if [[ $bk_kept == 0 && -f $bk_dir/conductor.db ]]; then
@@ -207,21 +210,26 @@ run_trial() {
   if [[ -f $bk_cfg ]]; then
     err=$(cp -- "$bk_cfg" "$trial_dir/config.toml" 2>&1) || trial_fail "could not copy config.toml: $err"
   fi
-  before=$(CONDUCTOR_DB_PATH="$trial_dir/conductor.db" real_schema_versions) || before=unreadable
+  # The helper without the override: its real database is bk_db, which it refuses.
+  before=$(db_copy_out_of_wal "$trial_dir/conductor.db" \
+    && CONDUCTOR_DB_PATH="$trial_dir/conductor.db" real_schema_versions) || { why=$before; before=unreadable; }
   if ! err=$(env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME="$trial_dir" "$new" queue status --json 2>&1 >/dev/null </dev/null); then
     trial_fail "$(grep -m1 -i -E 'error|migration|schema' <<<"$err" || printf '%s' "${err%%$'\n'*}")"
   fi
   check=$(sqlite3 "$trial_dir/conductor.db" "PRAGMA quick_check" 2>&1) || check="sqlite3 failed: $check"
   [[ $check == ok ]] || trial_fail "PRAGMA quick_check on the migrated copy: ${check%%$'\n'*}"
-  after=$(CONDUCTOR_DB_PATH="$trial_dir/conductor.db" real_schema_versions) || after=unreadable
+  # The new build may have put the copy back in WAL mode.
+  after=$(db_copy_out_of_wal "$trial_dir/conductor.db" \
+    && CONDUCTOR_DB_PATH="$trial_dir/conductor.db" real_schema_versions) || { why=${why:-$after}; after=unreadable; }
   if [[ $before == unreadable || $after == unreadable ]]; then
-    changes="could not read the schema versions of the copy, so what changed is unknown"
+    changes="could not read the schema versions of the copy (${why:-no reason given}), so what changed is unknown"
   else
-    changes=$(schema_changes "$before" "$after")
+    # Only the list of changes gets the arrows: sqlite's reason above stays as it wrote it.
+    changes=$(schema_changes "$before" "$after" | sed 's/ to / -> /g')
   fi
   rm -rf -- "$trial_dir"
   trial_dir=
-  echo "the new build opened a copy of the database: ${changes:-no schema changed}" | sed 's/ to / -> /g'
+  echo "the new build opened a copy of the database: ${changes:-no schema changed}"
 }
 
 # join_and WORD... — "a", "a and b", "a, b and c".
