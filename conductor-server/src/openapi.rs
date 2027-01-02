@@ -23,30 +23,39 @@ use conductor_core::workflow::{
 };
 use conductor_core::worktree::{Worktree, WorktreeStatus};
 
-use crate::api_docs::{LOCALHOST_ONLY, ROLE};
+use crate::api_docs::ROLE;
 use crate::openapi_shapes::OwnShapes;
 
 /// The introduction of the document: who may call the API, and what errors look like.
 const DESCRIPTION: &str = "\
 REST API for the Conductor multi-repo orchestration tool.
 
-**Access.** By default the server listens on 127.0.0.1 only and has no login. Once the server \
-has ever had a server key (`conductor server key create <name>`), a revoked one included, every \
-route but `/health` needs `Authorization: Bearer <key>` with a key in use; a missing, unknown or \
-revoked key gets 401 with an empty body. The server stores a server token (`conductor server \
-token`, or `CONDUCTOR_SERVER_TOKEN`) as the key `server-token` when it starts. The server \
-serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` \
-or Caddy in front of it.
+**Access.** By default the server listens on 127.0.0.1 only. Once the server has ever had a \
+server key (`conductor server key create <name>`), a revoked one included, every route but \
+`/health` needs `Authorization: Bearer <key>` with a key in use; a missing, unknown or revoked \
+key gets 401 with an empty body. The server stores an old server token (a `server-token` file, or \
+`CONDUCTOR_SERVER_TOKEN`) as the key `server-token` when it starts, so a server with one always \
+has a key. The server serves plain HTTP: off loopback, put a TLS terminator such as \
+`tailscale serve` or Caddy in front of it.
 
 **Roles.** A key has a role. A `person` key may call every route. A `machine` key may only read: \
 any method but GET and HEAD gets a 403 with the code `role_not_allowed`. `x-role` names the role \
 an operation needs: `machine` for one that either kind of key may call, `person` for one only a \
 person key may. `GET /api/caller` says which key the caller holds.
 
-**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes \
-from another machine, but only while the server has never had a key. A proxy on this machine, \
-such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. \
-With a key, a request that brings a key in use may come from any machine.
+**Without a key.** A server that has never had a key takes no change (any method but GET and \
+HEAD) from anyone, and answers a read only from its own machine: a connection from a loopback \
+address, a `Host` that is `localhost` or a loopback address, and no `Forwarded`, \
+`X-Forwarded-For` or `X-Forwarded-Host` header. A read through a proxy on this machine, such as \
+`tailscale serve`, is from elsewhere. Every other request gets a 401 with `WWW-Authenticate: \
+Bearer` and an `ErrorResponse` whose code is `server_has_no_key`. `/health` answers everyone. \
+\n\n\
+| Server | Caller | Read | Change |\n\
+|---|---|---|---|\n\
+| without a key | its own machine | 200 | 401 `server_has_no_key` |\n\
+| without a key | elsewhere, or through a proxy | 401 `server_has_no_key` | 401 `server_has_no_key` |\n\
+| with keys | no key, unknown or revoked | 401, empty | 401, empty |\n\
+| with keys | a `machine` key | 200 | 403 `role_not_allowed` |
 
 **Host names.** Every route, `/health` included, answers only under this machine's names: its \
 loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and \
@@ -65,7 +74,7 @@ own gets the code of its status: 400, 413, 415 and 422 `invalid_request`, 403 `f
 `not_configured` and 502 `upstream_failed`. A path under `/api` that no route has is a 404 with \
 the code `no_such_route`. A path, query string or body that can't be read keeps its status (400, \
 413, 415 or 422), and a wrong method (405) its `Allow` header. The exceptions: a 401 has no \
-body, and a wrong method on a route of runkon's, the pool routes (`/api/pools`) and those of the \
+body but on a server without a key (`server_has_no_key`), and a wrong method on a route of runkon's, the pool routes (`/api/pools`) and those of the \
 queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, which has no \
 `error`. Nine queue routes are conductor's own and have an `ErrorResponse`: \
 `/api/queue/milestone-report`, its old path `/api/queue/report` (deprecated), \
@@ -338,19 +347,12 @@ impl Modify for PoolRoutes {
         }
         let paths = std::mem::take(&mut pools.paths.paths);
         for (path, mut item) in paths {
-            let reads = item.get.iter_mut().map(|operation| (operation, false));
-            let changes = [&mut item.put, &mut item.delete]
-                .into_iter()
-                .flatten()
-                .map(|operation| (operation, true));
-            for (operation, localhost_only) in reads.chain(changes) {
+            let reads = item.get.iter_mut();
+            let changes = [&mut item.put, &mut item.delete].into_iter().flatten();
+            for operation in reads.chain(changes) {
                 operation.tags = Some(vec!["pools".to_string()]);
-                // The key check in front of every route answers first, with an empty body.
+                // The key check in front of every route answers first.
                 operation.responses.responses.remove("401");
-                if localhost_only {
-                    let mark = ExtensionsBuilder::new().add(LOCALHOST_ONLY, true).build();
-                    operation.extensions = Some(mark);
-                }
             }
             pools.paths.paths.insert(format!("/api{path}"), item);
         }
@@ -576,16 +578,12 @@ impl Modify for QueueRoutes {
             for (method, operation) in operations_of(&mut item) {
                 operation.tags = Some(vec!["queue".to_string()]);
                 operation.description = queue_description(method, &path).map(str::to_string);
-                // The key check in front of every route answers first, with an empty body.
+                // The key check in front of every route answers first.
                 operation.responses.responses.remove("401");
                 for parameter in operation.parameters.iter_mut().flatten() {
                     if parameter.name == "item" {
                         parameter.name = "item_id".to_string();
                     }
-                }
-                if method != "get" {
-                    let mark = ExtensionsBuilder::new().add(LOCALHOST_ONLY, true).build();
-                    operation.extensions = Some(mark);
                 }
             }
             let path = format!("/api{}", path.replace("{item}", "{item_id}"));
@@ -1160,11 +1158,6 @@ mod tests {
             let name = format!("{} {}", op.method, op.path);
             assert_eq!(op.value["tags"], json!(["queue"]), "{name}");
             assert!(op.value["responses"].get("401").is_none(), "{name}");
-            assert_eq!(
-                op.value[LOCALHOST_ONLY] == true,
-                op.method != "get",
-                "{name}"
-            );
             changes += usize::from(op.method != "get");
         }
         assert_eq!(changes, 18);
@@ -1196,11 +1189,6 @@ mod tests {
             let name = format!("{} {}", op.method, op.path);
             assert_eq!(op.value["tags"], json!(["pools"]), "{name}");
             assert!(op.value["responses"].get("401").is_none(), "{name}");
-            assert_eq!(
-                op.value[LOCALHOST_ONLY] == true,
-                op.method != "get",
-                "{name}"
-            );
             changes += usize::from(op.method != "get");
         }
         assert_eq!(changes, 2);

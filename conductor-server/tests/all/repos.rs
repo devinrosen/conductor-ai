@@ -20,7 +20,7 @@ use conductor_core::test_helpers::{
     bare_remote_with_commit, insert_test_repo, make_machine_key, make_person_key, StubGithub,
     StubTicketFetch, TestDb,
 };
-use conductor_server::auth::{with_auth, KeyCheck};
+use conductor_server::auth::{with_auth, KeyCheck, NO_KEY_MESSAGE, SERVER_HAS_NO_KEY};
 use conductor_server::events::ConductorEvent;
 use conductor_server::fallback::app_router;
 use conductor_server::state::AppState;
@@ -36,6 +36,9 @@ struct Server {
     _db: TestDb,
     dir: tempfile::TempDir,
     state: AppState,
+    /// The `Authorization` of a request that brings none of its own: a person key's, or none on
+    /// a server [`Server::without_key`].
+    auth: Option<String>,
 }
 
 impl Server {
@@ -43,12 +46,22 @@ impl Server {
         Self::with(|state| state)
     }
 
+    /// A server that has never had a key, whose requests go as they were sent.
+    fn without_key() -> Self {
+        Self::build(|state| state, false)
+    }
+
     /// A server whose state `change` gives; a ticket sync and the GitHub routes never run `gh`.
     fn with(change: impl FnOnce(AppState) -> AppState) -> Self {
+        Self::build(change, true)
+    }
+
+    fn build(change: impl FnOnce(AppState) -> AppState, key: bool) -> Self {
         let db = TestDb::new();
         let dir = tempfile::tempdir().unwrap();
         let db_path = db.path().to_path_buf();
         let conn = conductor_core::db::open_database(&db_path).unwrap();
+        let auth = key.then(|| format!("Bearer {}", make_person_key(&db_path, "test")));
         let mut config = Config::default();
         config.general.workspace_root = dir.path().join("ws");
         let state = AppState::new(conn, config, db_path, 64)
@@ -58,6 +71,7 @@ impl Server {
             _db: db,
             dir,
             state: change(state),
+            auth,
         }
     }
 
@@ -74,9 +88,21 @@ impl Server {
     }
 
     /// The status and JSON body of `method path` with `body`, from this machine, with `auth` as
-    /// the `Authorization` when given. An empty body reads as `null`.
+    /// the `Authorization`, or the server's own when not given. An empty body reads as `null`.
     async fn send(
         &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        auth: Option<&str>,
+    ) -> (u16, Value) {
+        self.send_from(LOCALHOST, method, path, body, auth).await
+    }
+
+    /// [`Server::send`] from the machine `peer`.
+    async fn send_from(
+        &self,
+        peer: &str,
         method: &str,
         path: &str,
         body: Option<Value>,
@@ -87,13 +113,13 @@ impl Server {
             .uri(path)
             .header("host", LOCALHOST)
             .header("content-type", "application/json");
-        if let Some(auth) = auth {
+        if let Some(auth) = auth.or(self.auth.as_deref()) {
             request = request.header("authorization", auth);
         }
         let mut request = request
             .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
             .unwrap();
-        let peer: SocketAddr = LOCALHOST.parse().unwrap();
+        let peer: SocketAddr = peer.parse().unwrap();
         request.extensions_mut().insert(ConnectInfo(peer));
         let keys = KeyCheck::open(&self.db_path()).unwrap();
         let app = with_auth(app_router(), keys).with_state(self.state.clone());
@@ -592,7 +618,7 @@ async fn a_registered_name_or_remote_is_a_409_with_the_repo() {
 
 #[tokio::test]
 async fn a_server_with_keys_wants_one_and_a_machine_key_may_not_add_or_remove() {
-    let server = Server::new();
+    let server = Server::without_key();
     insert_test_repo(&server.conn(), "r1", "my-app", "/nonexistent/my-app");
     let person = format!("Bearer {}", make_person_key(&server.db_path(), "iPhone"));
     let machine = format!("Bearer {}", make_machine_key(&server.db_path(), "Build PC"));
@@ -639,32 +665,30 @@ async fn a_server_with_keys_wants_one_and_a_machine_key_may_not_add_or_remove() 
     assert!(server.slugs().is_empty());
 }
 
-/// A removal from another machine on a server without a key is refused, as other changes are.
+/// A server that has never had a key takes no add and no removal (#4538), from this machine
+/// either, and changes nothing.
 #[tokio::test]
-async fn without_a_key_only_this_machine_may_add_or_remove() {
-    let server = Server::new();
+async fn without_a_key_no_one_may_add_or_remove() {
+    let server = Server::without_key();
     insert_test_repo(&server.conn(), "r1", "my-app", "/nonexistent/my-app");
-    for (method, path, body) in [
-        (
-            "POST",
-            "/api/repos",
-            json!({"source": "https://github.com/acme/x"}),
-        ),
-        ("DELETE", "/api/repos/r1", json!({})),
-    ] {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", LOCALHOST)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
-        request.extensions_mut().insert(ConnectInfo(other));
-        let keys = KeyCheck::open(&server.db_path()).unwrap();
-        let app = with_auth(app_router(), keys).with_state(server.state.clone());
-        let response = app.oneshot(request).await.unwrap();
-        assert_eq!(response.status().as_u16(), 400, "{method} {path}");
+    let mut events = server.state.events.subscribe();
+    for peer in [LOCALHOST, "192.168.1.100:4000"] {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/repos",
+                Some(json!({"source": "https://github.com/acme/x"})),
+            ),
+            ("DELETE", "/api/repos/r1", None),
+        ] {
+            let (status, body) = server.send_from(peer, method, path, body, None).await;
+            assert_eq!(status, 401, "{method} {path} from {peer}: {body}");
+            let refused = (SERVER_HAS_NO_KEY, NO_KEY_MESSAGE);
+            assert_eq!(code_and_message(&body), refused, "{method} {path}");
+        }
     }
     assert_eq!(server.slugs(), ["my-app"]);
+    let (_, adding) = server.get("/api/repos/adding").await;
+    assert_eq!(adding, json!({"adding": []}));
+    assert_eq!(repos_changed(&mut events), 0);
 }

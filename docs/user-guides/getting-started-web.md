@@ -72,7 +72,7 @@ The queue runner does the same at each poll ([When the database is gone](../queu
 
 **Another server in the way.** `install` and `restart` refuse while another conductor server runs, and name its PID and where it runs. Stop that one first.
 
-**An agent you set up by hand** under the same name is replaced, whatever it runs. Its file is kept beside the new one, as `com.devinrosen.conductor-server.plist.bak`. If it held a server token and there is no token file yet, the token moves to the token file, so paired phones stay signed in.
+**An agent you set up by hand** under the same name is replaced, whatever it runs. Its file is kept beside the new one, as `com.devinrosen.conductor-server.plist.bak`. If it held an old server token and there is no token file yet, the token moves to the token file, and the server stores it as the key `server-token` at its start, so paired phones stay signed in.
 
 **Its other variables are left out,** since anyone who can read the file can read them. `install` prints their names, never their values, and the backup file that still has them. To set one again:
 
@@ -94,10 +94,10 @@ On other systems these commands fail. Run `conductor server run` under your own 
 
 The server has only the routes for the iPhone app, plus `/health` and the API reference. Two files in git describe them, both generated from the code:
 
-- [Route table](../api/routes.md): each route on one line, with what it does, whether it changes something, the [role](#roles) it needs, and whether a server without a key accepts it only from localhost.
+- [Route table](../api/routes.md): each route on one line, with what it does, whether it changes something, the [role](#roles) it needs, and who a server without a key answers it to.
 - [OpenAPI document](../api/openapi.json): parameters, bodies, responses and errors. A running server has the same document at `/api/openapi.json`, with conductor's version.
 
-Until the server has a [server key](#server-keys), the API has no login: anyone who can reach the port can call it. With keys, each key's [role](#roles) decides what it may call.
+Until the server has a [server key](#server-keys), it takes no changes, and answers reads only from its own machine ([Without a key](#without-a-key)). With keys, each key's [role](#roles) decides what it may call.
 
 For anything else, such as registering repos, creating worktrees or starting runs, use the CLI or the MCP server. Tickets can be synced now with `POST /api/tickets/sync` ([ticket sync](#ticket-sync)).
 
@@ -306,9 +306,9 @@ The routes of 0.42 are gone:
 
 `GET /api/pools` lists the queue's [pools](../queue.md#changing-a-pools-size-live) with their sizes, holders and waiters, the same JSON as `conductor queue pool list --json`. Beside `pools` it has `unpooled`: the running steps in no pool, so that a view by pool can show every running ticket ([Every running step's pool](../queue.md#every-running-steps-pool)). `GET /api/pools/{pool}` has one of them. `{pool}` is its `id`: `merge:alpha/main` has the id `merge:alpha~2Fmain`.
 
-- **`PUT /api/pools/{pool}/capacity`** sets a size live, with the body `{"capacity": 2, "until": "2026-12-20T18:00:00Z"}`. Without `until` it lasts until it is reset. `DELETE` on the same path gives the pool its size from the config back. On a server without a key both are accepted only from localhost (403 otherwise); with keys, a `person` key may call them from any machine.
+- **`PUT /api/pools/{pool}/capacity`** sets a size live, with the body `{"capacity": 2, "until": "2026-12-20T18:00:00Z"}`. Without `until` it lasts until it is reset. `DELETE` on the same path gives the pool its size from the config back. A server without a key refuses both, with the 401 `server_has_no_key`; with keys, a `person` key may call them from any machine.
 - **Errors** have `code`, `message` and `ids`, as those of every route: decide by `code`, show `message`.
-- **`GET /api/pool-assignments`** lists [which workflows use which pool](../queue.md#which-workflows-use-which-pool). `PUT` sets an assignment live, with the body `{"workflow": "review-pr", "pool": "agent"}` and maybe `repo`, `runs`, `capacity` and `for`. `DELETE /api/pool-assignments?workflow=review-pr` removes one, with `repo` and `runs` as further parameters. On a server without a key both are accepted only from localhost; with keys, a `person` key may call them from any machine. They answer with what changed and a `message` to show. The errors of this path are those of conductor's other routes, which also have `error`, the same as `message` and deprecated.
+- **`GET /api/pool-assignments`** lists [which workflows use which pool](../queue.md#which-workflows-use-which-pool). `PUT` sets an assignment live, with the body `{"workflow": "review-pr", "pool": "agent"}` and maybe `repo`, `runs`, `capacity` and `for`. `DELETE /api/pool-assignments?workflow=review-pr` removes one, with `repo` and `runs` as further parameters. A server without a key refuses both; with keys, a `person` key may call them from any machine. They answer with what changed and a `message` to show. The errors of this path are those of conductor's other routes, which also have `error`, the same as `message` and deprecated.
 - **`/api/events` sends `pools_changed`** within a few seconds of a change by any process, of a pool or an assignment, and when a step in no pool starts or ends. Like `queue_changed` it has no details: fetch `/api/pools` and `/api/pool-assignments` again.
 - **Servers with these routes** have an `api` of 2 or more in `GET /health`.
 - **The `external` pool** ([The external pool](../queue.md#the-external-pool)) holds the steps that wait on GitHub's CI or another outside source. It has `external: true`, `unlimited: true` and `capacity: null`, and its size can't be set: `PUT` and `DELETE` on its capacity answer 422 with the code `pool_unlimited`. `capacity` can be `null` since `api` 3.
@@ -382,7 +382,7 @@ An answer of 1 KB or more is sent gzip-compressed, with `Content-Encoding: gzip`
 
 ### Request timings
 
-The server measures every request: its route template (`/api/workflows/runs/{id}`, not the path with the ID), method and status, the time until its answer was sent, the answer's bytes and the SQLite statements it ran. `GET /api/debug/timings`, accepted only from localhost on a server without a key and from any machine with a key in use, reports them since the server started:
+The server measures every request: its route template (`/api/workflows/runs/{id}`, not the path with the ID), method and status, the time until its answer was sent, the answer's bytes and the SQLite statements it ran. `GET /api/debug/timings`, answered only to this machine on a server without a key and to any machine with a key in use, reports them since the server started:
 
 - **Per route and method:** `count`, `statuses`, `median_ms`, `p95_ms` (the slowest 5% take this long or longer), `max_ms`, `median_bytes`, `max_bytes`, `median_statements` and `max_statements`. The bytes are the answer's size before compression. A request no route matched counts under `unmatched`. Medians and `p95_ms` are read from bounded histograms, at most 10% off; counts and largest values are exact. Statements that runkon-http runs on threads of its own aren't seen, so for the pool and queue routes it answers alone, the statements are a lower bound.
 - **`live_events`:** the `/api/events` streams `open` now, `connections_total`, `events_sent` (keep-alives left out) and `bytes`. The streams aren't in `routes`.
@@ -419,7 +419,7 @@ Until 0.42 the server was a binary of its own, `conductor-web`. Since 0.43.0 it 
 | Until 0.42 | Now |
 |---|---|
 | `conductor-web` | `conductor server run` |
-| `conductor web token` | `conductor server token` |
+| `conductor web token` | `conductor server key create <name>` (`conductor server token` is gone too) |
 | `[web]` in `~/.conductor/config.toml` | `[server]` |
 | `~/.conductor/web-token` | `~/.conductor/server-token` |
 | `CONDUCTOR_WEB_TOKEN` | `CONDUCTOR_SERVER_TOKEN` |
@@ -429,7 +429,7 @@ Until 0.42 the server was a binary of its own, `conductor-web`. Since 0.43.0 it 
 
 `CONDUCTOR_HOST`, `CONDUCTOR_PORT` and the `/api` routes are the same, but for those that [change the queue](#changing-the-queue).
 
-- **The token moves by itself.** The first `conductor server run` or `conductor server token` renames the file, so paired phones stay signed in. If both files exist, `server-token` is used and a warning names the other, which you can delete.
+- **The token moves by itself.** The first `conductor server run` renames the file, so paired phones stay signed in. If both files exist, `server-token` is used and a warning names the other, which you can delete.
 - **The config section you rename yourself.** With a setting in `[web]`, every command that reads the config stops with an error that names the file and the line. An empty `[web]`, which older versions wrote when they saved the config, still loads with a warning; delete it.
 - **Other old names fail** with an error that names the new one.
 - **The install removes the old binary.** A `conductor-web` that is still running keeps running, and `conductor dev processes` lists it as stale with its PID. Stop it and start `conductor server run`, or [install the service](#run-it-as-a-service). `conductor server install` also replaces a launchd job named `com.devinrosen.conductor-server` that still runs `conductor-web`; pass it the job's `--host` and `--port`. For a launchd job with another name, run `scripts/release/move-server.sh plist <label>` from a checkout ([details](../releasing.md#moving-a-launchd-job-from-conductor-web)).
@@ -527,11 +527,11 @@ tailscale serve --bg 3000 off
 
 ## Reaching the server from another network
 
-The server speaks plain HTTP and, until you make a [server key](#server-keys), has no login: anyone who can reach its port can read every run and answer every gate. How to expose it depends on who else is on the network.
+The server speaks plain HTTP and, until you make a [server key](#server-keys), takes no changes and answers reads only from its own machine ([Without a key](#without-a-key)). So make a key for each device first. How to expose the server depends on who else is on the network.
 
 ### Your own tailnet
 
-When only your devices are on the network, the network is the lock. Keep the server on `127.0.0.1` (the default) and let `tailscale serve` add HTTPS, as in [Remote Access via Tailscale](#remote-access-via-tailscale). A key is optional here.
+When only your devices are on the network, the network is the lock. Keep the server on `127.0.0.1` (the default) and let `tailscale serve` add HTTPS, as in [Remote Access via Tailscale](#remote-access-via-tailscale). A key per device is still needed: without one, the server refuses what `tailscale serve` forwards.
 
 ### A shared network or work VPN
 
@@ -561,7 +561,7 @@ A key sent over plain HTTP can be read off the wire. The server has no TLS of it
   }
   ```
 
-The proxy connects from localhost, so on a server without a key the `x-localhost-only` routes (the ones the API reference marks so) still accept the requests it forwards. With a key, those routes accept a key in use from any machine.
+The proxy connects from localhost, but a server without a key still refuses the requests it forwards: it adds `X-Forwarded-For`, and names the proxy's host ([Without a key](#without-a-key)). Make a key before you put a proxy in front.
 
 ### Plain HTTP is refused with a key
 
@@ -571,7 +571,7 @@ The server refuses to start when it has a server key (a revoked one counts) or a
 CONDUCTOR_HOST=0.0.0.0 conductor server run --allow-plain-http
 ```
 
-It then logs a warning that keys travel in plain text. A non-loopback bind without a key or token still starts, with a warning that names `conductor server key create <name>`.
+It then logs a warning that keys travel in plain text. A non-loopback bind without a key or token still starts, with a warning that it takes no changes and answers only this machine, and that names `conductor server key create <name>`.
 
 ### Server keys
 
@@ -587,7 +587,7 @@ cdk_4f1c…e09a
 Made the person key "iPhone". It isn't shown again.
 ```
 
-The question comes only before the first key, when no token is set up either: until then the server lets every caller in. It goes to stderr, so stdout has only the key. Anything but `y` or `yes` makes no key. Without a terminal (a script), `create` makes no first key unless you pass `--yes`.
+The question comes only before the first key, when no token is set up either: until then the server takes no changes, and answers reads only from this machine. It goes to stderr, so stdout has only the key. Anything but `y` or `yes` makes no key. Without a terminal (a script), `create` makes no first key unless you pass `--yes`.
 
 | Command | What it does |
 |---|---|
@@ -598,7 +598,7 @@ The question comes only before the first key, when no token is set up either: un
 - **A key counts at once.** The server looks the key up on each request, so a key you make or revoke counts at the next request, without a restart.
 - **After the last key is revoked, every caller is refused**, also after a restart, until you make a new key. `create` works on the database, so it can't lock you out.
 - **The last use is written at most once an hour**, so `last used` can be an hour old.
-- **Without any key**, the server logs a warning at its start that names `conductor server key create <name>`, and `conductor server status` says so in its `Keys` line.
+- **Without any key**, the server logs a warning at its start that it takes no changes, and answers reads only from this machine, and that names `conductor server key create <name>`. `conductor server status` says so in its `Keys` line.
 - **Only the key's SHA-256 digest is stored**, in `conductor.db`. A lost key can't be shown again: revoke it and make a new one.
 - **A name is unique among the keys in use.** A revoked key's name can be used for a new key, and `list` tells the two apart by their `id`.
 - **The first key in use must be a `person` key**, so a machine key alone can't lock the apps out.
@@ -627,7 +627,35 @@ A `machine` key on a route that changes something gets a 403, and nothing change
 
 `error` is deprecated, the same as `message`, as on conductor's other errors. The rule holds for every route, the pools' and the queue's too. The route table and `x-role` in the OpenAPI document name the role each route needs: `machine` for one either kind of key may call, `person` for one only a person key may.
 
-**"Localhost only" is for a server without a key.** On a server that never had a key, gate approve and reject, dismissing a run, the pool sizes and assignments, the timings, the queue's changes and the ticket sync are accepted only from this machine. Once it has a key, a request that brings a key in use may call them from any machine, under a [name the server has](#host-names), and the role decides the rest.
+### Without a key
+
+A server that has never had a key, and has no old token, takes no change from anyone, also from this machine, and answers a read only from its own machine. `/health` answers everyone. A read is from this machine when all three hold:
+
+- the connection comes from a loopback address,
+- the `Host` is `localhost` or a loopback address,
+- there is no `Forwarded`, `X-Forwarded-For` or `X-Forwarded-Host` header.
+
+So a read through `tailscale serve` or another proxy on this machine is from elsewhere, though the proxy connects from localhost. These only ever refuse a caller: no header lets one in.
+
+| Server | Caller | Read | Change |
+|---|---|---|---|
+| without a key | its own machine | 200 | 401 `server_has_no_key` |
+| without a key | elsewhere, or through a proxy | 401 `server_has_no_key` | 401 `server_has_no_key` |
+| with keys | no key, unknown or revoked | 401, empty | 401, empty |
+| with keys | a `machine` key | 200 | 403 `role_not_allowed` |
+
+The refusal has `WWW-Authenticate: Bearer`, which the apps show as a refused key, and this body:
+
+```json
+{
+  "code": "server_has_no_key",
+  "message": "This server has no key yet, so it takes no changes, and answers only its own machine. Run `conductor server key create <name>` there and use that key.",
+  "ids": [],
+  "error": "This server has no key yet, so it takes no changes, and answers only its own machine. Run `conductor server key create <name>` there and use that key."
+}
+```
+
+The rule holds for every route, the pools', the queue's and `/api/events` too. The CLI, the MCP server and the queue runner work on the database, and need no key. Once the server has a key, a request that brings a key in use may call every route from any machine, under a [name the server has](#host-names), and the role decides the rest.
 
 **Who is calling.** `GET /api/caller` says which key the request brings, for either role:
 
@@ -635,13 +663,14 @@ A `machine` key on a route that changes something gets a 403, and nothing change
 { "kind": "key", "id": "01MB0A7Q2M", "name": "iPhone", "role": "person" }
 ```
 
-On a server that never had a key it answers `{ "kind": "open_server" }`. The `id` is the one in `conductor server key list`. An app tells keys apart by it, since a revoked key's name can be used again; the name is only for showing.
+On a server that never had a key it answers `{ "kind": "open_server" }`, only to this machine. The `id` is the one in `conductor server key list`. An app tells keys apart by it, since a revoked key's name can be used again; the name is only for showing.
 
 ### Moving from the token
 
-Before keys, one server token (`~/.conductor/server-token`, made by `conductor server token`, or `CONDUCTOR_SERVER_TOKEN`) guarded the server. Nothing has to be done after the upgrade:
+Before keys, one server token (`~/.conductor/server-token`, made by the old `conductor server token`, or `CONDUCTOR_SERVER_TOKEN`) guarded the server. Nothing has to be done after the upgrade:
 
 - **The token becomes a key.** At its next start the server stores the token as the `person` key `server-token`, so an app that sends it goes on working. `conductor server key list` shows it. `CONDUCTOR_SERVER_TOKEN` wins over the file when both are set, and the server refuses to start if the file can be read by group or other users (fix it with `chmod 600 ~/.conductor/server-token`).
 - **Then move device by device.** Make a key for each device and paste it into the app in place of the token. `last used` in `conductor server key list` shows when `server-token` is no longer used.
 - **Revoke `server-token`** when nothing uses it: `conductor server key revoke server-token` deletes the token file too. A token whose key was revoked is never stored again, so a `CONDUCTOR_SERVER_TOKEN` that is still set doesn't bring it back; unset it when you can.
-- **A rotated token** (`conductor server token --rotate`) replaces the `server-token` key at the next start of the server, and the old token is refused, as rotating did before. A key per device is the better way to sign one device out.
+- **`conductor server token` is gone.** With or without `--rotate` it fails with exit 27 and names `conductor server key create <name>`, and writes no file. To sign a device out, revoke its key; to replace the token, revoke `server-token` and make a key for each device. A token file changed by hand still replaces the `server-token` key at the next start of the server, and the old token is refused.
+- **A server without a key or a token refuses changes since 0.56.0.** Make a key for each device **before** the update: `conductor server key create <name>`.

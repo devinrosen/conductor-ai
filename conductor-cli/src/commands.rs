@@ -192,7 +192,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: SessionCommands,
     },
-    /// The API server behind the iPhone app: run it, install it as a service, or print its token
+    /// The API server behind the iPhone app: run it, install it as a service, and manage its keys
     Server {
         #[command(subcommand)]
         command: ServerCommands,
@@ -268,7 +268,7 @@ pub enum ServerCommands {
     /// The agent stores the options, a PATH, and CONDUCTOR_HOME when it is set, but no other
     /// variable. When it replaces an agent that has others, it names them and says how to set one
     /// again. Installing again without the address options goes back to their defaults. The
-    /// server's token stays in its file (`conductor server token`).
+    /// server's keys stay in the database.
     ///
     /// The PATH is that of the replaced agent, or a list of standard folders for a new one. A
     /// folder of your own PATH is added only when gh, git, claude or tmux is found nowhere else.
@@ -288,7 +288,7 @@ pub enum ServerCommands {
         #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         path: Option<String>,
     },
-    /// Stop the launchd agent and remove it. The log and the token stay
+    /// Stop the launchd agent and remove it. The log and the server's keys stay
     Uninstall,
     /// Show whether the launchd agent is installed and running, its address, build and log
     Status {
@@ -299,18 +299,20 @@ pub enum ServerCommands {
     /// Restart the launchd agent, and wait up to 30 seconds until the new server answers
     /// /health. When it doesn't, this fails with the end of its log
     Restart,
-    /// Print the server's API token, creating it (~/.conductor/server-token, mode 0600) on first
-    /// use. The server requires it as a bearer token on every route but /health
+    /// Removed: make a key for each device with `conductor server key create <name>`. Kept, hidden,
+    /// so that every old use gets that answer, with or without `--rotate`.
+    #[command(hide = true)]
     Token {
-        /// Replace the token with a new one. Restart the server to use it
+        /// Removed with the command
         #[arg(long)]
         rotate: bool,
     },
     /// Make, list and revoke the server's named keys: one for each device or machine
     ///
     /// A `person` key may do everything, a `machine` key only read. Only a key's SHA-256 digest
-    /// is stored. Once the server has had a key, every route but /health needs one in use; the
-    /// server stores its token as the key `server-token` when it starts.
+    /// is stored. A server that never had a key takes no changes, and answers reads only from its
+    /// own machine. Once it has had a key, every route but /health needs one in use; the server
+    /// stores its token as the key `server-token` when it starts.
     Key {
         #[command(subcommand)]
         command: ServerKeyCommands,
@@ -377,9 +379,9 @@ pub enum ServerKeyCommands {
     /// keys in use, and the first key in use must be a person key. Refused in an agent's shell
     /// (CLAUDECODE=1), with exit 74.
     ///
-    /// The first key closes the server to every caller without one, so it asks first, on stderr,
-    /// unless a server token is set up already. Without a terminal it makes no key and exits 1
-    /// unless `--yes` is given.
+    /// The first key closes the server to every caller without one, reads from this machine
+    /// too, so it asks first, on stderr, unless a server token is set up already. Without a
+    /// terminal it makes no key and exits 1 unless `--yes` is given.
     ///
     /// A person key sends `server_key.created` to the notification hooks, a machine key none.
     /// The command waits for those hooks after printing the key; a failing one doesn't fail it.

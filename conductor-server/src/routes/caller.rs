@@ -20,7 +20,8 @@ pub enum CallerResponse {
         /// What the key may do: `person` everything, `machine` only read.
         role: KeyRole,
     },
-    /// The server has never had a key: every caller is let in.
+    /// The server has never had a key: answered only to its own machine, since it takes no
+    /// changes and answers reads only from there.
     OpenServer,
 }
 
@@ -44,7 +45,7 @@ impl CallerResponse {
     get,
     path = "/api/caller",
     responses(
-        (status = 200, description = "The key the request brings (`kind` is `key`, with its `id`, `name` and `role`), or `{\"kind\": \"open_server\"}` on a server that has never had a key", body = CallerResponse),
+        (status = 200, description = "The key the request brings (`kind` is `key`, with its `id`, `name` and `role`), or `{\"kind\": \"open_server\"}` only to this machine, on a server that has never had a key (anyone else gets a 401 `server_has_no_key`)", body = CallerResponse),
         (status = 500, description = "The key check didn't run, so nothing says who is calling", body = ErrorResponse),
     ),
     tag = "server",

@@ -1,6 +1,10 @@
 //! The pool routes (#4038), the pool assignments (#4086) and the queue's routes (#4147, #4148) as `main.rs`
 //! mounts them: who may call them, under which host names, and the `pools_changed` event. runkon's
 //! own tests cover what the pool routes do, and `queue_contract.rs` what the queue's answer.
+//!
+//! A server that never had a key (#4538) takes no change, from this machine either, and answers a
+//! read only from this machine: the check in front of every route decides that, for runkon's pool
+//! and queue routes and `/api/events` too.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -20,7 +24,7 @@ use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher, Poo
 use conductor_core::server_keys;
 use conductor_core::test_helpers::open_test_db_file;
 use conductor_core::test_helpers::queue_fixture as fx;
-use conductor_server::auth::KeyCheck;
+use conductor_server::auth::{KeyCheck, NO_KEY_MESSAGE, SERVER_HAS_NO_KEY};
 use conductor_server::checks::with_checks;
 use conductor_server::events::ConductorEvent;
 use conductor_server::fallback::app_router;
@@ -144,18 +148,91 @@ fn json_of(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text:?}"))
 }
 
+/// A peer on this machine.
+fn here() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 4000))
+}
+
+/// A peer on another machine.
+fn other() -> SocketAddr {
+    SocketAddr::from(([192, 168, 1, 100], 4000))
+}
+
+/// The body of the 401 of a server that never had a key.
+fn no_key_body() -> Value {
+    json!({
+        "code": SERVER_HAS_NO_KEY,
+        "message": NO_KEY_MESSAGE,
+        "ids": [],
+        "error": NO_KEY_MESSAGE,
+    })
+}
+
+/// The answer of `app` to `method path` from `peer` (none: nothing says where it comes from),
+/// under `localhost:3000`, with `headers`, and with `body` as JSON if any.
+async fn call(
+    app: &Router,
+    method: &Method,
+    path: &str,
+    peer: Option<SocketAddr>,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header("host", "localhost:3000");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let body = match body {
+        Some(body) => {
+            request = request.header("content-type", "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    let mut request = request.body(body).unwrap();
+    if let Some(peer) = peer {
+        request.extensions_mut().insert(ConnectInfo(peer));
+    }
+    app.clone().oneshot(request).await.unwrap()
+}
+
+/// `response` is the 401 of a server that never had a key: `WWW-Authenticate: Bearer` and the
+/// `server_has_no_key` body.
+async fn assert_no_key_refused(response: axum::response::Response, case: &str) {
+    assert_eq!(response.status(), 401, "{case}");
+    assert_eq!(response.headers()["www-authenticate"], "Bearer", "{case}");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap_or_else(|e| panic!("{case}: {e}"));
+    assert_eq!(body, no_key_body(), "{case}");
+}
+
+/// The IDs of the queue's items, in their order.
+fn queue_order(db: &Path) -> Vec<String> {
+    let conn = conductor_core::db::open_database(db).unwrap();
+    let items = conductor_core::queue::list_items(&conn).unwrap();
+    items.into_iter().map(|item| item.id).collect()
+}
+
 #[tokio::test]
-async fn a_size_is_set_and_reset_from_this_machine() {
+async fn a_size_is_set_and_reset_with_a_person_key() {
     let db = Db::new();
+    let right = format!("Bearer {}", db.make_key("iPhone"));
     let addr = db.serve(&[], None).await;
     let origin = format!("http://{addr}");
-    let (status, body) = set_agent(addr, &[("origin", &origin)]).await;
+    let headers = [
+        ("origin", origin.as_str()),
+        ("authorization", right.as_str()),
+    ];
+    let (status, body) = set_agent(addr, &headers).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_of(&body)["pools"][0]["capacity"], 3);
     assert_eq!(db.agent_places(), 3);
 
     let reset = reqwest::Client::new().delete(format!("http://{addr}{AGENT}"));
-    let reset = reset.send().await.unwrap();
+    let reset = reset.header("authorization", &right).send().await.unwrap();
     assert_eq!(reset.status(), 200);
     let reset: Value = reset.json().await.unwrap();
     assert_eq!(reset["had_override"], true);
@@ -180,39 +257,29 @@ async fn a_command_with_a_place_is_listed_with_its_label() {
     assert_eq!(pool["capacity"], 1);
 }
 
+/// Without a key a pool change is refused from this machine too, and a read answered only there.
 #[tokio::test]
-async fn a_change_from_another_machine_is_refused() {
+async fn a_pool_change_without_a_key_is_refused_from_anywhere_and_a_read_answered_only_here() {
     let db = Db::new();
     let app = db.app(3000, &[], None);
-    let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
+    let size = json!({"capacity": 3});
     for (method, path, peer, expected) in [
-        (Method::PUT, AGENT, Some(other), 403),
-        (Method::DELETE, AGENT, Some(other), 403),
+        (Method::PUT, AGENT, Some(other()), 401),
+        (Method::DELETE, AGENT, Some(other()), 401),
+        (Method::PUT, AGENT, Some(here()), 401),
+        (Method::DELETE, AGENT, Some(here()), 401),
         // Nothing says where it comes from.
-        (Method::PUT, AGENT, None, 403),
-        (Method::GET, "/api/pools", Some(other), 200),
+        (Method::PUT, AGENT, None, 401),
+        (Method::GET, "/api/pools", Some(other()), 401),
+        (Method::GET, "/api/pools", None, 401),
+        (Method::GET, "/api/pools", Some(here()), 200),
     ] {
-        let mut request = Request::builder()
-            .method(method.clone())
-            .uri(path)
-            .header("host", "localhost:3000")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({"capacity": 3}).to_string()))
-            .unwrap();
-        if let Some(peer) = peer {
-            request.extensions_mut().insert(ConnectInfo(peer));
-        }
-        let response = app.clone().oneshot(request).await.unwrap();
+        let response = call(&app, &method, path, peer, &[], Some(&size)).await;
         let case = format!("{method} {path} from {peer:?}");
-        assert_eq!(response.status(), expected, "{case}");
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        if expected == 403 {
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["code"], "forbidden", "{case}");
-            assert_eq!(
-                body["message"], "a pool change is only permitted from localhost",
-                "{case}"
-            );
+        if expected == 401 {
+            assert_no_key_refused(response, &case).await;
+        } else {
+            assert_eq!(response.status(), expected, "{case}");
         }
     }
     assert_eq!(db.agent_places(), 1);
@@ -253,7 +320,9 @@ async fn the_token_guards_reads_and_changes() {
     assert_eq!(status, 200, "{body}");
 }
 
-/// The queue and one item of it need the token when there is one, and a name the server has.
+/// The queue and one item of it need the token when there is one, and a name the server has. A
+/// server without a key answers them only under this machine's name: under another name it has,
+/// as through `tailscale serve`, the caller is elsewhere.
 #[tokio::test]
 async fn the_queues_reads_need_the_token_and_a_known_host() {
     // The keys are in the database: a server without one is over another database.
@@ -286,13 +355,20 @@ async fn the_queues_reads_need_the_token_and_a_known_host() {
             let response = get(guarded, path, &headers).await.unwrap();
             assert_eq!(response.status(), expected, "{path} with {headers:?}");
         }
-        for (host, expected) in [(TAILSCALE_HOST, 200), ("evil.example", 403)] {
+        for (host, expected, code) in [
+            ("localhost", 200, None),
+            (TAILSCALE_HOST, 401, Some(SERVER_HAS_NO_KEY)),
+            ("evil.example", 403, Some("foreign_host")),
+        ] {
             let path = open_path;
             let response = get(open, path, &[("host", host)]).await.unwrap();
             assert_eq!(response.status(), expected, "{path} under {host}");
             let body: Value = response.json().await.unwrap();
-            let refused = body["code"] == "foreign_host";
-            assert_eq!(refused, expected == 403, "{path} under {host}: {body}");
+            if let Some(code) = code {
+                assert_eq!(body["code"], code, "{path} under {host}: {body}");
+            } else {
+                assert_ne!(body["code"], "foreign_host", "{path} under {host}: {body}");
+            }
         }
     }
 }
@@ -350,10 +426,10 @@ async fn change_queue(
     replies.try_into().unwrap()
 }
 
-/// With a token, whoever has it may change the queue, from any machine. Without one only this
-/// machine may, unlike a read.
+/// With a token, whoever has it may change the queue, from any machine. Without one no one may,
+/// from this machine either (#4538).
 #[tokio::test]
-async fn a_queue_change_needs_the_token_or_this_machine() {
+async fn a_queue_change_needs_a_key_in_use_from_any_machine() {
     // The keys are in the database: a server without one is over another database.
     let db = Db::new();
     let open_db = Db::new();
@@ -366,12 +442,13 @@ async fn a_queue_change_needs_the_token_or_this_machine() {
     let host = ("host", "localhost:3000");
 
     let open = open_db.app(3000, &[], None);
-    for peer in [Some(other), None] {
+    for peer in [Some(here), Some(other), None] {
         for (status, body) in change_queue(&open, &open_db.item, peer, &[host]).await {
-            assert_eq!(status, 403, "{peer:?}: {body}");
-            assert!(body.contains("is only permitted from localhost"), "{body}");
+            assert_eq!(status, 401, "{peer:?}: {body}");
+            assert_eq!(json_of(&body), no_key_body(), "{peer:?}");
         }
     }
+    assert!(!paused(&open_db));
 
     let guarded = db.app(3000, &[], Some(TOKEN));
     for auth in [None, Some("Bearer wrong")] {
@@ -385,26 +462,13 @@ async fn a_queue_change_needs_the_token_or_this_machine() {
     }
     assert!(!paused(&db));
 
-    type Case<'a> = (&'a Db, &'a Router, SocketAddr, &'a [(&'a str, &'a str)]);
     let right = format!("Bearer {TOKEN}");
-    let cases: [Case; 2] = [
-        (&open_db, &open, here, &[host]),
-        (
-            &db,
-            &guarded,
-            other,
-            &[host, ("authorization", right.as_str())],
-        ),
-    ];
-    for (db, app, peer, headers) in cases {
-        let [pause, retry] = change_queue(app, &db.item, Some(peer), headers).await;
-        assert_eq!(pause.0, 200, "from {peer}: {}", pause.1);
-        // Allowed too, and then refused: the item is at a gate, not failed.
-        assert_eq!(retry.0, 409, "from {peer}: {}", retry.1);
-        assert!(paused(db), "from {peer}");
-        let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
-        conductor_core::queue::resume_queue(&conn, db.now).unwrap();
-    }
+    let headers = [host, ("authorization", right.as_str())];
+    let [pause, retry] = change_queue(&guarded, &db.item, Some(other), &headers).await;
+    assert_eq!(pause.0, 200, "{}", pause.1);
+    // Allowed too, and then refused: the item is at a gate, not failed.
+    assert_eq!(retry.0, 409, "{}", retry.1);
+    assert!(paused(&db));
 }
 
 /// The token doesn't open a host name the server doesn't have.
@@ -481,11 +545,13 @@ async fn the_bind_address_is_a_host_name() {
     }
 }
 
-/// `tailscale serve` forwards from loopback, with the tailnet's name in `Host`.
+/// `tailscale serve` forwards from loopback, with the tailnet's name in `Host`. That is a caller
+/// elsewhere, so it brings a key.
 #[tokio::test]
 async fn another_host_name_needs_web_hosts() {
     let db = Db::new();
-    let host = [("host", TAILSCALE_HOST)];
+    let right = format!("Bearer {}", db.make_key("iPhone"));
+    let host = [("host", TAILSCALE_HOST), ("authorization", right.as_str())];
 
     let addr = db.serve(&[], None).await;
     let (status, body) = set_agent(addr, &host).await;
@@ -501,7 +567,10 @@ async fn another_host_name_needs_web_hosts() {
 
     // Conductor's other routes check the name too (#4051).
     let queue = reqwest::Client::new().get(format!("http://{addr}/api/queue"));
-    let queue = queue.header("host", TAILSCALE_HOST).send().await.unwrap();
+    let queue = queue
+        .header("host", TAILSCALE_HOST)
+        .header("authorization", &right);
+    let queue = queue.send().await.unwrap();
     assert_eq!(queue.status(), 403);
     let queue: Value = queue.json().await.unwrap();
     assert_eq!(queue["code"], "foreign_host", "{queue}");
@@ -531,11 +600,16 @@ async fn the_tailscale_name_needs_no_web_hosts() {
     assert_eq!(hosts, [TAILSCALE_HOST, "100.64.0.1"]);
 
     let db = Db::new();
+    // A caller under the tailnet's name is elsewhere, so it brings a key.
+    let right = format!("Bearer {}", db.make_key("iPhone"));
     let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
     let addr = db.serve(&hosts, None).await;
     let get = |host: &'static str| {
         let request = reqwest::Client::new().get(format!("http://{addr}/api/pools"));
-        request.header("host", host).send()
+        request
+            .header("host", host)
+            .header("authorization", &right)
+            .send()
     };
     let response = get(TAILSCALE_HOST).await.unwrap();
     assert_eq!(response.status(), 200);
@@ -827,10 +901,13 @@ async fn the_external_pool_is_listed_and_its_size_can_not_be_set() {
         item: item.clone(),
         now,
     };
+    let right = format!("Bearer {}", db.make_key("iPhone"));
     let addr = db.serve(&[], None).await;
 
     let url = format!("http://{addr}/api/pools");
-    let list: Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+    let client = reqwest::Client::new();
+    let listed = client.get(&url).header("authorization", &right);
+    let list: Value = listed.send().await.unwrap().json().await.unwrap();
     let pools = list["pools"].as_array().unwrap();
     let pool = pools.iter().find(|pool| pool["key"] == "external");
     let pool = pool.unwrap_or_else(|| panic!("{list}"));
@@ -842,10 +919,13 @@ async fn the_external_pool_is_listed_and_its_size_can_not_be_set() {
     assert_eq!(holder["item_id"], item.as_str(), "{pool}");
 
     let capacity = format!("{url}/external/capacity");
-    let client = reqwest::Client::new();
     let set = client.put(&capacity).json(&json!({"capacity": 3}));
     for request in [set, client.delete(&capacity)] {
-        let response = request.send().await.unwrap();
+        let response = request
+            .header("authorization", &right)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), 422);
         let refused: Value = response.json().await.unwrap();
         assert_eq!(refused["code"], "pool_unlimited", "{refused}");
@@ -923,11 +1003,16 @@ async fn assign_reviews(addr: SocketAddr, headers: &[(&str, &str)]) -> (StatusCo
 }
 
 #[tokio::test]
-async fn a_pool_is_assigned_and_unassigned_from_this_machine() {
+async fn a_pool_is_assigned_and_unassigned_with_a_person_key() {
     let db = Db::new();
+    let right = format!("Bearer {}", db.make_key("iPhone"));
     let addr = db.serve(&[], None).await;
     let origin = format!("http://{addr}");
-    let (status, body) = assign_reviews(addr, &[("origin", &origin)]).await;
+    let headers = [
+        ("origin", origin.as_str()),
+        ("authorization", right.as_str()),
+    ];
+    let (status, body) = assign_reviews(addr, &headers).await;
     assert_eq!(status, 200, "{body}");
     let body = json_of(&body);
     assert_eq!(body["assigned"][0]["runs"], "outside", "the default");
@@ -935,40 +1020,41 @@ async fn a_pool_is_assigned_and_unassigned_from_this_machine() {
     assert_eq!(db.review_pool().as_deref(), Some("agent"));
 
     let url = format!("http://{addr}{ASSIGNMENTS}?workflow=review-pr");
-    let removed = reqwest::Client::new().delete(url).send().await.unwrap();
+    let removed = reqwest::Client::new()
+        .delete(url)
+        .header("authorization", &right);
+    let removed = removed.send().await.unwrap();
     assert_eq!(removed.status(), 200);
     let removed: Value = removed.json().await.unwrap();
     assert_eq!(removed["removed"][0]["pool"], "agent");
     assert_eq!(db.review_pool(), None);
 }
 
+/// Without a key an assignment is refused from this machine too, and the list answered only there.
 #[tokio::test]
-async fn an_assignment_from_another_machine_is_refused() {
+async fn an_assignment_without_a_key_is_refused_from_anywhere_and_the_list_answered_only_here() {
     let db = Db::new();
     let app = db.app(3000, &[], None);
-    let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
     let remove = format!("{ASSIGNMENTS}?workflow=review-pr");
+    let assignment = json!({"workflow": "review-pr", "pool": "agent"});
     for (method, path, peer, expected) in [
-        (Method::PUT, ASSIGNMENTS, Some(other), 403),
-        (Method::DELETE, remove.as_str(), Some(other), 403),
+        (Method::PUT, ASSIGNMENTS, Some(other()), 401),
+        (Method::DELETE, remove.as_str(), Some(other()), 401),
+        (Method::PUT, ASSIGNMENTS, Some(here()), 401),
+        (Method::DELETE, remove.as_str(), Some(here()), 401),
         // Nothing says where it comes from.
-        (Method::PUT, ASSIGNMENTS, None, 403),
-        (Method::GET, ASSIGNMENTS, Some(other), 200),
+        (Method::PUT, ASSIGNMENTS, None, 401),
+        (Method::GET, ASSIGNMENTS, Some(other()), 401),
+        (Method::GET, ASSIGNMENTS, Some(here()), 200),
     ] {
-        let mut request = Request::builder()
-            .method(method.clone())
-            .uri(path)
-            .header("host", "localhost:3000")
-            .body(Body::from(
-                json!({"workflow": "review-pr", "pool": "agent"}).to_string(),
-            ))
-            .unwrap();
-        if let Some(peer) = peer {
-            request.extensions_mut().insert(ConnectInfo(peer));
-        }
-        let response = app.clone().oneshot(request).await.unwrap();
+        let body = (method != Method::GET).then_some(&assignment);
+        let response = call(&app, &method, path, peer, &[], body).await;
         let case = format!("{method} {path} from {peer:?}");
-        assert_eq!(response.status(), expected, "{case}");
+        if expected == 401 {
+            assert_no_key_refused(response, &case).await;
+        } else {
+            assert_eq!(response.status(), expected, "{case}");
+        }
     }
     assert_eq!(db.review_pool(), None);
 }
@@ -976,6 +1062,8 @@ async fn an_assignment_from_another_machine_is_refused() {
 #[tokio::test]
 async fn a_foreign_page_or_host_name_can_not_assign_a_pool() {
     let db = Db::new();
+    let right = format!("Bearer {}", db.make_key("iPhone"));
+    let key = ("authorization", right.as_str());
     let addr = db.serve(&[], None).await;
     for header in [
         ("origin", "https://example.com"),
@@ -983,13 +1071,13 @@ async fn a_foreign_page_or_host_name_can_not_assign_a_pool() {
         ("sec-fetch-site", "cross-site"),
         ("host", TAILSCALE_HOST),
     ] {
-        let (status, body) = assign_reviews(addr, &[header]).await;
+        let (status, body) = assign_reviews(addr, &[header, key]).await;
         assert_eq!(status, 403, "{header:?}: {body}");
     }
     assert_eq!(db.review_pool(), None);
 
     let addr = db.serve(&[TAILSCALE_HOST], None).await;
-    let (status, body) = assign_reviews(addr, &[("host", TAILSCALE_HOST)]).await;
+    let (status, body) = assign_reviews(addr, &[("host", TAILSCALE_HOST), key]).await;
     assert_eq!(status, 200, "{body}");
 }
 
@@ -1185,8 +1273,10 @@ async fn two_requests_with_the_same_key_within_an_hour_write_last_used_once() {
     assert!(again > two_hours_ago && again >= first, "{again}");
 }
 
+/// A server that never had a key answers a read from this machine as before, refuses every
+/// change, from this machine too, and every read from elsewhere, and answers `/health` to all.
 #[tokio::test]
-async fn a_server_that_never_had_a_key_answers_as_before() {
+async fn a_server_that_never_had_a_key_takes_no_change_and_answers_only_this_machine() {
     let db = Db::new();
     let app = db.app(3000, &[], None);
     for (method, path, expected) in [
@@ -1199,6 +1289,155 @@ async fn a_server_that_never_had_a_key_answers_as_before() {
         let response = ask(&app, &method, path, None).await;
         assert_eq!(response.status(), expected, "{method} {path}");
     }
+    for (method, path) in [
+        (Method::PUT, PAUSE),
+        (Method::PUT, AGENT),
+        (Method::DELETE, AGENT),
+        (Method::PUT, ASSIGNMENTS),
+        (Method::POST, "/api/nope"),
+    ] {
+        let response = ask(&app, &method, path, None).await;
+        assert_no_key_refused(response, &format!("{method} {path} from this machine")).await;
+    }
+    for path in ["/api/repos", "/api/openapi.json", "/api/pools", "/api/nope"] {
+        let response = call(&app, &Method::GET, path, Some(other()), &[], None).await;
+        assert_no_key_refused(response, &format!("GET {path} from another machine")).await;
+    }
+    let health = call(&app, &Method::GET, "/health", Some(other()), &[], None).await;
+    assert_eq!(health.status(), 200, "/health from another machine");
+    assert_eq!(db.agent_places(), 1);
+    assert_eq!(db.review_pool(), None);
+    let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
+    assert!(conductor_core::queue::read_pause(&conn).unwrap().is_none());
+}
+
+/// The table of a server without a key holds for `/api/events`, the pools and the queue: a read
+/// from this machine is answered, and one from another peer, or through a proxy (a forwarding
+/// header) from loopback, gets the 401 `server_has_no_key`.
+#[tokio::test]
+async fn pools_queue_and_events_follow_the_no_key_table_from_this_machine_and_elsewhere() {
+    let db = Db::new();
+    let app = db.app(3000, &[], None);
+    let forwarding = [
+        ("forwarded", "for=192.168.1.100"),
+        ("x-forwarded-for", "192.168.1.100"),
+        ("x-forwarded-host", "localhost:3000"),
+    ];
+    for path in ["/api/events", "/api/pools", "/api/queue"] {
+        // Only the status: the event stream never ends, so its body isn't read.
+        let response = call(&app, &Method::GET, path, Some(here()), &[], None).await;
+        assert_eq!(response.status(), 200, "GET {path} from this machine");
+        drop(response);
+
+        let response = call(&app, &Method::GET, path, Some(other()), &[], None).await;
+        assert_no_key_refused(response, &format!("GET {path} from another machine")).await;
+
+        for header in forwarding {
+            let response = call(&app, &Method::GET, path, Some(here()), &[header], None).await;
+            let case = format!("GET {path} from loopback with {header:?}");
+            assert_no_key_refused(response, &case).await;
+        }
+    }
+}
+
+/// Without a key a pool's size and the queue's order can't be changed from this machine either,
+/// with bodies the routes would take.
+#[tokio::test]
+async fn pool_and_queue_changes_are_refused_without_a_key_also_from_this_machine() {
+    let db = Db::new();
+    let app = db.app(3000, &[], None);
+    let before = queue_order(&db.state.db_path);
+    assert!(before.len() > 1, "{before:?}");
+    let size = json!({"capacity": 2});
+    let moved = json!({"items": [before[0].clone()], "place": "last"});
+    for (method, path, body) in [
+        (Method::PUT, AGENT, &size),
+        (Method::POST, "/api/queue/move", &moved),
+    ] {
+        let response = call(&app, &method, path, Some(here()), &[], Some(body)).await;
+        assert_no_key_refused(response, &format!("{method} {path} from this machine")).await;
+    }
+    assert_eq!(db.agent_places(), 1);
+    assert_eq!(queue_order(&db.state.db_path), before);
+}
+
+/// `GET /api/caller` says `open_server` only to this machine: anyone else gets the 401.
+#[tokio::test]
+async fn the_caller_is_open_server_only_to_this_machine() {
+    let db = Db::new();
+    let app = db.app(3000, &[], None);
+    let response = call(&app, &Method::GET, "/api/caller", Some(here()), &[], None).await;
+    assert_eq!(response.status(), 200);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body, json!({"kind": "open_server"}));
+
+    let response = call(&app, &Method::GET, "/api/caller", Some(other()), &[], None).await;
+    assert_no_key_refused(response, "GET /api/caller from another machine").await;
+}
+
+/// On a server with keys the pool and queue routes answer as before #4538: a machine key's
+/// change gets the 403 `role_not_allowed`, a caller without a key the empty 401, from this
+/// machine too, and a machine key reads them from anywhere.
+#[tokio::test]
+async fn pool_and_queue_routes_on_a_server_with_keys_are_as_before() {
+    let db = Db::new();
+    db.make_key("iPhone");
+    let machine = format!(
+        "Bearer {}",
+        conductor_core::test_helpers::make_machine_key(&db.state.db_path, "Build PC")
+    );
+    let machine = [("authorization", machine.as_str())];
+    let app = db.app(3000, &[], None);
+    let before = queue_order(&db.state.db_path);
+    let refused = json!({
+        "code": "role_not_allowed",
+        "message": "The key \"Build PC\" can only read. Use a person key for this.",
+        "ids": [],
+        "error": "The key \"Build PC\" can only read. Use a person key for this.",
+    });
+    let size = json!({"capacity": 2});
+    let moved = json!({"items": [before[0].clone()], "place": "last"});
+    for (method, path, body) in [
+        (Method::PUT, AGENT, &size),
+        (Method::POST, "/api/queue/move", &moved),
+    ] {
+        for peer in [here(), other()] {
+            let case = format!("{method} {path} from {peer}");
+            let response = call(&app, &method, path, Some(peer), &machine, Some(body)).await;
+            assert_eq!(response.status(), 403, "{case} with the machine key");
+            let reply = response.into_body().collect().await.unwrap().to_bytes();
+            let reply: Value = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(reply, refused, "{case} with the machine key");
+
+            let response = call(&app, &method, path, Some(peer), &[], Some(body)).await;
+            assert_empty_401(response, &format!("{case} without a key")).await;
+        }
+    }
+    assert_eq!(db.agent_places(), 1);
+    assert_eq!(queue_order(&db.state.db_path), before);
+
+    for path in ["/api/pools", "/api/queue"] {
+        for peer in [here(), other()] {
+            let response = call(&app, &Method::GET, path, Some(peer), &machine, None).await;
+            assert_eq!(
+                response.status(),
+                200,
+                "GET {path} from {peer} with the machine key"
+            );
+            let response = call(&app, &Method::GET, path, Some(peer), &[], None).await;
+            assert_empty_401(response, &format!("GET {path} from {peer} without a key")).await;
+        }
+    }
+}
+
+/// `response` is the 401 of a server with keys to a caller without one: `WWW-Authenticate: Bearer`
+/// and no body.
+async fn assert_empty_401(response: axum::response::Response, case: &str) {
+    assert_eq!(response.status(), 401, "{case}");
+    assert_eq!(response.headers()["www-authenticate"], "Bearer", "{case}");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(body.is_empty(), "{case}: {body:?}");
 }
 
 /// `method path` with `body` from another machine, with `auth` as the `Authorization`.

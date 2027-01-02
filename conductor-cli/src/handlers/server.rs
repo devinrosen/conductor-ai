@@ -47,7 +47,7 @@ pub fn handle_server(command: ServerCommands) -> Result<()> {
         ServerCommands::Uninstall => uninstall(),
         ServerCommands::Status { json } => status(json),
         ServerCommands::Restart => restart(),
-        ServerCommands::Token { rotate } => print_token(rotate),
+        ServerCommands::Token { .. } => refuse_token(),
     }
 }
 
@@ -158,7 +158,8 @@ fn token_set_up() -> Result<bool> {
 /// What `server status` says of the keys.
 #[derive(Debug, PartialEq, Eq)]
 enum KeysState {
-    /// Never a key, and no token: callers aren't checked.
+    /// Never a key, and no token: the server takes no changes, and answers reads only from its
+    /// own machine.
     Never,
     /// Never a key yet, but a token that the server stores as one when it starts.
     TokenNotStored,
@@ -199,7 +200,8 @@ impl KeysState {
 
     fn line(&self) -> String {
         match self {
-            KeysState::Never => "Keys: none, so callers aren't checked. Make the first one with \
+            KeysState::Never => "Keys: none, so the server takes no changes, and answers reads \
+                                 only from this machine. Make the first one with \
                                  `conductor server key create <name>`"
                 .into(),
             KeysState::TokenNotStored => format!(
@@ -284,42 +286,18 @@ fn status_text(status: &Status, keys: &KeysState) -> String {
     lines.join("\n") + "\n"
 }
 
-/// Only the token goes to stdout, so `$(conductor server token)` captures it; notes go to stderr.
-/// The token is never logged.
-fn print_token(rotate: bool) -> Result<()> {
-    server_token::refuse_old_env(std::env::var_os(server_token::OLD_ENV_VAR))?;
-    let file = server_token::resolve_file(conductor_dir())?;
-    if let Some(warning) = &file.warning {
-        eprintln!("warning: {warning}");
-    }
-    let path = file.path;
-    let token = if rotate {
-        let token = server_token::rotate(&path)?;
-        eprintln!(
-            "Wrote a new token to {}. Restart the server to use it.",
-            path.display()
-        );
-        token
-    } else {
-        let (token, created) = server_token::get_or_create(&path)?;
-        if created {
-            eprintln!(
-                "Created {} (mode 0600). Restart the server to require it.",
-                path.display()
-            );
-        }
-        token
-    };
-    if server_token::env_token_set() {
-        eprintln!(
-            "warning: {} is set; the server uses it instead of {}.",
-            server_token::ENV_VAR,
-            path.display()
-        );
-    }
-    println!("{token}");
-    Ok(())
+/// The removed `conductor server token`: says what replaced it and exits with the code of
+/// [`ConductorError::InvalidInput`], before it reads or writes any file or the database.
+///
+/// [`ConductorError::InvalidInput`]: conductor_core::error::ConductorError::InvalidInput
+fn refuse_token() -> ! {
+    eprintln!("{TOKEN_IS_GONE}");
+    let invalid_input = conductor_core::error::ConductorError::InvalidInput(String::new());
+    std::process::exit(invalid_input.exit_code())
 }
+
+const TOKEN_IS_GONE: &str = "Error: `conductor server token` is gone. Make a key for each device \
+                             with `conductor server key create <name>`.";
 
 /// Fail for a command or option that went when the server moved into `conductor`, naming the new
 /// one.
@@ -490,8 +468,8 @@ fn key_table(keys: &[conductor_core::server_keys::ServerKey]) -> String {
 pub fn refuse_old_names(command: &Commands) -> Result<()> {
     match command {
         Commands::Web { .. } => bail!(
-            "`conductor web` is now `conductor server`: `conductor server token` prints the \
-             token, and `conductor server run` starts the server"
+            "`conductor web` is now `conductor server`: `conductor server key create <name>` \
+             makes a key, and `conductor server run` starts the server"
         ),
         Commands::Dev {
             command: DevCommands::Reinstall { web: true, .. },
@@ -611,8 +589,8 @@ mod tests {
         assert_eq!(state, KeysState::Never);
         assert_eq!(
             keys_line(&state),
-            "Keys: none, so callers aren't checked. Make the first one with \
-             `conductor server key create <name>`"
+            "Keys: none, so the server takes no changes, and answers reads only from this \
+             machine. Make the first one with `conductor server key create <name>`"
         );
         assert_eq!(
             keys_json(&state),

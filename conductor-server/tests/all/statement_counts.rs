@@ -15,11 +15,13 @@
 //! of the queue fixture.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::Request;
 use axum::Router;
 use chrono::{DateTime, Utc};
@@ -115,14 +117,18 @@ impl Db {
         .with_state(self.state.clone())
     }
 
-    /// The JSON answer to `GET path`, which must succeed.
+    /// The JSON answer to `GET path` from this machine, which must succeed. The server has no
+    /// key, so it answers a read only from this machine (#4538): the peer is a loopback address,
+    /// and `Host` is `localhost`.
     async fn get(&self, path: &str) -> Value {
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method("GET")
             .uri(path)
             .header("host", HOST)
             .body(Body::empty())
             .unwrap();
+        let here = SocketAddr::from(([127, 0, 0, 1], 41000));
+        request.extensions_mut().insert(ConnectInfo(here));
         let response = self.app().oneshot(request).await.unwrap();
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
