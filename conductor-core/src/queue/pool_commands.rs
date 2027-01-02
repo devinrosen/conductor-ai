@@ -151,22 +151,36 @@ pub fn commands_of(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, Po
     Ok(found)
 }
 
-/// Puts `command` on each holder and waiter of the pool list `list` (the JSON of `GET /api/pools`
-/// and `queue pool list --json`) that is a command (`kind` is `process`): its [`PoolCommand`], or
-/// `null` when nothing is known about it, such as a command an older conductor started. A `run`
-/// or `queue_item` holder gets no `command`.
+/// The rows of the commands among the holders and waiters of the pool list `list`, by holder ID
+/// ([`commands_of`]). A request reads them once and gives them to each step that needs them
+/// ([`apply_commands`], `pools::add_item_ids_with`), so the steps agree.
+pub fn commands_in(conn: &Connection, list: &Value) -> Result<HashMap<String, PoolCommand>> {
+    let ids: Vec<&str> = list
+        .get("pools")
+        .and_then(Value::as_array)
+        .map(|pools| pools.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|pool| entries_of(pool))
+        .filter_map(process_id)
+        .collect();
+    commands_of(conn, &ids)
+}
+
+/// [`apply_commands`] with the rows read now: see [`commands_in`].
 pub fn add_commands(conn: &Connection, list: &mut Value) -> Result<()> {
+    let commands = commands_in(conn, list)?;
+    apply_commands(&commands, list)
+}
+
+/// Puts `command` on each holder and waiter of the pool list `list` (the JSON of `GET /api/pools`
+/// and `queue pool list --json`) that is a command (`kind` is `process`): its [`PoolCommand`] from
+/// `commands`, or `null` when nothing is known about it, such as a command an older conductor
+/// started. A `run` or `queue_item` holder gets no `command`.
+pub fn apply_commands(commands: &HashMap<String, PoolCommand>, list: &mut Value) -> Result<()> {
     let Some(pools) = list.get_mut("pools").and_then(Value::as_array_mut) else {
         return Ok(());
     };
-    let mut ids: Vec<String> = Vec::new();
-    for entry in entries(pools) {
-        if let Some(id) = process_id(entry) {
-            ids.push(id.to_string());
-        }
-    }
-    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let commands = commands_of(conn, &ids)?;
     for pool in pools.iter_mut() {
         for side in ["holders", "waiters"] {
             let Some(entries) = pool.get_mut(side).and_then(Value::as_array_mut) else {
@@ -191,14 +205,12 @@ pub fn add_commands(conn: &Connection, list: &mut Value) -> Result<()> {
     Ok(())
 }
 
-/// Every holder and waiter entry of the pools of a pool list.
-fn entries(pools: &[Value]) -> impl Iterator<Item = &Value> {
-    pools.iter().flat_map(|pool| {
-        ["holders", "waiters"]
-            .into_iter()
-            .filter_map(|side| pool.get(side).and_then(Value::as_array))
-            .flatten()
-    })
+/// Every holder and waiter entry of one pool of a pool list.
+fn entries_of(pool: &Value) -> impl Iterator<Item = &Value> {
+    ["holders", "waiters"]
+        .into_iter()
+        .filter_map(|side| pool.get(side).and_then(Value::as_array))
+        .flatten()
 }
 
 /// The holder ID of a pool list entry whose holder is a process.

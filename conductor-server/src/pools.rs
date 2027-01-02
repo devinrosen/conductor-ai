@@ -25,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Json, Router};
 use conductor_core::db::open_database_read_only;
-use conductor_core::queue::pool_commands::add_commands;
+use conductor_core::queue::pool_commands::{apply_commands, commands_in};
 use conductor_core::queue::pools::{add_item_ids_with, PoolOps, Topic};
 use conductor_core::queue::step_pools::{unpooled_steps_with, UnpooledStep};
 use conductor_core::queue::{ActionRecord, Caller, QueueActionKind, QueueReads};
@@ -353,9 +353,13 @@ fn read_from_db(
     let items = reads
         .items()
         .map_err(|e| format!("finding the queue items: {e}"))?;
-    add_item_ids_with(&conn, items, &mut list)
+    // The commands are read once for both.
+    let commands =
+        commands_in(&conn, &list).map_err(|e| format!("finding the pools' commands: {e}"))?;
+    add_item_ids_with(&conn, items, &commands, &mut list)
         .map_err(|e| format!("finding the queue items: {e}"))?;
-    add_commands(&conn, &mut list).map_err(|e| format!("finding the pools' commands: {e}"))?;
+    apply_commands(&commands, &mut list)
+        .map_err(|e| format!("finding the pools' commands: {e}"))?;
     Ok((list, unpooled))
 }
 

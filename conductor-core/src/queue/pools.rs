@@ -27,7 +27,7 @@ use super::assignments::{list_assignments, places_of, resolve, Assignment, Runs}
 use super::branch_suites::BRANCH_SUITES_PRIORITY;
 use super::outside::OUTSIDE_PRIORITY;
 use super::pause::parse_length;
-use super::pool_commands::{add_commands, commands_of};
+use super::pool_commands::{add_commands, commands_in, PoolCommand};
 use super::priority::{decode, stage_of, WaiterKey};
 use super::runkon::item::{compute_places, ConductorItem, AGENT_POOL, COMPUTE_POOL, EXTERNAL_POOL};
 use super::runkon::mapping::RunkonItem;
@@ -652,13 +652,19 @@ fn item_of_holder_by(
 /// that belongs to a queue item ([`item_of_holder`]), so a client needs no matching of its own.
 /// An entry that belongs to none gets no `item_id`.
 pub fn add_item_ids(conn: &Connection, list: &mut Value) -> Result<()> {
-    add_item_ids_with(conn, &list_live_items(conn)?, list)
+    let commands = commands_in(conn, list)?;
+    add_item_ids_with(conn, &list_live_items(conn)?, &commands, list)
 }
 
-/// [`add_item_ids`] given the live queue `items`. The roots of the runs among the holders and
-/// waiters, and of the runs that started the commands among them ([`commands_of`]), are read in
-/// one query.
-pub fn add_item_ids_with(conn: &Connection, items: &[QueueItem], list: &mut Value) -> Result<()> {
+/// [`add_item_ids`] given the live queue `items` and the rows of the `commands` among the holders
+/// and waiters ([`commands_in`]). The roots of the runs among the holders and waiters, and of the
+/// runs that started the commands, are read in one query.
+pub fn add_item_ids_with(
+    conn: &Connection,
+    items: &[QueueItem],
+    commands: &HashMap<String, PoolCommand>,
+    list: &mut Value,
+) -> Result<()> {
     let runs = runs_of_items(items);
     let Some(pools) = list.get_mut("pools").and_then(Value::as_array_mut) else {
         return Ok(());
@@ -684,13 +690,6 @@ pub fn add_item_ids_with(conn: &Connection, items: &[QueueItem], list: &mut Valu
             }
         }
     }
-    let process_ids: Vec<&str> = holders
-        .iter()
-        .flatten()
-        .filter(|holder| holder.is_process())
-        .map(Holder::id)
-        .collect();
-    let commands = commands_of(conn, &process_ids)?;
     let command_run = |holder: &Holder| -> Option<String> {
         match holder {
             Holder::Process { id, .. } => commands.get(id)?.run_id.clone(),
@@ -983,7 +982,8 @@ mod tests {
         assert!(got["pools"][0]["waiters"][2].get("item_id").is_none());
         let mut with_items = list.clone();
         let items = list_live_items(&db.conn).unwrap();
-        add_item_ids_with(&db.conn, &items, &mut with_items).unwrap();
+        let commands = commands_in(&db.conn, &with_items).unwrap();
+        add_item_ids_with(&db.conn, &items, &commands, &mut with_items).unwrap();
         assert_eq!(with_items, want);
     }
 
