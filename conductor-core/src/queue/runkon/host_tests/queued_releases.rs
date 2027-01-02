@@ -174,7 +174,7 @@ impl Fixture {
         self.end_run(run, "failed", "gate rejected", 0);
     }
 
-    fn pause(&self) -> Option<crate::queue::QueuePause> {
+    fn read_pause(&self) -> Option<crate::queue::QueuePause> {
         read_pause_at(&self.conn, self.now.get()).unwrap()
     }
 
@@ -495,7 +495,7 @@ fn conductor_queue() -> Fixture {
 }
 
 fn assert_install_pause(f: &Fixture, version: &str) {
-    let pause = f.pause().expect("the queue is paused");
+    let pause = f.read_pause().expect("the queue is paused");
     assert_eq!(pause.until_conductor.as_deref(), Some(version));
     assert_eq!(pause.until, None);
     assert!(pause.let_merges_finish);
@@ -510,7 +510,7 @@ fn the_approval_of_conductors_release_pauses_the_queue_until_a_runner_of_that_ve
     let mut f = conductor_queue();
     let run = f.release_by_hand(VERSION);
     f.poll();
-    assert_eq!(f.pause(), None, "nothing is paused before the approval");
+    assert_eq!(f.read_pause(), None, "nothing is paused before the approval");
     f.approve_release(&run);
     f.poll();
     assert_install_pause(&f, VERSION);
@@ -534,11 +534,11 @@ fn the_approval_of_conductors_release_pauses_the_queue_until_a_runner_of_that_ve
     f.restart();
     f.runner_build(VERSION);
     f.settle();
-    assert_eq!(f.pause(), None);
+    assert_eq!(f.read_pause(), None);
     assert!(f.runs() > 1, "the queue goes on");
     // And doesn't pause again for the same approval.
     f.settle();
-    assert_eq!(f.pause(), None);
+    assert_eq!(f.read_pause(), None);
 }
 
 #[test]
@@ -560,13 +560,13 @@ fn no_pause_has_both_until_and_until_conductor() {
     .unwrap();
     assert!(pause.until.is_some());
     assert_eq!(pause.until_conductor, None);
-    let read = f.pause().unwrap();
+    let read = f.read_pause().unwrap();
     assert!(
         read.until.is_some() && read.until_conductor.is_none(),
         "{read:?}"
     );
     f.settle();
-    let read = f.pause().unwrap();
+    let read = f.read_pause().unwrap();
     assert!(
         read.until.is_some() && read.until_conductor.is_none(),
         "{read:?}"
@@ -585,16 +585,16 @@ fn a_persons_pause_from_before_is_neither_replaced_nor_ended() {
         f.now.get(),
     )
     .unwrap();
-    let before = f.pause().unwrap();
+    let before = f.read_pause().unwrap();
     let run = f.release_by_hand(VERSION);
     f.approve_release(&run);
     f.settle();
-    assert_eq!(f.pause(), Some(before.clone()), "not replaced");
+    assert_eq!(f.read_pause(), Some(before.clone()), "not replaced");
 
     f.restart();
     f.runner_build(VERSION);
     f.settle();
-    assert_eq!(f.pause(), Some(before), "not ended by the install");
+    assert_eq!(f.read_pause(), Some(before), "not ended by the install");
 }
 
 #[test]
@@ -605,7 +605,7 @@ fn a_release_of_another_repo_pauses_nothing() {
     let run = f.release_by_hand(VERSION);
     f.approve_release(&run);
     f.settle();
-    assert_eq!(f.pause(), None);
+    assert_eq!(f.read_pause(), None);
 }
 
 #[test]
@@ -617,7 +617,7 @@ fn a_release_that_fails_after_its_approval_ends_the_install_pause() {
     assert_install_pause(&f, VERSION);
     f.fail_step(&run, "merge", "the merge failed", 0);
     f.poll();
-    assert_eq!(f.pause(), None);
+    assert_eq!(f.read_pause(), None);
 }
 
 #[test]
@@ -629,7 +629,7 @@ fn queue_resume_ends_the_install_pause_and_it_doesnt_come_back() {
     assert_install_pause(&f, VERSION);
     resume_queue(&f.conn, f.now.get()).unwrap();
     f.settle();
-    assert_eq!(f.pause(), None);
+    assert_eq!(f.read_pause(), None);
 }
 
 #[test]
@@ -659,6 +659,6 @@ fn for_conductor_the_items_after_its_release_start_only_after_the_install_pause(
     f.restart();
     f.runner_build(VERSION);
     f.settle();
-    assert_eq!(f.pause(), None);
+    assert_eq!(f.read_pause(), None);
     assert!(f.has_run("alpha#2"));
 }
