@@ -375,20 +375,6 @@ fn items_of(rows: Option<Vec<Row>>) -> Option<HashMap<String, QueueItem>> {
     rows.map(|rows| queue::store::items_by_id(rows.into_iter().map(|row| row.view)))
 }
 
-/// [`needs_you`], and the resource waits the same [`collect_waits`] gives, in its order. The
-/// TUI's Needs you list shows them as one summary line (#3930).
-pub fn needs_you_and_resources(
-    conn: &Connection,
-    config: &Config,
-) -> Result<(NeedsYou, Vec<ResourceWait>)> {
-    needs_you_and_resources_at(
-        conn,
-        config,
-        chrono::Utc::now(),
-        &crate::process_utils::pid_is_alive,
-    )
-}
-
 /// [`needs_you`] with each request's handling at `now`, `alive` deciding whether a recorded
 /// wait's process is alive.
 pub fn needs_you_at(
@@ -402,8 +388,8 @@ pub fn needs_you_at(
     Ok(entries_of(conn, config, &mode, open, now, alive).0)
 }
 
-/// [`needs_you_and_resources`] at `now`, `alive` deciding whether a recorded wait's process is
-/// alive.
+/// [`needs_you`] at `now`, and the resource waits the same [`collect_waits`] gives, in its
+/// order, `alive` deciding whether a recorded wait's process is alive.
 pub fn needs_you_and_resources_at(
     conn: &Connection,
     config: &Config,
@@ -1289,7 +1275,13 @@ mod tests {
     #[test]
     fn resource_waits_come_beside_the_requests() {
         let (conn, config) = seeded();
-        let (needs, resources) = needs_you_and_resources(&conn, &config).unwrap();
+        let (needs, resources) = needs_you_and_resources_at(
+            &conn,
+            &config,
+            chrono::Utc::now(),
+            &crate::process_utils::pid_is_alive,
+        )
+        .unwrap();
         assert_eq!(needs, needs_you(&conn, &config).unwrap());
         // Ticket 9 is pending with no runner: it waits on a resource, not a person.
         assert!(!resources.is_empty(), "{resources:?}");

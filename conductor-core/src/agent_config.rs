@@ -1322,7 +1322,7 @@ Implement the plan written in PLAN.md.
         // Regression: when `runtimes.claude.supported_models` is populated (e.g. from
         // a custom_models migration or user-configured custom Claude models), the
         // built-in claude runtime must NOT enforce that list as a strict allowlist —
-        // those entries are additive picker rows, not a replacement for KNOWN_MODELS.
+        // those entries are additive picker rows, not a replacement for the built-in models.
         let mut runtimes = HashMap::new();
         runtimes.insert(
             "claude".to_string(),
