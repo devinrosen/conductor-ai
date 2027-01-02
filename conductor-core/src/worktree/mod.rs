@@ -3,6 +3,7 @@ pub(crate) mod derived_data;
 mod git_helpers;
 mod leftovers;
 mod manager;
+mod removal;
 mod types;
 
 #[cfg(test)]
@@ -21,6 +22,10 @@ pub use manager::{
     source_id_for_worktree_name, worktree_name_for_ticket, ActiveRunBaseNotice, KeptWorktree,
     MergedCleanup, SetBaseBranchOptions, SetBaseBranchOutcome, WorktreeAdoptOptions,
     WorktreeCreateOptions, WorktreeManager,
+};
+pub use removal::{
+    delete_worktree, delete_worktree_with, removal, removal_with, DeleteWorktree, WorktreeDeleteRefusal,
+    WorktreeDeleteRefusalReason, WorktreeKey, WorktreeRemoval,
 };
 pub(crate) use types::{map_worktree_with_repo_row, worktree_with_repo_select, WorktreeWithRepo};
 pub use types::{Worktree, WorktreeStatus, WorktreeWithStatus};

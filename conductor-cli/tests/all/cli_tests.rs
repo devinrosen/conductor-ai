@@ -388,6 +388,72 @@ fn worktree_create_from_pr_accepts_a_branch_with_a_slash() {
     assert!(home.path().join("workspaces/proj/feat-pr-7-thing").exists());
 }
 
+/// `worktree delete` without a terminal (#4827): a worktree with work is refused with exit 39 and
+/// the `--discard-work` wording, and stays; `--discard-work` deletes it; one without work is
+/// deleted without a question.
+#[cfg(unix)]
+#[test]
+fn worktree_delete_refuses_unsaved_work_without_a_terminal_unless_discard_work() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    register_repo_with_ticket(home.path(), src.path());
+    for name in ["feat-x", "feat-y"] {
+        conductor_cmd(home.path())
+            .args(["worktree", "create", "proj", name, "--from", "main"])
+            .assert()
+            .success();
+    }
+    let folder = home.path().join("workspaces/proj/feat-x");
+    write_fixture(&folder, "notes.txt", "draft");
+    git_fixture(
+        &folder,
+        &["commit", "-q", "--allow-empty", "-m", "try another parser"],
+    );
+
+    // stdin is no terminal here: the command never waits for an answer.
+    conductor_cmd(home.path())
+        .args(["worktree", "delete", "proj", "feat-x"])
+        .assert()
+        .code(39)
+        .stderr(predicate::str::contains(
+            "Error: feat-x has 1 uncommitted file and 1 commit that is on no remote. Push or \
+             save them, or delete it with --discard-work.",
+        ))
+        .stderr(predicate::str::contains("[y/N]").not());
+    assert!(folder.exists());
+    assert!(local_branch_exists(
+        &home.path().join("workspaces/proj/main"),
+        "feat/x"
+    ));
+
+    conductor_cmd(home.path())
+        .args(["worktree", "delete", "proj", "feat-x", "--discard-work"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Worktree feat-x marked as abandoned ✓",
+        ));
+    assert!(!folder.exists());
+
+    conductor_cmd(home.path())
+        .args(["worktree", "delete", "proj", "feat-y"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Worktree feat-y marked as abandoned ✓",
+        ))
+        .stderr(predicate::str::contains("[y/N]").not());
+
+    // Deleted already: refused, also with --discard-work.
+    conductor_cmd(home.path())
+        .args(["worktree", "delete", "proj", "feat-y", "--discard-work"])
+        .assert()
+        .code(39)
+        .stderr(predicate::str::contains(
+            "Error: feat-y is abandoned already: there is nothing to delete.",
+        ));
+}
+
 #[test]
 fn worktree_create_stack_rejects_empty_tickets() {
     let dir = tempfile::tempdir().unwrap();

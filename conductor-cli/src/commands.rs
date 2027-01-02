@@ -1964,12 +1964,23 @@ pub enum WorktreeCommands {
         /// Filter by repo slug
         repo: Option<String>,
     },
-    /// Delete a worktree (soft-delete: marks as merged or abandoned)
+    /// Delete a worktree's folder and local branch, and mark it merged or abandoned
+    ///
+    /// Refused, with exit 39 and nothing deleted, when the worktree is in use (a workflow or agent
+    /// run in it hasn't ended, or a queue item that isn't finished has it), when it is merged or
+    /// abandoned already, and when it has uncommitted files or commits that are on no remote and
+    /// in no merged PR of its branch (or git couldn't say). In a terminal it lists that work and
+    /// asks, and only `y` deletes it; without one it is refused unless --discard-work is given.
+    /// The branch on GitHub stays.
     Delete {
         /// Repo slug
         repo: String,
         /// Worktree slug
         name: String,
+        /// Delete it also when its uncommitted files and unpushed commits are lost with it,
+        /// without asking
+        #[arg(long)]
+        discard_work: bool,
     },
     /// Permanently remove completed worktree records
     Purge {

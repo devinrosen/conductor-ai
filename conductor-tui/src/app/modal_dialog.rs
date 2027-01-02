@@ -1,7 +1,7 @@
 use conductor_core::issue_source::IssueSourceManager;
 use conductor_core::queue::{resume_run, ResumeError, ResumeOptions};
 use conductor_core::workflow::{resume_workflow_standalone, WorkflowResumeStandalone};
-use conductor_core::worktree::{WorktreeCreateOptions, WorktreeManager};
+use conductor_core::worktree::WorktreeCreateOptions;
 
 use crate::action::Action;
 use crate::state::{ConfirmAction, Modal};
@@ -100,8 +100,17 @@ impl App {
                     let result = (|| -> anyhow::Result<String> {
                         let db = conductor_core::config::db_path();
                         let conn = conductor_core::db::open_database(&db)?;
-                        let wt_mgr = WorktreeManager::new(&conn, &config);
-                        let wt = wt_mgr.delete(&target.repo_slug, &target.wt_slug)?;
+                        // The person confirmed the delete in the modal already, so work in
+                        // it is discarded; one in use or removed already is still refused.
+                        let wt = conductor_core::worktree::delete_worktree(
+                            &conn,
+                            &config,
+                            conductor_core::worktree::WorktreeKey::Slug {
+                                repo: &target.repo_slug,
+                                slug: &target.wt_slug,
+                            },
+                            conductor_core::worktree::DeleteWorktree { discard_work: true },
+                        )?;
                         Ok(wt.status.to_string())
                     })();
                     let _ = bg_tx.send(Action::WorktreeDeleteComplete {

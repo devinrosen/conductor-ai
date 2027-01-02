@@ -3749,6 +3749,8 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/github/repos"),
     ("get", "/api/repos/{id}/worktrees"),
     ("get", "/api/worktrees/{id}"),
+    ("delete", "/api/worktrees/{id}"),
+    ("get", "/api/worktrees/{id}/removal"),
     ("get", "/api/queue"),
     ("get", "/api/queue/{item_id}"),
     ("get", "/api/queue/milestone-report"),

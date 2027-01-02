@@ -11,6 +11,7 @@ use std::path::Path;
 mod add;
 mod reads;
 mod removal;
+pub(crate) use removal::{queue_blockers, run_blockers, BlockerScope};
 pub use add::{add_repo, check_add, AddCheck, AddRepoRequest, AddRules, AddedRepo};
 pub use reads::{
     list_with_use, registered_id_for, GithubDirectory, GithubOwners, LiveGithub, RepoWithUse,
@@ -978,24 +979,30 @@ pub(crate) struct UnfinishedRun {
     pub paused: bool,
 }
 
-/// The workflow runs of `repo_id`, or of one of its worktrees, that haven't ended
-/// (`WorkflowRunStatus::active_strings()`), oldest first. The one definition of an unfinished
-/// run for the in-flight error and for the removal's blockers.
+/// The workflow runs in `scope` that haven't ended (`WorkflowRunStatus::active_strings()`),
+/// oldest first: those of the repo or of one of its worktrees, or those of one worktree. The one
+/// definition of an unfinished run for the in-flight error and for the blockers of a removal.
 pub(crate) fn unfinished_workflow_runs(
     conn: &Connection,
-    repo_id: &str,
+    scope: BlockerScope<'_>,
 ) -> Result<Vec<UnfinishedRun>> {
     let statuses = crate::workflow::WorkflowRunStatus::active_strings();
     let numbered = (0..statuses.len())
         .map(|i| format!("?{}", i + 2))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut params: Vec<&str> = vec![repo_id];
+    let (filter, id) = match scope {
+        BlockerScope::Repo(id) => (
+            "(repo_id = ?1 OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1))",
+            id,
+        ),
+        BlockerScope::Worktree(id) => ("worktree_id = ?1", id),
+    };
+    let mut params: Vec<&str> = vec![id];
     params.extend(statuses.iter().copied());
     let sql = format!(
         "SELECT id, workflow_name, status, pause_requested_by IS NOT NULL FROM workflow_runs \
-         WHERE (repo_id = ?1 OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1)) \
-           AND +status IN ({numbered}) ORDER BY started_at"
+         WHERE {filter} AND +status IN ({numbered}) ORDER BY started_at"
     );
     query_collect(
         conn,
@@ -1014,7 +1021,7 @@ pub(crate) fn unfinished_workflow_runs(
 
 /// The workflow runs and queue items of `repo_id` that are in flight, labelled for an error.
 fn active_work_for_repo(conn: &Connection, repo_id: &str) -> Result<Vec<String>> {
-    let mut out: Vec<String> = unfinished_workflow_runs(conn, repo_id)?
+    let mut out: Vec<String> = unfinished_workflow_runs(conn, BlockerScope::Repo(repo_id))?
         .into_iter()
         .map(|run| {
             format!(

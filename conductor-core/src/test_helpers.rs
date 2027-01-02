@@ -317,6 +317,22 @@ pub fn place_test_wf_run(conn: &Connection, id: &str, parent: Option<&str>, work
     .unwrap();
 }
 
+/// Make the run `id` wait on `blocked_on` (JSON), asked to pause by `paused_by` when given.
+pub fn set_test_wf_run_wait(
+    conn: &Connection,
+    id: &str,
+    blocked_on: Option<&str>,
+    paused_by: Option<&str>,
+) {
+    conn.execute(
+        "UPDATE workflow_runs SET blocked_on = ?2, pause_requested_by = ?3, \
+         pause_requested_at = CASE WHEN ?3 IS NULL THEN NULL ELSE '2027-01-01T00:00:00Z' END \
+         WHERE id = ?1",
+        rusqlite::params![id, blocked_on, paused_by],
+    )
+    .unwrap();
+}
+
 /// Put the run `id` in the repo `repo_id`.
 pub fn set_test_wf_run_repo(conn: &Connection, id: &str, repo_id: &str) {
     conn.execute(

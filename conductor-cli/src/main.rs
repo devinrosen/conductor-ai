@@ -295,8 +295,8 @@ fn set_up_event_command() {
 
 /// The exit code of an error that has one of its own: an agent's refused queue action (74),
 /// `queue answer` refused (75) or stopped after posting its comment (76), launchd failing
-/// `queue service install` or `uninstall` (34), and a repo in use that `repo unregister` refused
-/// to remove (38).
+/// `queue service install` or `uninstall` (34), a repo in use that `repo unregister` refused
+/// to remove (38), and a worktree delete that was refused (39).
 fn refusal_exit_code(error: &anyhow::Error) -> Option<i32> {
     use conductor_core::error::ConductorError;
     match error.downcast_ref::<ConductorError>()? {
@@ -304,7 +304,8 @@ fn refusal_exit_code(error: &anyhow::Error) -> Option<i32> {
         | ConductorError::QueueAnswerRefused(_)
         | ConductorError::QueueAnswerUnfinished(_)
         | ConductorError::Service(_)
-        | ConductorError::RepoInUse(_)) => Some(e.exit_code()),
+        | ConductorError::RepoInUse(_)
+        | ConductorError::WorktreeDeleteRefused(_)) => Some(e.exit_code()),
         _ => None,
     }
 }

@@ -490,6 +490,18 @@ fn cases() -> Vec<Case> {
             conductor_core::test_helpers::insert_test_repo(&s.conn, "free", "free", "/nonexistent");
             ("/api/repos/free".into(), String::new())
         }),
+        // A worktree whose folder and branch are gone, of a repo off GitHub: `gh` is never asked.
+        case("delete", "/api/worktrees/{id}", "worktree_delete", |s| {
+            conductor_core::test_helpers::insert_test_repo(&s.conn, "wt-repo", "wt-repo", "/nonexistent");
+            s.conn
+                .execute(
+                    "UPDATE repos SET remote_url = '/nonexistent/wt-repo.git' WHERE id = 'wt-repo'",
+                    [],
+                )
+                .unwrap();
+            insert_test_worktree(&s.conn, "wt-gone", "wt-repo", "wt-gone", "/nonexistent/wt-gone");
+            ("/api/worktrees/wt-gone".into(), String::new())
+        }),
         case(
             "post",
             "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",

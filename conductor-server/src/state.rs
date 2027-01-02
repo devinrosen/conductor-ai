@@ -42,7 +42,13 @@ pub struct AppState {
     pub repo_adds: Arc<RepoAdds>,
     /// GitHub as `gh` sees it, for `GET /api/github/owners` and `/repos`; a fake in tests.
     pub github: Arc<dyn conductor_core::repo::GithubDirectory>,
+    /// Called on the blocking thread before `DELETE /api/worktrees/{id}` deletes: lets a test
+    /// hold a delete while it runs. `None` outside tests.
+    pub before_worktree_delete: Option<BeforeWorktreeDelete>,
 }
+
+/// Called before a worktree delete over the API: lets a test hold one while it runs.
+pub type BeforeWorktreeDelete = Arc<dyn Fn() + Send + Sync>;
 
 impl AppState {
     /// Construct a production `AppState` with the given connection, config, and event bus capacity.
@@ -59,6 +65,7 @@ impl AppState {
             key_recheck: REVOKED_KEY_RECHECK,
             repo_adds: Default::default(),
             github: Arc::new(conductor_core::repo::LiveGithub),
+            before_worktree_delete: None,
         }
     }
 
@@ -94,6 +101,13 @@ impl AppState {
     /// hold an add with it.
     pub fn with_before_clone(mut self, hook: BeforeClone) -> Self {
         self.repo_adds = Arc::new(RepoAdds::with_before_clone(hook));
+        self
+    }
+
+    /// This state, with worktree deletes over the API that call `hook` before they delete: for
+    /// tests, which hold a delete with it.
+    pub fn with_before_worktree_delete(mut self, hook: BeforeWorktreeDelete) -> Self {
+        self.before_worktree_delete = Some(hook);
         self
     }
 }

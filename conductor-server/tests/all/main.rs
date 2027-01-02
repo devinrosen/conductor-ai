@@ -16,5 +16,6 @@ mod releases_milestone;
 mod replaced_by;
 mod repos;
 mod statement_counts;
+mod worktrees;
 
 conductor_core::isolate_test_home!();

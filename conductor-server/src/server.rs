@@ -333,7 +333,7 @@ async fn serve(options: Options) -> Result<()> {
             let events_bus = db_event_state.events.clone();
             let cfg = db_event_state.config.clone();
             // A failed open skips the tick and keeps what the detectors have seen.
-            let Some((res, queue_res, pool_res, idle_res)) = crate::own_conn::tick(
+            let Some((res, queue_res, pool_res, idle_res, worktree_res)) = crate::own_conn::tick(
                 &mut own_conn,
                 &mut watchers,
                 &db_path,
@@ -387,7 +387,8 @@ async fn serve(options: Options) -> Result<()> {
                     let queue_res = w.queue_watcher.poll(conn, &cfg);
                     let pool_res = w.pool_keeper.poll(conn, &cfg, now);
                     let idle_res = w.idle_watcher.poll(conn, &spell);
-                    (res, queue_res, pool_res, idle_res)
+                    let worktree_res = w.worktree_watcher.poll(conn);
+                    (res, queue_res, pool_res, idle_res, worktree_res)
                 },
             )
             .await
@@ -416,6 +417,11 @@ async fn serve(options: Options) -> Result<()> {
                 Ok(Some(ev)) => events_bus.emit(ev),
                 Ok(None) => {}
                 Err(e) => tracing::warn!("idle watcher failed: {e}"),
+            }
+            match worktree_res {
+                Ok(Some(ev)) => events_bus.emit(ev),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("worktree watcher failed: {e}"),
             }
         }
     });
@@ -496,6 +502,9 @@ struct DbEventState {
     needs_you_notifier: conductor_core::notify::NeedsYouNotifier,
     // Sends `idle_changed` when a spell began or ended, in any process.
     idle_watcher: crate::db_events::IdleWatcher,
+    // Sends `worktrees_changed` when a worktree was created, deleted or cleaned up, in any
+    // process (#4827).
+    worktree_watcher: crate::db_events::WorktreeWatcher,
     // Reads interactive session transcripts (cost/token metrics, denied permissions).
     transcript_ingester: conductor_core::session::TranscriptIngester,
 }
@@ -511,6 +520,7 @@ impl DbEventState {
             conductor_idle_notifier: conductor_core::notify::ConductorIdleNotifier::new(),
             needs_you_notifier: conductor_core::notify::NeedsYouNotifier::new(),
             idle_watcher: Default::default(),
+            worktree_watcher: Default::default(),
             transcript_ingester: conductor_core::session::TranscriptIngester::with_tick_budget(
                 conductor_core::session::WEB_TICK_BYTE_BUDGET,
             ),

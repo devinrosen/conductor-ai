@@ -41,7 +41,11 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/github/repos", get(repos::github_repos))
         // Worktrees
         .route("/api/repos/{id}/worktrees", get(worktrees::list_worktrees))
-        .route("/api/worktrees/{id}", get(worktrees::get_worktree))
+        .route(
+            "/api/worktrees/{id}",
+            get(worktrees::get_worktree).delete(worktrees::delete_worktree),
+        )
+        .route("/api/worktrees/{id}/removal", get(worktrees::get_removal))
         // Agent runs
         .route("/api/agent/runs", get(agents::list_all_agent_runs))
         .route("/api/agent/runs/{id}", get(agents::get_agent_run_by_id))
