@@ -51,8 +51,8 @@ struct Parts {
     access: WebAccess,
 }
 
-/// The routes, which need a key in use once the server has had one (`keys`). On a server that
-/// never had a key, only this machine may change the queue. `pools` are the ones
+/// The routes, which need a key in use once the server has had one (`keys`). A server that never
+/// had a key takes no change of the queue ([`crate::auth`]). `pools` are the ones
 /// [`crate::pools::router`] serves; runkon's routes are made with them, but only the queue's are
 /// reachable here. `POST /api/tickets/sync` is here too: it has the queue's
 /// rule, and `POST /api/queue` syncs through the same [`crate::ticket_sync::TicketSyncs`].
@@ -60,7 +60,7 @@ pub fn router(pools: PoolOps, config: HttpConfig, keys: Arc<KeyCheck>) -> Router
     let parts = Parts {
         pools,
         config,
-        access: WebAccess::to_queue(Arc::clone(&keys)),
+        access: WebAccess::new(Arc::clone(&keys)),
     };
     let forward = move |State(state): State<AppState>, request: Request| {
         forward(parts.clone(), state, request)
@@ -497,7 +497,7 @@ async fn take_retry_max_turns(
     }
     let may_change = parts
         .access
-        .check(request.headers(), request.extensions(), false)
+        .check(request.headers(), request.extensions())
         .is_ok();
     let (head, body) = request.into_parts();
     let bytes = to_bytes(body, LIST_LIMIT)
@@ -638,7 +638,7 @@ async fn sync_unknown_before_add(
     }
     if parts
         .access
-        .check(request.headers(), request.extensions(), false)
+        .check(request.headers(), request.extensions())
         .is_err()
     {
         return Ok(request);
@@ -753,7 +753,7 @@ async fn refuse_unresumable_default_retry(
     };
     if parts
         .access
-        .check(request.headers(), request.extensions(), false)
+        .check(request.headers(), request.extensions())
         .is_err()
     {
         return Ok(request);
@@ -1183,8 +1183,11 @@ mod tests {
     async fn a_caller_that_may_not_change_the_queue_causes_no_fetch() {
         let fetch = Arc::new(StubTicketFetch::default().with_tickets("test/repo", &["draft-7"]));
         let (_db, state) = alpha_with(&fetch);
-        let (status, refused) = add(&state, &["draft-7"], "192.168.1.100:4000").await;
-        assert_eq!(status, 403, "{refused}");
+        // The server has a key, and the request brings none. (A server without one is refused
+        // by the check in front of every route, `crate::auth`.)
+        conductor_core::test_helpers::make_person_key(&state.db_path, "iPhone");
+        let (status, refused) = add(&state, &["draft-7"], LOCALHOST).await;
+        assert_eq!(status, 401, "{refused}");
         assert_eq!(fetch.fetches(), 0);
         assert!(queued(&state).is_empty());
     }

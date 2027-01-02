@@ -32,7 +32,7 @@ pub(crate) const SYNC: &str = "/api/tickets/sync";
 /// The sync, which needs a key in use once the server has had one (`keys`), by the rule of the
 /// queue's changes.
 pub fn router(keys: Arc<KeyCheck>) -> Router<AppState> {
-    let access = Arc::new(WebAccess::to_queue(keys));
+    let access = Arc::new(WebAccess::new(keys));
     with_error_shape(sync_route().route_layer(middleware::from_fn_with_state(access, check)))
 }
 
@@ -124,12 +124,11 @@ pub struct TicketSyncResponse {
     responses(
         (status = 200, description = "The sync of each repo: how many tickets were synced, added and marked closed, and `error` when a source failed. A failing repo doesn't stop the others", body = TicketSyncResponse),
         (status = 400, description = "There is an unknown parameter", body = ErrorResponse),
-        (status = 403, description = "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 403, description = "By a page of another origin, or under a `Host` the server doesn't answer for", body = ErrorResponse),
         (status = 404, description = "No repo has this slug", body = ErrorResponse),
         (status = 500, description = "Internal error: the repos couldn't be listed", body = ErrorResponse),
     ),
     tag = "tickets",
-    extensions(("x-localhost-only" = json!(true))),
 )]
 /// Sync the tickets of every repo, or of one, now.
 ///
@@ -294,12 +293,29 @@ mod tests {
         assert_eq!(fetch.fetches(), 0);
     }
 
+    /// On a server without a key, the key check in front of every route refuses the sync, a
+    /// change, from anyone (#4538): here from another machine. The router alone lets an open
+    /// caller through, so the check is put in front of it as the server does.
     #[tokio::test]
-    async fn a_caller_from_another_machine_without_a_token_is_refused_and_nothing_is_fetched() {
+    async fn a_caller_from_another_machine_without_a_key_is_refused_and_nothing_is_fetched() {
+        use crate::auth::{NO_KEY_MESSAGE, SERVER_HAS_NO_KEY};
         let fetch = Arc::new(StubTicketFetch::default().with_tickets("acme/a", &["1"]));
         let (_db, state) = state_with(fetch.clone());
-        let (status, body) = post_sync(&state, "", "192.168.1.100:4000").await;
-        assert_eq!(status, 403, "{body}");
+        let mut request = Request::post(SYNC).body(Body::empty()).unwrap();
+        let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
+        request.extensions_mut().insert(ConnectInfo(other));
+        let keys = crate::auth::KeyCheck::open(&state.db_path).unwrap();
+        let response = crate::auth::with_auth(router(keys.clone()), keys)
+            .with_state(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let refused = crate::error::error_body(SERVER_HAS_NO_KEY, NO_KEY_MESSAGE);
+        assert_eq!(body, refused);
         assert_eq!(fetch.fetches(), 0);
     }
 

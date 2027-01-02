@@ -9776,45 +9776,36 @@ fn needs_you_lists_a_failed_run_until_it_is_dismissed() {
     assert_eq!(conductor(&["needs-you"]), text);
 }
 
+/// `server token` is gone (#4538): with or without `--rotate` it says what replaced it and
+/// exits 27, the code of invalid input, before it makes a token file or the database. `server
+/// --help` doesn't list it.
 #[test]
-fn server_token_creates_once_then_rotates() {
+fn server_token_is_gone_with_and_without_rotate() {
     let home = tempfile::tempdir().unwrap();
-    let path = home.path().join("server-token");
-
-    let first = conductor_cmd(home.path())
-        .args(["server", "token"])
-        .output()
-        .unwrap();
-    assert!(first.status.success(), "{first:?}");
-    let first = String::from_utf8(first.stdout).unwrap().trim().to_string();
-    assert_eq!(first.len(), 64, "{first:?}");
-    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), first);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+    for args in [&["server", "token"][..], &["server", "token", "--rotate"]] {
+        let out = conductor_cmd(home.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(27), "{args:?}: {out:?}");
+        assert_eq!(
+            String::from_utf8(out.stderr.clone()).unwrap(),
+            "Error: `conductor server token` is gone. Make a key for each device with \
+             `conductor server key create <name>`.\n",
+            "{args:?}"
+        );
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+        assert!(!home.path().join("server-token").exists(), "{args:?}");
+        assert!(!home.path().join("conductor.db").exists(), "{args:?}");
     }
 
-    let second = conductor_cmd(home.path())
-        .args(["server", "token"])
+    let help = conductor_cmd(home.path())
+        .args(["server", "--help"])
         .output()
         .unwrap();
-    assert!(second.status.success(), "{second:?}");
-    assert_eq!(String::from_utf8(second.stdout).unwrap().trim(), first);
-
-    let rotated = conductor_cmd(home.path())
-        .args(["server", "token", "--rotate"])
-        .output()
-        .unwrap();
-    assert!(rotated.status.success(), "{rotated:?}");
-    let rotated = String::from_utf8(rotated.stdout)
-        .unwrap()
-        .trim()
-        .to_string();
-    assert_eq!(rotated.len(), 64);
-    assert_ne!(rotated, first);
-    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), rotated);
+    assert!(help.status.success(), "{help:?}");
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        !help.lines().any(|l| l.trim_start().starts_with("token")),
+        "{help}"
+    );
 }
 
 /// `github check-text` (#4176): exit 1 with a `match:` line for text naming a private registered

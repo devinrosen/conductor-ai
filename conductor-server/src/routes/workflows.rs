@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::recorded::RequestCaller;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::Extension;
 use axum::Json;
@@ -1177,13 +1177,12 @@ pub struct DismissRunQuery {
     ),
     responses(
         (status = 200, description = "The run is dismissed (`status` is `dismissed`), or no longer dismissed (`undismissed`)", body = RunActionResponse),
-        (status = 400, description = "Without a server key, not called from localhost, or a malformed query string", body = ErrorResponse),
+        (status = 400, description = "A malformed query string", body = ErrorResponse),
         (status = 404, description = "Workflow run not found", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed: the run hasn't ended (it is pending, running, waiting or cancelling; `code` is `run_not_dismissable`)", body = ErrorResponse),
         (status = 500, description = "An internal error", body = ErrorResponse),
     ),
     tag = "workflows",
-    extensions(("x-localhost-only" = json!(true))),
 )]
 /// Dismiss an ended workflow run, or undo the dismissal.
 ///
@@ -1191,17 +1190,12 @@ pub struct DismissRunQuery {
 /// Only an ended run (completed, failed, stopped, needs_resume or cancelled) can be dismissed.
 /// The run keeps its status and history, and a dismissed run can't be resumed until the
 /// dismissal is undone. `undo=true` clears the flag, in any status.
-///
-/// Without a server key, only requests from localhost are accepted. With one, a key in use
-/// may call it from any machine.
 pub async fn dismiss_workflow_run(
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     caller: Option<Extension<Access>>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<DismissRunQuery>,
 ) -> Result<Json<RunActionResponse>, ApiError> {
-    super::ensure_local_without_key(caller.as_deref(), peer, "dismissing a run")?;
     let undo = query.undo.unwrap_or(false);
     let db = state.db.lock().await;
 
@@ -1375,7 +1369,7 @@ pub async fn resume_workflow_endpoint(
     request_body(content = GateActionRequest, description = "Gate approval details"),
     responses(
         (status = 200, description = "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues. `waiting_for_merge` is true instead when it merges the item's PR and another merge finishes first", body = GateAnswerResponse),
-        (status = 400, description = "Without a server key, not called from localhost, or the body is not valid JSON", body = ErrorResponse),
+        (status = 400, description = "The body is not valid JSON", body = ErrorResponse),
         (status = 404, description = "The run does not exist", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed: the gate was already answered (`code` is `gate_already_answered`, and `error` says by whom and when), or the step is not a waiting gate of this run (`gate_not_waiting`). `waiting_gates` lists the gates waiting now", body = ErrorResponse),
         (status = 415, description = "The request has no JSON `Content-Type`", body = ErrorResponse),
@@ -1383,23 +1377,17 @@ pub async fn resume_workflow_endpoint(
         (status = 500, description = "An internal error", body = ErrorResponse),
     ),
     tag = "workflows",
-    extensions(("x-localhost-only" = json!(true))),
 )]
 /// Approve the gate a workflow run is waiting at.
 ///
 /// The body names the gate by its step ID, so an answer can't land on a later gate, and the
 /// first answer to a gate is kept.
-///
-/// Without a server key, only requests from localhost are accepted. With one, a key in use
-/// may call it from any machine.
 pub async fn approve_gate(
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     caller: Option<Extension<Access>>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<GateActionRequest>,
 ) -> Result<Json<GateAnswerResponse>, ApiError> {
-    super::ensure_local_without_key(caller.as_deref(), peer, "gate approval")?;
     let db = state.db.lock().await;
 
     let approved_by = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
@@ -1440,30 +1428,23 @@ pub async fn approve_gate(
     ),
     responses(
         (status = 200, description = "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection. `waiting_for_merge` is true instead when it merges the item's PR and another merge finishes first", body = GateAnswerResponse),
-        (status = 400, description = "Without a server key, not called from localhost", body = ErrorResponse),
         (status = 404, description = "The run does not exist", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed: the gate was already answered (`code` is `gate_already_answered`, and `error` says by whom and when), or the step is not a waiting gate of this run (`gate_not_waiting`). `waiting_gates` lists the gates waiting now", body = ErrorResponse),
         (status = 422, description = "Malformed request body, or one without a `step_id` (`code` is `gate_step_id_required`, and `waiting_gates` lists the gates waiting now); the gate is still waiting", body = ErrorResponse),
         (status = 500, description = "An internal error", body = ErrorResponse),
     ),
     tag = "workflows",
-    extensions(("x-localhost-only" = json!(true))),
 )]
 /// Reject the gate a workflow run is waiting at.
 ///
 /// The body names the gate by its step ID, so an answer can't land on a later gate, and the
 /// first answer to a gate is kept.
-///
-/// Without a server key, only requests from localhost are accepted. With one, a key in use
-/// may call it from any machine.
 pub async fn reject_gate(
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     caller: Option<Extension<Access>>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<GateAnswerResponse>, ApiError> {
-    super::ensure_local_without_key(caller.as_deref(), peer, "gate rejection")?;
     // Not `Option<Json<_>>`: that is `None` only without a Content-Type header, and
     // clients send an empty body with `Content-Type: application/json`. An empty body names no
     // gate, so it gets the refusal that names the waiting one.
@@ -1503,6 +1484,7 @@ pub async fn reject_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::ConnectInfo;
     use std::sync::Arc;
 
     fn step_for_view() -> WorkflowRunStep {
@@ -3677,20 +3659,6 @@ mod tests {
     }
 
     #[test]
-    fn dismiss_rejects_non_loopback_request() {
-        let (_db, state) = seeded_state();
-        let id = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 1, 0).remove(0);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (status, body) = rt.block_on(post_dismiss(
-            state.clone(),
-            format!("/api/workflows/runs/{id}/dismiss"),
-            "192.168.1.100:0",
-        ));
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(!stored_dismissed(&state, &id));
-    }
-
-    #[test]
     fn runs_exclude_dismissed_drops_only_dismissed_runs() {
         let (_db, state) = seeded_state();
         let ids = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 2, 0);
@@ -3764,56 +3732,6 @@ mod tests {
         });
         assert_eq!(body["code"], "run_not_resumable", "{body}");
         assert_error_contains(&body, "refused on purpose: QA merges release PRs");
-    }
-
-    // --- gate loopback guard tests ---
-
-    #[tokio::test]
-    async fn approve_gate_rejects_non_loopback_request() {
-        use axum::extract::ConnectInfo;
-        use std::net::SocketAddr;
-
-        let (_db, state) = empty_state();
-        let app = api_router().with_state(state);
-        let non_loopback: SocketAddr = "192.168.1.100:0".parse().unwrap();
-        let mut req = Request::builder()
-            .method("POST")
-            .uri("/api/workflows/runs/any-run-id/gate/approve")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::json!({}).to_string()))
-            .unwrap();
-        req.extensions_mut().insert(ConnectInfo(non_loopback));
-
-        let response = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "non-loopback approve_gate must be rejected with 400"
-        );
-    }
-
-    #[tokio::test]
-    async fn reject_gate_rejects_non_loopback_request() {
-        use axum::extract::ConnectInfo;
-        use std::net::SocketAddr;
-
-        let (_db, state) = empty_state();
-        let app = api_router().with_state(state);
-        let non_loopback: SocketAddr = "192.168.1.100:0".parse().unwrap();
-        let mut req = Request::builder()
-            .method("POST")
-            .uri("/api/workflows/runs/any-run-id/gate/reject")
-            .header("content-type", "application/json")
-            .body(Body::empty())
-            .unwrap();
-        req.extensions_mut().insert(ConnectInfo(non_loopback));
-
-        let response = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "non-loopback reject_gate must be rejected with 400"
-        );
     }
 
     // --- reject_gate body tests ---

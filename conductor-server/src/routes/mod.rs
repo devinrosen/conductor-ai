@@ -13,28 +13,9 @@ pub mod tickets;
 pub mod workflows;
 pub mod worktrees;
 
-use crate::error::ApiError;
 use crate::state::AppState;
 use axum::routing::{delete, get, post};
 use axum::Router;
-use conductor_core::error::ConductorError;
-use conductor_core::server_keys::Access;
-use std::net::SocketAddr;
-
-/// Reject a request whose peer isn't on this machine, on a server without a key. A caller with a
-/// key in use (`Some(Access::Key(_))`) passes from any machine. `action` starts the error message.
-pub(crate) fn ensure_local_without_key(
-    caller: Option<&Access>,
-    peer: SocketAddr,
-    action: &str,
-) -> Result<(), ApiError> {
-    if matches!(caller, Some(Access::Key(_))) || peer.ip().is_loopback() {
-        return Ok(());
-    }
-    Err(ApiError::Core(ConductorError::InvalidInput(format!(
-        "{action} is only permitted from localhost"
-    ))))
-}
 
 /// The routes for the iPhone app, plus `/health`, without those of the pools, which are runkon's
 /// ([`crate::pools::router`]) or have their rules ([`crate::pool_assignments::router`]), and

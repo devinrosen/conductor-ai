@@ -1,17 +1,13 @@
 //! `GET /api/debug/timings`: what the requests since the server started cost, and who asked.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 
-use axum::extract::{ConnectInfo, State};
-use axum::{Extension, Json};
-use conductor_core::server_keys::Access;
+use axum::extract::State;
+use axum::Json;
 use serde::Serialize;
 use utoipa::ToSchema;
 
 use super::Timings;
-use crate::error::ApiError;
-use crate::routes::ensure_local_without_key;
 use crate::state::AppState;
 
 /// The report since the server started.
@@ -207,25 +203,18 @@ impl Timings {
 /// reported apart: how many are open, events and bytes sent. Then the requests per minute per
 /// client (the first product of `User-Agent`), page (a `Referer` of `conductor://<page>`) and route,
 /// and the repeats: the same client asking for the same path again within 5 seconds. Without a
-/// server key, only requests from localhost are accepted; with one, a key in use may read it from
-/// any machine.
+/// server key, only this machine may read it ([`crate::auth`]); with one, a key in use may read it
+/// from any machine.
 #[utoipa::path(
     get,
     path = "/api/debug/timings",
     responses(
         (status = 200, description = "The timings since the server started", body = TimingsReport),
-        (status = 400, description = "Without a server key, not called from localhost", body = crate::error::ErrorResponse),
     ),
     tag = "debug",
-    extensions(("x-localhost-only" = json!(true))),
 )]
-pub async fn get_timings(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    caller: Option<Extension<Access>>,
-    State(state): State<AppState>,
-) -> Result<Json<TimingsReport>, ApiError> {
-    ensure_local_without_key(caller.as_deref(), peer, "reading the timings")?;
-    Ok(Json(state.timings.report()))
+pub async fn get_timings(State(state): State<AppState>) -> Json<TimingsReport> {
+    Json(state.timings.report())
 }
 
 #[cfg(test)]

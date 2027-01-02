@@ -132,7 +132,8 @@ assert_stderr_contains "no 'release: 0.9.9' commit"
 # with STUB_MIGRATION_FAIL=1 once install-cli ran, `queue status --json` printing a migration
 # error and exiting 42 (#4548). So does `server status --json`: it prints
 # $AGENT_JSON (default: not installed), or $AGENT_AFTER, when set, once another `server` command
-# ran, and exits AGENT_STATUS_RC; the other `server` calls log to $CALLS and exit AGENT_RC. The
+# ran, and exits AGENT_STATUS_RC; `server key list --json` logs to $CALLS.probe and prints
+# $KEYS_JSON (default: one key in use); the other `server` calls log to $CALLS and exit AGENT_RC. The
 # other `queue` calls log to $CALLS and exit
 # PAUSE_RC (pause), RESUME_RC (resume), QUEUE_RUN_RC (run) or 0. With RUNNER_AGENT_DIR set, the
 # queue runner's launchd agent is installed (#4597): `queue stop` logs `runner stopped` to
@@ -217,6 +218,11 @@ case "$*" in
       echo '{"installed":false}'
     fi
     exit "${AGENT_STATUS_RC:-0}" ;;
+  "server key list --json")
+    echo "conductor $*" >> "$CALLS.probe"
+    one_key='{"keys":[{"id":"01J00000000000000000000000","name":"iPhone","role":"person","created_at":"2026-01-01T00:00:00Z","last_used_at":null,"revoked_at":null}]}'
+    echo "${KEYS_JSON:-$one_key}"
+    exit 0 ;;
   "server "*)
     echo "conductor $*" >> "$CALLS"
     exit "${AGENT_RC:-0}" ;;
@@ -841,6 +847,42 @@ assert_stdout_contains "would restart the server's launchd agent, if installed"
 assert_stdout_contains "would report: restart conductor-web pid $WEB_PID"
 if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
 end_agent_case
+
+# --- A server that has never had a key (#4538) -------------------------------------------------
+NO_KEY_WARNING="warning: the conductor server has no key, so it takes no changes now, and answers only this machine"
+KEY_STEP="  make a key for each device: conductor server key create <name>"
+
+case_begin "warns and adds a manual step when the server has no key"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+KEYS_JSON='{"keys":[]}' GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "$NO_KEY_WARNING"
+grep -qxF "$KEY_STEP" <<<"$(manual_section)" || fail "no manual step to make a key: $STDOUT"
+grep -qxF "conductor server key list --json" "$CALLS.probe" || fail "no key list: $(cat "$CALLS.probe")"
+rm -f "$CALLS"
+KEYS_JSON='{"keys":[]}' GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_exit 0
+assert_stdout_contains "$NO_KEY_WARNING"
+grep -qxF "$KEY_STEP" <<<"$(manual_section)" || fail "the dry run has no manual step to make a key: $STDOUT"
+if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
+
+case_begin "says nothing about keys when the server has a key or an old token"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_not_contains "has no key"
+assert_stdout_not_contains "conductor server key create"
+mkdir -p "$FHOME/.conductor"
+echo old-token > "$FHOME/.conductor/server-token"
+KEYS_JSON='{"keys":[]}' GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_not_contains "has no key"
+assert_stdout_not_contains "conductor server key create"
+rm -f "$FHOME/.conductor/server-token"
 
 # --- A server in a systemd user unit (#4644) ----------------------------------------------------
 USER_UNIT=/user.slice/user-1000.slice/user@1000.service/app.slice/conductor-server.service

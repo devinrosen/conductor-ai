@@ -97,8 +97,9 @@ async fn serve(options: Options) -> Result<()> {
     let conductor = Conductor::open()?;
     // The file the server opened first, which it looks at every 30 seconds (#4701).
     let database_file = conductor_core::db::DatabaseFile::of(&conductor.conn);
-    // The old token becomes a key, so the apps that send it go on working. A failure fails the
-    // start: the server would otherwise lock those apps out, or run open.
+    // The old token becomes a key, so the apps that send it go on working, and the server has a
+    // key before the first request: one with a token is never a server without a key. A failure
+    // fails the start: the server would otherwise lock those apps out, or take no changes.
     if let Some(token) = &token {
         match server_keys::adopt_token(&conductor.conn, token, chrono::Utc::now())? {
             Adoption::Stored(_) => tracing::info!(

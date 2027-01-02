@@ -613,8 +613,9 @@ pub mod server {
         (running, port)
     }
 
-    /// `GET path` with `token`: a reader of the response's status line and what follows it.
-    pub fn get(
+    /// `method path` with `token`: a reader of the response's status line and what follows it.
+    pub fn request(
+        method: &str,
         port: u16,
         path: &str,
         token: Option<&str>,
@@ -622,20 +623,45 @@ pub mod server {
         let mut stream = TcpStream::connect(("127.0.0.1", port))?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+        let length = if method == "GET" {
+            ""
+        } else {
+            "Content-Length: 0\r\n"
+        };
         write!(
             stream,
-            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}{length}\
+             Connection: close\r\n\r\n"
         )?;
         Ok(BufReader::new(stream))
     }
 
-    /// The status code of `GET path`, and everything after the status line.
-    pub fn fetch(port: u16, path: &str, token: Option<&str>) -> (String, String) {
-        let mut reader = get(port, path, token).unwrap();
+    /// `GET path` with `token`: a reader of the response's status line and what follows it.
+    pub fn get(
+        port: u16,
+        path: &str,
+        token: Option<&str>,
+    ) -> std::io::Result<BufReader<TcpStream>> {
+        request("GET", port, path, token)
+    }
+
+    /// The status code of `method path`, and everything after the status line.
+    pub fn fetch_with(
+        method: &str,
+        port: u16,
+        path: &str,
+        token: Option<&str>,
+    ) -> (String, String) {
+        let mut reader = request(method, port, path, token).unwrap();
         let status = status_of(&mut reader);
         let mut rest = String::new();
         reader.read_to_string(&mut rest).unwrap();
         (status, rest)
+    }
+
+    /// The status code of `GET path`, and everything after the status line.
+    pub fn fetch(port: u16, path: &str, token: Option<&str>) -> (String, String) {
+        fetch_with("GET", port, path, token)
     }
 
     /// The status code on the response's first line.

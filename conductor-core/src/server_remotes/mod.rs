@@ -254,7 +254,7 @@ fn ask_whose_key(
     let text = |field: &str| answer.body[field].as_str();
     match (text("kind"), text("role"), text("name")) {
         (Some("open_server"), _, _) => Err(refused(format!(
-            "{name} has no server key yet, so it checks no caller. Make two there: first a \
+            "{name} has no server key yet, so it takes no changes. Make two there: first a \
              person key for your own devices with `conductor server key create <name>`, then \
              one for this machine with `conductor server key create <name> --role machine`."
         ))),
