@@ -31,8 +31,14 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/events", get(events::event_stream))
         // Who is calling: the key and its role, or a server without a key
         .route("/api/caller", get(caller::get_caller))
-        // Repos
-        .route("/api/repos", get(repos::list_repos))
+        // Repos: listing, adding and removing them (#4586)
+        .route("/api/repos", get(repos::list_repos).post(repos::add_repo))
+        .route("/api/repos/adding", get(repos::list_adding))
+        .route("/api/repos/{id}", delete(repos::remove_repo))
+        .route("/api/repos/{id}/removal", get(repos::get_removal))
+        // The GitHub repos that can be added, as `gh` on this machine sees them
+        .route("/api/github/owners", get(repos::github_owners))
+        .route("/api/github/repos", get(repos::github_repos))
         // Worktrees
         .route("/api/repos/{id}/worktrees", get(worktrees::list_worktrees))
         .route("/api/worktrees/{id}", get(worktrees::get_worktree))

@@ -137,6 +137,7 @@ conductor-core/src/queue/tests.rs
 conductor-core/src/queue/trends.rs
 conductor-core/src/queue/wait.rs
 conductor-core/src/repo.rs
+conductor-core/src/repo/removal.rs
 conductor-core/src/session/takeover.rs
 conductor-core/src/statusline.rs
 conductor-core/src/test_helpers.rs

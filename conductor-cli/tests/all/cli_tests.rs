@@ -57,6 +57,61 @@ fn repo_register_and_list() {
         .stdout(predicate::str::contains("myrepo"));
 }
 
+/// `repo unregister` refuses a repo with a queued ticket, with exit 38 and the words the MCP
+/// tool gives too; once the item is finished the repo goes, and the command says what went with
+/// it (#4586).
+#[test]
+fn repo_unregister_refuses_a_repo_in_use_and_says_what_it_deleted() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    conductor_cmd(home.path())
+        .args(["repo", "register", "https://github.com/example/myrepo.git"])
+        .arg("--local-path")
+        .arg(checkout.path())
+        .assert()
+        .success();
+    let item = {
+        let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+        let repo_id: String = conn
+            .query_row("SELECT id FROM repos WHERE slug = 'myrepo'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conductor_core::queue::insert_item(&conn, &repo_id, "41")
+    };
+
+    conductor_cmd(home.path())
+        .args(["repo", "unregister", "myrepo"])
+        .assert()
+        .code(38)
+        .stderr(predicate::str::contains(
+            "Error: myrepo is in use: queue item myrepo#41 (pending). Let them finish or cancel \
+             them, then remove the repo.",
+        ));
+    conductor_cmd(home.path())
+        .args(["repo", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("myrepo"));
+
+    {
+        let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+        conductor_core::queue::edit_item(&conn, &item, |i| {
+            i.state = conductor_core::queue::QueueState::Merged;
+        })
+        .unwrap();
+    }
+    conductor_cmd(home.path())
+        .args(["repo", "unregister", "myrepo"])
+        .assert()
+        .success()
+        .stdout(predicate::str::diff(
+            "Unregistered repo: myrepo\nDeleted with it: 1 tickets, 0 worktree records, 0 \
+             workflow runs, 0 agent runs. The folder on disk stays.\n",
+        ));
+    repo_list_is_empty(home.path());
+}
+
 fn repo_list_is_empty(home: &std::path::Path) {
     conductor_cmd(home)
         .args(["repo", "list"])

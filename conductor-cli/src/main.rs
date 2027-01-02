@@ -274,7 +274,7 @@ fn main() -> Result<()> {
         return exit_with_core_code(result);
     }
     // An agent's call that a watch mode refused has its own exit code (#3999), and so do
-    // `queue answer`'s refusal and its unfinished answer (#4519).
+    // `queue answer`'s refusal and its unfinished answer (#4519), and a repo in use (#4586).
     if let Some(code) = result.as_ref().err().and_then(refusal_exit_code) {
         eprintln!("Error: {:#}", result.unwrap_err());
         std::process::exit(code);
@@ -294,15 +294,17 @@ fn set_up_event_command() {
 }
 
 /// The exit code of an error that has one of its own: an agent's refused queue action (74),
-/// `queue answer` refused (75) or stopped after posting its comment (76), and launchd failing
-/// `queue service install` or `uninstall` (34).
+/// `queue answer` refused (75) or stopped after posting its comment (76), launchd failing
+/// `queue service install` or `uninstall` (34), and a repo in use that `repo unregister` refused
+/// to remove (38).
 fn refusal_exit_code(error: &anyhow::Error) -> Option<i32> {
     use conductor_core::error::ConductorError;
     match error.downcast_ref::<ConductorError>()? {
         e @ (ConductorError::QueueAgentRefused(_)
         | ConductorError::QueueAnswerRefused(_)
         | ConductorError::QueueAnswerUnfinished(_)
-        | ConductorError::Service(_)) => Some(e.exit_code()),
+        | ConductorError::Service(_)
+        | ConductorError::RepoInUse(_)) => Some(e.exit_code()),
         _ => None,
     }
 }

@@ -205,6 +205,36 @@
         ],
         "description": "A running or waiting step of a run, with the pool it is in (#4189)."
       },
+      "AddEntry": {
+        "description": "A repo being added, or whose add failed.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "source": {
+            "description": "The source as it was given.",
+            "type": "string"
+          },
+          "started_at": {
+            "description": "RFC 3339.",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/AddState"
+          }
+        },
+        "required": [
+          "id",
+          "source",
+          "slug",
+          "started_at",
+          "state"
+        ],
+        "type": "object"
+      },
       "AddItems": {
         "description": "The items to add, each one of the host's add requests, and where they go: by default behind every item.",
         "properties": {
@@ -220,6 +250,27 @@
         },
         "required": [
           "items"
+        ],
+        "type": "object"
+      },
+      "AddRepoBody": {
+        "additionalProperties": false,
+        "description": "A repo to add.",
+        "properties": {
+          "slug": {
+            "description": "The repo's name; from the source when left out or `null`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "description": "A clone URL, `https://` (without a user name or password), `ssh://` or `user@host:path`,\nor an absolute folder on the server's machine: a checkout is registered where it is, a\nbare repo is cloned.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
         ],
         "type": "object"
       },
@@ -278,6 +329,58 @@
         ],
         "type": "object"
       },
+      "AddState": {
+        "description": "Where an add is.\n\nA client must accept a `kind` it doesn't know.",
+        "discriminator": {
+          "mapping": {
+            "cloning": "#/components/schemas/AddStateCloning",
+            "failed": "#/components/schemas/AddStateFailed"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/AddStateCloning"
+          },
+          {
+            "$ref": "#/components/schemas/AddStateFailed"
+          }
+        ]
+      },
+      "AddStateCloning": {
+        "description": "The clone runs, or the repo is being registered.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "cloning"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "AddStateFailed": {
+        "description": "It failed, and registered nothing; `message` is git's or conductor's.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "failed"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "kind"
+        ],
+        "type": "object"
+      },
       "Added": {
         "description": "What adding did: per request, in the order given, its item.",
         "properties": {
@@ -310,6 +413,22 @@
         "required": [
           "item",
           "already_queued"
+        ],
+        "type": "object"
+      },
+      "AddingList": {
+        "description": "`GET /api/repos/adding`.",
+        "properties": {
+          "adding": {
+            "description": "Oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/AddEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "adding"
         ],
         "type": "object"
       },
@@ -1801,8 +1920,15 @@
             "$ref": "#/components/schemas/AdmissionDecision",
             "description": "The usage check that refused the run. Only on the 409 of a refused resume."
           },
+          "blockers": {
+            "description": "What keeps the repo from being removed. Only on the 409 `repo_in_use`.",
+            "items": {
+              "$ref": "#/components/schemas/RemovalBlocker"
+            },
+            "type": "array"
+          },
           "code": {
-            "description": "What went wrong, for a program to decide by. A release may add codes.\n\nBy status, for an error that isn't one of the refusals below: 400, 413, 415 and 422\n`invalid_request`, 403 `forbidden`, 404 `not_found` (`no_such_route` for a path that\ndoesn't exist), 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501\n`not_configured` and 502 `upstream_failed`.\n\nA refused gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled,\nrefused or replaced) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being\ncancelled). A dismiss: `run_not_dismissable`. An answer to a Claude session's permission\nrequest, which only the session answers: `answered_in_session`. A `machine` key on a route\nthat changes something: `role_not_allowed`. The 401 of a server that has never had a key,\nfor any change and for a read from another machine: `server_has_no_key`.",
+            "description": "What went wrong, for a program to decide by. A release may add codes.\n\nBy status, for an error that isn't one of the refusals below: 400, 413, 415 and 422\n`invalid_request`, 403 `forbidden`, 404 `not_found` (`no_such_route` for a path that\ndoesn't exist), 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501\n`not_configured` and 502 `upstream_failed`.\n\nA refused gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled,\nrefused or replaced) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being\ncancelled). A dismiss: `run_not_dismissable`. An answer to a Claude session's permission\nrequest, which only the session answers: `answered_in_session`. A `machine` key on a route\nthat changes something: `role_not_allowed`. The 401 of a server that has never had a key,\nfor any change and for a read from another machine: `server_has_no_key`. A removal of a\nrepo in use: `repo_in_use`. An add of a repo whose name or remote is registered:\n`repo_already_registered`; one that is being added: `repo_being_added`.",
             "type": "string"
           },
           "error": {
@@ -1819,6 +1945,10 @@
           },
           "message": {
             "description": "What went wrong, in words for a person. The wording may change in any release.",
+            "type": "string"
+          },
+          "repo_id": {
+            "description": "The registered repo the name or the remote belongs to. Only on the 409\n`repo_already_registered`.",
             "type": "string"
           },
           "waiting_gates": {
@@ -2231,6 +2361,92 @@
           "run_id",
           "gate_name",
           "kind"
+        ],
+        "type": "object"
+      },
+      "GithubOwners": {
+        "description": "The account `gh` uses on this machine, and its organisations.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "organizations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "account",
+          "organizations"
+        ],
+        "type": "object"
+      },
+      "GithubRepo": {
+        "description": "A GitHub repo, with whether it is registered.",
+        "properties": {
+          "clone_url": {
+            "type": "string"
+          },
+          "default_branch": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "full_name": {
+            "description": "`owner/name`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "private": {
+            "type": "boolean"
+          },
+          "registered_repo_id": {
+            "description": "The registered repo with this remote; `null` when it isn't registered.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssh_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "full_name",
+          "name",
+          "clone_url",
+          "ssh_url",
+          "default_branch",
+          "private"
+        ],
+        "type": "object"
+      },
+      "GithubRepoList": {
+        "description": "`GET /api/github/repos`.",
+        "properties": {
+          "more": {
+            "description": "GitHub has more than these.",
+            "type": "boolean"
+          },
+          "repos": {
+            "description": "At most 200.",
+            "items": {
+              "$ref": "#/components/schemas/GithubRepo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repos",
+          "more"
         ],
         "type": "object"
       },
@@ -5504,7 +5720,9 @@
           "run_dismiss",
           "agent_answer",
           "push_device_add",
-          "push_device_remove"
+          "push_device_remove",
+          "repo_add",
+          "repo_remove"
         ],
         "type": "string"
       },
@@ -7071,6 +7289,139 @@
         ],
         "type": "object"
       },
+      "RemovalBlocker": {
+        "description": "What keeps a repo from being removed (#4586): work of it that hasn't ended.\n\nA client must accept a `kind` it doesn't know.",
+        "discriminator": {
+          "mapping": {
+            "agent_run": "#/components/schemas/RemovalBlockerAgentRun",
+            "queue_item": "#/components/schemas/RemovalBlockerQueueItem",
+            "workflow_run": "#/components/schemas/RemovalBlockerWorkflowRun"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/RemovalBlockerQueueItem"
+          },
+          {
+            "$ref": "#/components/schemas/RemovalBlockerWorkflowRun"
+          },
+          {
+            "$ref": "#/components/schemas/RemovalBlockerAgentRun"
+          }
+        ]
+      },
+      "RemovalBlockerAgentRun": {
+        "description": "An agent run of the repo that hasn't ended.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "agent_run"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "RemovalBlockerQueueItem": {
+        "description": "A queue item of the repo that isn't finished.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "queue_item"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "ticket": {
+            "description": "The ticket, as the queue labels it: `my-app#41`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "ticket",
+          "state",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "RemovalBlockerWorkflowRun": {
+        "description": "A workflow run of the repo that hasn't ended; `status` is `paused` for a paused one.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "workflow_run"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "workflow": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "workflow",
+          "status",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "RemovalCounts": {
+        "description": "The rows a removal deletes with the repo. The folder on disk stays.",
+        "properties": {
+          "agent_runs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "workflow_runs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "worktrees": {
+            "description": "Worktree records; their folders stay.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tickets",
+          "worktrees",
+          "workflow_runs",
+          "agent_runs"
+        ],
+        "type": "object"
+      },
       "RemoveItems": {
         "additionalProperties": false,
         "description": "The body of a removal: the items, all of which go, or none.",
@@ -7295,6 +7646,42 @@
         ],
         "type": "object"
       },
+      "RepoRemoval": {
+        "description": "What removing a repo deletes, and what keeps it from being removed now.",
+        "properties": {
+          "blockers": {
+            "description": "What keeps the repo from being removed now; empty when it can be.",
+            "items": {
+              "$ref": "#/components/schemas/RemovalBlocker"
+            },
+            "type": "array"
+          },
+          "deletes": {
+            "$ref": "#/components/schemas/RemovalCounts",
+            "description": "What the removal deletes; after a removal, what it deleted."
+          },
+          "private": {
+            "description": "Whether the repo is private on GitHub, as far as conductor knows it already; `None`\nwhen it doesn't know, or the repo isn't on GitHub. A private repo's names stop being\nchecked once it is removed (`docs/private-names.md`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "repo_id": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_id",
+          "slug",
+          "deletes",
+          "blockers"
+        ],
+        "type": "object"
+      },
       "RepoSyncSummary": {
         "description": "What the sync of one repo did, for a person or a client: `POST /api/tickets/sync` answers one\nper repo.",
         "properties": {
@@ -7365,6 +7752,32 @@
           "failures"
         ],
         "type": "object"
+      },
+      "RepoWithUse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Repo"
+          },
+          {
+            "properties": {
+              "has_workflows": {
+                "description": "The checkout has a `.wf` workflow in `.conductor/workflows/`, or pins a pipeline base in\n`.conductor/pipeline.toml`.",
+                "type": "boolean"
+              },
+              "unfinished_queue_items": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "has_workflows",
+              "unfinished_queue_items"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A registered repo, with whether it has workflows and how many of its queue items aren't\nfinished."
       },
       "ReportWaits": {
         "description": "How long the runs waited, by kind. A wait in one run doesn't count while a step of another\nworks. Kinds can overlap, so they needn't add up to `running_ms` less `active_ms`.",
@@ -11380,7 +11793,7 @@
     },
     "/api/events": {
       "get": {
-        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`,\n`queue_changed`, `pools_changed`, `milestones_changed` and `idle_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.\n\n`milestones_changed` says when to fetch `/api/milestones` again: a sync with GitHub found\nsomething else than was stored, a repo's sync error appeared, changed or went away, or a repo\nwas synced for the first time.\n\n`idle_changed` says when to fetch `/api/idle` again: an idle spell began or ended, in this\nserver or in another process. It has no details, and isn't sent when only the reason changes\ninside a spell.\n\n`workflow_run_status_changed` carries `run_id`, `worktree_id`, `status` and\n`releases_milestone`, the milestone the run releases as the run's own field has it (`{repo,\nnumber, title}`): `null` for every run but a top-level, non-dry `release` run whose repo has an\nopen milestone of its version.\n\n`workflow_step_progress` says that a running script step reported other progress: `run_id`,\n`step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.\nA step sends at most one every 2 seconds, with the newest progress, so the last one before it\nends may be missing. New output without new progress sends none, and progress alone never sends\n`queue_changed`.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.\n\nA stream opened with a key ends within a minute after that key is revoked; the next connection\ngets the 401.",
+        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`,\n`queue_changed`, `pools_changed`, `milestones_changed`, `idle_changed` and `repos_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.\n\n`milestones_changed` says when to fetch `/api/milestones` again: a sync with GitHub found\nsomething else than was stored, a repo's sync error appeared, changed or went away, or a repo\nwas synced for the first time.\n\n`idle_changed` says when to fetch `/api/idle` again: an idle spell began or ended, in this\nserver or in another process. It has no details, and isn't sent when only the reason changes\ninside a spell.\n\n`repos_changed` says when to fetch `/api/repos` and `/api/repos/adding` again: a repo was\nadded or removed, or an add started or failed. It has no details.\n\n`workflow_run_status_changed` carries `run_id`, `worktree_id`, `status` and\n`releases_milestone`, the milestone the run releases as the run's own field has it (`{repo,\nnumber, title}`): `null` for every run but a top-level, non-dry `release` run whose repo has an\nopen milestone of its version.\n\n`workflow_step_progress` says that a running script step reported other progress: `run_id`,\n`step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.\nA step sends at most one every 2 seconds, with the newest progress, so the last one before it\nends may be missing. New output without new progress sends none, and progress alone never sends\n`queue_changed`.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.\n\nA stream opened with a key ends within a minute after that key is revoked; the next connection\ngets the 401.",
         "operationId": "event_stream",
         "responses": {
           "200": {
@@ -11397,6 +11810,101 @@
         "summary": "Stream live events, as server-sent events.",
         "tags": [
           "events"
+        ],
+        "x-role": "machine"
+      }
+    },
+    "/api/github/owners": {
+      "get": {
+        "operationId": "github_owners",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubOwners"
+                }
+              }
+            },
+            "description": "The account `gh` uses on this machine, and its organisations"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "`gh` failed, with its message (`upstream_failed`)"
+          }
+        },
+        "summary": "Show the GitHub account `gh` uses on the server's machine, and its organisations.",
+        "tags": [
+          "repos"
+        ],
+        "x-role": "machine"
+      }
+    },
+    "/api/github/repos": {
+      "get": {
+        "operationId": "github_repos",
+        "parameters": [
+          {
+            "description": "An account or organisation; the account `gh` uses when left out.",
+            "in": "query",
+            "name": "owner",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubRepoList"
+                }
+              }
+            },
+            "description": "The owner's repos, at most 200, each with whether it is registered"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "An unknown parameter"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "`gh` failed, with its message (`upstream_failed`)"
+          }
+        },
+        "summary": "List an owner's GitHub repos, each with the registered repo it is, if any.",
+        "tags": [
+          "repos"
         ],
         "x-role": "machine"
       }
@@ -15607,13 +16115,13 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/Repo"
+                    "$ref": "#/components/schemas/RepoWithUse"
                   },
                   "type": "array"
                 }
               }
             },
-            "description": "List of registered repos"
+            "description": "List of registered repos, each with whether it has workflows and how many of its queue items aren't finished"
           },
           "500": {
             "content": {
@@ -15627,6 +16135,238 @@
           }
         },
         "summary": "List the registered repos.",
+        "tags": [
+          "repos"
+        ],
+        "x-role": "machine"
+      },
+      "post": {
+        "description": "The source and the name are checked at once. Then the answer is 202, and the repo is cloned\ninto `<workspace_root>/<slug>/main` in the background, as it can take minutes; git never waits\nfor a password. Once it is registered, its tickets are synced. `GET /api/repos/adding` shows\nthe add until the repo is registered, and a failed one with git's message;\n`repos_changed` says when it changed. A failed clone registers nothing, and removes only the\nfolders it made.",
+        "operationId": "add_repo",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddRepoBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AddEntry"
+                }
+              }
+            },
+            "description": "The add started; the entry of `GET /api/repos/adding`"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A source that isn't taken, or a name that isn't valid, and why (`invalid_request`)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A `machine` key (`role_not_allowed`)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The name or the remote is registered (`repo_already_registered`, with `repo_id`), or being added (`repo_being_added`). Nothing was changed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A body that can't be read"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Add a repo.",
+        "tags": [
+          "repos"
+        ],
+        "x-role": "person"
+      }
+    },
+    "/api/repos/adding": {
+      "get": {
+        "description": "An entry goes when its repo is registered. A failed one stays, with git's message, until the\nsame source is added again or the server restarts.",
+        "operationId": "list_adding",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AddingList"
+                }
+              }
+            },
+            "description": "The repos being added, and the adds that failed since the server started"
+          }
+        },
+        "summary": "List the repos being added, and the adds that failed.",
+        "tags": [
+          "repos"
+        ],
+        "x-role": "machine"
+      }
+    },
+    "/api/repos/{id}": {
+      "delete": {
+        "description": "Refused with 409 `repo_in_use` while the repo has a queue item that isn't finished, or a\nworkflow or agent run that hasn't ended, one at a gate or paused included; there is no way to\nforce it. Its finished queue items go with it. Sends `repos_changed`.",
+        "operationId": "remove_repo",
+        "parameters": [
+          {
+            "description": "The repo's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoRemoval"
+                }
+              }
+            },
+            "description": "The repo is removed; `deletes` is what went with it. The folders on disk stay"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A `machine` key (`role_not_allowed`)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No repo has this id (`not_found`)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The repo is in use (`repo_in_use`): `blockers` says by what. Nothing was changed"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Remove a repo, with its tickets, worktree records, and workflow and agent runs.",
+        "tags": [
+          "repos"
+        ],
+        "x-role": "person"
+      }
+    },
+    "/api/repos/{id}/removal": {
+      "get": {
+        "description": "`deletes` counts the tickets, worktree records, and workflow and agent runs that go with the\nrepo; the folders on disk stay. `blockers` lists its queue items that aren't finished and its\nruns that haven't ended, one at a gate or paused included: empty when it can be removed.\n`private` is whether the repo is private on GitHub, as far as conductor knows already, `null`\nwhen it doesn't (this never asks GitHub). A private repo's names stop being checked once it\nis removed.",
+        "operationId": "get_removal",
+        "parameters": [
+          {
+            "description": "The repo's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoRemoval"
+                }
+              }
+            },
+            "description": "What removing the repo deletes, and what keeps it from being removed now"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No repo has this id (`not_found`)"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Show what removing a repo would delete, and what is in the way.",
         "tags": [
           "repos"
         ],

@@ -25,7 +25,7 @@ pub(crate) const REMOTE_KEY_REFUSED: &str = "remote_key_refused";
 /// A tool error for a core error: an agent's refusal gets the [`AGENT_NOT_ALLOWED`] or the
 /// [`AGENT_ISSUES_NOT_ALLOWED`] code, an answer to a Claude session's permission request the
 /// `answered_in_session` code (#4802), and another server's failure the [`REMOTE_UNAVAILABLE`] or
-/// the [`REMOTE_KEY_REFUSED`] one.
+/// the [`REMOTE_KEY_REFUSED`] one, and a repo in use the `repo_in_use` code (#4586).
 pub(crate) fn core_err(e: &conductor_core::error::ConductorError) -> CallToolResult {
     match e {
         conductor_core::error::ConductorError::QueueAgentRefused(_) => {
@@ -44,6 +44,10 @@ pub(crate) fn core_err(e: &conductor_core::error::ConductorError) -> CallToolRes
         conductor_core::error::ConductorError::RemoteKeyRefused(_) => {
             tool_err(format!("{REMOTE_KEY_REFUSED}: {e}"))
         }
+        conductor_core::error::ConductorError::RepoInUse(_) => tool_err(format!(
+            "{}: {e}",
+            conductor_core::refusals::RepoInUse::CODE
+        )),
         _ => tool_err(e),
     }
 }

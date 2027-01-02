@@ -2,7 +2,7 @@ use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
-use crate::mcp::helpers::{get_arg, tool_err, tool_ok};
+use crate::mcp::helpers::{core_err, get_arg, tool_err, tool_ok};
 
 pub(super) fn tool_list_repos(conductor: &Conductor) -> CallToolResult {
     use conductor_core::agent::AgentManager;
@@ -75,24 +75,27 @@ fn register_repo_with(
     args: &serde_json::Map<String, Value>,
     source: &dyn conductor_core::private_names::VisibilitySource,
 ) -> CallToolResult {
-    use conductor_core::repo::RepoManager;
-
     let remote_url = require_arg!(args, "remote_url");
-    let conn = &conductor.conn;
-    let config = &conductor.config;
-    match RepoManager::new(conn, config).register_checked(
-        None,
-        remote_url,
-        get_arg(args, "local_path"),
-        None,
+    let request = conductor_core::repo::AddRepoRequest {
+        source: remote_url.to_string(),
+        slug: None,
+        local_path: get_arg(args, "local_path").map(str::to_string),
+        workspace_dir: None,
+        rules: conductor_core::repo::AddRules::Local,
+    };
+    match conductor_core::repo::add_repo(
+        &conductor.conn,
+        &conductor.config,
+        &request,
+        source,
         |_, _| {},
     ) {
-        Ok(repo) => {
-            // Best effort: an unread visibility is fetched again at the next check (#4176).
-            let note =
-                conductor_core::repo::register_visibility_note(conn, config, &repo.slug, source)
-                    .map(|n| format!("{n}\n"))
-                    .unwrap_or_default();
+        Ok(added) => {
+            let note = added
+                .visibility_note
+                .map(|n| format!("{n}\n"))
+                .unwrap_or_default();
+            let repo = added.repo;
             tool_ok(format!(
                 "{note}Registered repo: {slug}\nlocal_path: {local_path}\nremote_url: {remote_url}\ndefault_branch: {default_branch}\n",
                 slug = repo.slug,
@@ -101,7 +104,7 @@ fn register_repo_with(
                 default_branch = repo.default_branch,
             ))
         }
-        Err(e) => tool_err(e),
+        Err(e) => core_err(&e),
     }
 }
 
@@ -109,16 +112,17 @@ pub(super) fn tool_unregister_repo(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    use conductor_core::repo::RepoManager;
-
     let slug = require_arg!(args, "repo");
-    let conn = &conductor.conn;
-    let config = &conductor.config;
-    match RepoManager::new(conn, config).unregister(slug) {
-        Ok(()) => tool_ok(format!(
-            "Unregistered repo: {slug}. The local directory was not modified."
+    match conductor_core::repo::remove_repo(
+        &conductor.conn,
+        slug,
+        &conductor_core::private_names::GhVisibility::default_cache(),
+    ) {
+        Ok(removed) => tool_ok(format!(
+            "Unregistered repo: {slug}\n{}\n",
+            removed.deleted_line()
         )),
-        Err(e) => tool_err(e),
+        Err(e) => core_err(&e),
     }
 }
 
@@ -441,9 +445,30 @@ mod tests {
             "expected success message, got: {text}"
         );
         assert!(
-            text.contains("local directory was not modified"),
-            "expected non-destructive note, got: {text}"
+            text.contains("Deleted with it: 0 tickets, 0 worktree records, 0 workflow runs, 0 agent runs. The folder on disk stays."),
+            "expected what was deleted, got: {text}"
         );
+    }
+
+    /// The refusal of a repo in use has the code first, then the words the CLI prints (#4586).
+    #[test]
+    fn test_dispatch_unregister_repo_in_use_is_refused_with_its_code() {
+        let (_f, conductor) = make_test_conductor();
+        conductor_core::queue::insert_item(&conductor.conn, "r1", "41");
+        let result = tool_unregister_repo(&conductor, &args_with("repo", "repo-r1"));
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            text_of(&result),
+            "repo_in_use: repo-r1 is in use: queue item repo-r1#41 (pending). Let them finish \
+             or cancel them, then remove the repo."
+        );
+        let still: i64 = conductor
+            .conn
+            .query_row("SELECT COUNT(*) FROM repos WHERE id = 'r1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(still, 1);
     }
     // -- tool_update_repo ---------------------------------------------------
 

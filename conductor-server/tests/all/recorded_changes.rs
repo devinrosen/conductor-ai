@@ -481,6 +481,15 @@ fn cases() -> Vec<Case> {
             let run = s.run_of(fx::RUNNING);
             (format!("/api/workflows/runs/{run}/pause"), String::new())
         }),
+        // The add is recorded when it starts; its clone, which fails at once here, comes after.
+        case("post", "/api/repos", "repo_add", |_| {
+            let add = json!({"source": "https://127.0.0.1:1/acme/walk.git"});
+            ("/api/repos".into(), body(add))
+        }),
+        case("delete", "/api/repos/{id}", "repo_remove", |s| {
+            conductor_core::test_helpers::insert_test_repo(&s.conn, "free", "free", "/nonexistent");
+            ("/api/repos/free".into(), String::new())
+        }),
         case(
             "post",
             "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
