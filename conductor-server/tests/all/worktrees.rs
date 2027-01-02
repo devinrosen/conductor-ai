@@ -35,6 +35,8 @@ struct Server {
     _db: TestDb,
     dir: tempfile::TempDir,
     state: AppState,
+    /// The person key's `Authorization`, for a request that brings none of its own.
+    auth: String,
 }
 
 impl Server {
@@ -79,10 +81,12 @@ impl Server {
         let state = AppState::new(conn, Config::default(), db_path, 64)
             .with_ticket_fetch(Arc::new(StubTicketFetch::default()))
             .with_github(Arc::new(StubGithub::default()));
+        let auth = format!("Bearer {}", make_person_key(&state.db_path, "test"));
         Server {
             _db: db,
             dir,
             state: change(state),
+            auth,
         }
     }
 
@@ -112,7 +116,7 @@ impl Server {
     }
 
     async fn send(&self, method: &str, path: &str, auth: Option<&str>) -> (u16, Value) {
-        send(&self.state, method, path, auth).await
+        send(&self.state, method, path, auth.or(Some(&self.auth))).await
     }
 
     async fn get(&self, path: &str) -> (u16, Value) {
@@ -389,8 +393,9 @@ async fn other_requests_are_answered_while_a_delete_runs() {
         }))
     });
     let state = server.state.clone();
+    let auth = server.auth.clone();
     let delete =
-        tokio::spawn(async move { send(&state, "DELETE", "/api/worktrees/w1", None).await });
+        tokio::spawn(async move { send(&state, "DELETE", "/api/worktrees/w1", Some(&auth)).await });
 
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while entered_rx.try_recv().is_err() {
