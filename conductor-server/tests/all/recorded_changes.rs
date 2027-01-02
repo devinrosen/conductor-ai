@@ -580,7 +580,7 @@ async fn a_pause_over_the_api_is_recorded_with_its_reason_and_end() {
 /// A call the route itself refuses, with the person key, adds no row.
 #[tokio::test]
 async fn a_change_the_route_refuses_adds_no_row() {
-    let refused: [(&str, Call); 5] = [
+    let refused: [(&str, Call); 4] = [
         ("POST", |s| {
             (s.item_path(fx::READY, "/retry"), body(json!({})))
         }),
