@@ -991,13 +991,7 @@ pub(crate) fn unfinished_workflow_runs(
         .map(|i| format!("?{}", i + 2))
         .collect::<Vec<_>>()
         .join(", ");
-    let (filter, id) = match scope {
-        BlockerScope::Repo(id) => (
-            "(repo_id = ?1 OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1))",
-            id,
-        ),
-        BlockerScope::Worktree(id) => ("worktree_id = ?1", id),
-    };
+    let (filter, id) = scope.sql_filter();
     let mut params: Vec<&str> = vec![id];
     params.extend(statuses.iter().copied());
     let sql = format!(

@@ -79,6 +79,20 @@ pub(crate) enum BlockerScope<'a> {
     Worktree(&'a str),
 }
 
+impl<'a> BlockerScope<'a> {
+    /// The `WHERE` condition of a table with `repo_id` and `worktree_id` columns, with the scope's
+    /// id as `?1`, and that id. The one place the scope becomes SQL.
+    pub(crate) fn sql_filter(self) -> (&'static str, &'a str) {
+        match self {
+            BlockerScope::Repo(id) => (
+                "(repo_id = ?1 OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1))",
+                id,
+            ),
+            BlockerScope::Worktree(id) => ("worktree_id = ?1", id),
+        }
+    }
+}
+
 /// Which repo a removal is about: by its name, or by its id (the API's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoKey<'a> {
@@ -247,13 +261,7 @@ pub(crate) fn run_blockers(
     );
 
     let active = crate::agent::status::ACTIVE_STATUSES_SQL;
-    let (filter, id) = match scope {
-        BlockerScope::Repo(id) => (
-            "(repo_id = ?1 OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1))",
-            id,
-        ),
-        BlockerScope::Worktree(id) => ("worktree_id = ?1", id),
-    };
+    let (filter, id) = scope.sql_filter();
     let sql = format!(
         "SELECT id, status FROM agent_runs \
          WHERE {filter} AND +status IN {active} ORDER BY started_at"
