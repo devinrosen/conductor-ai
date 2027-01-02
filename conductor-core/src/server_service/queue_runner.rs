@@ -298,7 +298,7 @@ impl QueueRunnerService {
         let manager = system_manager(Job::QueueRunner, command)?;
         let home =
             dirs::home_dir().ok_or_else(|| service_error("can't find the home folder".into()))?;
-        Ok(Self::new(manager, &crate::config::conductor_dir(), &home))
+        Ok(Self::new(manager, crate::config::conductor_dir(), &home))
     }
 }
 
