@@ -13,8 +13,8 @@ use rusqlite::Connection;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::github::MergedPr;
-use crate::repo::{queue_blockers, run_blockers, BlockerScope, Repo, RepoManager};
 pub use crate::refusals::{WorktreeDeleteRefusal, WorktreeDeleteRefusalReason, WorktreeRemoval};
+use crate::repo::{queue_blockers, run_blockers, BlockerScope, Repo, RepoManager};
 
 use super::git_helpers::{branch_exists, merged_pr_of_worktree, non_default_base};
 use super::leftovers::{uncommitted_files, unpushed_commits};
@@ -40,7 +40,11 @@ type MergedLookup<'f> = dyn Fn(&str, &str) -> Option<MergedPr> + 'f;
 
 /// What deleting the worktree would remove, and what is in the way. Changes nothing; it may ask
 /// GitHub for a merged PR of the branch.
-pub fn removal(conn: &Connection, config: &Config, key: WorktreeKey<'_>) -> Result<WorktreeRemoval> {
+pub fn removal(
+    conn: &Connection,
+    config: &Config,
+    key: WorktreeKey<'_>,
+) -> Result<WorktreeRemoval> {
     removal_with(conn, config, key, crate::github::merged_pr_for_branch)
 }
 
@@ -169,7 +173,8 @@ fn compute(
 fn merged_head(repo: &Repo, wt: &Worktree, merged_pr: &MergedLookup<'_>) -> Option<String> {
     let default_branch = repo.default_branch.as_str();
     let own = merged_pr(&repo.remote_url, &wt.branch);
-    if let Some(pr) = merged_pr_of_worktree(&repo.local_path, wt, default_branch, own.as_ref(), None)
+    if let Some(pr) =
+        merged_pr_of_worktree(&repo.local_path, wt, default_branch, own.as_ref(), None)
     {
         return Some(pr.head_oid.clone());
     }
@@ -488,7 +493,8 @@ mod tests {
     fn a_paused_run_keeps_it_in_use() {
         let f = Fixture::new();
         f.run("paused", "waiting");
-        let wait = crate::test_helpers::paused_by("paused", "sam", "review", "2027-01-01T00:00:00Z");
+        let wait =
+            crate::test_helpers::paused_by("paused", "sam", "review", "2027-01-01T00:00:00Z");
         set_test_wf_run_wait(&f.conn, "paused", Some(&wait), Some("sam"));
         assert_eq!(
             f.in_use_by(),

@@ -283,7 +283,8 @@ impl IntoResponse for ApiError {
                 let message = refusal.message();
                 tracing::warn!("worktree delete refused: {message}");
                 return conflict(
-                    ErrorResponse::new(refusal.reason.code(), message).with_removal(refusal.removal),
+                    ErrorResponse::new(refusal.reason.code(), message)
+                        .with_removal(refusal.removal),
                 );
             }
             ApiError::Core(ref err @ ConductorError::RepoAlreadyExists { ref repo_id, .. }) => {

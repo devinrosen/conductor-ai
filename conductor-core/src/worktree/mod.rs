@@ -24,8 +24,8 @@ pub use manager::{
     WorktreeCreateOptions, WorktreeManager,
 };
 pub use removal::{
-    delete_worktree, delete_worktree_with, removal, removal_with, DeleteWorktree, WorktreeDeleteRefusal,
-    WorktreeDeleteRefusalReason, WorktreeKey, WorktreeRemoval,
+    delete_worktree, delete_worktree_with, removal, removal_with, DeleteWorktree,
+    WorktreeDeleteRefusal, WorktreeDeleteRefusalReason, WorktreeKey, WorktreeRemoval,
 };
 pub(crate) use types::{map_worktree_with_repo_row, worktree_with_repo_select, WorktreeWithRepo};
 pub use types::{Worktree, WorktreeStatus, WorktreeWithStatus};

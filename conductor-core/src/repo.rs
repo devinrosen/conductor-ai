@@ -11,11 +11,11 @@ use std::path::Path;
 mod add;
 mod reads;
 mod removal;
-pub(crate) use removal::{queue_blockers, run_blockers, BlockerScope};
 pub use add::{add_repo, check_add, AddCheck, AddRepoRequest, AddRules, AddedRepo};
 pub use reads::{
     list_with_use, registered_id_for, GithubDirectory, GithubOwners, LiveGithub, RepoWithUse,
 };
+pub(crate) use removal::{queue_blockers, run_blockers, BlockerScope};
 pub use removal::{
     removal, remove_repo, RemovalBlocker, RemovalCounts, RepoInUse, RepoKey, RepoRemoval,
 };

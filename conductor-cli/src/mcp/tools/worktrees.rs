@@ -1254,7 +1254,12 @@ mod tests {
     /// Repo `r1` off GitHub, so `gh` is never asked, with worktree `w1` (`feat-a`) at `path`.
     fn conductor_with_worktree(path: &str) -> (TestDb, conductor_core::Conductor) {
         let (f, conductor) = make_test_conductor();
-        conductor_core::test_helpers::insert_test_repo(&conductor.conn, "r1", "app", "/nonexistent");
+        conductor_core::test_helpers::insert_test_repo(
+            &conductor.conn,
+            "r1",
+            "app",
+            "/nonexistent",
+        );
         conductor
             .conn
             .execute(
@@ -1262,7 +1267,13 @@ mod tests {
                 [],
             )
             .unwrap();
-        conductor_core::test_helpers::insert_test_worktree(&conductor.conn, "w1", "r1", "feat-a", path);
+        conductor_core::test_helpers::insert_test_worktree(
+            &conductor.conn,
+            "w1",
+            "r1",
+            "feat-a",
+            path,
+        );
         (f, conductor)
     }
 
@@ -1332,7 +1343,10 @@ mod tests {
             .find(|t| t.name == "conductor_delete_worktree")
             .unwrap();
         let description = tool.description.as_deref().unwrap_or_default().to_string();
-        assert!(description.contains("Refuses a worktree in use"), "{description}");
+        assert!(
+            description.contains("Refuses a worktree in use"),
+            "{description}"
+        );
         assert!(
             description.contains(
                 "show the person what would be lost, and set discard_work only after they agreed"

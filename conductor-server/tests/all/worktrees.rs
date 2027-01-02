@@ -188,9 +188,7 @@ async fn a_free_worktree_without_work_shows_an_empty_removal_and_is_deleted() {
     assert!(!server.folder().exists());
 
     // Deleted already: refused without a removal, also with discard_work.
-    let (status, body) = server
-        .delete("/api/worktrees/w1?discard_work=true")
-        .await;
+    let (status, body) = server.delete("/api/worktrees/w1?discard_work=true").await;
     assert_eq!(
         (status, body),
         (
@@ -224,17 +222,12 @@ async fn a_worktree_with_work_is_refused_with_its_removal_until_discard_work() {
                    or save them, or delete it with discard_work.";
     assert_eq!(
         (status, body),
-        (
-            409,
-            refusal("worktree_has_work", message, Some(with_work))
-        )
+        (409, refusal("worktree_has_work", message, Some(with_work)))
     );
     assert_eq!(server.status(), "active");
     assert!(server.folder().join("a.txt").exists());
 
-    let (status, body) = server
-        .delete("/api/worktrees/w1?discard_work=true")
-        .await;
+    let (status, body) = server.delete("/api/worktrees/w1?discard_work=true").await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["status"], "abandoned");
     assert!(!server.folder().exists());
@@ -289,7 +282,11 @@ async fn a_worktree_in_use_is_refused_with_its_blockers_also_with_discard_work()
 #[tokio::test]
 async fn counts_git_couldnt_give_are_null_and_the_delete_is_refused() {
     let server = Server::new();
-    std::fs::write(server.folder().join(".git"), "gitdir: /nonexistent/worktree\n").unwrap();
+    std::fs::write(
+        server.folder().join(".git"),
+        "gitdir: /nonexistent/worktree\n",
+    )
+    .unwrap();
     let unknown = removal(Value::Null, Value::Null, Value::Null, json!([]));
     let (status, body) = server.get("/api/worktrees/w1/removal").await;
     assert_eq!((status, body), (200, unknown.clone()));

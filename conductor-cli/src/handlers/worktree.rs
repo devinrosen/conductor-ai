@@ -122,8 +122,12 @@ pub fn handle_worktree(
                     let stdin = std::io::stdin();
                     let is_tty = stdin.is_terminal();
                     let removal = refusal.removal.as_ref().expect("checked above");
-                    let agreed =
-                        confirm_discard(is_tty, removal, &mut stdin.lock(), &mut std::io::stderr())?;
+                    let agreed = confirm_discard(
+                        is_tty,
+                        removal,
+                        &mut stdin.lock(),
+                        &mut std::io::stderr(),
+                    )?;
                     if !agreed {
                         if is_tty {
                             eprintln!("Nothing deleted.");
