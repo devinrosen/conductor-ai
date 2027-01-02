@@ -1,4 +1,3 @@
-use super::query::query_dep_pairs;
 use super::syncer::CLOSED_TICKET_ARTIFACTS_SQL;
 use super::*;
 use crate::error::Result;
@@ -49,115 +48,6 @@ fn make_ticket_stub(state: &str) -> Ticket {
         workflow: None,
         agent_map: None,
     }
-}
-
-#[test]
-fn test_is_actively_blocked_empty() {
-    let deps = TicketDependencies::default();
-    assert!(!deps.is_actively_blocked());
-}
-
-#[test]
-fn test_is_actively_blocked_all_closed() {
-    let deps = TicketDependencies {
-        blocked_by: vec![make_ticket_stub("closed"), make_ticket_stub("closed")],
-        ..Default::default()
-    };
-    assert!(!deps.is_actively_blocked());
-}
-
-#[test]
-fn test_is_actively_blocked_one_open() {
-    let deps = TicketDependencies {
-        blocked_by: vec![make_ticket_stub("closed"), make_ticket_stub("open")],
-        ..Default::default()
-    };
-    assert!(deps.is_actively_blocked());
-}
-
-#[test]
-fn test_active_blockers_empty() {
-    let deps = TicketDependencies::default();
-    assert_eq!(deps.active_blockers().count(), 0);
-}
-
-#[test]
-fn test_active_blockers_filters_closed() {
-    let deps = TicketDependencies {
-        blocked_by: vec![
-            make_ticket_stub("closed"),
-            make_ticket_stub("open"),
-            make_ticket_stub("open"),
-        ],
-        ..Default::default()
-    };
-    let active: Vec<_> = deps.active_blockers().collect();
-    assert_eq!(active.len(), 2);
-    assert!(active.iter().all(|b| b.state == "open"));
-}
-
-#[test]
-fn test_active_blockers_all_closed() {
-    let deps = TicketDependencies {
-        blocked_by: vec![make_ticket_stub("closed")],
-        ..Default::default()
-    };
-    assert_eq!(deps.active_blockers().count(), 0);
-}
-
-#[test]
-fn test_latest_synced_at_no_tickets() {
-    let conn = setup_db();
-    let syncer = TicketSyncer::new(&conn);
-    let result = syncer.latest_synced_at("r1").unwrap();
-    assert!(result.is_none());
-}
-
-#[test]
-fn test_latest_synced_at_returns_most_recent() {
-    let conn = setup_db();
-    let syncer = TicketSyncer::new(&conn);
-
-    // Insert first ticket, then manually backdate its synced_at.
-    syncer
-        .upsert_tickets("r1", &[make_ticket("1", "Issue 1")])
-        .unwrap();
-    let old_ts = "2020-01-01T00:00:00Z";
-    conn.execute(
-        "UPDATE tickets SET synced_at = :ts WHERE source_id = '1'",
-        rusqlite::named_params! { ":ts": old_ts },
-    )
-    .unwrap();
-
-    // Insert a second ticket — it gets the current timestamp.
-    syncer
-        .upsert_tickets("r1", &[make_ticket("2", "Issue 2")])
-        .unwrap();
-
-    let latest = syncer.latest_synced_at("r1").unwrap().unwrap();
-    // The MAX must be the newer ticket's timestamp, not the backdated one.
-    assert_ne!(
-        latest, old_ts,
-        "MAX should return the most recent timestamp"
-    );
-    assert!(
-        latest.as_str() > old_ts,
-        "latest synced_at should be after the backdated timestamp"
-    );
-}
-
-#[test]
-fn test_latest_synced_at_scoped_to_repo() {
-    let conn = setup_db();
-    let syncer = TicketSyncer::new(&conn);
-
-    syncer
-        .upsert_tickets("r1", &[make_ticket("1", "Issue 1")])
-        .unwrap();
-
-    // Different repo has no tickets
-    let ts = syncer.latest_synced_at("other-repo").unwrap();
-    assert!(ts.is_none());
 }
 
 fn set_synced_at(conn: &Connection, source_id: &str, ts: &str) {
@@ -241,7 +131,7 @@ fn test_sync_and_close_tickets_returns_counts_and_marks_worktrees() {
     insert_worktree(&conn, "wt1", "r1", Some(&ticket_id), "active");
 
     // Second sync: only issue 2 remains open → issue 1 closed
-    // The worktree is left active because has_merged_pr returns false in test environments.
+    // The worktree is left active because the merged-PR check finds no PR in test environments.
     let second = vec![make_ticket("2", "Issue 2")];
     let (synced2, closed2) = syncer.sync_and_close_tickets("r1", "github", &second);
     assert_eq!(synced2, 1);
@@ -1138,7 +1028,7 @@ fn test_list_includes_closed_tickets() {
 }
 
 #[test]
-fn test_get_all_labels_groups_by_ticket_id() {
+fn test_upsert_stores_each_tickets_labels() {
     let conn = setup_db();
     let syncer = TicketSyncer::new(&conn);
 
@@ -1179,10 +1069,8 @@ fn test_get_all_labels_groups_by_ticket_id() {
         })
         .unwrap();
 
-    let map = syncer.get_all_labels().unwrap();
-
     // ticket 1: two labels
-    let lbls1 = map.get(&tid1).expect("ticket 1 must have labels");
+    let lbls1 = syncer.get_labels(&tid1).unwrap();
     assert_eq!(lbls1.len(), 2);
     assert!(lbls1
         .iter()
@@ -1192,24 +1080,16 @@ fn test_get_all_labels_groups_by_ticket_id() {
         .any(|l| l.label == "enhancement" && l.color.is_none()));
 
     // ticket 2: one label
-    let lbls2 = map.get(&tid2).expect("ticket 2 must have labels");
+    let lbls2 = syncer.get_labels(&tid2).unwrap();
     assert_eq!(lbls2.len(), 1);
     assert_eq!(lbls2[0].label, "docs");
     assert_eq!(lbls2[0].color, Some("0075ca".to_string()));
 
-    // ticket 3: no entry in the map
+    // ticket 3: no labels
     assert!(
-        !map.contains_key(&tid3),
-        "ticket with no labels must not appear in the map"
+        syncer.get_labels(&tid3).unwrap().is_empty(),
+        "ticket with no labels must have none stored"
     );
-}
-
-#[test]
-fn test_get_all_labels_empty_db() {
-    let conn = setup_db();
-    let syncer = TicketSyncer::new(&conn);
-    let map = syncer.get_all_labels().unwrap();
-    assert!(map.is_empty(), "empty DB must yield empty label map");
 }
 
 // -----------------------------------------------------------------------
@@ -2282,7 +2162,7 @@ fn test_blocks_delete_does_not_contaminate_parent_of() {
     );
 }
 
-// ── get_all_dependencies tests ──────────────────────────────────────────
+// ── dependency edge tests ───────────────────────────────────────────────
 
 /// Returns the source_ids of a ticket slice for readable assertions.
 fn source_ids(tickets: &[Ticket]) -> Vec<&str> {
@@ -2403,154 +2283,56 @@ fn test_dependencies_of_one_ticket_empty_when_no_deps() {
     assert!(deps.children.is_empty());
 }
 
-#[test]
-fn test_get_all_dependencies_maps_both_directions() {
-    let conn = setup_db();
-    let syncer = TicketSyncer::new(&conn);
-
-    // ticket "A" blocks ticket "B"
-    let ta = make_ticket("A", "Blocker");
-    let mut tb = make_ticket("B", "Blocked");
-    tb.blocked_by = vec!["A".to_string()];
-
-    // ticket "P" is parent of "C"
-    let tc = make_ticket("C", "Child");
-    let mut tp = make_ticket("P", "Parent");
-    tp.children = vec!["C".to_string()];
-
-    syncer.upsert_tickets("r1", &[ta, tb, tc, tp]).unwrap();
-
-    let all = syncer.get_all_dependencies().expect("get_all_dependencies");
-
-    // Look up internal IDs via source_id
-    let id_a = ticket_id_for_source(&conn, "A");
-    let id_b = ticket_id_for_source(&conn, "B");
-    let id_p = ticket_id_for_source(&conn, "P");
-    let id_c = ticket_id_for_source(&conn, "C");
-
-    let deps_b = all.get(&id_b).expect("entry for ticket B");
-    assert_eq!(source_ids(&deps_b.blocked_by), vec!["A"], "B blocked_by A");
-    assert!(deps_b.blocks.is_empty(), "B blocks nothing");
-
-    let deps_a = all.get(&id_a).expect("entry for ticket A");
-    assert_eq!(source_ids(&deps_a.blocks), vec!["B"], "A blocks B");
-    assert!(deps_a.blocked_by.is_empty(), "A is not blocked");
-
-    let deps_c = all.get(&id_c).expect("entry for ticket C");
-    assert_eq!(
-        deps_c.parent.as_ref().map(|t| t.source_id.as_str()),
-        Some("P"),
-        "C parent is P"
-    );
-    assert!(deps_c.children.is_empty());
-
-    let deps_p = all.get(&id_p).expect("entry for ticket P");
-    assert_eq!(source_ids(&deps_p.children), vec!["C"], "P children: C");
-    assert!(deps_p.parent.is_none());
+/// One ticket's dependency edges, as the tests read them back.
+struct TicketDeps {
+    blocked_by: Vec<Ticket>,
+    blocks: Vec<Ticket>,
+    parent: Option<Ticket>,
+    children: Vec<Ticket>,
 }
 
-/// Helper for dependency tests: look up the internal ULID for a ticket by source_id.
-fn ticket_id_for_source(conn: &Connection, source_id: &str) -> String {
-    conn.query_row(
-        "SELECT id FROM tickets WHERE source_id = :source_id",
-        rusqlite::named_params! { ":source_id": source_id },
-        |row| row.get("id"),
+/// Helper: the tickets at the other end of `ticket_id`'s `dep_type` edges. `incoming` reads the
+/// edges that end at the ticket, otherwise the ones that start there.
+fn linked_tickets(
+    conn: &Connection,
+    ticket_id: &str,
+    dep_type: &str,
+    incoming: bool,
+) -> Vec<Ticket> {
+    let (this_end, other_end) = if incoming {
+        ("to_ticket_id", "from_ticket_id")
+    } else {
+        ("from_ticket_id", "to_ticket_id")
+    };
+    crate::db::query_collect(
+        conn,
+        &format!(
+            "SELECT {} FROM tickets t JOIN ticket_dependencies d ON d.{other_end} = t.id \
+             WHERE d.{this_end} = :ticket_id AND d.dep_type = :dep_type ORDER BY t.source_id",
+            super::query::TICKET_COLS
+        ),
+        rusqlite::named_params! { ":ticket_id": ticket_id, ":dep_type": dep_type },
+        super::query::map_ticket_row,
     )
-    .expect("ticket not found")
+    .unwrap()
 }
 
-/// Helper: one ticket's entry in get_all_dependencies, by source_id.
+/// Helper: one ticket's dependency edges, by source_id.
 impl TicketSyncer<'_> {
     fn get_dependencies_by_source_id(
         &self,
         _repo_id: &str,
         source_id: &str,
-    ) -> Result<TicketDependencies> {
-        let ticket_id: String = self
-            .conn
-            .query_row(
-                "SELECT id FROM tickets WHERE source_id = :source_id",
-                rusqlite::named_params! { ":source_id": source_id },
-                |row| row.get("id"),
-            )
-            .map_err(ConductorError::Database)?;
-        Ok(self
-            .get_all_dependencies()?
-            .remove(&ticket_id)
-            .unwrap_or_default())
-    }
-}
-
-/// If a ticket_dependencies row references a ticket ID that no longer exists in the
-/// tickets table (e.g. deleted after FK was written with constraints off), query_dep_pairs
-/// must return TicketNotFound rather than silently dropping the edge.
-#[test]
-fn test_query_dep_pairs_orphaned_ticket_returns_error() {
-    let conn = setup_db();
-    let syncer = TicketSyncer::new(&conn);
-
-    // Insert one real ticket to act as the "from" side.
-    syncer
-        .upsert_tickets("r1", &[make_ticket("orphan-from", "From Ticket")])
-        .unwrap();
-    let from_id = get_ticket_id(&conn, "orphan-from");
-
-    // Bypass FK constraints to insert an edge referencing a non-existent to_ticket_id.
-    conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-    conn.execute(
-        "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
-             VALUES (:from_id, 'nonexistent-ticket-id', 'blocks')",
-        rusqlite::named_params! { ":from_id": from_id },
-    )
-    .unwrap();
-    conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
-
-    let result = query_dep_pairs(&conn, "blocks");
-    assert!(
-        result.is_err(),
-        "query_dep_pairs must return Err when a referenced ticket is missing"
-    );
-    match result.unwrap_err() {
-        ConductorError::TicketNotFound { id } => {
-            assert_eq!(id, "nonexistent-ticket-id");
-        }
-        e => panic!("expected TicketNotFound, got {e:?}"),
-    }
-}
-
-/// Symmetric case: edge where the from_ticket is missing must also return TicketNotFound
-/// with the from_ticket_id (the (None, _) arm of the match in query_dep_pairs).
-#[test]
-fn test_query_dep_pairs_orphaned_from_ticket_returns_error() {
-    let conn = setup_db();
-    let syncer = TicketSyncer::new(&conn);
-
-    // Insert one real ticket to act as the "to" side.
-    syncer
-        .upsert_tickets("r1", &[make_ticket("orphan-to", "To Ticket")])
-        .unwrap();
-    let to_id = get_ticket_id(&conn, "orphan-to");
-
-    // Bypass FK constraints to insert an edge with a non-existent from_ticket_id.
-    conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-    conn.execute(
-        "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
-             VALUES ('nonexistent-from-id', :to_id, 'blocks')",
-        rusqlite::named_params! { ":to_id": to_id },
-    )
-    .unwrap();
-    conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
-
-    let result = query_dep_pairs(&conn, "blocks");
-    assert!(
-        result.is_err(),
-        "query_dep_pairs must return Err when from_ticket is missing"
-    );
-    match result.unwrap_err() {
-        ConductorError::TicketNotFound { id } => {
-            assert_eq!(id, "nonexistent-from-id");
-        }
-        e => panic!("expected TicketNotFound, got {e:?}"),
+    ) -> Result<TicketDeps> {
+        let ticket_id = get_ticket_id(self.conn, source_id);
+        Ok(TicketDeps {
+            blocked_by: linked_tickets(self.conn, &ticket_id, "blocks", true),
+            blocks: linked_tickets(self.conn, &ticket_id, "blocks", false),
+            parent: linked_tickets(self.conn, &ticket_id, "parent_of", true)
+                .into_iter()
+                .next(),
+            children: linked_tickets(self.conn, &ticket_id, "parent_of", false),
+        })
     }
 }
 
@@ -3003,37 +2785,6 @@ fn test_resolve_tickets_in_repo_preserves_order() {
     assert_eq!(result[0].source_id, "300");
     assert_eq!(result[1].id, "ord-id-1");
     assert_eq!(result[2].source_id, "200");
-}
-
-/// Happy-path: query_dep_pairs returns both tickets when the dependency edge is intact.
-#[test]
-fn test_query_dep_pairs_returns_ticket_pair() {
-    let conn = setup_db();
-    let syncer = TicketSyncer::new(&conn);
-
-    syncer
-        .upsert_tickets(
-            "r1",
-            &[make_ticket("t1", "Blocker"), make_ticket("t2", "Blocked")],
-        )
-        .unwrap();
-    let from_id = get_ticket_id(&conn, "t1");
-    let to_id = get_ticket_id(&conn, "t2");
-
-    conn.execute(
-        "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
-         VALUES (:from_id, :to_id, 'blocks')",
-        rusqlite::named_params! { ":from_id": from_id, ":to_id": to_id },
-    )
-    .unwrap();
-
-    let pairs = query_dep_pairs(&conn, "blocks").unwrap();
-    assert_eq!(pairs.len(), 1);
-    let (got_from_id, got_to_id, from_ticket, to_ticket) = &pairs[0];
-    assert_eq!(got_from_id, &from_id);
-    assert_eq!(got_to_id, &to_id);
-    assert_eq!(from_ticket.source_id, "t1");
-    assert_eq!(to_ticket.source_id, "t2");
 }
 
 #[test]

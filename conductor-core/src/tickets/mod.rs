@@ -59,32 +59,6 @@ pub struct TicketLabel {
     pub color: Option<String>,
 }
 
-/// Dependency relationships for a single ticket.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct TicketDependencies {
-    /// Tickets that must complete before this one (blocks this ticket).
-    pub blocked_by: Vec<Ticket>,
-    /// Tickets that this ticket blocks.
-    pub blocks: Vec<Ticket>,
-    /// Parent ticket, if any.
-    pub parent: Option<Ticket>,
-    /// Child tickets.
-    pub children: Vec<Ticket>,
-}
-
-impl TicketDependencies {
-    /// Returns `true` if this ticket has at least one unresolved (non-closed) blocker.
-    pub fn is_actively_blocked(&self) -> bool {
-        self.blocked_by.iter().any(|b| b.state != "closed")
-    }
-
-    /// Returns an iterator over unresolved (non-closed) blockers.
-    pub fn active_blockers(&self) -> impl Iterator<Item = &Ticket> {
-        self.blocked_by.iter().filter(|b| b.state != "closed")
-    }
-}
-
 /// A ticket that is ready to be worked on: not closed, has no unresolved blockers,
 /// and is not already linked to an active workflow run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,14 +87,6 @@ pub struct TicketFilter {
     pub include_closed: bool,
     /// When `true`, only include tickets with no entries in `ticket_labels`.
     pub unlabeled_only: bool,
-}
-
-impl Ticket {
-    pub fn matches_filter(&self, query: &str) -> bool {
-        self.title.to_lowercase().contains(query)
-            || self.source_id.contains(query)
-            || self.labels.to_lowercase().contains(query)
-    }
 }
 
 pub(super) fn ticket_not_found(
