@@ -77,6 +77,10 @@ pub enum ConductorEvent {
     /// `/api/repos` and `/api/repos/adding` again.
     #[serde(rename = "repos_changed")]
     ReposChanged {},
+    /// A worktree was created, deleted or cleaned up, by this server or another process (#4827):
+    /// fetch the worktree list again.
+    #[serde(rename = "worktrees_changed")]
+    WorktreesChanged {},
 }
 
 impl ConductorEvent {
@@ -94,6 +98,7 @@ impl ConductorEvent {
             Self::MilestonesChanged {} => "milestones_changed",
             Self::IdleChanged {} => "idle_changed",
             Self::ReposChanged {} => "repos_changed",
+            Self::WorktreesChanged {} => "worktrees_changed",
         }
     }
 }
@@ -249,6 +254,7 @@ mod tests {
             (ConductorEvent::MilestonesChanged {}, json!({})),
             (ConductorEvent::IdleChanged {}, json!({})),
             (ConductorEvent::ReposChanged {}, json!({})),
+            (ConductorEvent::WorktreesChanged {}, json!({})),
         ] {
             assert_eq!(
                 serde_json::to_value(&event).unwrap(),
@@ -317,6 +323,7 @@ mod tests {
             (ConductorEvent::MilestonesChanged {}, "milestones_changed"),
             (ConductorEvent::IdleChanged {}, "idle_changed"),
             (ConductorEvent::ReposChanged {}, "repos_changed"),
+            (ConductorEvent::WorktreesChanged {}, "worktrees_changed"),
         ];
         for (event, expected) in cases {
             assert_eq!(event.event_name(), expected);

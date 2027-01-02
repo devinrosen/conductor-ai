@@ -424,18 +424,173 @@ pub struct RepoInUse {
     pub blockers: Vec<RemovalBlocker>,
 }
 
+/// What is in the way, as the list of an "is in use" sentence.
+fn in_use_blockers(blockers: &[RemovalBlocker]) -> String {
+    blockers
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl RepoInUse {
     /// Stable code for API clients, and the prefix of the MCP tool's error.
     pub const CODE: &'static str = "repo_in_use";
 
     /// The sentence to show a person: what is in the way, and what to do.
     pub fn message(&self) -> String {
-        let blockers: Vec<String> = self.blockers.iter().map(ToString::to_string).collect();
         format!(
             "{} is in use: {}. Let them finish or cancel them, then remove the repo.",
             self.slug,
-            blockers.join(", ")
+            in_use_blockers(&self.blockers)
         )
+    }
+}
+
+/// A commit that is on no remote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct UnpushedCommit {
+    pub sha: String,
+    pub subject: String,
+}
+
+/// What deleting a worktree removes, and what keeps it from being deleted now (#4827). A count
+/// that git couldn't give is `null`, and then the worktree counts as having work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct WorktreeRemoval {
+    pub worktree_id: String,
+    pub repo_slug: String,
+    pub slug: String,
+    pub branch: String,
+    /// The files `git status` shows, each untracked one counted; 0 when the folder is gone.
+    /// `null` when git couldn't say.
+    pub uncommitted_files: Option<u64>,
+    /// The commits on no remote and in no merged PR of the branch, newest first, at most 20.
+    /// `null` when git couldn't say.
+    pub unpushed_commits: Option<Vec<UnpushedCommit>>,
+    /// The number of all of them; `null` when git couldn't say.
+    pub unpushed_commit_count: Option<u64>,
+    /// What uses the worktree; empty when it can be deleted.
+    pub blockers: Vec<RemovalBlocker>,
+}
+
+impl WorktreeRemoval {
+    /// The most commits `unpushed_commits` lists.
+    pub const MAX_LISTED_COMMITS: usize = 20;
+
+    /// Whether a delete loses work, or git couldn't say.
+    pub fn has_work(&self) -> bool {
+        self.unknown()
+            || self.uncommitted_files.is_some_and(|n| n > 0)
+            || self.unpushed_commit_count.is_some_and(|n| n > 0)
+    }
+
+    /// Whether git couldn't give a count.
+    pub fn unknown(&self) -> bool {
+        self.uncommitted_files.is_none() || self.unpushed_commit_count.is_none()
+    }
+
+    /// What a delete would lose, as a sentence without its full stop: `fix-41-login has 2
+    /// uncommitted files and 1 commit that is on no remote`. A count git couldn't give is said to
+    /// be unchecked.
+    pub fn work_sentence(&self) -> String {
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        match self.uncommitted_files {
+            Some(0) => {}
+            Some(1) => known.push("1 uncommitted file".to_string()),
+            Some(n) => known.push(format!("{n} uncommitted files")),
+            None => unknown.push("uncommitted files"),
+        }
+        match self.unpushed_commit_count {
+            Some(0) => {}
+            Some(1) => known.push("1 commit that is on no remote".to_string()),
+            Some(n) => known.push(format!("{n} commits that are on no remote")),
+            None => unknown.push("commits that are on no remote"),
+        }
+        let slug = &self.slug;
+        let known = known.join(" and ");
+        let unknown = unknown.join(" or ");
+        match (known.is_empty(), unknown.is_empty()) {
+            (true, true) => format!("{slug} has no unsaved work"),
+            (false, true) => format!("{slug} has {known}"),
+            (true, false) => format!("{slug} couldn't be checked for {unknown}"),
+            (false, false) => format!("{slug} has {known}, and couldn't be checked for {unknown}"),
+        }
+    }
+}
+
+refusal_reasons! {
+    /// Why a worktree delete was refused (#4827).
+    WorktreeDeleteRefusalReason {
+        /// A workflow or agent run in it hasn't ended, or a queue item that isn't finished has
+        /// it. `discard_work` doesn't change that.
+        InUse => "worktree_in_use",
+        /// It has uncommitted files or commits that are on no remote, or git couldn't say.
+        /// `discard_work` deletes it anyway.
+        HasWork => "worktree_has_work",
+        /// It is `merged` or `abandoned` already.
+        AlreadyRemoved => "worktree_already_removed",
+    }
+}
+
+/// A refused worktree delete (#4827). Nothing was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeDeleteRefusal {
+    pub reason: WorktreeDeleteRefusalReason,
+    pub slug: String,
+    /// The worktree's status: `merged` or `abandoned` for one removed already.
+    pub status: String,
+    /// What a delete would remove and what is in the way; `None` for one removed already.
+    pub removal: Option<WorktreeRemoval>,
+}
+
+impl WorktreeDeleteRefusal {
+    /// The sentence to show a person, with `discard` as the way to delete it anyway
+    /// (`discard_work`, `--discard-work`).
+    pub fn message_with(&self, discard: &str) -> String {
+        match (self.reason, &self.removal) {
+            (WorktreeDeleteRefusalReason::HasWork, Some(removal)) => format!(
+                "{}. Push or save them, or delete it with {discard}.",
+                removal.work_sentence()
+            ),
+            (WorktreeDeleteRefusalReason::InUse, Some(removal)) => {
+                let it = if removal.blockers.len() > 1 {
+                    "them"
+                } else {
+                    "it"
+                };
+                format!(
+                    "{} is in use: {}. Let {it} finish or cancel {it}, then delete the worktree.",
+                    self.slug,
+                    in_use_blockers(&removal.blockers)
+                )
+            }
+            _ => format!(
+                "{} is {} already: there is nothing to delete.",
+                self.slug, self.status
+            ),
+        }
+    }
+
+    /// The API's wording.
+    pub fn message(&self) -> String {
+        self.message_with("discard_work")
+    }
+
+    /// The MCP tool's wording: a worktree with work says to ask the person before it is deleted
+    /// anyway.
+    pub fn mcp_message(&self) -> String {
+        match (self.reason, &self.removal) {
+            (WorktreeDeleteRefusalReason::HasWork, Some(removal)) => format!(
+                "{}. Push or save them. To delete it anyway, show the person what would be lost, \
+                 and call again with discard_work once they agreed.",
+                removal.work_sentence()
+            ),
+            _ => self.message(),
+        }
     }
 }
 
@@ -588,6 +743,150 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&refusal.blockers[0]).unwrap(),
             serde_json::json!({"kind": "queue_item", "id": "q1", "ticket": "my-app#41", "state": "running"})
+        );
+    }
+
+    fn removal(files: Option<u64>, commits: Option<u64>) -> WorktreeRemoval {
+        WorktreeRemoval {
+            worktree_id: "w1".into(),
+            repo_slug: "my-app".into(),
+            slug: "fix-41-login".into(),
+            branch: "fix/41-login".into(),
+            uncommitted_files: files,
+            unpushed_commits: commits.map(|n| {
+                (0..n)
+                    .map(|i| UnpushedCommit {
+                        sha: format!("sha{i}"),
+                        subject: "s".into(),
+                    })
+                    .collect()
+            }),
+            unpushed_commit_count: commits,
+            blockers: vec![],
+        }
+    }
+
+    fn has_work(files: Option<u64>, commits: Option<u64>) -> WorktreeDeleteRefusal {
+        WorktreeDeleteRefusal {
+            reason: WorktreeDeleteRefusalReason::HasWork,
+            slug: "fix-41-login".into(),
+            status: "active".into(),
+            removal: Some(removal(files, commits)),
+        }
+    }
+
+    #[test]
+    fn a_worktree_with_work_says_what_would_be_lost_with_the_right_plurals() {
+        assert_eq!(
+            has_work(Some(2), Some(1)).message(),
+            "fix-41-login has 2 uncommitted files and 1 commit that is on no remote. Push or \
+             save them, or delete it with discard_work."
+        );
+        assert_eq!(
+            has_work(Some(2), Some(1)).message_with("--discard-work"),
+            "fix-41-login has 2 uncommitted files and 1 commit that is on no remote. Push or \
+             save them, or delete it with --discard-work."
+        );
+        assert_eq!(
+            has_work(Some(1), Some(0)).message(),
+            "fix-41-login has 1 uncommitted file. Push or save them, or delete it with \
+             discard_work."
+        );
+        assert_eq!(
+            has_work(Some(0), Some(3)).message(),
+            "fix-41-login has 3 commits that are on no remote. Push or save them, or delete it \
+             with discard_work."
+        );
+        assert_eq!(
+            has_work(Some(2), Some(1)).mcp_message(),
+            "fix-41-login has 2 uncommitted files and 1 commit that is on no remote. Push or \
+             save them. To delete it anyway, show the person what would be lost, and call again \
+             with discard_work once they agreed."
+        );
+    }
+
+    #[test]
+    fn work_git_couldnt_check_counts_as_work_and_says_so() {
+        assert!(removal(None, Some(0)).has_work());
+        assert!(removal(Some(0), None).has_work());
+        assert!(!removal(Some(0), Some(0)).has_work());
+        assert!(removal(Some(0), Some(1)).has_work());
+        assert_eq!(
+            has_work(None, None).message(),
+            "fix-41-login couldn't be checked for uncommitted files or commits that are on no \
+             remote. Push or save them, or delete it with discard_work."
+        );
+        assert_eq!(
+            removal(Some(2), None).work_sentence(),
+            "fix-41-login has 2 uncommitted files, and couldn't be checked for commits that are \
+             on no remote"
+        );
+    }
+
+    #[test]
+    fn a_worktree_in_use_or_removed_already_says_so_and_each_refusal_has_its_code() {
+        let mut in_use = removal(Some(0), Some(0));
+        in_use.blockers = vec![RemovalBlocker::QueueItem {
+            id: "q1".into(),
+            ticket: "#41".into(),
+            state: "running".into(),
+        }];
+        let mut refusal = WorktreeDeleteRefusal {
+            reason: WorktreeDeleteRefusalReason::InUse,
+            slug: "fix-41-login".into(),
+            status: "active".into(),
+            removal: Some(in_use),
+        };
+        assert_eq!(
+            refusal.message(),
+            "fix-41-login is in use: queue item #41 (running). Let it finish or cancel it, then \
+             delete the worktree."
+        );
+        assert_eq!(refusal.mcp_message(), refusal.message());
+        if let Some(r) = refusal.removal.as_mut() {
+            r.blockers.push(RemovalBlocker::AgentRun {
+                id: "a1".into(),
+                status: "running".into(),
+            });
+        }
+        assert_eq!(
+            refusal.message(),
+            "fix-41-login is in use: queue item #41 (running), agent run a1 (running). Let them \
+             finish or cancel them, then delete the worktree."
+        );
+        let removed = WorktreeDeleteRefusal {
+            reason: WorktreeDeleteRefusalReason::AlreadyRemoved,
+            slug: "fix-41-login".into(),
+            status: "merged".into(),
+            removal: None,
+        };
+        assert_eq!(
+            removed.message(),
+            "fix-41-login is merged already: there is nothing to delete."
+        );
+        let codes: Vec<&str> = WorktreeDeleteRefusalReason::ALL
+            .iter()
+            .map(|r| r.code())
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                "worktree_in_use",
+                "worktree_has_work",
+                "worktree_already_removed"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_removal_keeps_its_null_counts_in_json() {
+        assert_eq!(
+            serde_json::to_value(removal(None, None)).unwrap(),
+            serde_json::json!({
+                "worktree_id": "w1", "repo_slug": "my-app", "slug": "fix-41-login",
+                "branch": "fix/41-login", "uncommitted_files": null, "unpushed_commits": null,
+                "unpushed_commit_count": null, "blockers": []
+            })
         );
     }
 }

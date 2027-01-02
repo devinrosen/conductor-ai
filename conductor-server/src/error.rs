@@ -4,7 +4,7 @@ use axum::Json;
 use conductor_core::error::ConductorError;
 use conductor_core::queue::recheck::{RecheckRefusal, RecheckRefusalReason};
 use conductor_core::queue::{RetryRefusal, RetryRefusalReason};
-use conductor_core::refusals::{RemovalBlocker, RepoInUse};
+use conductor_core::refusals::{RemovalBlocker, RepoInUse, WorktreeRemoval};
 use conductor_core::usage::admission::AdmissionDecision;
 use conductor_core::workflow::{GateRefusal, GateRefusalReason, OpenGate};
 use serde::Serialize;
@@ -31,7 +31,8 @@ pub struct ErrorResponse {
     /// something: `role_not_allowed`. The 401 of a server that has never had a key,
     /// for any change and for a read from another machine: `server_has_no_key`. A removal of a
     /// repo in use: `repo_in_use`. An add of a repo whose name or remote is registered:
-    /// `repo_already_registered`; one that is being added: `repo_being_added`.
+    /// `repo_already_registered`; one that is being added: `repo_being_added`. A worktree delete:
+    /// `worktree_in_use`, `worktree_has_work` or `worktree_already_removed`.
     code: &'static str,
     /// What went wrong, in words for a person. The wording may change in any release.
     message: String,
@@ -57,6 +58,11 @@ pub struct ErrorResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     repo_id: Option<String>,
+    /// What deleting the worktree would remove, and what is in the way. Only on the 409s
+    /// `worktree_in_use` and `worktree_has_work`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    removal: Option<WorktreeRemoval>,
 }
 
 /// The code of an error by its status, for every error that has no code of its own. The one
@@ -129,6 +135,7 @@ impl ErrorResponse {
             waiting_gates: None,
             blockers: None,
             repo_id: None,
+            removal: None,
         }
     }
 
@@ -154,6 +161,11 @@ impl ErrorResponse {
 
     pub(crate) fn with_repo_id(mut self, repo_id: String) -> Self {
         self.repo_id = Some(repo_id);
+        self
+    }
+
+    pub(crate) fn with_removal(mut self, removal: Option<WorktreeRemoval>) -> Self {
+        self.removal = removal;
         self
     }
 }
@@ -264,6 +276,14 @@ impl IntoResponse for ApiError {
                 tracing::warn!("repo removal refused: {message}");
                 return conflict(
                     ErrorResponse::new(RepoInUse::CODE, message).with_blockers(refusal.blockers),
+                );
+            }
+            ApiError::Core(ConductorError::WorktreeDeleteRefused(refusal)) => {
+                let message = refusal.message();
+                tracing::warn!("worktree delete refused: {message}");
+                return conflict(
+                    ErrorResponse::new(refusal.reason.code(), message)
+                        .with_removal(refusal.removal),
                 );
             }
             ApiError::Core(ref err @ ConductorError::RepoAlreadyExists { ref repo_id, .. }) => {

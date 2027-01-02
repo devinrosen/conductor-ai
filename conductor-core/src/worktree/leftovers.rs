@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::error::Result;
 use crate::git::git_in;
 use crate::github::{BranchPr, BranchPrState, MergedPr};
+pub use crate::refusals::UnpushedCommit;
 use crate::repo::RepoManager;
 
 use super::git_helpers::{
@@ -40,13 +41,6 @@ pub enum LeftoverReason {
     TicketClosed,
     /// It has no ticket and no PR, and nothing changed in it for [`IDLE_DAYS`] days.
     Idle,
-}
-
-/// A commit that is on no remote.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct UnpushedCommit {
-    pub sha: String,
-    pub subject: String,
 }
 
 /// An active worktree that looks finished. A value that couldn't be read is `None`.
@@ -238,7 +232,7 @@ impl WorktreeManager<'_> {
             detail,
             size_bytes: scan.size_bytes,
             uncommitted_files: uncommitted_files(&wt.path),
-            unpushed_commits: unpushed_commits(repo_path, wt),
+            unpushed_commits: unpushed_commits(repo_path, wt, None),
             last_changed: last_changed.map(|t| t.to_rfc3339()),
         }))
     }
@@ -329,7 +323,8 @@ fn git_stdout(dir: &str, args: &[&str]) -> Option<String> {
 }
 
 /// How many files `git status` shows in the worktree at `path`, each untracked one counted.
-fn uncommitted_files(path: &str) -> Option<u64> {
+/// `None` when the folder is gone or git fails.
+pub(super) fn uncommitted_files(path: &str) -> Option<u64> {
     if !Path::new(path).exists() {
         return None;
     }
@@ -341,7 +336,14 @@ fn uncommitted_files(path: &str) -> Option<u64> {
 }
 
 /// The commits of `wt`, on its HEAD or its branch, that no remote-tracking ref has, newest first.
-fn unpushed_commits(repo_path: &str, wt: &Worktree) -> Option<Vec<UnpushedCommit>> {
+/// With `exclude`, the commit a merged PR had as its head, the commits it reaches aren't listed
+/// either, when git has it. `None` when git fails, or when both the folder and the branch are
+/// gone.
+pub(super) fn unpushed_commits(
+    repo_path: &str,
+    wt: &Worktree,
+    exclude: Option<&str>,
+) -> Option<Vec<UnpushedCommit>> {
     let branch = format!("refs/heads/{}", wt.branch);
     let has_folder = Path::new(&wt.path).exists();
     let dir = if has_folder {
@@ -358,7 +360,12 @@ fn unpushed_commits(repo_path: &str, wt: &Worktree) -> Option<Vec<UnpushedCommit
     } else if !has_folder {
         return None;
     }
-    args.extend(["--not", "--remotes", "--"]);
+    // After `--not`, a commit named is one to leave out.
+    args.extend(["--not", "--remotes"]);
+    if let Some(oid) = exclude.filter(|oid| !oid.is_empty() && commit_exists(repo_path, oid)) {
+        args.push(oid);
+    }
+    args.push("--");
     let log = git_stdout(dir, &args)?;
     Some(
         log.lines()
@@ -369,6 +376,11 @@ fn unpushed_commits(repo_path: &str, wt: &Worktree) -> Option<Vec<UnpushedCommit
             })
             .collect(),
     )
+}
+
+/// Whether the repo at `repo_path` has the commit `oid`.
+fn commit_exists(repo_path: &str, oid: &str) -> bool {
+    git_stdout(repo_path, &["cat-file", "-e", &format!("{oid}^{{commit}}")]).is_some()
 }
 
 /// What a walk of a folder found.

@@ -1195,12 +1195,16 @@ impl<'a> WorktreeManager<'a> {
         Ok(found)
     }
 
-    pub fn delete(&self, repo_slug: &str, name: &str) -> Result<Worktree> {
+    /// Delete without asking whether the worktree is in use or has work, for core's tests. An
+    /// interface calls [`super::delete_worktree`] (#4827).
+    #[cfg(test)]
+    pub(crate) fn delete(&self, repo_slug: &str, name: &str) -> Result<Worktree> {
         self.delete_with_merge_check(repo_slug, name, crate::github::merged_pr_for_branch)
     }
 
     /// [`Self::delete`] with an injectable merged-PR lookup
     /// (`(remote_url, branch) -> Option<MergedPr>`), so tests stay off the network.
+    #[cfg(test)]
     pub(crate) fn delete_with_merge_check(
         &self,
         repo_slug: &str,
@@ -1224,7 +1228,9 @@ impl<'a> WorktreeManager<'a> {
         self.delete_internal(&repo, worktree, None, merged_pr)
     }
 
-    pub fn delete_by_id(&self, worktree_id: &str) -> Result<Worktree> {
+    /// Delete without asking whether the worktree is in use or has work: the smoke runs remove
+    /// the worktrees they made by it. An interface calls [`super::delete_worktree`] (#4827).
+    pub(crate) fn delete_by_id(&self, worktree_id: &str) -> Result<Worktree> {
         let worktree = self.get_by_id(worktree_id)?;
         let repo_mgr = RepoManager::new(self.conn, self.config);
         let repo = repo_mgr.get_by_id(&worktree.repo_id)?;
@@ -1233,7 +1239,7 @@ impl<'a> WorktreeManager<'a> {
 
     /// `ticket_closed_hint`: when `Some(true)` the caller already knows the
     /// linked ticket is closed; the per-ticket DB query is skipped.
-    fn delete_internal(
+    pub(super) fn delete_internal(
         &self,
         repo: &crate::repo::Repo,
         worktree: Worktree,

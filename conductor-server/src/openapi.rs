@@ -119,6 +119,8 @@ empty is an `anyOf` with `null`; one that is left out when empty is not in `requ
         // Worktrees
         crate::routes::worktrees::list_worktrees,
         crate::routes::worktrees::get_worktree,
+        crate::routes::worktrees::delete_worktree,
+        crate::routes::worktrees::get_removal,
         // Agents
         crate::routes::agents::list_all_agent_runs,
         crate::routes::agents::get_agent_run_by_id,

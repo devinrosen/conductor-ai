@@ -14,8 +14,8 @@ use conductor_core::queue::pools::open_pools;
 use conductor_core::queue::{self, Actor, GateAnswer};
 use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
 use conductor_core::test_helpers::{
-    insert_test_approval_gate, insert_test_pushback_gate, make_machine_key, make_person_key,
-    open_test_db_file, revoke_key, StubTicketFetch,
+    insert_test_approval_gate, insert_test_pushback_gate, insert_test_worktree, make_machine_key,
+    make_person_key, open_test_db_file, revoke_key, StubTicketFetch,
 };
 use conductor_server::auth::{with_auth, KeyCheck};
 use conductor_server::fallback::app_router;
@@ -487,6 +487,29 @@ fn cases() -> Vec<Case> {
         case("delete", "/api/repos/{id}", "repo_remove", |s| {
             conductor_core::test_helpers::insert_test_repo(&s.conn, "free", "free", "/nonexistent");
             ("/api/repos/free".into(), String::new())
+        }),
+        // A worktree whose folder and branch are gone, of a repo off GitHub: `gh` is never asked.
+        case("delete", "/api/worktrees/{id}", "worktree_delete", |s| {
+            conductor_core::test_helpers::insert_test_repo(
+                &s.conn,
+                "wt-repo",
+                "wt-repo",
+                "/nonexistent",
+            );
+            s.conn
+                .execute(
+                    "UPDATE repos SET remote_url = '/nonexistent/wt-repo.git' WHERE id = 'wt-repo'",
+                    [],
+                )
+                .unwrap();
+            insert_test_worktree(
+                &s.conn,
+                "wt-gone",
+                "wt-repo",
+                "wt-gone",
+                "/nonexistent/wt-gone",
+            );
+            ("/api/worktrees/wt-gone".into(), String::new())
         }),
     ]
 }

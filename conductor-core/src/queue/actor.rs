@@ -286,6 +286,8 @@ pub enum QueueActionKind {
     RepoAdd,
     /// A repo removed (#4586; `repo_id`, and `detail`: its name).
     RepoRemove,
+    /// A worktree deleted (#4827; `repo_id`, and `detail`: its name).
+    WorktreeDelete,
 }
 
 impl QueueActionKind {
@@ -817,6 +819,7 @@ mod tests {
             (PushDeviceRemove, "push_device_remove"),
             (RepoAdd, "repo_add"),
             (RepoRemove, "repo_remove"),
+            (WorktreeDelete, "worktree_delete"),
         ];
         for (kind, name) in kinds {
             assert_eq!(kind.name(), name);

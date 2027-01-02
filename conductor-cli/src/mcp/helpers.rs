@@ -43,6 +43,11 @@ pub(crate) fn core_err(e: &conductor_core::error::ConductorError) -> CallToolRes
             "{}: {e}",
             conductor_core::refusals::RepoInUse::CODE
         )),
+        conductor_core::error::ConductorError::WorktreeDeleteRefused(refusal) => tool_err(format!(
+            "{}: {}",
+            refusal.reason.code(),
+            refusal.mcp_message()
+        )),
         _ => tool_err(e),
     }
 }

@@ -321,10 +321,21 @@ fn all_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "conductor_delete_worktree",
-            "Delete a worktree (destructive — removes the git branch and working directory).",
-            schema(&[
-                ("repo", "Repo slug", true),
-                ("slug", "Worktree slug to delete", true),
+            "Delete a worktree (destructive — removes the local git branch and working directory; \
+             the branch on GitHub stays). Refuses a worktree in use (a run in it that hasn't \
+             ended, or a queue item that isn't finished has it), one merged or abandoned already, \
+             and one with uncommitted files or commits on no remote. Then show the person what \
+             would be lost, and set discard_work only after they agreed.",
+            schema_typed(&[
+                ("repo", "string", "Repo slug", true),
+                ("slug", "string", "Worktree slug to delete", true),
+                (
+                    "discard_work",
+                    "boolean",
+                    "Delete it also when its uncommitted files and unpushed commits are lost. \
+                     Set it only after the person saw what would be lost and agreed (default false)",
+                    false,
+                ),
             ]),
         )
         .with_annotations(ToolAnnotations::new().destructive(true).read_only(false)),

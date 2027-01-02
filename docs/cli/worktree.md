@@ -10,7 +10,7 @@ Usage: conductor worktree <COMMAND>
 Commands:
   create           Create a new worktree
   list             List worktrees
-  delete           Delete a worktree (soft-delete: marks as merged or abandoned)
+  delete           Delete a worktree's folder and local branch, and mark it merged or abandoned
   purge            Permanently remove completed worktree records
   push             Push worktree branch to origin
   pr               Create a pull request for the worktree branch
@@ -83,9 +83,11 @@ Options:
 ## conductor worktree delete
 
 ```text
-Delete a worktree (soft-delete: marks as merged or abandoned)
+Delete a worktree's folder and local branch, and mark it merged or abandoned
 
-Usage: conductor worktree delete <REPO> <NAME>
+Refused, with exit 39 and nothing deleted, when the worktree is in use (a workflow or agent run in it hasn't ended, or a queue item that isn't finished has it), when it is merged or abandoned already, and when it has uncommitted files or commits that are on no remote and in no merged PR of its branch (or git couldn't say). In a terminal it lists that work and asks, and only `y` deletes it; without one it is refused unless --discard-work is given. The branch on GitHub stays.
+
+Usage: conductor worktree delete [OPTIONS] <REPO> <NAME>
 
 Arguments:
   <REPO>
@@ -95,8 +97,11 @@ Arguments:
           Worktree slug
 
 Options:
+      --discard-work
+          Delete it also when its uncommitted files and unpushed commits are lost with it, without asking
+
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## conductor worktree purge

@@ -14,7 +14,8 @@
 //! compares it with the previous tick, in memory only: a client that connects fetches the queue
 //! anyway. [`PoolKeeper`] does the same for the pools the workflows use, and for the running
 //! steps in no pool (#4189). [`IdleWatcher`] says when an idle spell began or ended (#4044),
-//! whichever process advanced it.
+//! whichever process advanced it, and [`WorktreeWatcher`] when a worktree was created, deleted or
+//! cleaned up (#4827).
 
 use std::collections::HashSet;
 
@@ -303,6 +304,48 @@ impl IdleWatcher {
         self.last = Some(since);
         let here = !matches!(change, conductor_core::idle::SpellChange::None);
         Ok((changed || here).then_some(ConductorEvent::IdleChanged {}))
+    }
+}
+
+/// Says when a worktree was created, deleted, cleaned up or purged, by any process (#4827):
+/// `worktrees_changed`, once for each tick that saw a change. It compares a fingerprint of the
+/// `worktrees` table with the one it saw last: the number of rows and of active ones, and the
+/// newest creation and completion. It is the only sender of the event, so a delete over the API
+/// gives it once too.
+#[derive(Default)]
+pub struct WorktreeWatcher {
+    last: Option<WorktreesFingerprint>,
+}
+
+/// What [`WorktreeWatcher`] compares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorktreesFingerprint {
+    rows: i64,
+    active: i64,
+    newest_created: Option<String>,
+    newest_completed: Option<String>,
+}
+
+impl WorktreeWatcher {
+    /// The event to emit when the worktrees changed since the last poll. The first poll only
+    /// records them.
+    pub fn poll(&mut self, conn: &Connection) -> Result<Option<ConductorEvent>> {
+        let now = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(status = 'active'), 0), MAX(created_at), \
+             MAX(completed_at) FROM worktrees",
+            [],
+            |r| {
+                Ok(WorktreesFingerprint {
+                    rows: r.get(0)?,
+                    active: r.get(1)?,
+                    newest_created: r.get(2)?,
+                    newest_completed: r.get(3)?,
+                })
+            },
+        )?;
+        let changed = self.last.as_ref().is_some_and(|last| *last != now);
+        self.last = Some(now);
+        Ok(changed.then_some(ConductorEvent::WorktreesChanged {}))
     }
 }
 
@@ -1220,5 +1263,55 @@ mod tests {
             Some(ConductorEvent::IdleChanged {})
         ));
         assert!(watcher.poll(&conn, &none).unwrap().is_none());
+    }
+
+    /// A create, delete, cleanup or purge written by another connection gives one
+    /// `worktrees_changed` each, and a tick without one gives none (#4827).
+    #[test]
+    fn worktrees_changed_is_sent_once_for_each_change_by_another_process() {
+        let (tmp, conn) = open();
+        let other = conductor_core::db::open_database(tmp.path()).unwrap();
+        let mut watcher = WorktreeWatcher::default();
+        let mut poll = || {
+            matches!(
+                watcher.poll(&conn).unwrap(),
+                Some(ConductorEvent::WorktreesChanged {})
+            )
+        };
+        assert!(!poll(), "the first poll only looks");
+        assert!(!poll());
+
+        let write = |sql: &str| {
+            other.execute(sql, []).unwrap();
+        };
+        // Created.
+        write(
+            "INSERT INTO worktrees (id, repo_id, slug, branch, path, status, created_at) \
+             VALUES ('w9', 'r1', 'feat-9', 'feat/9', '/tmp/ws/feat-9', 'active', \
+             '2030-01-01T00:00:00Z')",
+        );
+        assert!(poll(), "a create");
+        assert!(!poll());
+        // Something else than its life changes nothing.
+        write("UPDATE worktrees SET model = 'opus' WHERE id = 'w9'");
+        assert!(!poll(), "a model");
+        // Deleted.
+        write(
+            "UPDATE worktrees SET status = 'abandoned', completed_at = '2030-01-02T00:00:00Z' \
+             WHERE id = 'w9'",
+        );
+        assert!(poll(), "a delete");
+        assert!(!poll());
+        // Cleaned up by the merged-worktree cleanup.
+        write(
+            "UPDATE worktrees SET status = 'merged', completed_at = '2030-01-03T00:00:00Z' \
+             WHERE id = 'w1'",
+        );
+        assert!(poll(), "a cleanup");
+        assert!(!poll());
+        // Purged.
+        write("DELETE FROM worktrees WHERE id = 'w9'");
+        assert!(poll(), "a purge");
+        assert!(!poll());
     }
 }

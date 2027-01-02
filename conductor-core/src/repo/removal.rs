@@ -71,6 +71,28 @@ const DOOMED_RUNS: &str = "WITH RECURSIVE \
              JOIN workflow_runs w ON w.parent_workflow_run_id = d.id \
      )";
 
+/// Whose blockers are asked for: a repo's (its own work and that of its worktrees), or one
+/// worktree's (#4827).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockerScope<'a> {
+    Repo(&'a str),
+    Worktree(&'a str),
+}
+
+impl<'a> BlockerScope<'a> {
+    /// The `WHERE` condition of a table with `repo_id` and `worktree_id` columns, with the scope's
+    /// id as `?1`, and that id. The one place the scope becomes SQL.
+    pub(crate) fn sql_filter(self) -> (&'static str, &'a str) {
+        match self {
+            BlockerScope::Repo(id) => (
+                "(repo_id = ?1 OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1))",
+                id,
+            ),
+            BlockerScope::Worktree(id) => ("worktree_id = ?1", id),
+        }
+    }
+}
+
 /// Which repo a removal is about: by its name, or by its id (the API's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoKey<'a> {
@@ -115,7 +137,7 @@ pub fn removal<'a>(
     visibility: &dyn VisibilitySource,
 ) -> Result<RepoRemoval> {
     let (repo_id, slug, remote_url) = find(conn, repo.into())?;
-    let queue = queue_blockers(conn, &repo_id)?;
+    let queue = queue_blockers(conn, BlockerScope::Repo(&repo_id))?;
     removal_with(conn, repo_id, remote_url, &slug, visibility, queue)
 }
 
@@ -133,7 +155,7 @@ fn removal_with(
         .and_then(|(owner, name)| visibility.known(&owner, &name))
         .map(|v| v == RepoVisibility::Private);
     let mut blockers = queue;
-    blockers.extend(run_blockers(conn, &repo_id)?);
+    blockers.extend(run_blockers(conn, BlockerScope::Repo(&repo_id))?);
     Ok(RepoRemoval {
         deletes: counts(conn, &repo_id)?,
         blockers,
@@ -156,7 +178,7 @@ pub fn remove_repo<'a>(
     visibility: &dyn VisibilitySource,
 ) -> Result<RepoRemoval> {
     let (repo_id, slug, remote_url) = find(conn, repo.into())?;
-    let queue = queue_blockers(conn, &repo_id)?;
+    let queue = queue_blockers(conn, BlockerScope::Repo(&repo_id))?;
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let removal = removal_with(&tx, repo_id, remote_url, &slug, visibility, queue)?;
     if !removal.blockers.is_empty() {
@@ -197,12 +219,19 @@ fn counts(conn: &Connection, repo_id: &str) -> Result<RemovalCounts> {
     })
 }
 
-/// The work of the repo `repo_id` that keeps it from being removed: its queue items that aren't
-/// finished, and its workflow and agent runs that haven't ended.
-fn queue_blockers(conn: &Connection, repo_id: &str) -> Result<Vec<RemovalBlocker>> {
+/// The queue items in `scope` that aren't finished (a failed one included): those of the repo, or
+/// those that have the worktree.
+pub(crate) fn queue_blockers(
+    conn: &Connection,
+    scope: BlockerScope<'_>,
+) -> Result<Vec<RemovalBlocker>> {
     Ok(crate::queue::list_live_items(conn)?
         .into_iter()
-        .filter(|item| item.repo_id == repo_id && !item.state.is_finished())
+        .filter(|item| match scope {
+            BlockerScope::Repo(id) => item.repo_id == id,
+            BlockerScope::Worktree(id) => item.worktree_id.as_deref() == Some(id),
+        })
+        .filter(|item| !item.state.is_finished())
         .map(|item| RemovalBlocker::QueueItem {
             ticket: item.label(),
             state: item.state.to_string(),
@@ -211,11 +240,14 @@ fn queue_blockers(conn: &Connection, repo_id: &str) -> Result<Vec<RemovalBlocker
         .collect())
 }
 
-/// The workflow and agent runs of the repo `repo_id` that haven't ended.
-fn run_blockers(conn: &Connection, repo_id: &str) -> Result<Vec<RemovalBlocker>> {
+/// The workflow and agent runs in `scope` that haven't ended.
+pub(crate) fn run_blockers(
+    conn: &Connection,
+    scope: BlockerScope<'_>,
+) -> Result<Vec<RemovalBlocker>> {
     let mut blockers = Vec::new();
     blockers.extend(
-        super::unfinished_workflow_runs(conn, repo_id)?
+        super::unfinished_workflow_runs(conn, scope)?
             .into_iter()
             .map(|run| RemovalBlocker::WorkflowRun {
                 status: if run.paused {
@@ -229,24 +261,17 @@ fn run_blockers(conn: &Connection, repo_id: &str) -> Result<Vec<RemovalBlocker>>
     );
 
     let active = crate::agent::status::ACTIVE_STATUSES_SQL;
-    blockers.extend(query_collect(
-        conn,
-        &format!(
-            "SELECT id, status, started_at FROM agent_runs \
-             WHERE repo_id = ?1 AND +status IN {active} \
-             UNION SELECT id, status, started_at FROM agent_runs \
-             WHERE worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1) \
-               AND +status IN {active} \
-             ORDER BY started_at"
-        ),
-        [repo_id],
-        |row| {
-            Ok(RemovalBlocker::AgentRun {
-                id: row.get(0)?,
-                status: row.get(1)?,
-            })
-        },
-    )?);
+    let (filter, id) = scope.sql_filter();
+    let sql = format!(
+        "SELECT id, status FROM agent_runs \
+         WHERE {filter} AND +status IN {active} ORDER BY started_at"
+    );
+    blockers.extend(query_collect(conn, &sql, [id], |row| {
+        Ok(RemovalBlocker::AgentRun {
+            id: row.get(0)?,
+            status: row.get(1)?,
+        })
+    })?);
     Ok(blockers)
 }
 

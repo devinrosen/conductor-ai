@@ -65,6 +65,11 @@ pub enum ConductorError {
     #[error("{}", .0.message())]
     RepoInUse(Box<crate::refusals::RepoInUse>),
 
+    /// A worktree delete that was refused (#4827): it is in use, has unsaved work, or is
+    /// removed already. Nothing was changed.
+    #[error("{}", .0.message())]
+    WorktreeDeleteRefused(Box<crate::refusals::WorktreeDeleteRefusal>),
+
     #[error("worktree not found: {slug}")]
     WorktreeNotFound { slug: String },
 
@@ -304,7 +309,8 @@ impl ConductorError {
     ///   30-39  = subprocess / external tool failures (33 = entity state / precondition error,
     ///            35 = an agent's issue in a repo that doesn't allow them; the command exits 1, so
     ///            no process returns it; 36 = another conductor server didn't answer, 37 = it
-    ///            refused the key, 38 = a repo in use can't be removed)
+    ///            refused the key, 38 = a repo in use can't be removed, 39 = a worktree delete
+    ///            was refused)
     ///   40-49  = configuration errors (43 = unknown/invalid config value type)
     ///   50-59  = agent subsystem
     ///   60-69  = workflow subsystem
@@ -340,6 +346,7 @@ impl ConductorError {
             Self::RemoteUnavailable(_) => 36,
             Self::RemoteKeyRefused(_) => 37,
             Self::RepoInUse(_) => 38,
+            Self::WorktreeDeleteRefused(_) => 39,
             Self::Config(_) => 40,
             Self::AgentConfig(_) => 41,
             Self::Schema(_) => 42,
@@ -387,6 +394,14 @@ mod tests {
                 slug: "r".into(),
                 blockers: vec![],
             })),
+            ConductorError::WorktreeDeleteRefused(Box::new(
+                crate::refusals::WorktreeDeleteRefusal {
+                    reason: crate::refusals::WorktreeDeleteRefusalReason::AlreadyRemoved,
+                    slug: "w".into(),
+                    status: "merged".into(),
+                    removal: None,
+                },
+            )),
             ConductorError::WorktreeNotFound { slug: "w".into() },
             ConductorError::WorktreeAlreadyExists { slug: "w".into() },
             ConductorError::IssueSourceAlreadyExists {

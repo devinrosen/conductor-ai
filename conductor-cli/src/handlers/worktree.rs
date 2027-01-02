@@ -1,10 +1,14 @@
+use std::io::{BufRead, IsTerminal, Write};
+
 use anyhow::Result;
 use rusqlite::Connection;
 
 use conductor_core::config::Config;
+use conductor_core::error::ConductorError;
 use conductor_core::worktree::{
-    ensure_safe_worktree_name, Leftover, LeftoverReason, Leftovers, MergedCleanup,
-    WorktreeAdoptOptions, WorktreeCreateOptions, WorktreeManager,
+    delete_worktree, ensure_safe_worktree_name, DeleteWorktree, Leftover, LeftoverReason,
+    Leftovers, MergedCleanup, WorktreeAdoptOptions, WorktreeCreateOptions,
+    WorktreeDeleteRefusalReason, WorktreeKey, WorktreeManager, WorktreeRemoval,
 };
 
 use crate::commands::WorktreeCommands;
@@ -101,9 +105,43 @@ pub fn handle_worktree(
                 }
             }
         }
-        WorktreeCommands::Delete { repo, name } => {
-            let mgr = WorktreeManager::new(conn, config);
-            let wt = mgr.delete(&repo, &name)?;
+        WorktreeCommands::Delete {
+            repo,
+            name,
+            discard_work,
+        } => {
+            let key = WorktreeKey::Slug {
+                repo: &repo,
+                slug: &name,
+            };
+            let wt = match delete_worktree(conn, config, key, DeleteWorktree { discard_work }) {
+                Err(ConductorError::WorktreeDeleteRefused(refusal))
+                    if refusal.reason == WorktreeDeleteRefusalReason::HasWork
+                        && refusal.removal.is_some() =>
+                {
+                    let stdin = std::io::stdin();
+                    let is_tty = stdin.is_terminal();
+                    let removal = refusal.removal.as_ref().expect("checked above");
+                    let agreed = confirm_discard(
+                        is_tty,
+                        removal,
+                        &mut stdin.lock(),
+                        &mut std::io::stderr(),
+                    )?;
+                    if !agreed {
+                        if is_tty {
+                            eprintln!("Nothing deleted.");
+                        } else {
+                            eprintln!("Error: {}", refusal.message_with("--discard-work"));
+                        }
+                        std::process::exit(
+                            ConductorError::WorktreeDeleteRefused(refusal).exit_code(),
+                        );
+                    }
+                    delete_worktree(conn, config, key, DeleteWorktree { discard_work: true })?
+                }
+                other => other?,
+            };
             println!("Worktree {name} marked as {} ✓", wt.status);
         }
         WorktreeCommands::Purge { repo, name } => {
@@ -347,6 +385,37 @@ fn size_text(bytes: u64) -> String {
     format!("{size:.1} {}", UNITS[unit])
 }
 
+/// Show on `err` the work a delete would lose and ask whether to lose it, reading the answer
+/// from `input`. Only `y` agrees; `n`, Enter and the end of input don't. Without a terminal
+/// (`is_tty` false) nobody can answer: it refuses without reading.
+fn confirm_discard(
+    is_tty: bool,
+    removal: &WorktreeRemoval,
+    input: &mut impl BufRead,
+    err: &mut impl Write,
+) -> std::io::Result<bool> {
+    if !is_tty {
+        return Ok(false);
+    }
+    writeln!(err, "{}:", removal.work_sentence())?;
+    let listed = removal.unpushed_commits.as_deref().unwrap_or_default();
+    for commit in listed {
+        let short = commit.sha.get(..7).unwrap_or(&commit.sha);
+        writeln!(err, "  {short} {}", commit.subject)?;
+    }
+    let more = removal
+        .unpushed_commit_count
+        .map_or(0, |n| n.saturating_sub(listed.len() as u64));
+    if more > 0 {
+        writeln!(err, "  and {more} more")?;
+    }
+    write!(err, "Delete it and lose them? [y/N] ")?;
+    err.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(answer.trim().eq_ignore_ascii_case("y"))
+}
+
 #[cfg(test)]
 mod tests {
     use conductor_core::worktree::{
@@ -567,5 +636,76 @@ mod tests {
         let lines = super::cleanup_messages(&o);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], "Cleaned up 1 merged worktree(s).");
+    }
+
+    fn removal_with_work() -> conductor_core::worktree::WorktreeRemoval {
+        conductor_core::worktree::WorktreeRemoval {
+            worktree_id: "w1".into(),
+            repo_slug: "my-app".into(),
+            slug: "fix-41-login".into(),
+            branch: "fix/41-login".into(),
+            uncommitted_files: Some(2),
+            unpushed_commits: Some(vec![UnpushedCommit {
+                sha: "3f2a9c1d2e3f405162738495a6b7c8d9e0f1a2b3".into(),
+                subject: "try another parser".into(),
+            }]),
+            unpushed_commit_count: Some(1),
+            blockers: vec![],
+        }
+    }
+
+    /// The answer to the prompt for `input`, and what it showed.
+    fn answer(input: &str) -> (bool, String) {
+        let mut shown = Vec::new();
+        let agreed = super::confirm_discard(
+            true,
+            &removal_with_work(),
+            &mut std::io::Cursor::new(input.as_bytes()),
+            &mut shown,
+        )
+        .unwrap();
+        (agreed, String::from_utf8(shown).unwrap())
+    }
+
+    #[test]
+    fn the_prompt_lists_the_work_and_only_y_deletes() {
+        let (agreed, shown) = answer("y\n");
+        assert!(agreed);
+        assert_eq!(
+            shown,
+            "fix-41-login has 2 uncommitted files and 1 commit that is on no remote:\n  \
+             3f2a9c1 try another parser\nDelete it and lose them? [y/N] "
+        );
+        assert!(answer("Y\n").0);
+        assert!(!answer("n\n").0, "n");
+        assert!(!answer("\n").0, "Enter");
+        assert!(!answer("").0, "the end of input");
+        assert!(!answer("yes please\n").0);
+    }
+
+    /// A reader that fails the test when it is read.
+    struct NeverRead;
+
+    impl std::io::Read for NeverRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("read without a terminal");
+        }
+    }
+
+    impl std::io::BufRead for NeverRead {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            panic!("read without a terminal");
+        }
+        fn consume(&mut self, _: usize) {}
+    }
+
+    #[test]
+    fn without_a_terminal_it_refuses_and_never_reads() {
+        let mut shown = Vec::new();
+        let agreed =
+            super::confirm_discard(false, &removal_with_work(), &mut NeverRead, &mut shown)
+                .unwrap();
+        assert!(!agreed);
+        assert!(shown.is_empty());
     }
 }

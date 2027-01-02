@@ -1002,6 +1002,7 @@ fn action_word(kind: QueueActionKind) -> &'static str {
         QueueActionKind::PushDeviceRemove => "removed a device from push notices",
         QueueActionKind::RepoAdd => "added a repo",
         QueueActionKind::RepoRemove => "removed a repo",
+        QueueActionKind::WorktreeDelete => "deleted a worktree",
     }
 }
 

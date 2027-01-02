@@ -3,7 +3,7 @@ use rmcp::model::CallToolResult;
 use serde_json::Value;
 
 use crate::mcp::helpers::{
-    get_arg, get_arg_usize, get_bool_arg, pagination_hint, tool_err, tool_ok,
+    core_err, get_arg, get_arg_usize, get_bool_arg, pagination_hint, tool_err, tool_ok,
 };
 
 pub(super) fn tool_list_worktrees(
@@ -207,16 +207,23 @@ pub(super) fn tool_delete_worktree(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    use conductor_core::worktree::WorktreeManager;
+    use conductor_core::worktree::{delete_worktree, DeleteWorktree, WorktreeKey};
 
     let repo_slug = require_arg!(args, "repo");
     let slug = require_arg!(args, "slug");
-    let conn = &conductor.conn;
-    let config = &conductor.config;
-    let wt_mgr = WorktreeManager::new(conn, config);
-    match wt_mgr.delete(repo_slug, slug) {
-        Ok(wt) => tool_ok(format!("Deleted worktree {}.", wt.slug)),
-        Err(e) => tool_err(e),
+    let discard_work = get_bool_arg(args, "discard_work");
+    let key = WorktreeKey::Slug {
+        repo: repo_slug,
+        slug,
+    };
+    match delete_worktree(
+        &conductor.conn,
+        &conductor.config,
+        key,
+        DeleteWorktree { discard_work },
+    ) {
+        Ok(wt) => tool_ok(format!("Deleted worktree {} ({}).", wt.slug, wt.status)),
+        Err(e) => core_err(&e),
     }
 }
 
@@ -1242,5 +1249,113 @@ mod tests {
     #[test]
     fn test_tool_set_base_branch_rebase_string_false_accepted() {
         assert_rebase_arg_accepted(Value::String("false".into()));
+    }
+
+    /// Repo `r1` off GitHub, so `gh` is never asked, with worktree `w1` (`feat-a`) at `path`.
+    fn conductor_with_worktree(path: &str) -> (TestDb, conductor_core::Conductor) {
+        let (f, conductor) = make_test_conductor();
+        conductor_core::test_helpers::insert_test_repo(
+            &conductor.conn,
+            "r1",
+            "app",
+            "/nonexistent",
+        );
+        conductor
+            .conn
+            .execute(
+                "UPDATE repos SET remote_url = '/nonexistent/app.git' WHERE id = 'r1'",
+                [],
+            )
+            .unwrap();
+        conductor_core::test_helpers::insert_test_worktree(
+            &conductor.conn,
+            "w1",
+            "r1",
+            "feat-a",
+            path,
+        );
+        (f, conductor)
+    }
+
+    fn delete_args(discard_work: bool) -> serde_json::Map<String, Value> {
+        let mut args = serde_json::Map::new();
+        args.insert("repo".into(), Value::String("app".into()));
+        args.insert("slug".into(), Value::String("feat-a".into()));
+        args.insert("discard_work".into(), Value::Bool(discard_work));
+        args
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result.content[0]
+            .as_text()
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
+    }
+
+    fn status(conductor: &conductor_core::Conductor) -> String {
+        conductor
+            .conn
+            .query_row("SELECT status FROM worktrees WHERE id = 'w1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    /// A worktree whose work git can't check (its folder is no checkout) is refused with the code
+    /// first and the words that say to ask the person (#4827); discard_work deletes it.
+    #[test]
+    fn test_delete_worktree_with_work_is_refused_with_its_code_and_asks_the_person_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let (_f, conductor) = conductor_with_worktree(folder.path().to_str().unwrap());
+        let result = tool_delete_worktree(&conductor, &delete_args(false));
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            text(&result),
+            "worktree_has_work: feat-a couldn't be checked for uncommitted files or commits that \
+             are on no remote. Push or save them. To delete it anyway, show the person what would \
+             be lost, and call again with discard_work once they agreed."
+        );
+        assert_eq!(status(&conductor), "active");
+
+        let result = tool_delete_worktree(&conductor, &delete_args(true));
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        assert_eq!(status(&conductor), "abandoned");
+    }
+
+    #[test]
+    fn test_delete_worktree_in_use_is_refused_with_its_code_also_with_discard_work() {
+        let (_f, conductor) = conductor_with_worktree("/nonexistent/feat-a");
+        conductor_core::test_helpers::insert_test_agent_run(&conductor.conn, "a1", "w1");
+        let result = tool_delete_worktree(&conductor, &delete_args(true));
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            text(&result),
+            "worktree_in_use: feat-a is in use: agent run a1 (running). Let it finish or cancel \
+             it, then delete the worktree."
+        );
+        assert_eq!(status(&conductor), "active");
+    }
+
+    #[test]
+    fn test_delete_worktree_description_says_what_it_refuses_and_to_ask_the_person() {
+        let tool = super::super::all_tools()
+            .into_iter()
+            .find(|t| t.name == "conductor_delete_worktree")
+            .unwrap();
+        let description = tool.description.as_deref().unwrap_or_default().to_string();
+        assert!(
+            description.contains("Refuses a worktree in use"),
+            "{description}"
+        );
+        assert!(
+            description.contains(
+                "show the person what would be lost, and set discard_work only after they agreed"
+            ),
+            "{description}"
+        );
+        assert_eq!(
+            tool.input_schema["properties"]["discard_work"]["type"],
+            "boolean"
+        );
     }
 }

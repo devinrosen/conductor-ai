@@ -2,11 +2,15 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::Deserialize;
 
+use conductor_core::queue::{ActionRecord, QueueActionKind};
 use conductor_core::repo::RepoManager;
-use conductor_core::worktree::{WorktreeManager, WorktreeWithStatus};
+use conductor_core::worktree::{
+    DeleteWorktree, WorktreeKey, WorktreeManager, WorktreeRemoval, WorktreeWithStatus,
+};
 
 use crate::error::{ApiError, ErrorResponse};
-use crate::state::AppState;
+use crate::recorded::RequestCaller;
+use crate::state::{on_database, AppState};
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 pub struct WorktreeListQuery {
@@ -69,6 +73,106 @@ pub async fn get_worktree(
     let mgr = WorktreeManager::new(&db, &config);
     let wt = mgr.get_by_id_enriched(&id)?;
     Ok(Json(wt))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/worktrees/{id}/removal",
+    params(("id" = String, Path, description = "The worktree's id")),
+    responses(
+        (status = 200, description = "What deleting the worktree would lose, and what uses it now", body = WorktreeRemoval),
+        (status = 404, description = "No worktree has this id (`not_found`)", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "worktrees",
+)]
+/// Show what deleting a worktree would lose, and what is in the way.
+///
+/// It changes nothing. `uncommitted_files` counts the files `git status` shows (0 when the folder is gone).
+/// `unpushed_commits` lists the commits that are on no remote and in no merged PR of the branch,
+/// newest first, at most 20; `unpushed_commit_count` counts all of them. Each is `null` when git
+/// couldn't say. `blockers` lists the runs in it that haven't ended (one at a gate or paused
+/// included) and the queue items that aren't finished and have it: empty when it can be deleted.
+/// It may ask GitHub for a merged PR of the branch.
+pub async fn get_removal(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<WorktreeRemoval>, ApiError> {
+    let config = state.config.read().await.clone();
+    let removal = on_database(state.db_path.clone(), move |conn| {
+        conductor_core::worktree::removal(conn, &config, WorktreeKey::Id(&id))
+    })
+    .await?;
+    Ok(Json(removal))
+}
+
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
+pub struct DeleteWorktreeQuery {
+    /// Delete it also when its uncommitted files and unpushed commits are lost with it: only
+    /// once the person saw them in `GET /api/worktrees/{id}/removal` and agreed. Defaults to
+    /// false.
+    #[serde(default)]
+    pub discard_work: bool,
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/worktrees/{id}",
+    params(
+        ("id" = String, Path, description = "The worktree's id"),
+        DeleteWorktreeQuery,
+    ),
+    responses(
+        (status = 200, description = "The worktree is deleted; its `status` is now `merged` or `abandoned`", body = WorktreeWithStatus),
+        (status = 400, description = "A malformed query string; or, without a server key, not called from localhost", body = ErrorResponse),
+        (status = 404, description = "No worktree has this id (`not_found`)", body = ErrorResponse),
+        (status = 409, description = "Refused, and nothing was changed: `worktree_in_use` and `worktree_has_work`, with `removal`, or `worktree_already_removed`", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "worktrees",
+    extensions(("x-localhost-only" = json!(true))),
+)]
+/// Delete a worktree's folder and local branch.
+///
+/// The branch on GitHub stays, and the record stays as `merged` or `abandoned`. Refused with a 409, which changes nothing: `worktree_in_use` while a run in it hasn't ended
+/// (one at a gate or paused included) or a queue item that isn't finished has it, also with
+/// `discard_work`; `worktree_has_work` when it has uncommitted files or commits that are on no
+/// remote and in no merged PR of its branch, or git couldn't say, unless `discard_work` is true;
+/// and `worktree_already_removed` for one that is `merged` or `abandoned` already. The first two
+/// carry `removal`, as `GET /api/worktrees/{id}/removal` gives it. `worktrees_changed` follows a
+/// delete.
+pub async fn delete_worktree(
+    State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
+    Path(id): Path<String>,
+    Query(query): Query<DeleteWorktreeQuery>,
+) -> Result<Json<WorktreeWithStatus>, ApiError> {
+    let config = state.config.read().await.clone();
+    let before = state.before_worktree_delete.clone();
+    let deleted = on_database(state.db_path.clone(), move |conn| {
+        if let Some(hook) = before {
+            hook();
+        }
+        let request = DeleteWorktree {
+            discard_work: query.discard_work,
+        };
+        let wt = conductor_core::worktree::delete_worktree(
+            conn,
+            &config,
+            WorktreeKey::Id(&id),
+            request,
+        )?;
+        let record = ActionRecord {
+            repo_id: Some(wt.repo_id.clone()),
+            ..ActionRecord::default()
+        }
+        .with_detail(wt.slug.clone());
+        crate::recorded::record_on(conn, &caller, QueueActionKind::WorktreeDelete, record);
+        WorktreeManager::new(conn, &config).get_by_id_enriched(&wt.id)
+    })
+    .await?;
+    // `worktrees_changed` comes from the database watcher, which sees a delete by any process.
+    Ok(Json(deleted))
 }
 
 #[cfg(test)]

@@ -76,7 +76,9 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | POST | `/api/workflows/runs/{id}/resume` | Resume a failed or stopped workflow run, or restart it. | **changes** | `person` | **no one** |
 | GET | `/api/workflows/runs/{id}/steps` | List a workflow run's steps, with their attempt numbers. | reads | `machine` or `person` | this machine only |
 | GET | `/api/workflows/runs/{id}/steps/{step_name}/log` | Read the log of a workflow run's step. | reads | `machine` or `person` | this machine only |
+| DELETE | `/api/worktrees/{id}` | Delete a worktree's folder and local branch. | **changes** | `person` | **no one** |
 | GET | `/api/worktrees/{id}` | Get one worktree. | reads | `machine` or `person` | this machine only |
+| GET | `/api/worktrees/{id}/removal` | Show what deleting a worktree would lose, and what is in the way. | reads | `machine` or `person` | this machine only |
 | GET | `/health` | Check that the server is up, and which build it is. | reads | no key | anyone who can reach the server |
 
 ## Error codes
