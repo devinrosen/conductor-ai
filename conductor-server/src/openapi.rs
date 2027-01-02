@@ -126,7 +126,6 @@ empty is an `anyOf` with `null`; one that is left out when empty is not in `requ
         crate::routes::agents::get_agent_run_by_id,
         crate::routes::agents::get_agent_run_timeline,
         crate::routes::agents::get_agent_run_feedback_by_run_id,
-        crate::routes::agents::submit_feedback,
         // Milestone queue; the others are runkon's, added below
         crate::routes::queue::get_queue_milestone_report,
         crate::routes::queue::get_queue_report,

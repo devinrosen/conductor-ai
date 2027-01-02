@@ -275,6 +275,8 @@ pub enum QueueActionKind {
     /// A finished run dismissed (`run_id`).
     RunDismiss,
     /// An agent's question answered (`detail`: the question's id). The answer isn't copied.
+    /// Nothing records it from 0.56.0 on, when agents' questions were removed (#4829); it stays so
+    /// the actions recorded before still read.
     AgentAnswer,
     /// A device registered for push notices (`detail`: at most its platform; never its token).
     PushDeviceAdd,

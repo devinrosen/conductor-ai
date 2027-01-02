@@ -276,7 +276,6 @@ pub(crate) mod test_support {
             NotReady,
             Failed,
             AlreadyFixed,
-            Question,
             BranchSuitesFailed,
             ScriptWait,
             Permission,
@@ -294,7 +293,6 @@ pub(crate) mod test_support {
                 | NotReady
                 | Failed
                 | AlreadyFixed
-                | Question
                 | BranchSuitesFailed
                 | ScriptWait
                 | Permission => {}

@@ -1403,6 +1403,51 @@ pub fn make_session_permission_request(
     (run_id, feedback_id)
 }
 
+/// Make the existing agent run `run_id` a Claude session waiting for a permission: its runtime
+/// becomes `interactive` and its status `waiting_for_feedback`, and a pending `feedback_requests`
+/// row asks `prompt` at `at`, with the columns the session hook writes. Returns the request's id.
+/// For tests that seed runs by hand, where [`make_session_permission_request`] would need a
+/// worktree path.
+pub fn insert_pending_request(conn: &Connection, run_id: &str, prompt: &str, at: &str) -> String {
+    conn.execute(
+        "UPDATE agent_runs SET runtime = ?2, status = 'waiting_for_feedback' WHERE id = ?1",
+        rusqlite::params![run_id, crate::agent::INTERACTIVE_RUNTIME],
+    )
+    .unwrap();
+    let id = crate::new_id();
+    conn.execute(
+        "INSERT INTO feedback_requests (id, run_id, prompt, status, created_at, feedback_type) \
+         VALUES (?1, ?2, ?3, 'pending', ?4, 'text')",
+        rusqlite::params![id, run_id, prompt, at],
+    )
+    .unwrap();
+    id
+}
+
+/// A pending `feedback_requests` row on the headless agent run `run_id`, as an agent's question
+/// from before 0.56.0 left it: the run is `waiting_for_feedback`, its runtime unchanged. Returns
+/// the request's id.
+pub fn insert_pre_upgrade_question(
+    conn: &Connection,
+    run_id: &str,
+    prompt: &str,
+    at: &str,
+) -> String {
+    conn.execute(
+        "UPDATE agent_runs SET status = 'waiting_for_feedback' WHERE id = ?1",
+        [run_id],
+    )
+    .unwrap();
+    let id = crate::new_id();
+    conn.execute(
+        "INSERT INTO feedback_requests (id, run_id, prompt, status, created_at, feedback_type) \
+         VALUES (?1, ?2, ?3, 'pending', ?4, 'text')",
+        rusqlite::params![id, run_id, prompt, at],
+    )
+    .unwrap();
+    id
+}
+
 /// Create `<home>/conductor.db` with repo `r1`/`hook-repo` and an active
 /// worktree `w1`/`hook-wt` at `/tmp/ws/hook-wt` (session-hook test fixture).
 pub fn seed_hook_db(home: &std::path::Path) -> Connection {

@@ -501,11 +501,11 @@ A gate has been waiting longer than `gate_pending_ms` (default 30 minutes). (nee
 
 #### `feedback.requested`
 
-An agent asked for feedback and is blocked on the answer.
+A Claude session (RFC 021) waits for a person to allow a tool. Only sessions' permission requests fire it; agents of workflow steps no longer ask (0.56.0, #4829).
 
 | Variable | Always set | Description |
 |---|---|---|
-| `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | The agent run that asked |
+| `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | The session's agent run |
 | `RUNKON_NOTIFY_FIELD_FEEDBACK_ID` | yes | Feedback request ID |
 | `RUNKON_NOTIFY_FIELD_PROMPT_PREVIEW` | yes | First ~100 chars of the prompt |
 | `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug, resolved from the agent run |
@@ -859,7 +859,7 @@ run = 'notify-send "$RUNKON_NOTIFY_FIELD_TITLE" "$RUNKON_NOTIFY_FIELD_BODY"'
 
 ### `needs_you.waiting` and `needs_you.done`
 
-`needs_you.waiting` tells a person of a request that is theirs to handle, and only of that (#4473): a gate, a question, an item that failed, is held or needs a sign-off, as `needs-you` lists them. A failed run outside the queue is listed too, but fires neither `needs_you.waiting` nor `needs_you.done`: `workflow_run.failed` (or `workflow_run.stopped`) tells of it, once. A request **in an agent's hands** isn't told of: the watch mode and the repo's `[queue.agent]` let an agent act on it, an agent's `queue wait` covers it (running, or returned less than `[queue] agent_minutes` ago), that wait didn't name it in `--ignore`, and it has waited less than `agent_minutes` (default 15) or has a `queue fixing` mark that lasts. When one of these stops holding it fires then, with `left_by_agent = true` when an agent gave it back with `--ignore` or ran out of time. A wait given `--since` doesn't give back what its cursor reported: only `--ignore` does. A request outside the queue is always the person's. The rule, and how waits are recorded, are in [What a person is told of](queue.md#what-a-person-is-told-of).
+`needs_you.waiting` tells a person of a request that is theirs to handle, and only of that (#4473): a gate, a Claude session's permission request, an item that failed, is held or needs a sign-off, as `needs-you` lists them. A failed run outside the queue is listed too, but fires neither `needs_you.waiting` nor `needs_you.done`: `workflow_run.failed` (or `workflow_run.stopped`) tells of it, once. A request **in an agent's hands** isn't told of: the watch mode and the repo's `[queue.agent]` let an agent act on it, an agent's `queue wait` covers it (running, or returned less than `[queue] agent_minutes` ago), that wait didn't name it in `--ignore`, and it has waited less than `agent_minutes` (default 15) or has a `queue fixing` mark that lasts. When one of these stops holding it fires then, with `left_by_agent = true` when an agent gave it back with `--ignore` or ran out of time. A wait given `--since` doesn't give back what its cursor reported: only `--ignore` does. A request outside the queue is always the person's. The rule, and how waits are recorded, are in [What a person is told of](queue.md#what-a-person-is-told-of).
 
 The mode's `notify` decides what goes through: `unhandled` (the default) what isn't in an agent's hands, `all` every request at once, `none` nothing. When a mode with `none` ends, one `needs_you.waiting` with `kind = "summary"` and a `count` says how many requests wait; nothing fires when none waits, and the requests it counted aren't told of again one by one.
 
@@ -891,7 +891,7 @@ run = 'my-phone-notify --remove "$RUNKON_NOTIFY_FIELD_KEY"'
 
 A script step that says it waits for a person (`event wait person <message>`, [script events](workflow/language.md#script), #4616) is a request of the kind `script_wait`, labelled "Script waits for you", whose body is the script's message, such as `Allow access in the dialog on this Mac`. It is always the person's, also in a watch mode that lets agents answer gates, so `needs_you.waiting` fires for it at once. It fires once for a wait: the script sending the same wait again doesn't fire it again, and a new message does, as a new request. `needs_you.done` fires when the script clears the wait or the step ends. `run_id` is the run of the script's step, and the iPhone app opens that run. Nothing in conductor answers it: the script goes on once the person has done it.
 
-An interactive Claude Code session that waits for a permission to use a tool (its `PermissionRequest` hook, RFC 021) is a request of the kind `permission`, labelled "Permission", whose body is `A Claude session waits for a permission: answer it where the session runs.` (#4802). It is always the person's, so `needs_you.waiting` fires for it at once, once for each request. `needs_you.done` fires when the session's hook closes it (the tool ran, the person wrote the next prompt or the session ended) or it is dismissed. Its `key` is `question|<agent run id>`, as for an agent's question, and the iPhone app opens that agent run. Nothing in conductor answers it: an answer through the API or MCP is refused with `answered_in_session`, and nothing changes. The `feedback_requested` live event on `/api/events` has the `kind` `permission` for such a request, and `question` for an agent's question.
+An interactive Claude Code session that waits for a permission to use a tool (its `PermissionRequest` hook, RFC 021) is a request of the kind `permission`, labelled "Permission", whose body is `This is a Claude session's permission request: answer it where the session runs.` (#4802). It is always the person's, so `needs_you.waiting` fires for it at once, once for each request. `needs_you.done` fires when the session's hook closes it (the tool ran, the person wrote the next prompt, the session stopped or ended). Its `key` is `question|<agent run id>`, the key agents' questions had before 0.56.0, so a request told of before isn't told of again, and the iPhone app opens that agent run. Nothing in conductor answers it. The `feedback_requested` live event on `/api/events` has the `kind` `permission`. Agents of workflow steps no longer ask (#4829): a pending request an agent left before the upgrade isn't listed, and fires nothing.
 
 ### Worktree events
 
@@ -952,7 +952,7 @@ delay_secs = 30     # default; 0 fires immediately
 
 ---
 
-`feedback.requested` and `gate.waiting` hooks fire from the API server's poll loop, whether or not `[notifications] enabled` is set; a machine without a running server announces none. Each item is announced once. Feedback requests older than 24h when first observed are not announced; a gate that is still waiting is announced at any age.
+`feedback.requested` and `gate.waiting` hooks fire from the API server's poll loop, whether or not `[notifications] enabled` is set; a machine without a running server announces none. Each item is announced once. Permission requests older than 24h when first observed are not announced; a gate that is still waiting is announced at any age.
 
 `gate.waiting` covers only the gates that wait for a person: a `human_approval` or `human_review` gate that is waiting, unanswered, in a run that hasn't ended, including the runs of queue items (#3928). The wait model behind `conductor needs-you` uses the same test. A `pr_checks`, `pr_approval` or quality gate waits on a resource and sends no `gate.waiting`, so the legacy `[notifications.workflows]` keys `on_gate_ci` and `on_gate_pr_review` no longer affect it. The title names what the person is asked (`Conductor — Gate Waiting: Plan decisions`), and the `kind` and `asks` fields carry it.
 

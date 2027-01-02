@@ -12,15 +12,10 @@ pub enum ConductorEvent {
         run_id: String,
         worktree_id: String,
         feedback_id: String,
-        /// The person request's kind: `question`, or `permission` for a Claude session's
-        /// permission request, which only the session answers.
+        /// The person request's kind: `permission`, for a Claude session's permission request,
+        /// which only the session answers. Agents' questions, of the kind `question`, were
+        /// removed in 0.56.0 (#4829).
         kind: String,
-    },
-    #[serde(rename = "feedback_submitted")]
-    FeedbackSubmitted {
-        run_id: String,
-        worktree_id: String,
-        feedback_id: String,
     },
     #[serde(rename = "workflow_run_status_changed")]
     WorkflowRunStatusChanged {
@@ -93,7 +88,6 @@ impl ConductorEvent {
     pub fn event_name(&self) -> &'static str {
         match self {
             Self::FeedbackRequested { .. } => "feedback_requested",
-            Self::FeedbackSubmitted { .. } => "feedback_submitted",
             Self::WorkflowRunStatusChanged { .. } => "workflow_run_status_changed",
             Self::WorkflowStepStatusChanged { .. } => "workflow_step_status_changed",
             Self::WorkflowStepProgress { .. } => "workflow_step_progress",
@@ -171,17 +165,9 @@ mod tests {
                     run_id: "r".into(),
                     worktree_id: "w".into(),
                     feedback_id: "f".into(),
-                    kind: "question".into(),
+                    kind: "permission".into(),
                 },
-                json!({"run_id": "r", "worktree_id": "w", "feedback_id": "f", "kind": "question"}),
-            ),
-            (
-                ConductorEvent::FeedbackSubmitted {
-                    run_id: "r".into(),
-                    worktree_id: "w".into(),
-                    feedback_id: "f".into(),
-                },
-                json!({"run_id": "r", "worktree_id": "w", "feedback_id": "f"}),
+                json!({"run_id": "r", "worktree_id": "w", "feedback_id": "f", "kind": "permission"}),
             ),
             (
                 ConductorEvent::WorkflowRunStatusChanged {
@@ -288,14 +274,6 @@ mod tests {
                     kind: "".into(),
                 },
                 "feedback_requested",
-            ),
-            (
-                ConductorEvent::FeedbackSubmitted {
-                    run_id: "".into(),
-                    worktree_id: "".into(),
-                    feedback_id: "".into(),
-                },
-                "feedback_submitted",
             ),
             (
                 ConductorEvent::WorkflowRunStatusChanged {

@@ -424,46 +424,6 @@ fn record_takeover(
     Ok(interactive_id)
 }
 
-// ---------------------------------------------------------------------------
-// Display query
-// ---------------------------------------------------------------------------
-
-/// One takeover: which interactive run continued which headless run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TakeoverLink {
-    pub interactive_run_id: String,
-    pub headless_run_id: String,
-    pub interactive_status: String,
-    /// The workflow step the headless run was, when it was a step's child run.
-    pub step_name: Option<String>,
-}
-
-/// Every takeover link, for showing the relation in both directions.
-///
-/// The runtime is a literal, not a parameter: SQLite uses the partial index
-/// `idx_agent_runs_takeover` (migration 112) only when it can see that the predicate matches.
-pub fn takeover_links(conn: &Connection) -> Result<Vec<TakeoverLink>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT i.id, i.parent_run_id, i.status, \
-                (SELECT MAX(s.step_name) FROM workflow_run_steps s \
-                 WHERE s.child_run_id = i.parent_run_id) \
-         FROM agent_runs i \
-         WHERE i.runtime = '{RUNTIME_INTERACTIVE}' AND i.parent_run_id IS NOT NULL \
-         ORDER BY i.started_at, i.id"
-    ))?;
-    let links = stmt
-        .query_map([], |r| {
-            Ok(TakeoverLink {
-                interactive_run_id: r.get(0)?,
-                headless_run_id: r.get(1)?,
-                interactive_status: r.get(2)?,
-                step_name: r.get(3)?,
-            })
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(links)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,39 +855,5 @@ mod tests {
                 .as_deref(),
             Some("other")
         );
-    }
-
-    #[test]
-    fn takeover_links_report_step_names() {
-        let (conn, config) = setup();
-        add_headless(&conn, "h1", "completed", Some("sess-1"));
-        add_headless(&conn, "h2", "failed", Some("sess-2"));
-        let tmux = FakeTmux::new();
-        take(&conn, &config, &req("h1"), &tmux, false).unwrap();
-        let tmux2 = FakeTmux::new();
-        take(&conn, &config, &req("h2"), &tmux2, false).unwrap();
-
-        let wf = crate::test_helpers::seed_workflow_run_on_worktree(
-            &conn,
-            "w1",
-            "wf",
-            crate::workflow::WorkflowRunStatus::Completed,
-            None,
-            None,
-        );
-        conn.execute(
-            "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, child_run_id, position) \
-             VALUES ('s1', ?1, 'implement', 'actor', 'completed', 'h1', 0)",
-            [&wf],
-        )
-        .unwrap();
-
-        let links = takeover_links(&conn).unwrap();
-        assert_eq!(links.len(), 2);
-        let l1 = links.iter().find(|l| l.headless_run_id == "h1").unwrap();
-        assert_eq!(l1.step_name.as_deref(), Some("implement"));
-        assert_eq!(l1.interactive_status, "idle");
-        let l2 = links.iter().find(|l| l.headless_run_id == "h2").unwrap();
-        assert_eq!(l2.step_name, None);
     }
 }

@@ -30,7 +30,7 @@ use conductor_core::notify::{
 use conductor_core::queue::assignments::{list_assignments, Assignment};
 use conductor_core::queue::step_pools::unpooled_keys_now;
 use conductor_core::queue::{self, outside, ItemFilter, QueueStatus};
-use conductor_core::waits::{feedback_request_kind, person_kind_of_gate, PersonRequestKind};
+use conductor_core::waits::{person_kind_of_gate, PersonRequestKind};
 use conductor_core::workflow::StepLimits;
 use rusqlite::Connection;
 
@@ -150,30 +150,24 @@ impl DbEventDetector {
             |r| r.id.as_str(),
             |r| Some(r.created_at.as_str()),
             |req| {
-                // A run that can't be read gives a question's kind: the event still goes out.
-                let (worktree_id, kind) = match mgr.get_run(&req.run_id) {
-                    Ok(run) => (
-                        run.as_ref()
-                            .and_then(|r| r.worktree_id.clone())
-                            .unwrap_or_default(),
-                        run.as_ref()
-                            .map(|r| feedback_request_kind(&r.runtime))
-                            .unwrap_or(PersonRequestKind::Question),
-                    ),
+                // Every listed request is a Claude session's permission request: only those of
+                // interactive runs are listed (#4829). A run that can't be read still sends it.
+                let worktree_id = match mgr.get_run(&req.run_id) {
+                    Ok(run) => run.and_then(|r| r.worktree_id).unwrap_or_default(),
                     Err(e) => {
                         tracing::warn!(
                             run_id = %req.run_id,
                             feedback_id = %req.id,
                             "failed to resolve worktree for feedback request: {e}"
                         );
-                        (String::new(), PersonRequestKind::Question)
+                        String::new()
                     }
                 };
                 ConductorEvent::FeedbackRequested {
                     run_id: req.run_id.clone(),
                     worktree_id,
                     feedback_id: req.id.clone(),
-                    kind: kind.as_str().to_string(),
+                    kind: PersonRequestKind::Permission.as_str().to_string(),
                 }
             },
             &mut events,
@@ -427,10 +421,7 @@ mod tests {
     }
 
     fn add_feedback(conn: &Connection) -> String {
-        AgentManager::new(conn)
-            .request_feedback_at("ar1", "need input", None, t0())
-            .unwrap()
-            .id
+        conductor_core::test_helpers::insert_pending_request(conn, "ar1", "Allow Bash?", T0)
     }
 
     fn add_gate(conn: &Connection) -> (String, String) {
@@ -494,7 +485,7 @@ mod tests {
                 assert_eq!(run_id, "ar1");
                 assert_eq!(worktree_id, "w1");
                 assert_eq!(feedback_id, &id);
-                assert_eq!(kind, "question");
+                assert_eq!(kind, "permission");
             }
             other => panic!("unexpected event {other:?}"),
         }

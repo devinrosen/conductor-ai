@@ -176,10 +176,10 @@ fn queue_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::AgentManager;
     use crate::queue::{self, ParkedFrom, PauseRequest};
     use crate::test_helpers::{
-        insert_test_agent_run, make_ticket, set_test_wf_run_times, setup_db, t0,
+        insert_pending_request, insert_test_agent_run, make_ticket, set_test_wf_run_times,
+        setup_db, t0,
     };
     use crate::tickets::TicketSyncer;
     use crate::waits::test_support::{gate, run};
@@ -247,9 +247,7 @@ mod tests {
             );
         }
         insert_test_agent_run(&conn, "a1", "w1");
-        AgentManager::new(&conn)
-            .request_feedback("a1", "Which base?", None)
-            .unwrap();
+        insert_pending_request(&conn, "a1", "Allow Bash?", "2026-12-16T10:00:00Z");
         let failed = item(&conn, "8", QueueState::Pending);
         queue::park_item(&conn, &failed, "boom", ParkedFrom::Run, None, None, None).unwrap();
 

@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::github;
 use crate::issue_source::{GitHubConfig, IssueSourceManager};
-use crate::repo::{Repo, RepoManager};
+use crate::repo::Repo;
 use crate::ticket_source::TicketSource;
 
 /// What one source's sync did to the repo's tickets.
@@ -154,40 +154,6 @@ impl TicketFetch for LiveFetch {
             _ => Ok(Vec::new()),
         }
     }
-}
-
-/// Sync every registered repo from its issue sources with [`LiveFetch`].
-///
-/// `on_source` is called after each source; `ControlFlow::Break` ends the round there. Only a
-/// failure to list the repos is an error: a failing repo or source is in the round.
-pub fn sync_all_repos(
-    conn: &Connection,
-    config: &Config,
-    on_source: impl FnMut(&SourceSync) -> ControlFlow<()>,
-) -> Result<SyncRound> {
-    sync_all_repos_with(conn, config, &LiveFetch, on_source)
-}
-
-/// [`sync_all_repos`] with the fetch given.
-pub fn sync_all_repos_with(
-    conn: &Connection,
-    config: &Config,
-    fetch: &(impl TicketFetch + ?Sized),
-    mut on_source: impl FnMut(&SourceSync) -> ControlFlow<()>,
-) -> Result<SyncRound> {
-    let repos = RepoManager::new(conn, config).list()?;
-    Ok(sync_repos(&repos, |repo| {
-        let mut out = Vec::new();
-        let flow = sync_repo_sources(
-            conn,
-            config,
-            RepoTarget::from(repo),
-            fetch,
-            &mut on_source,
-            &mut out,
-        );
-        (flow, out)
-    }))
 }
 
 /// The round of `repos`, in order: each repo is synced by `sync_one`, which returns the syncs of
@@ -543,7 +509,31 @@ mod tests {
 
     use super::*;
     use crate::error::ConductorError;
+    use crate::repo::RepoManager;
     use crate::test_helpers::{create_test_conn, insert_test_repo, make_ticket, setup_db, TestDb};
+
+    /// Sync every registered repo from its issue sources with the fetch given: the round the
+    /// API server makes with [`sync_repos`] and [`sync_repo_sources`].
+    fn sync_all_repos_with(
+        conn: &Connection,
+        config: &Config,
+        fetch: &(impl TicketFetch + ?Sized),
+        mut on_source: impl FnMut(&SourceSync) -> ControlFlow<()>,
+    ) -> Result<SyncRound> {
+        let repos = RepoManager::new(conn, config).list()?;
+        Ok(sync_repos(&repos, |repo| {
+            let mut out = Vec::new();
+            let flow = sync_repo_sources(
+                conn,
+                config,
+                RepoTarget::from(repo),
+                fetch,
+                &mut on_source,
+                &mut out,
+            );
+            (flow, out)
+        }))
+    }
 
     /// A fetch that fails for the repos in `fail` with `message` and returns one ticket for the
     /// others. `during_fetch` runs inside each fetch.

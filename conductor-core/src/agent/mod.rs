@@ -14,17 +14,14 @@ pub use context::{build_startup_context, PR_REVIEW_SWARM_PROMPT_PREFIX};
 pub use create_issue::{create_issue, CreatedIssue, NewIssue};
 
 pub use log_parsing::{
-    count_turns_in_log, count_turns_incremental, final_result_text, parse_agent_log,
-    parse_events_from_line, parse_events_from_value, parse_result_event, read_log_result,
+    count_turns_in_log, count_turns_incremental, final_result_text, parse_events_from_line,
+    parse_events_from_value, parse_result_event, read_log_result,
 };
 
-pub use manager::feedback::normalize_feedback_response;
 pub use manager::AgentManager;
 
 pub use status::{
-    parse_feedback_marker, parse_feedback_marker_structured, AgentRunStatus, FeedbackStatus,
-    FeedbackType, ParsedFeedbackMarker, StepStatus, DEFAULT_AGENT_ERROR_MSG, FEEDBACK_MARKER,
-    FEEDBACK_MAX_LEN,
+    AgentRunStatus, FeedbackStatus, FeedbackType, StepStatus, DEFAULT_AGENT_ERROR_MSG,
 };
 
 pub use timeline::{
@@ -34,8 +31,8 @@ pub use timeline::{
 
 pub use types::{
     ActiveAgentCounts, AgentCreatedIssue, AgentEvent, AgentRun, AgentRunEvent, ClaudeJsonResult,
-    CostPhase, FeedbackOption, FeedbackRequest, FeedbackRequestParams, LogResult, PlanStep,
-    RunMetrics, TicketAgentTotals, EVENT_KIND_TOOL_ERROR, INTERACTIVE_RUNTIME, META_KEY_ERROR_TEXT,
+    CostPhase, FeedbackOption, FeedbackRequest, LogResult, PlanStep, RunMetrics, TicketAgentTotals,
+    EVENT_KIND_TOOL_ERROR, INTERACTIVE_RUNTIME, META_KEY_ERROR_TEXT,
 };
 
 #[cfg(test)]

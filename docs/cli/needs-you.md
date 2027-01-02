@@ -3,7 +3,7 @@
 <!-- Generated from the clap definitions: don't edit. Run `cargo run --bin gen-cli-docs` instead. -->
 
 ```text
-What a person is asked to answer: open gates, failed or held queue items, agent questions and failed runs outside the queue, oldest first
+What a person is asked to answer: open gates, failed or held queue items, failed runs outside the queue and Claude sessions' permission requests, oldest first
 
 Usage: conductor needs-you [OPTIONS]
 

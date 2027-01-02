@@ -1344,7 +1344,7 @@ change may carry stale `pending` rows; a later resume deletes them
 
 ## Variable and context propagation
 
-<!-- Source: engine.rs::ExecutionState, engine.rs::ENGINE_INJECTED_KEYS -->
+<!-- Source: engine.rs::ExecutionState -->
 
 Every agent prompt receives a flat map of `{{variable}}` substitutions built by
 the engine before each step executes. Understanding the merge order helps
@@ -1352,7 +1352,7 @@ diagnose unexpected variable values.
 
 ### Injected keys
 
-`ENGINE_INJECTED_KEYS` is a fixed set of variables the engine always injects,
+The engine always injects a fixed set of variables,
 regardless of workflow inputs. These have the lowest precedence and can be
 overridden by explicit workflow inputs:
 
@@ -1367,7 +1367,7 @@ overridden by explicit workflow inputs:
 ### Merge order (highest wins)
 
 ```
-state.inputs = ENGINE_INJECTED_KEYS
+state.inputs = injected keys
             <- workflow inputs (from CLI, parent workflow, or foreach dispatch)
             <- parent context_out keys (nested workflow child steps only)
 ```

@@ -11,9 +11,8 @@ pub use flow::{ticket_flow, FlowWeek, KindCounts, Pace, RepoFlow, TicketFlow};
 pub use kind::{kinds_of, TicketKind};
 pub use rename::{heal_github_rename_or_keep, heal_github_rename_with, RenameCheck};
 pub use sync_all::{
-    sync_all_repos, sync_all_repos_with, sync_repo, sync_repo_sources, sync_repos,
-    sync_timer_period, LiveFetch, RepoSyncSummary, RepoTarget, SourceCounts, SourceStep,
-    SourceSync, SyncErrorLog, SyncRound, TicketFetch,
+    sync_repo, sync_repo_sources, sync_repos, sync_timer_period, LiveFetch, RepoSyncSummary,
+    RepoTarget, SourceCounts, SourceStep, SourceSync, SyncErrorLog, SyncRound, TicketFetch,
 };
 pub(crate) use syncer::{
     build_part_index, find_other_repo_by_remote, find_repo_by_remote, spec_in_repo, PartIndex,
@@ -59,32 +58,6 @@ pub struct TicketLabel {
     pub color: Option<String>,
 }
 
-/// Dependency relationships for a single ticket.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct TicketDependencies {
-    /// Tickets that must complete before this one (blocks this ticket).
-    pub blocked_by: Vec<Ticket>,
-    /// Tickets that this ticket blocks.
-    pub blocks: Vec<Ticket>,
-    /// Parent ticket, if any.
-    pub parent: Option<Ticket>,
-    /// Child tickets.
-    pub children: Vec<Ticket>,
-}
-
-impl TicketDependencies {
-    /// Returns `true` if this ticket has at least one unresolved (non-closed) blocker.
-    pub fn is_actively_blocked(&self) -> bool {
-        self.blocked_by.iter().any(|b| b.state != "closed")
-    }
-
-    /// Returns an iterator over unresolved (non-closed) blockers.
-    pub fn active_blockers(&self) -> impl Iterator<Item = &Ticket> {
-        self.blocked_by.iter().filter(|b| b.state != "closed")
-    }
-}
-
 /// A ticket that is ready to be worked on: not closed, has no unresolved blockers,
 /// and is not already linked to an active workflow run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,14 +86,6 @@ pub struct TicketFilter {
     pub include_closed: bool,
     /// When `true`, only include tickets with no entries in `ticket_labels`.
     pub unlabeled_only: bool,
-}
-
-impl Ticket {
-    pub fn matches_filter(&self, query: &str) -> bool {
-        self.title.to_lowercase().contains(query)
-            || self.source_id.contains(query)
-            || self.labels.to_lowercase().contains(query)
-    }
 }
 
 pub(super) fn ticket_not_found(

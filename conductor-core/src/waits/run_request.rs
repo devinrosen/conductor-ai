@@ -6,8 +6,8 @@ use crate::error::Result;
 use crate::queue::{list_live_items, QueueItem, QueueReads};
 use crate::workflow::{person_gates_in_tree, ANCESTORS_CTE};
 
-use super::agent_question::pending_questions;
 use super::run_gate::{gate_request, root_run_id};
+use super::session_permission::pending_requests;
 use super::types::{PersonRequest, Subject};
 
 /// The person request for `run_id`, found from the root of its run tree:
@@ -16,8 +16,8 @@ use super::types::{PersonRequest, Subject};
 ///   gate waiting for a person, with the queue item as subject and the gate's run as `asker`.
 ///   That is the same request the queue item reports.
 /// - Otherwise the oldest gate waiting for a person in the tree, with the root run as subject,
-///   as [`super::GateSource`] reports it; with no gate, the oldest pending agent question in
-///   the tree.
+///   as [`super::GateSource`] reports it; with no gate, the oldest pending permission request of a
+///   Claude session in the tree.
 /// - `None` when nobody has to answer anything.
 pub fn person_request_for_run(conn: &Connection, run_id: &str) -> Result<Option<PersonRequest>> {
     let items = list_live_items(conn)?;
@@ -51,7 +51,7 @@ fn person_request_among(
     if let Some(request) = oldest_gate_request(conn, &root, subject)? {
         return Ok(Some(request));
     }
-    Ok(pending_questions(conn, Some(&root))?.into_iter().next())
+    Ok(pending_requests(conn, Some(&root))?.into_iter().next())
 }
 
 /// The request for the oldest gate waiting for a person in `tree_root`'s tree, asked of
@@ -96,7 +96,6 @@ fn live_queue_item_among(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::AgentManager;
     use crate::test_helpers::{insert_test_agent_run, insert_test_wf_step, setup_db};
     use crate::waits::run_gate::test_support::{gate, plan_step, queue_item, run};
     use crate::waits::{GateSource, PersonRequestKind, WaitSource};
@@ -169,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn without_a_gate_a_pending_question_in_the_tree_is_the_request() {
+    fn without_a_gate_a_pending_request_in_the_tree_is_the_request() {
         let conn = setup_db();
         run(&conn, "root", "ticket-to-pr", "running", None);
         insert_test_agent_run(&conn, "a1", "w1");
@@ -185,11 +184,14 @@ mod tests {
             Some("a1"),
             None,
         );
-        AgentManager::new(&conn)
-            .request_feedback("a1", "Which base?", None)
-            .unwrap();
+        crate::test_helpers::insert_pending_request(
+            &conn,
+            "a1",
+            "Allow Bash?",
+            "2026-12-16T10:00:01Z",
+        );
         let got = person_request_for_run(&conn, "root").unwrap().unwrap();
-        assert_eq!(got.kind, PersonRequestKind::Question);
+        assert_eq!(got.kind, PersonRequestKind::Permission);
         assert_eq!(got.subject, run_subject("root"));
         assert_eq!(got.asker, Some(Subject::AgentRun { id: "a1".into() }));
     }

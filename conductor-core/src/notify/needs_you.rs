@@ -82,12 +82,10 @@ pub fn request_key(entry: &NeedsYouEntry) -> String {
             return format!("script_wait|{id}|{}", request.since);
         }
     }
-    // A session's permission request has the key of a question (#4802): both name the agent run
-    // that asks, so a request told of before it had its own kind isn't told of again.
-    if matches!(
-        request.kind,
-        PersonRequestKind::Question | PersonRequestKind::Permission
-    ) {
+    // A session's permission request keeps the key agents' questions had (#4802, #4829): it names
+    // the agent run that asks, so a request told of before it had its own kind isn't told of
+    // again.
+    if request.kind == PersonRequestKind::Permission {
         let asker = match (&request.asker, &request.subject) {
             (Some(Subject::AgentRun { id }), _) | (_, Subject::AgentRun { id }) => Some(id),
             _ => None,
@@ -475,7 +473,7 @@ pub const APP_QUEUE_TARGET: &str = "conductor://queue";
 /// - a gate: `conductor://runs/<run_id>/gates/<step_id>`;
 /// - another request of a run: `conductor://runs/<run_id>`;
 /// - a script that waits for a person: `conductor://runs/<run_id>` of the script's run;
-/// - a question, and a Claude session's permission request: `conductor://agent-runs/<id>`;
+/// - a Claude session's permission request: `conductor://agent-runs/<id>`;
 /// - else, and for a gate with no run, [`APP_QUEUE_TARGET`].
 pub fn app_target(key: &str, run_id: Option<&str>) -> String {
     let run_id = run_id.filter(|r| !r.is_empty());

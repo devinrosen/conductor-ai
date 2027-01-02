@@ -21,26 +21,6 @@ use super::types::{
 };
 use super::{WORKTREE_COLUMNS, WORKTREE_COLUMNS_W};
 
-/// Map a ticket label to the conventional-commit branch prefix it implies.
-///
-/// Matching is case-insensitive and exact (no substring matching).
-/// First matching label wins. Returns `"feat"` when no label matches.
-pub fn label_to_branch_prefix(labels: &[&str]) -> &'static str {
-    for label in labels {
-        match label.to_lowercase().as_str() {
-            "bug" | "fix" | "security" => return "fix",
-            "chore" | "maintenance" => return "chore",
-            "documentation" | "docs" => return "docs",
-            "refactor" => return "refactor",
-            "test" | "testing" => return "test",
-            "ci" | "build" => return "ci",
-            "perf" | "performance" => return "perf",
-            _ => {}
-        }
-    }
-    "feat"
-}
-
 /// Turn a ticket's source_id into the form used inside a worktree name. A `/` becomes `-`,
 /// because a worktree name can't contain one (see [`ensure_safe_worktree_name`]).
 pub fn source_id_for_worktree_name(source_id: &str) -> String {

@@ -127,7 +127,6 @@ fn reap(
     let dedup_store = Arc::new(SqliteDedupStore::new(db_path.to_path_buf()));
     let mgr = AgentManager::new(conn);
     mgr.reap_orphaned_runs()?;
-    mgr.dismiss_expired_feedback_requests()?;
     let wt_mgr = WorktreeManager::new(conn, cfg);
     wt_mgr.reap_stale_worktrees()?;
     if cfg.general.auto_cleanup_merged_branches {

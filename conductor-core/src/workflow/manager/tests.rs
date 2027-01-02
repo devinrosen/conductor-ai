@@ -86,96 +86,6 @@ fn create_repo_run(conn: &rusqlite::Connection, repo_id: &str) -> ConductorWorkf
     .unwrap()
 }
 
-#[test]
-fn test_list_workflow_runs_for_repo_includes_worktree_runs() {
-    // Runs linked to a worktree (repo_id NULL) should appear when querying by repo.
-    let conn = setup_db();
-    let run = create_worktree_run(&conn, "w1");
-    let runs = crate::workflow::list_workflow_runs_for_repo(&conn, "r1", 50).unwrap();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].id, run.id);
-}
-
-#[test]
-fn test_list_workflow_runs_for_repo_includes_repo_targeted_runs() {
-    // Runs with repo_id set directly should also appear.
-    let conn = setup_db();
-    let run = create_repo_run(&conn, "r1");
-    let runs = crate::workflow::list_workflow_runs_for_repo(&conn, "r1", 50).unwrap();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].id, run.id);
-}
-
-#[test]
-fn test_list_workflow_runs_for_repo_distinct_no_duplicates() {
-    // A run that matches both paths (repo_id = r1 AND worktree belongs to r1) should
-    // appear exactly once thanks to SELECT DISTINCT.
-    let conn = setup_db();
-    let parent_id = make_parent_id(&conn, "w1");
-    crate::workflow::create_workflow_run_with_targets(
-        &conn,
-        "wf",
-        Some("w1"),
-        None,
-        Some("r1"),
-        &parent_id,
-        false,
-        "manual",
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    let runs = crate::workflow::list_workflow_runs_for_repo(&conn, "r1", 50).unwrap();
-    assert_eq!(
-        runs.len(),
-        1,
-        "run matching both join paths must appear only once"
-    );
-}
-
-#[test]
-fn test_list_workflow_runs_for_repo_cross_repo_filtering() {
-    // Runs belonging to r2 must not appear when querying r1, and vice versa.
-    let conn = setup_db();
-    create_worktree_run(&conn, "w1"); // r1
-    create_worktree_run(&conn, "w3"); // r2 via worktree
-    create_repo_run(&conn, "r2"); // r2 directly
-
-    let r1_runs = crate::workflow::list_workflow_runs_for_repo(&conn, "r1", 50).unwrap();
-    assert_eq!(r1_runs.len(), 1);
-    let r2_runs = crate::workflow::list_workflow_runs_for_repo(&conn, "r2", 50).unwrap();
-    assert_eq!(r2_runs.len(), 2);
-}
-
-#[test]
-fn test_list_workflow_runs_for_repo_limit() {
-    // Only `limit` most recent runs should be returned.
-    let conn = setup_db();
-    for _ in 0..5 {
-        create_worktree_run(&conn, "w1");
-    }
-    let runs = crate::workflow::list_workflow_runs_for_repo(&conn, "r1", 3).unwrap();
-    assert_eq!(runs.len(), 3);
-}
-
-#[test]
-fn test_list_workflow_runs_for_repo_multiple_worktrees() {
-    // Runs from different worktrees of the same repo should all appear.
-    let conn = setup_db();
-    create_worktree_run(&conn, "w1");
-    create_worktree_run(&conn, "w2");
-    let runs = crate::workflow::list_workflow_runs_for_repo(&conn, "r1", 50).unwrap();
-    assert_eq!(runs.len(), 2);
-}
-
-#[test]
-fn test_list_workflow_runs_for_repo_empty() {
-    let conn = setup_db();
-    let runs = crate::workflow::list_workflow_runs_for_repo(&conn, "r1", 50).unwrap();
-    assert!(runs.is_empty());
-}
-
 /// Runs of `r1` and `r2` in every status, several of them started at the same time, inserted in an
 /// order that isn't that of their ids. A run belongs to `r1` only through its worktree, only by
 /// its `repo_id`, or both ways. `w2` is merged, and `dry` is a dry run.
@@ -224,51 +134,6 @@ fn ids_before_4348(
 }
 
 const RUN_LIST_LIMITS: [usize; 5] = [0, 1, 3, 5, 50];
-
-#[test]
-fn list_workflow_runs_for_repo_gives_what_it_gave_before() {
-    let conn = setup_db();
-    seed_runs_of_two_repos(&conn);
-    let list = |repo: &str, limit: usize| {
-        ids_of(&crate::workflow::list_workflow_runs_for_repo(&conn, repo, limit).unwrap())
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<String>>()
-    };
-    assert_eq!(
-        list("r1", 50),
-        [
-            "h-merged",
-            "k-worktree",
-            "j-both",
-            "i-repo",
-            "b-crossed",
-            "d-repo",
-            "c-worktree",
-            "g-both"
-        ]
-    );
-    let cases: Vec<(&str, usize)> = ["r1", "r2", "none"]
-        .into_iter()
-        .flat_map(|repo| RUN_LIST_LIMITS.map(|limit| (repo, limit)))
-        .collect();
-    let now: Vec<_> = cases.iter().map(|(r, l)| list(r, *l)).collect();
-    conn.execute_batch("DROP INDEX idx_workflow_runs_started;")
-        .unwrap();
-    for ((repo, limit), now) in cases.into_iter().zip(now) {
-        let before = ids_before_4348(
-            &conn,
-            "SELECT DISTINCT workflow_runs.* \
-             FROM workflow_runs \
-             LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id \
-             WHERE (workflow_runs.repo_id = :repo_id OR worktrees.repo_id = :repo_id) \
-               AND workflow_runs.dry_run = 0 \
-             ORDER BY workflow_runs.started_at DESC LIMIT :limit",
-            rusqlite::named_params! { ":repo_id": repo, ":limit": limit as i64 },
-        );
-        assert_eq!(now, before, "{repo}, limit {limit}");
-    }
-}
 
 // ── list_active_workflow_runs ────────────────────────────────────────────
 
@@ -2809,40 +2674,6 @@ fn test_get_fan_out_items_with_status_filter() {
     assert!(none_match.is_empty());
 }
 
-/// Covers [`fan_out::get_fan_out_items_for_steps`] — empty input shortcut and
-/// the multi-step IN-clause / grouping path.
-#[test]
-fn test_get_fan_out_items_for_steps_groups_by_step_run_id() {
-    let conn = setup_db();
-
-    let run = create_worktree_run(&conn, "w1");
-    let step_a =
-        crate::workflow::insert_step(&conn, &run.id, "fan-a", "actor", false, 0, 0).unwrap();
-    let step_b =
-        crate::workflow::insert_step(&conn, &run.id, "fan-b", "actor", false, 1, 0).unwrap();
-    let step_c =
-        crate::workflow::insert_step(&conn, &run.id, "fan-c", "actor", false, 2, 0).unwrap();
-    crate::workflow::insert_fan_out_item(&conn, &step_a, "ticket", "a1", "TICKET-A1").unwrap();
-    crate::workflow::insert_fan_out_item(&conn, &step_a, "ticket", "a2", "TICKET-A2").unwrap();
-    crate::workflow::insert_fan_out_item(&conn, &step_b, "ticket", "b1", "TICKET-B1").unwrap();
-
-    // Empty input shortcut — no DB query, empty map.
-    let empty = crate::workflow::get_fan_out_items_for_steps(&conn, &[]).unwrap();
-    assert!(empty.is_empty());
-
-    // Multi-step query: items grouped by step_run_id; step_c (no items) is absent.
-    let map =
-        crate::workflow::get_fan_out_items_for_steps(&conn, &[&step_a, &step_b, &step_c]).unwrap();
-    assert_eq!(map.len(), 2);
-    assert_eq!(map[&step_a].len(), 2);
-    assert_eq!(map[&step_b].len(), 1);
-    assert!(!map.contains_key(&step_c));
-
-    // Items inside each group preserve insert order (ORDER BY step_run_id, id ASC).
-    assert_eq!(map[&step_a][0].item_id, "a1");
-    assert_eq!(map[&step_a][1].item_id, "a2");
-}
-
 // ── get_workflow_spike_baseline ────────────────────────────────────────────
 
 #[test]
@@ -3493,8 +3324,9 @@ fn test_set_dismissed_marks_run_dismissed() {
 
     crate::workflow::set_dismissed(&conn, &run.id, true).unwrap();
 
-    let updated = crate::workflow::list_workflow_runs_for_repo(&conn, "r1", 50).unwrap();
-    let found = updated.iter().find(|r| r.id == run.id).unwrap();
+    let found = crate::workflow::get_workflow_run(&conn, &run.id)
+        .unwrap()
+        .unwrap();
     assert!(
         found.dismissed,
         "run should be dismissed after set_dismissed(true)"
@@ -3509,8 +3341,9 @@ fn test_set_dismissed_can_undismiss() {
     crate::workflow::set_dismissed(&conn, &run.id, true).unwrap();
     crate::workflow::set_dismissed(&conn, &run.id, false).unwrap();
 
-    let updated = crate::workflow::list_workflow_runs_for_repo(&conn, "r1", 50).unwrap();
-    let found = updated.iter().find(|r| r.id == run.id).unwrap();
+    let found = crate::workflow::get_workflow_run(&conn, &run.id)
+        .unwrap()
+        .unwrap();
     assert!(
         !found.dismissed,
         "run should not be dismissed after set_dismissed(false)"
@@ -3989,10 +3822,6 @@ fn test_dry_run_runs_hidden_from_display_lists() {
             crate::workflow::list_workflow_runs_by_repo_id(&conn, "r1", 50, 0).unwrap(),
         ),
         (
-            "list_workflow_runs_for_repo",
-            crate::workflow::list_workflow_runs_for_repo(&conn, "r1", 50).unwrap(),
-        ),
-        (
             "list_workflow_runs_paginated",
             crate::workflow::list_workflow_runs_paginated(&conn, "w1", 50, 0).unwrap(),
         ),
@@ -4039,10 +3868,6 @@ fn test_dry_run_runs_hidden_from_display_lists() {
             "list_workflow_runs_page",
             crate::workflow::list_workflow_runs_page(&conn, &page_filter(&[], false, 50, 0))
                 .unwrap(),
-        ),
-        (
-            "list_root_workflow_runs",
-            crate::workflow::list_root_workflow_runs(&conn, 50).unwrap(),
         ),
     ];
     for (name, runs) in &lists {

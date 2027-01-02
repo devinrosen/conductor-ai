@@ -29,7 +29,6 @@ pub mod jira_acli;
 pub(crate) mod jira_adf;
 pub mod keep_awake;
 pub mod milestones;
-pub mod models;
 pub mod needs_you;
 pub mod notify;
 pub mod pipeline;

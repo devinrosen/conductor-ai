@@ -10,7 +10,6 @@
             "close_as_fixed": "#/components/schemas/ActionKindCloseAsFixed",
             "dismiss": "#/components/schemas/ActionKindDismiss",
             "reject": "#/components/schemas/ActionKindReject",
-            "reply": "#/components/schemas/ActionKindReply",
             "retry": "#/components/schemas/ActionKindRetry",
             "start_anyway": "#/components/schemas/ActionKindStartAnyway"
           },
@@ -34,9 +33,6 @@
           },
           {
             "$ref": "#/components/schemas/ActionKindAnswerOnTicket"
-          },
-          {
-            "$ref": "#/components/schemas/ActionKindReply"
           },
           {
             "$ref": "#/components/schemas/ActionKindDismiss"
@@ -113,21 +109,6 @@
           "action": {
             "enum": [
               "reject"
-            ],
-            "type": "string"
-          }
-        },
-        "required": [
-          "action"
-        ],
-        "type": "object"
-      },
-      "ActionKindReply": {
-        "description": "Reply to an agent's question.",
-        "properties": {
-          "action": {
-            "enum": [
-              "reply"
             ],
             "type": "string"
           }
@@ -1928,7 +1909,7 @@
             "type": "array"
           },
           "code": {
-            "description": "What went wrong, for a program to decide by. A release may add codes.\n\nBy status, for an error that isn't one of the refusals below: 400, 413, 415 and 422\n`invalid_request`, 403 `forbidden`, 404 `not_found` (`no_such_route` for a path that\ndoesn't exist), 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501\n`not_configured` and 502 `upstream_failed`.\n\nA refused gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled,\nrefused or replaced) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being\ncancelled). A dismiss: `run_not_dismissable`. An answer to a Claude session's permission\nrequest, which only the session answers: `answered_in_session`. A `machine` key on a route\nthat changes something: `role_not_allowed`. The 401 of a server that has never had a key,\nfor any change and for a read from another machine: `server_has_no_key`. A removal of a\nrepo in use: `repo_in_use`. An add of a repo whose name or remote is registered:\n`repo_already_registered`; one that is being added: `repo_being_added`. A worktree delete:\n`worktree_in_use`, `worktree_has_work` or `worktree_already_removed`.",
+            "description": "What went wrong, for a program to decide by. A release may add codes.\n\nBy status, for an error that isn't one of the refusals below: 400, 413, 415 and 422\n`invalid_request`, 403 `forbidden`, 404 `not_found` (`no_such_route` for a path that\ndoesn't exist), 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501\n`not_configured` and 502 `upstream_failed`.\n\nA refused gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled,\nrefused or replaced) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being\ncancelled). A dismiss: `run_not_dismissable`. A `machine` key on a route that changes\nsomething: `role_not_allowed`. The 401 of a server that has never had a key,\nfor any change and for a read from another machine: `server_has_no_key`. A removal of a\nrepo in use: `repo_in_use`. An add of a repo whose name or remote is registered:\n`repo_already_registered`; one that is being added: `repo_being_added`. A worktree delete:\n`worktree_in_use`, `worktree_has_work` or `worktree_already_removed`.",
             "type": "string"
           },
           "error": {
@@ -3875,7 +3856,7 @@
         "description": "Every open person request, oldest first.",
         "properties": {
           "requests": {
-            "description": "Oldest `since` first; requests with the same `since` keep source order (run gates,\nqueue items, agent questions, script waits, held branches, failed runs outside the queue).\nClaimed requests are included, with `request.claim` set.",
+            "description": "Oldest `since` first; requests with the same `since` keep source order (run gates,\nqueue items, Claude sessions' permission requests, script waits, held branches, failed runs\noutside the queue).\nClaimed requests are included, with `request.claim` set.",
             "items": {
               "$ref": "#/components/schemas/NeedsYouEntry"
             },
@@ -4540,7 +4521,6 @@
             "not_ready": "#/components/schemas/PersonRequestKindNotReady",
             "permission": "#/components/schemas/PersonRequestKindPermission",
             "plan_decisions": "#/components/schemas/PersonRequestKindPlanDecisions",
-            "question": "#/components/schemas/PersonRequestKindQuestion",
             "release": "#/components/schemas/PersonRequestKindRelease",
             "review_pushback": "#/components/schemas/PersonRequestKindReviewPushback",
             "review_stopped": "#/components/schemas/PersonRequestKindReviewStopped",
@@ -4581,9 +4561,6 @@
           },
           {
             "$ref": "#/components/schemas/PersonRequestKindAlreadyFixed"
-          },
-          {
-            "$ref": "#/components/schemas/PersonRequestKindQuestion"
           },
           {
             "$ref": "#/components/schemas/PersonRequestKindBranchSuitesFailed"
@@ -4749,21 +4726,6 @@
           "kind": {
             "enum": [
               "plan_decisions"
-            ],
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind"
-        ],
-        "type": "object"
-      },
-      "PersonRequestKindQuestion": {
-        "description": "An agent asked a question.",
-        "properties": {
-          "kind": {
-            "enum": [
-              "question"
             ],
             "type": "string"
           }
@@ -9850,17 +9812,6 @@
         ],
         "type": "object"
       },
-      "SubmitFeedbackBody": {
-        "properties": {
-          "response": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "response"
-        ],
-        "type": "object"
-      },
       "TicketFlow": {
         "description": "The tickets filed and closed, as `GET /api/tickets/flow` returns them. An absent value is\n`null`, never a missing key.",
         "properties": {
@@ -10865,7 +10816,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "What a person is asked to answer about the run, as `GET /api/needs-you` reports it: its\noldest gate waiting for a person (with the queue item as subject when the run is a queue\nitem's), else the oldest pending agent question in its tree. `null` when there is none."
+                "description": "What a person is asked to answer about the run, as `GET /api/needs-you` reports it: its\noldest gate waiting for a person (with the queue item as subject when the run is a queue\nitem's), else the oldest pending permission request of a Claude session in its tree.\n`null` when there is none."
               },
               "stuck_signs": {
                 "description": "The signs that an agent step of the run, or of a child run, is stuck (#4090), the first\nseen first: `no_change` when a step meant to change files took\n`[agents] stuck_no_change_turns` turns and its worktree stayed the same. Each is seen once\nper step occurrence. A sign only warns; the run's status doesn't change for it. Left out\nwhen there is none.",
@@ -11707,7 +11658,7 @@
     },
     "/api/agent/runs/{id}/feedback": {
       "get": {
-        "description": "An unknown run ID gives an empty list.",
+        "description": "They are a Claude session's permission requests, and the questions agents asked before 0.56.0.\nAn unknown run ID gives an empty list.",
         "operationId": "get_agent_run_feedback_by_run_id",
         "parameters": [
           {
@@ -11745,7 +11696,7 @@
             "description": "Internal error"
           }
         },
-        "summary": "List the questions an agent run has asked, with their answers.",
+        "summary": "List an agent run's feedback requests, with their answers.",
         "tags": [
           "agents"
         ],
@@ -11874,7 +11825,7 @@
     },
     "/api/events": {
       "get": {
-        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`,\n`queue_changed`, `pools_changed`, `milestones_changed`, `idle_changed`, `repos_changed` and\n`worktrees_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.\n\n`milestones_changed` says when to fetch `/api/milestones` again: a sync with GitHub found\nsomething else than was stored, a repo's sync error appeared, changed or went away, or a repo\nwas synced for the first time.\n\n`idle_changed` says when to fetch `/api/idle` again: an idle spell began or ended, in this\nserver or in another process. It has no details, and isn't sent when only the reason changes\ninside a spell.\n\n`repos_changed` says when to fetch `/api/repos` and `/api/repos/adding` again: a repo was\nadded or removed, or an add started or failed. It has no details.\n\n`worktrees_changed` says when to fetch a repo's worktrees again: a worktree was created,\ndeleted or cleaned up, in this server or in another process. It has no details.\n\n`workflow_run_status_changed` carries `run_id`, `worktree_id`, `status` and\n`releases_milestone`, the milestone the run releases as the run's own field has it (`{repo,\nnumber, title}`): `null` for every run but a top-level, non-dry `release` run whose repo has an\nopen milestone of its version.\n\n`workflow_step_progress` says that a running script step reported other progress: `run_id`,\n`step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.\nA step sends at most one every 2 seconds, with the newest progress, so the last one before it\nends may be missing. New output without new progress sends none, and progress alone never sends\n`queue_changed`.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.\n\nA stream opened with a key ends within a minute after that key is revoked; the next connection\ngets the 401.",
+        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `workflow_run_status_changed`, `workflow_step_status_changed`,\n`workflow_step_progress`, `workflow_gate_waiting`, `agent_step`, `queue_changed`,\n`pools_changed`, `milestones_changed`, `idle_changed`, `repos_changed` and\n`worktrees_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `permission` for feedback: a\nClaude session's permission request). A gate that waits on a resource (`pr_checks`,\n`quality_gate`) has a `null` `kind`: nobody is asked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.\n\n`milestones_changed` says when to fetch `/api/milestones` again: a sync with GitHub found\nsomething else than was stored, a repo's sync error appeared, changed or went away, or a repo\nwas synced for the first time.\n\n`idle_changed` says when to fetch `/api/idle` again: an idle spell began or ended, in this\nserver or in another process. It has no details, and isn't sent when only the reason changes\ninside a spell.\n\n`repos_changed` says when to fetch `/api/repos` and `/api/repos/adding` again: a repo was\nadded or removed, or an add started or failed. It has no details.\n\n`worktrees_changed` says when to fetch a repo's worktrees again: a worktree was created,\ndeleted or cleaned up, in this server or in another process. It has no details.\n\n`workflow_run_status_changed` carries `run_id`, `worktree_id`, `status` and\n`releases_milestone`, the milestone the run releases as the run's own field has it (`{repo,\nnumber, title}`): `null` for every run but a top-level, non-dry `release` run whose repo has an\nopen milestone of its version.\n\n`workflow_step_progress` says that a running script step reported other progress: `run_id`,\n`step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.\nA step sends at most one every 2 seconds, with the newest progress, so the last one before it\nends may be missing. New output without new progress sends none, and progress alone never sends\n`queue_changed`.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.\n\nA stream opened with a key ends within a minute after that key is revoked; the next connection\ngets the 401.",
         "operationId": "event_stream",
         "responses": {
           "200": {
@@ -12133,7 +12084,7 @@
     },
     "/api/needs-you": {
       "get": {
-        "description": "The same requests the wait model collects: gates on runs outside the queue that wait for a\nperson, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or\nalready fixed), agent questions, Claude sessions' permission requests (kind `permission`, with\nno actions: only the session answers one), and runs outside the queue that failed. Requests\nwith the same `since` keep that order.\n\nA failed run outside the queue has the kind `failed` and a `run` subject. It is a top-level run\nthat failed, stopped or needs a resume and ended in the last 2 days. It isn't listed when a\nnewer top-level run exists in its worktree (whatever that run's status), when it was dismissed,\nwhen a person rejected its gate, when it refused on purpose or waits for a usage reset, or when\nit belongs to an open queue item or a base branch's device suites. Its action `dismiss` is\n`POST /api/workflows/runs/{id}/dismiss`. `about.run_error` says why the run in `about.run_id`\nfailed, for every request.\n\nClaimed requests are included, with `request.claim` set. Each `about` field is `null` when\nthe server doesn't know it. `handling` says whether an agent is handling the request, and\nuntil when (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. A request in an\nagent's hands stays in the list. The route reads the database only. The `queue_changed`,\n`workflow_gate_waiting` and `feedback_requested` events on `/api/events` say when to fetch\nit again.",
+        "description": "The same requests the wait model collects: gates on runs outside the queue that wait for a\nperson, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or\nalready fixed), Claude sessions' permission requests (kind `permission`, with no actions:\nonly the session answers one), and runs outside the queue that failed. Requests\nwith the same `since` keep that order.\n\nA failed run outside the queue has the kind `failed` and a `run` subject. It is a top-level run\nthat failed, stopped or needs a resume and ended in the last 2 days. It isn't listed when a\nnewer top-level run exists in its worktree (whatever that run's status), when it was dismissed,\nwhen a person rejected its gate, when it refused on purpose or waits for a usage reset, or when\nit belongs to an open queue item or a base branch's device suites. Its action `dismiss` is\n`POST /api/workflows/runs/{id}/dismiss`. `about.run_error` says why the run in `about.run_id`\nfailed, for every request.\n\nClaimed requests are included, with `request.claim` set. Each `about` field is `null` when\nthe server doesn't know it. `handling` says whether an agent is handling the request, and\nuntil when (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. A request in an\nagent's hands stays in the list. The route reads the database only. The `queue_changed`,\n`workflow_gate_waiting` and `feedback_requested` events on `/api/events` say when to fetch\nit again.",
         "operationId": "get_needs_you",
         "responses": {
           "200": {
@@ -17837,130 +17788,6 @@
           "worktrees"
         ],
         "x-role": "machine"
-      }
-    },
-    "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond": {
-      "post": {
-        "description": "A Claude session's permission request is refused with a 409 `answered_in_session`, and\nnothing changes: only the session answers it.",
-        "operationId": "submit_feedback",
-        "parameters": [
-          {
-            "description": "Worktree ID",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Feedback request ID",
-            "in": "path",
-            "name": "feedback_id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SubmitFeedbackBody"
-              }
-            }
-          },
-          "description": "Feedback response",
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FeedbackRequest"
-                }
-              }
-            },
-            "description": "Updated feedback request"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "The feedback request belongs to another worktree, or the body is not valid JSON"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "A `machine` key (`role_not_allowed`)"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Feedback request not found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "The request is a Claude session's permission request, which only the session answers: `answered_in_session`. Nothing was changed."
-          },
-          "415": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "The request has no JSON `Content-Type`"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "The JSON body lacks a field, or has one of the wrong type"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "The feedback request is no longer pending, or an internal error"
-          }
-        },
-        "summary": "Answer an agent's pending question, which resumes the agent.",
-        "tags": [
-          "agents"
-        ],
-        "x-role": "person"
       }
     },
     "/api/worktrees/{id}/removal": {
