@@ -592,7 +592,7 @@ pub enum WorktreeCheck {
 }
 
 /// What [`prepare_release_worktree`] gives.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ReleaseWorktree {
     Ready(Worktree),
     /// The worktree exists but can't be used; nothing in it was touched.
