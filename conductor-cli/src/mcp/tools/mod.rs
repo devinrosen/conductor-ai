@@ -48,6 +48,16 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
     "conductor_list_templates",
 ];
 
+/// The description of the `server` argument of the tools that read another machine: the rules
+/// every one shares, then the `extra` sentences of that tool.
+fn server_arg_description(extra: &str) -> String {
+    format!(
+        "Ask another machine's conductor server instead, by its name in `conductor server \
+         remote list`; only a person adds one.{extra} An error starts with `remote_unavailable` \
+         when it didn't answer, or with `remote_key_refused`"
+    )
+}
+
 /// Tools that mutate state, run workflows, or shell out to the network. Timing
 /// these out would report failure for work that is still in progress.
 #[cfg(test)]
@@ -950,6 +960,18 @@ fn all_tools() -> Vec<Tool> {
                     "brief",
                     "boolean",
                     "One short object per unfinished item instead of every field (default false)",
+                    false,
+                ),
+                (
+                    "server",
+                    "string",
+                    server_arg_description(
+                        " The answer has the same form without `agent_may`, `agent_handling`, \
+                         `branch_suites` and `finished_hidden`. That server sends only \
+                         unfinished items, so `all` can't go with it, and `repo` is matched by \
+                         name. Its queue can only be read from here",
+                    )
+                    .as_str(),
                     false,
                 ),
             ]),
@@ -1944,8 +1966,14 @@ fn all_tools() -> Vec<Tool> {
              `conductor_queue_approve`, `conductor_queue_retry` or \
              `conductor_submit_agent_feedback`; a failed run outside the queue with \
              `conductor_resume_run` (when its `retry` action has the option `resume`), \
-             `conductor_run_workflow` or `conductor_dismiss_run`, which takes it off this list.",
-            schema(&[]),
+             `conductor_run_workflow` or `conductor_dismiss_run`, which takes it off this list. \
+             With `server` it reads another machine's requests, which none of these tools can \
+             answer: tell the owner.",
+            schema(&[(
+                "server",
+                server_arg_description("").as_str(),
+                false,
+            )]),
         ),
         Tool::new(
             "conductor_plan",
@@ -2417,7 +2445,7 @@ pub(super) fn dispatch_tool(
         "conductor_get_step_log" => runs::tool_get_step_log(conductor, args),
         "conductor_run_stats" => runs::tool_run_stats(conductor, args),
         "conductor_usage" => runs::tool_usage(conductor),
-        "conductor_needs_you" => needs_you::tool_needs_you(conductor),
+        "conductor_needs_you" => needs_you::tool_needs_you(conductor, args),
         "conductor_plan" => plan::tool_plan(conductor, args),
         "conductor_queue_status" => queue::tool_queue_status(conductor, args),
         "conductor_queue_wait" => queue::tool_queue_wait(conductor, args, progress),

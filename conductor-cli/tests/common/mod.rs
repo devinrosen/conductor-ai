@@ -645,3 +645,63 @@ pub mod server {
         line.split(' ').nth(1).unwrap_or_default().to_string()
     }
 }
+
+/// A plain HTTP server that answers what the test says, for what a real one never answers.
+pub mod scripted {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// It listens until the test process ends.
+    pub struct Scripted {
+        pub port: u16,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Scripted {
+        /// Answer each request with what `answer` gives for its path: a whole response.
+        pub fn start(answer: impl Fn(&str) -> String + Send + 'static) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let head: Vec<String> = BufReader::new(&stream)
+                        .lines()
+                        .map_while(Result::ok)
+                        .take_while(|line| !line.is_empty())
+                        .collect();
+                    // Also a connection that sends nothing counts.
+                    seen.lock().unwrap().push(head.join("\n"));
+                    let path = head.first().and_then(|line| line.split(' ').nth(1));
+                    let _ = stream.write_all(answer(path.unwrap_or_default()).as_bytes());
+                }
+            });
+            Scripted { port, requests }
+        }
+
+        /// The head of each request so far, one connection each.
+        pub fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    /// A 200 with the JSON `body`.
+    pub fn json_answer(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// A 302 to `location`.
+    pub fn redirect_to(location: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        )
+    }
+}

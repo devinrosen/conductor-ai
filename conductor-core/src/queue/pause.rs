@@ -68,9 +68,12 @@ impl QueuePause {
 
     /// Whether the pause leaves `item` out (`--except`, #3911).
     pub fn excepts(&self, item: &super::QueueItem) -> bool {
-        self.except
-            .iter()
-            .any(|spec| names_ticket(spec, &item.label()))
+        self.excepts_label(&item.label())
+    }
+
+    /// [`Self::excepts`] for the item labelled `label` (`repo#N`).
+    pub(super) fn excepts_label(&self, label: &str) -> bool {
+        self.except.iter().any(|spec| names_ticket(spec, label))
     }
 
     /// This pause as runkon stores it.

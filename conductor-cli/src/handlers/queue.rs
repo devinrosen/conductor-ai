@@ -13,9 +13,10 @@ use conductor_core::queue::outside::{self, ServeEnd};
 use conductor_core::queue::runkon::{run_loop, LoopEnd};
 use conductor_core::queue::runner;
 use conductor_core::queue::{
-    self, AddIo, AddReport, AddRequest, AddSource, GhMergeLookup, NeedsPerson, ParkKind,
-    QueueState, RunnerStatus, StatusEntry,
+    self, AddIo, AddReport, AddRequest, AddSource, GhMergeLookup, RowTone, RunnerStatus,
+    StatusEntry, StatusRow,
 };
+use conductor_core::server_remotes::RemoteQueueText;
 use conductor_core::tickets::LiveFetch;
 use conductor_core::usage::ClaudeProber;
 
@@ -147,6 +148,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             base,
             open,
             brief,
+            server: _,
         } => {
             let filter = queue::StatusFilter {
                 repos: repo,
@@ -672,11 +674,7 @@ pub(crate) fn render_status(
         let status = view.json_for_read(conn, config, entries, runner, mode, now)?;
         return Ok(format!("{}\n", serde_json::to_string_pretty(&status)?));
     }
-    let mut out = format!(
-        "{}\nWatch mode: {}\n",
-        render_runner(runner, now),
-        mode.line()
-    );
+    let mut out = status_header(runner, Some(mode.line()), now);
     if request.brief {
         let hidden = view.keep(&mut entries);
         out.push_str(&render_brief_text(&entries, hidden, painter, now));
@@ -720,34 +718,41 @@ pub(crate) fn render_brief_text(
     painter: Painter,
     now: DateTime<Utc>,
 ) -> String {
-    let mut lines: Vec<String> = entries
+    let rows: Vec<StatusRow> = entries
         .iter()
         .filter(|e| !e.item.state.is_finished())
-        .map(|e| {
-            let brief = queue::BriefItem::of(e, now);
-            let (label, style) = state_label(e, now);
-            format!(
-                "{:<4} {:<22} {} {:<24} {}",
-                e.item.position,
-                truncate_str(&brief.ticket, 22),
-                // Padded before it is painted, so the codes don't count toward the width.
-                painter.paint(&format!("{label:<9}"), style),
-                brief.step_text(),
-                brief.reason.as_deref().unwrap_or("-")
-            )
-            .trim_end()
-            .to_string()
-        })
+        .map(|e| StatusRow::of_entry(e, None, now))
         .collect();
-    if lines.is_empty() {
-        lines.push("No unfinished items in the queue.".to_string());
-    }
+    let mut lines = brief_lines(&rows, painter);
     match hidden {
         0 => {}
         1 => lines.push("1 finished item left out".to_string()),
         n => lines.push(format!("{n} finished items left out")),
     }
     lines.join("\n")
+}
+
+/// The line of each of the unfinished `rows` in the brief form, or one that says there is none.
+fn brief_lines(rows: &[StatusRow], painter: Painter) -> Vec<String> {
+    if rows.is_empty() {
+        return vec![NO_UNFINISHED.to_string()];
+    }
+    rows.iter()
+        .map(|row| {
+            let brief = &row.brief;
+            format!(
+                "{:<4} {:<22} {} {:<24} {}",
+                row.position,
+                truncate_str(&brief.ticket, 22),
+                // Padded before it is painted, so the codes don't count toward the width.
+                painter.paint(&format!("{:<9}", brief.state), tone_style(row.tone)),
+                brief.step_text(),
+                brief.reason.as_deref().unwrap_or("-")
+            )
+            .trim_end()
+            .to_string()
+        })
+        .collect()
 }
 
 /// The runner's lines above the status table.
@@ -945,51 +950,15 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
     lines.join("\n")
 }
 
-/// The STATE column: the state, or for a stored `parked` what it means: `failed`, `sign-off`
-/// (`queue approve` gives it), `waiting` behind an item it depends on or while it is being
-/// fixed, `already-fixed` (a person confirms it with `queue retry --close-as-fixed`), or `held`
-/// (a person merges its PR, `[[queue.hold_merge]]`, #3920; muted, it needs nothing). The style
-/// goes with it.
-fn state_label(e: &StatusEntry, now: DateTime<Utc>) -> (&'static str, Style) {
-    let shown = e.shown_state_at(now);
-    // The color follows `needs_person` first (#3867), which follows the item's person request
-    // (#3924): an open person gate or an already-fixed item to confirm is yellow, a failure or a
-    // sign-off red. Anything else only waits or is in progress.
-    let style = if let Some(reason) = e.needs_person_reason() {
-        match reason {
-            NeedsPerson::Gate
-            | NeedsPerson::AlreadyFixed
-            | NeedsPerson::NotReady
-            | NeedsPerson::ScriptWait => color::WAITING_FOR_PERSON,
-            NeedsPerson::Failure | NeedsPerson::SignOff => color::ATTENTION,
-        }
-    } else if shown == QueueState::Ready.as_str() {
-        // Also a `gated` item whose answered gate waits for a free slot, until the runner's next
-        // poll makes it `running` (#4226).
-        color::DEFAULT
-    } else if e.run_lag().is_some() {
-        // Its run ended or went on: nothing is in progress until the runner catches up (#3951).
-        color::MUTED
-    } else {
-        match e.item.state {
-            // A prepared PR waits for its turn in the merge lane, as an approved one waits to
-            // prepare (#4217).
-            QueueState::Approved | QueueState::Prepared | QueueState::Ready => color::DEFAULT,
-            // A gate conductor decides itself (`pr_checks`, `quality_gate`): it is working on it.
-            QueueState::Gated
-            | QueueState::Preparing
-            | QueueState::Merging
-            | QueueState::Running => color::ACTIVE,
-            QueueState::Parked
-            | QueueState::Failed
-            | QueueState::Pending
-            | QueueState::Merged
-            | QueueState::Closed
-            | QueueState::HandedOff
-            | QueueState::Cancelled => color::MUTED,
-        }
-    };
-    (shown, style)
+/// The color of the STATE column for a row's tone.
+fn tone_style(tone: RowTone) -> Style {
+    match tone {
+        RowTone::Attention => color::ATTENTION,
+        RowTone::WaitingForPerson => color::WAITING_FOR_PERSON,
+        RowTone::Active => color::ACTIVE,
+        RowTone::Plain => color::DEFAULT,
+        RowTone::Muted => color::MUTED,
+    }
 }
 
 /// The line that says how many finished items the table leaves out.
@@ -999,6 +968,8 @@ fn hidden_line(hidden: usize) -> String {
         n => format!("{n} finished items hidden (use --all to show them)"),
     }
 }
+
+const NO_UNFINISHED: &str = "No unfinished items in the queue.";
 
 /// How many lines of a held ticket's questions `queue status` shows under its row.
 const QUESTION_LINES: usize = 4;
@@ -1027,91 +998,122 @@ pub(crate) fn render_status_text_with(
     let hidden = entries.len() - shown.len();
     if shown.is_empty() {
         let count = hidden_line(hidden);
-        return format!("No unfinished items in the queue.\n{count}");
+        return format!("{NO_UNFINISHED}\n{count}");
     }
-    let mut out = format!(
-        "{:<4} {:<22} {:<30} {:<9} {:<16} {:<10} {:<8} {}\n",
-        "POS", "TICKET", "TITLE", "STATE", "BASE", "RUN", "PR", "WAITS ON"
-    );
-    for e in shown {
-        let i = &e.item;
-        // A merging item shows its merge run, and a preparing one (or one gated during prepare)
-        // its `prepare-merge` run (#4217), not the ticket run it came from.
-        let run = match i.state {
-            QueueState::Merging => i.merge_run_id.as_deref().or(i.workflow_run_id.as_deref()),
-            QueueState::Preparing | QueueState::Gated => i.gated_run_id(),
-            _ => i.workflow_run_id.as_deref(),
-        }
-        .map(|r| r.chars().take(8).collect::<String>())
-        .unwrap_or_else(|| "-".into());
-        let pr = i
-            .pr_number
-            .map(|n| format!("#{n}"))
-            .unwrap_or_else(|| "-".into());
-        // The same text as the item's `display.detail` in the JSON (#4264).
-        let mut waits = queue::display::waits_on(e).unwrap_or_else(|| "-".into());
-        if agent_may.get(&i.id).is_some_and(|may| !may.allowed) {
-            waits.push_str(" (a person's)");
-        }
-        let (label, style) = state_label(e, Utc::now());
-        out.push_str(&format!(
-            "{:<4} {:<22} {:<30} {} {:<16} {:<10} {:<8} {}\n",
-            i.position,
-            truncate_str(&i.label(), 22),
-            truncate_str(&i.ticket_title, 30),
-            // Padded before it is painted, so the codes don't count toward the width.
-            painter.paint(&format!("{label:<9}"), style),
-            truncate_str(&i.base_branch, 16),
-            run,
-            pr,
-            waits
-        ));
-        for warning in &e.blocker_warnings {
-            out.push_str(&format!("     Warning: {warning}\n"));
-        }
-        // A sign that an agent step of its runs is stuck (#4090): a warning, not a state.
-        for sign in e.stuck_signs.iter().filter(|_| !i.state.is_finished()) {
-            out.push_str(&format!(
-                "     Stuck: {}\n",
-                truncate_str(&sign.describe(), 110)
-            ));
-        }
-        // A ticket moved to another milestone while queued (#3819): flagged, not moved.
-        if let Some(milestone) = i.milestone_mismatch.as_deref() {
-            out.push_str(&format!(
-                "     Warning: the ticket is now in milestone {milestone}, but its item still \
-                 targets {}; remove and add it again if the move was meant\n",
-                i.base_branch
-            ));
-        }
-        // Why an unfinished item is prepared again (#4351).
-        let sent_back = i.sent_back_text().filter(|_| !i.state.is_finished());
-        if let Some(line) = sent_back {
-            out.push_str(&format!("     {}\n", truncate_str(&line, 110)));
-        }
-        // A held ticket's questions, a few lines under its row.
-        if label == ParkKind::NotReady.as_str() && i.start_holds.is_empty() {
-            if let Some(questions) = i.check.as_ref().and_then(|c| c.questions.as_deref()) {
-                let lines: Vec<&str> =
-                    conductor_core::queue::check::question_lines(questions).collect();
-                for line in lines.iter().take(QUESTION_LINES) {
-                    out.push_str(&format!("     {}\n", truncate_str(line, 110)));
-                }
-                if lines.len() > QUESTION_LINES {
-                    out.push_str(&format!(
-                        "     ... {} more lines (`conductor queue status --json` has them all)\n",
-                        lines.len() - QUESTION_LINES
-                    ));
-                }
-            }
-        }
-    }
-    let mut out = out.trim_end().to_string();
+    let now = Utc::now();
+    let rows = shown.into_iter().map(|e| {
+        let persons = agent_may.get(&e.item.id).is_some_and(|may| !may.allowed);
+        (StatusRow::of_entry(e, None, now), persons)
+    });
+    let mut out = render_table(rows, painter);
     if hidden > 0 {
         out.push('\n');
         out.push_str(&hidden_line(hidden));
     }
     out
+}
+
+/// The table of `rows`, each with whether only a person may answer it now, and the lines under
+/// its rows.
+fn render_table(rows: impl Iterator<Item = (StatusRow, bool)>, painter: Painter) -> String {
+    let mut out = format!(
+        "{:<4} {:<22} {:<30} {:<9} {:<16} {:<10} {:<8} {}\n",
+        "POS", "TICKET", "TITLE", "STATE", "BASE", "RUN", "PR", "WAITS ON"
+    );
+    for (row, persons) in rows {
+        let item = &row.brief;
+        let run = match &row.run {
+            Some(run) => run.chars().take(8).collect::<String>(),
+            None => "-".into(),
+        };
+        let pr = item.pr.map_or_else(|| "-".into(), |n| format!("#{n}"));
+        // The same text as the item's `display.detail` in the JSON (#4264).
+        let mut waits = row.waits_on.clone().unwrap_or_else(|| "-".into());
+        if persons {
+            waits.push_str(" (a person's)");
+        }
+        out.push_str(&format!(
+            "{:<4} {:<22} {:<30} {} {:<16} {:<10} {:<8} {}\n",
+            row.position,
+            truncate_str(&item.ticket, 22),
+            truncate_str(&row.title, 30),
+            // Padded before it is painted, so the codes don't count toward the width.
+            painter.paint(&format!("{:<9}", item.state), tone_style(row.tone)),
+            truncate_str(&item.base_branch, 16),
+            run,
+            pr,
+            waits
+        ));
+        for warning in &row.blocker_warnings {
+            out.push_str(&format!("     Warning: {warning}\n"));
+        }
+        // A sign that an agent step of its runs is stuck (#4090): a warning, not a state.
+        for sign in &row.stuck_signs {
+            out.push_str(&format!("     Stuck: {}\n", truncate_str(sign, 110)));
+        }
+        // A ticket moved to another milestone while queued (#3819): flagged, not moved.
+        if let Some(milestone) = &row.milestone_mismatch {
+            out.push_str(&format!(
+                "     Warning: the ticket is now in milestone {milestone}, but its item still \
+                 targets {}; remove and add it again if the move was meant\n",
+                item.base_branch
+            ));
+        }
+        // Why an unfinished item is prepared again (#4351).
+        if let Some(line) = &row.sent_back {
+            out.push_str(&format!("     {}\n", truncate_str(line, 110)));
+        }
+        // A held ticket's questions, a few lines under its row.
+        if let Some(questions) = &row.questions {
+            let lines: Vec<&str> = queue::check::question_lines(questions).collect();
+            for line in lines.iter().take(QUESTION_LINES) {
+                out.push_str(&format!("     {}\n", truncate_str(line, 110)));
+            }
+            if lines.len() > QUESTION_LINES {
+                out.push_str(&format!(
+                    "     ... {} more lines (`conductor queue status --json` has them all)\n",
+                    lines.len() - QUESTION_LINES
+                ));
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// What `conductor queue status --server` prints as text for another server's queue: as
+/// [`render_status`], without the device suites and the finished items, which aren't sent.
+pub(crate) fn render_remote_status(text: RemoteQueueText, brief: bool, painter: Painter) -> String {
+    let now = Utc::now();
+    let mut out = status_header(
+        &text.runner,
+        text.watch_mode.as_ref().map(|mode| mode.line()),
+        now,
+    );
+    let rows: Vec<StatusRow> = text.rows.into_iter().filter(|r| !r.finished).collect();
+    out.push_str(&unfinished_rows_text(rows, brief, painter));
+    out.push('\n');
+    out
+}
+
+/// The runner line, then the watch mode line when there is a `mode`: the top of `queue status`
+/// as text, whether the queue is this machine's or another server's.
+fn status_header(runner: &RunnerStatus, mode: Option<String>, now: DateTime<Utc>) -> String {
+    let mut out = format!("{}\n", render_runner(runner, now));
+    if let Some(mode) = mode {
+        out.push_str(&format!("Watch mode: {mode}\n"));
+    }
+    out
+}
+
+/// The unfinished `rows` as the brief lines or the table, or the line that says there is none.
+fn unfinished_rows_text(rows: Vec<StatusRow>, brief: bool, painter: Painter) -> String {
+    if brief {
+        brief_lines(&rows, painter).join("\n")
+    } else if rows.is_empty() {
+        NO_UNFINISHED.to_string()
+    } else {
+        render_table(rows.into_iter().map(|row| (row, false)), painter)
+    }
 }
 
 #[cfg(test)]
@@ -1121,7 +1123,7 @@ mod tests {
     use conductor_core::queue::pools::{LivePoolSize, PoolProcess};
     use conductor_core::queue::CheckState;
     use conductor_core::queue::{
-        BeingFixed, ItemSendBack, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction,
+        BeingFixed, ItemSendBack, ParkedFrom, QueueItem, QueueState, QueueStatusAfter, RetryAction,
         RetryOption, RetryPlan, SignOff, WaitingForMerge, WaitingForSlot,
     };
     use conductor_core::test_helpers::{

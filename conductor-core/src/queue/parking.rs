@@ -110,18 +110,84 @@ pub fn park_kind(item: &QueueItem) -> Option<ParkKind> {
 /// whatever the time: past it, the runner still owes the re-check, not a person. So is a failed
 /// item with a `transient_retry_at` [`ParkKind::TransientRetry`]: the runner owes its retry.
 pub fn park_kind_at(item: &QueueItem, now: DateTime<Utc>) -> Option<ParkKind> {
-    let kind = stored_park_kind(item);
-    let marked = item.being_fixed.as_ref().is_some_and(|b| b.counts_at(now));
-    if kind == Some(ParkKind::Failed) && marked {
-        return Some(ParkKind::BeingFixed);
+    ParkFacts {
+        being_fixed: item.being_fixed.as_ref().is_some_and(|b| b.counts_at(now)),
+        ..ParkFacts::stored(item)
     }
-    if kind == Some(ParkKind::Failed) && item.transient_retry_at.is_some() {
-        return Some(ParkKind::TransientRetry);
+    .kind()
+}
+
+/// What the kind of a park follows from, as plain facts: read from a [`QueueItem`], or from the
+/// JSON of an item of another server's queue ([`super::status_row`]), which has no such item.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ParkFacts {
+    pub(super) state: QueueState,
+    pub(super) sign_off: Option<SignOff>,
+    pub(super) parked_from: Option<ParkedFrom>,
+    /// Its check is [`CheckState::Held`].
+    pub(super) check_held: bool,
+    /// Its check has a `settling_until`.
+    pub(super) settling: bool,
+    /// It has `start_holds`.
+    pub(super) start_held: bool,
+    pub(super) already_fixed: bool,
+    /// Its parked reason is a merge hold's ([`is_merge_hold`]).
+    pub(super) merge_hold: bool,
+    /// Its being-fixed mark counts now.
+    pub(super) being_fixed: bool,
+    /// The runner retries its merge itself.
+    pub(super) transient_retry: bool,
+}
+
+impl ParkFacts {
+    /// The facts of `item` that need no clock: without its being-fixed mark.
+    fn stored(item: &QueueItem) -> Self {
+        ParkFacts {
+            state: item.state,
+            sign_off: item.sign_off,
+            parked_from: item.parked_from,
+            check_held: item.check_state() == Some(CheckState::Held),
+            settling: is_settling(item),
+            start_held: !item.start_holds.is_empty(),
+            already_fixed: item.already_fixed.is_some(),
+            merge_hold: item.parked_reason.as_deref().is_some_and(is_merge_hold),
+            being_fixed: false,
+            transient_retry: item.transient_retry_at.is_some(),
+        }
     }
-    if kind == Some(ParkKind::NotReady) && is_settling(item) {
-        return Some(ParkKind::Settling);
+
+    /// The rule of [`park_kind_at`].
+    pub(super) fn kind(self) -> Option<ParkKind> {
+        match self.stored_kind() {
+            Some(ParkKind::Failed) if self.being_fixed => Some(ParkKind::BeingFixed),
+            Some(ParkKind::Failed) if self.transient_retry => Some(ParkKind::TransientRetry),
+            Some(ParkKind::NotReady) if self.settling => Some(ParkKind::Settling),
+            kind => kind,
+        }
     }
-    kind
+
+    /// The rule of [`stored_park_kind`].
+    fn stored_kind(self) -> Option<ParkKind> {
+        match (self.state, self.sign_off, self.parked_from) {
+            (QueueState::Failed, _, _) => Some(ParkKind::Failed),
+            (QueueState::Parked, _, Some(ParkedFrom::Run)) if self.check_held => {
+                Some(ParkKind::NotReady)
+            }
+            (QueueState::Parked, _, Some(ParkedFrom::Run)) if self.start_held => {
+                Some(ParkKind::StartHeld)
+            }
+            (QueueState::Parked, _, Some(ParkedFrom::Run)) if self.already_fixed => {
+                Some(ParkKind::AlreadyFixed)
+            }
+            (QueueState::Parked, Some(SignOff::Needed), _) => Some(ParkKind::SignOff),
+            (QueueState::Parked, _, Some(ParkedFrom::Dependency)) => Some(ParkKind::Waiting),
+            (QueueState::Parked, _, Some(ParkedFrom::Merge)) if self.merge_hold => {
+                Some(ParkKind::Held)
+            }
+            (QueueState::Parked, _, _) => Some(ParkKind::Failed),
+            _ => None,
+        }
+    }
 }
 
 /// Whether a person merges `item`'s PR: it is held for one (#3920) or handed off for one (#4076).
@@ -140,31 +206,12 @@ fn is_settling(item: &QueueItem) -> bool {
 
 /// [`park_kind`] without the being-fixed mark, so without the clock.
 pub(super) fn stored_park_kind(item: &QueueItem) -> Option<ParkKind> {
-    let held = item.check_state() == Some(CheckState::Held);
-    match (item.state, item.sign_off, item.parked_from) {
-        (QueueState::Failed, _, _) => Some(ParkKind::Failed),
-        (QueueState::Parked, _, Some(ParkedFrom::Run)) if held => Some(ParkKind::NotReady),
-        (QueueState::Parked, _, Some(ParkedFrom::Run)) if !item.start_holds.is_empty() => {
-            Some(ParkKind::StartHeld)
-        }
-        (QueueState::Parked, _, Some(ParkedFrom::Run)) if item.already_fixed.is_some() => {
-            Some(ParkKind::AlreadyFixed)
-        }
-        (QueueState::Parked, Some(SignOff::Needed), _) => Some(ParkKind::SignOff),
-        (QueueState::Parked, _, Some(ParkedFrom::Dependency)) => Some(ParkKind::Waiting),
-        (QueueState::Parked, _, Some(ParkedFrom::Merge)) if is_merge_hold(item) => {
-            Some(ParkKind::Held)
-        }
-        (QueueState::Parked, _, _) => Some(ParkKind::Failed),
-        _ => None,
-    }
+    ParkFacts::stored(item).stored_kind()
 }
 
-/// Whether a parked item's reason is a merge hold's ([`MERGE_HOLD_PREFIX`]).
-fn is_merge_hold(item: &QueueItem) -> bool {
-    item.parked_reason
-        .as_deref()
-        .is_some_and(|r| r.starts_with(MERGE_HOLD_PREFIX))
+/// Whether `reason`, a parked item's, is a merge hold's ([`MERGE_HOLD_PREFIX`]).
+pub(super) fn is_merge_hold(reason: &str) -> bool {
+    reason.starts_with(MERGE_HOLD_PREFIX)
 }
 
 /// The rule's reason of a held item: its parked reason without [`MERGE_HOLD_PREFIX`].

@@ -33,7 +33,7 @@ What conductor is now, and what that means for what gets built. It supersedes [V
 
 ## Several machines
 
-Each machine runs its own conductor: its own database, queue runner and Claude account, for the repos that live on it. Nothing is shared between machines. The Apple app talks to every machine's `conductor server run` and merges what it shows, sending each action to the machine that owns the item. A queue spanning machines, or pools on several machines, waits until work could run on any of them; today each repo belongs to one machine.
+Each machine runs its own conductor: its own database, queue runner and Claude account, for the repos that live on it. Nothing is shared between machines. The Apple app talks to every machine's `conductor server run` and merges what it shows, sending each action to the machine that owns the item. A conductor can also [read another machine's queue](user-guides/two-machines.md), with a key that changes nothing there. A queue spanning machines, or pools on several machines, waits until work could run on any of them; today each repo belongs to one machine.
 
 ## Library-first stays
 

@@ -177,14 +177,23 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // No `server` command but `run` and `key` opens the database: `token` reads and writes only
-    // the token file, and the others only the launchd agent. `run` installs its own tracing
-    // subscriber and starts the async runtime. So dispatch them all before tracing and the
+    // What only reads another server, or the list of them, needs no database here.
+    let about_remotes = handlers::remote::is_about_remotes(&cli.command);
+    if handlers::remote::needs_no_database(&cli.command) {
+        init_tracing_at("warn");
+        return exit_with_core_code(handlers::remote::handle_read(cli.command));
+    }
+
+    // No `server` command but `run`, `key` and `remote` opens the database: `token` reads and
+    // writes only the token file, and the others only the launchd agent. `run` installs its own
+    // tracing subscriber and starts the async runtime. So dispatch them all before tracing and the
     // database. `key` works on the `server_keys` table, so it takes the normal path below, where
     // the database is opened and migrated and an agent's refused `create` or `revoke` exits 74.
+    // So do `remote add` and `remote remove`, whose refusal is recorded there.
     if matches!(
         &cli.command,
-        Commands::Server { command } if !matches!(command, ServerCommands::Key { .. })
+        Commands::Server { command }
+            if !matches!(command, ServerCommands::Key { .. } | ServerCommands::Remote { .. })
     ) {
         let Commands::Server { command } = cli.command else {
             unreachable!()
@@ -230,6 +239,9 @@ fn main() -> Result<()> {
     if let (Err(e), Some(fd)) = (&result, notify_fd) {
         background::report_startup_error(fd, e);
     }
+    if about_remotes {
+        return exit_with_core_code(result);
+    }
     // An agent's call that a watch mode refused has its own exit code (#3999), and so do
     // `queue answer`'s refusal and its unfinished answer (#4519).
     if let Some(code) = result.as_ref().err().and_then(refusal_exit_code) {
@@ -260,6 +272,20 @@ fn refusal_exit_code(error: &anyhow::Error) -> Option<i32> {
         | ConductorError::QueueAnswerUnfinished(_)) => Some(e.exit_code()),
         _ => None,
     }
+}
+
+/// Print a core error and exit with its code ([`ConductorError::exit_code`]): what the commands
+/// about other servers do (#4809). Other commands exit 1 unless [`refusal_exit_code`] has a code.
+///
+/// [`ConductorError::exit_code`]: conductor_core::error::ConductorError::exit_code
+fn exit_with_core_code(result: Result<()>) -> Result<()> {
+    if let Err(error) = &result {
+        if let Some(core) = error.downcast_ref::<conductor_core::error::ConductorError>() {
+            eprintln!("Error: {error:#}");
+            std::process::exit(core.exit_code());
+        }
+    }
+    result
 }
 
 /// Whether this process wraps a command (`queue pool run`), whose output is its own.
@@ -373,7 +399,7 @@ fn run(cli: Cli) -> Result<()> {
             json,
             refresh,
         } => handlers::usage::handle_usage(&conductor.conn, &conductor.config, json, refresh)?,
-        Commands::NeedsYou { json } => {
+        Commands::NeedsYou { json, .. } => {
             handlers::needs_you::handle_needs_you(&conductor.conn, &conductor.config, json)?
         }
         Commands::Plan { repo, json } => {
@@ -389,6 +415,9 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Server {
             command: ServerCommands::Key { command },
         } => handlers::server::handle_key(command, &conductor.conn, &conductor.config)?,
+        Commands::Server {
+            command: ServerCommands::Remote { command },
+        } => handlers::remote::handle_change(command, &conductor.conn, &conductor.config)?,
         Commands::Server { .. } => unreachable!("server is dispatched in main()"),
         Commands::Web { .. } => unreachable!("web is refused in main()"),
         Commands::Github { .. } => unreachable!("github is dispatched in main()"),

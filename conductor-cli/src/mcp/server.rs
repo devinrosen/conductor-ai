@@ -17,9 +17,14 @@ const RUN_URI_PREFIX: &str = "conductor://run/";
 /// Upper bound for read-only DB tools: two `busy_timeout` waits (5s each).
 const READ_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Timeout for DB-only read tools (classified in `tools::READ_ONLY_TOOLS`).
-fn read_only_timeout(name: &str) -> Option<Duration> {
-    super::tools::is_read_only(name).then_some(READ_TOOL_TIMEOUT)
+/// Timeout for DB-only read tools (classified in `tools::READ_ONLY_TOOLS`). A call with `server`
+/// waits for another machine instead, and has a limit and an error of its own (#4809).
+fn read_only_timeout(
+    name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Duration> {
+    let local = crate::mcp::helpers::get_arg(args, "server").is_none();
+    (local && super::tools::is_read_only(name)).then_some(READ_TOOL_TIMEOUT)
 }
 
 /// Await a blocking tool task, returning a clear tool error if it exceeds `limit`.
@@ -182,7 +187,7 @@ impl ServerHandler for ConductorMcpServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let name = request.name.to_string();
         let args = request.arguments.unwrap_or_default();
-        let limit = read_only_timeout(&name);
+        let limit = read_only_timeout(&name, &args);
         let tool_name = name.clone();
 
         // Only the wait tools report progress. Clients abort a call that stays silent
@@ -347,17 +352,19 @@ mod tests {
 
     #[test]
     fn test_read_only_timeout_classification() {
-        assert_eq!(
-            read_only_timeout("conductor_list_runs"),
-            Some(READ_TOOL_TIMEOUT)
-        );
-        assert_eq!(read_only_timeout("conductor_get_run"), None);
+        let local = |name: &str| read_only_timeout(name, &serde_json::Map::new());
+        assert_eq!(local("conductor_list_runs"), Some(READ_TOOL_TIMEOUT));
+        assert_eq!(local("conductor_needs_you"), Some(READ_TOOL_TIMEOUT));
+        let mut of_server = serde_json::Map::new();
+        of_server.insert("server".into(), "studio".into());
+        assert_eq!(read_only_timeout("conductor_needs_you", &of_server), None);
+        assert_eq!(local("conductor_get_run"), None);
         // It runs git in a parked merge item's worktree (#4766), which isn't a database wait.
-        assert_eq!(read_only_timeout("conductor_queue_show"), None);
-        assert_eq!(read_only_timeout("conductor_queue_wait"), None);
-        assert_eq!(read_only_timeout("conductor_run_workflow"), None);
-        assert_eq!(read_only_timeout("conductor_create_worktree"), None);
-        assert_eq!(read_only_timeout("conductor_list_prs"), None);
+        assert_eq!(local("conductor_queue_show"), None);
+        assert_eq!(local("conductor_queue_wait"), None);
+        assert_eq!(local("conductor_run_workflow"), None);
+        assert_eq!(local("conductor_create_worktree"), None);
+        assert_eq!(local("conductor_list_prs"), None);
     }
 
     #[test]

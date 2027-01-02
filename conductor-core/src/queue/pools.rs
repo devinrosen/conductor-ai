@@ -81,7 +81,7 @@ pub struct WaiterRank {
 }
 
 /// A pool whose size was set live, for `queue status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LivePoolSize {
     /// The pool or pattern that was set, such as `agent` or `merge:*`.
@@ -96,7 +96,7 @@ pub struct LivePoolSize {
 }
 
 /// A command started with `conductor queue pool run` (#4153), for `queue status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PoolProcess {
     /// The pool, such as `simulator`.

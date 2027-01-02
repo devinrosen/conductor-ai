@@ -15,6 +15,7 @@ Commands:
   restart    Restart the launchd agent, and wait up to 30 seconds until the new server answers /health. When it doesn't, this fails with the end of its log
   token      Print the server's API token, creating it (~/.conductor/server-token, mode 0600) on first use. The server requires it as a bearer token on every route but /health
   key        Make, list and revoke the server's named keys: one for each device or machine
+  remote     Connect to other conductor servers, to read their queues from this machine
   help       Print this message or the help of the given subcommand(s)
 
 Options:
@@ -212,6 +213,89 @@ Usage: conductor server key revoke <NAME>
 Arguments:
   <NAME>
           The name of the key in use
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor server remote
+
+```text
+Connect to other conductor servers, to read their queues from this machine
+
+`queue status` and `needs-you` with `--server <name>` then ask that server, and so do the MCP tools `conductor_queue_status` and `conductor_needs_you`. Nothing can be changed there.
+
+The servers and their keys are kept in ~/.conductor/server-remotes.json, mode 0600.
+
+Usage: conductor server remote <COMMAND>
+
+Commands:
+  add     Connect to another conductor server with a machine key of it, which may only read
+  list    List the connected servers with their addresses and the names of their keys, never the keys. It asks none of them
+  remove  Forget a server and its key
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor server remote add
+
+```text
+Connect to another conductor server with a machine key of it, which may only read
+
+Make the key on the other machine with `conductor server key create <name> --role machine`. This command asks for it without showing it, or reads one line from stdin when that isn't a terminal. There is no option for it, so it doesn't end up in the shell's history.
+
+It asks the server whose key it is before it stores anything, and refuses a person key. The key is sent only to this address; a redirect isn't followed.
+
+Exits 27 for a name, address or key it doesn't accept, 36 when the server doesn't answer, 37 when it refuses the key, and 74 in an agent's shell (CLAUDECODE=1). It then stores nothing.
+
+Usage: conductor server remote add [OPTIONS] <NAME> <URL>
+
+Arguments:
+  <NAME>
+          The name to give it here: letters, digits, `-`, `_` and `.`
+
+  <URL>
+          Its address, such as https://studio.example.ts.net. Plain http only for this machine itself (localhost, 127.0.0.1)
+
+Options:
+      --replace
+          Overwrite the server of this name. The key is asked for again
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor server remote list
+
+```text
+List the connected servers with their addresses and the names of their keys, never the keys. It asks none of them
+
+Usage: conductor server remote list [OPTIONS]
+
+Options:
+      --json
+          Output JSON: `remotes`, each with `name`, `url` and `key_name`
+
+  -h, --help
+          Print help
+```
+
+## conductor server remote remove
+
+```text
+Forget a server and its key
+
+The key still works until it is revoked on that server. Exits 27 for an unknown name, and 74 in an agent's shell (CLAUDECODE=1).
+
+Usage: conductor server remote remove <NAME>
+
+Arguments:
+  <NAME>
+          The server's name
 
 Options:
   -h, --help
