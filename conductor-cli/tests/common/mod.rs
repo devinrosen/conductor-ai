@@ -540,7 +540,8 @@ pub mod server {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::Path;
-    use std::process::{Child, Stdio};
+    use std::process::{Child, ChildStderr, Stdio};
+    use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
 
     use super::{apply_fixed_env, conductor_cmd};
@@ -559,7 +560,8 @@ pub mod server {
     }
 
     /// Start `conductor server run` in `home`, with a config that doesn't ask Tailscale for host
-    /// names. Returns it and its port, once it listens.
+    /// names. Returns it and its port once it is the one that listens there, which may not be the
+    /// first port it tried.
     pub fn start_server(home: &Path) -> (Running, u16) {
         let config = "[server]\ntailscale_hosts = false\n";
         start_server_with(home, config, &[], Stdio::null())
@@ -584,33 +586,149 @@ pub mod server {
         env: &[(&str, &str)],
         stdout: Stdio,
     ) -> (Running, u16) {
+        start_server_at(home, config, extra_path, env, stdout, None)
+    }
+
+    /// How many ports [`start_server_at`] tries before it gives up.
+    const PORT_TRIES: usize = 5;
+
+    /// [`start_server_with_env`], trying `first_port` first when it is given. A port another
+    /// program took first makes it try another one, [`PORT_TRIES`] times at most. It returns only
+    /// once its own server holds the listening socket, and panics at once, with the status and
+    /// what the server wrote to stderr, when the server exits for another reason.
+    pub fn start_server_at(
+        home: &Path,
+        config: &str,
+        extra_path: &[&Path],
+        env: &[(&str, &str)],
+        stdout: Stdio,
+        first_port: Option<u16>,
+    ) -> (Running, u16) {
         std::fs::write(home.join("config.toml"), config).unwrap();
-        // Free when asked; the server binds it a moment later.
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut cmd = conductor_cmd(home);
-        let child = apply_fixed_env(&mut cmd, home, extra_path)
-            .args(["server", "run"])
-            .env("CONDUCTOR_PORT", port.to_string())
-            .envs(env.iter().copied())
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("start conductor server run");
-        let mut running = Running(child);
-        let deadline = Instant::now() + TIMEOUT;
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            if let Some(status) = running.0.try_wait().unwrap() {
-                panic!("conductor server run exited: {status}");
+        let mut stdout = Some(stdout);
+        let mut taken = Vec::new();
+        for attempt in 0..PORT_TRIES {
+            // Only a guess: another program can take it before the server binds it.
+            let port = match first_port.filter(|_| attempt == 0) {
+                Some(port) => port,
+                None => TcpListener::bind(("127.0.0.1", 0))
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port(),
+            };
+            // A later try's log goes nowhere: the test's `Stdio` can only be given once.
+            let out = stdout.take().unwrap_or_else(Stdio::null);
+            let mut cmd = conductor_cmd(home);
+            let mut child = apply_fixed_env(&mut cmd, home, extra_path)
+                .args(["server", "run"])
+                .env("CONDUCTOR_PORT", port.to_string())
+                .envs(env.iter().copied())
+                .stdin(Stdio::null())
+                .stdout(out)
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start conductor server run");
+            let lines = forward_stderr(child.stderr.take().unwrap());
+            let mut running = Running(child);
+            let pid = running.0.id();
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                if let Some(status) = running.0.try_wait().unwrap() {
+                    let stderr = collect(&lines);
+                    if stderr.contains("Address already in use") {
+                        taken.push(port);
+                        break;
+                    }
+                    panic!("conductor server run exited: {status}\n{stderr}");
+                }
+                if TcpStream::connect(("127.0.0.1", port)).is_ok() && owns_listener(pid, port) {
+                    return (running, port);
+                }
+                assert!(Instant::now() < deadline, "the server doesn't listen");
+                std::thread::sleep(Duration::from_millis(50));
             }
-            assert!(Instant::now() < deadline, "the server doesn't listen");
-            std::thread::sleep(Duration::from_millis(50));
         }
-        (running, port)
+        panic!("conductor server run found each port it tried taken: {taken:?}");
+    }
+
+    /// Copy each line of `stderr` to the test's stderr, and send it on the channel returned.
+    fn forward_stderr(stderr: ChildStderr) -> Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    }
+
+    /// The lines of an exited server's stderr. It waits a second at most for the pipe to end,
+    /// since a process the server started may still hold it open.
+    fn collect(lines: &Receiver<String>) -> String {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut text = String::new();
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match lines.recv_timeout(left) {
+                Ok(line) => {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+                Err(_) => break,
+            }
+        }
+        text
+    }
+
+    /// Whether the process `pid` itself holds the socket that listens on `port`, and not another
+    /// test's server that took the port first.
+    #[cfg(target_os = "linux")]
+    fn owns_listener(pid: u32, port: u16) -> bool {
+        let local = format!(":{port:04X}");
+        let mut inodes = Vec::new();
+        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            let Ok(text) = std::fs::read_to_string(table) else {
+                continue;
+            };
+            // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
+            for row in text.lines().skip(1) {
+                let fields: Vec<&str> = row.split_whitespace().collect();
+                if fields.len() > 9 && fields[1].ends_with(&local) && fields[3] == "0A" {
+                    inodes.push(format!("socket:[{}]", fields[9]));
+                }
+            }
+        }
+        if inodes.is_empty() {
+            return false;
+        }
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return false;
+        };
+        fds.filter_map(Result::ok)
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .any(|link| inodes.iter().any(|inode| link.as_os_str() == inode.as_str()))
+    }
+
+    /// Whether the process `pid` itself holds the socket that listens on `port`, and not another
+    /// test's server that took the port first.
+    #[cfg(target_os = "macos")]
+    fn owns_listener(pid: u32, port: u16) -> bool {
+        std::process::Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-p", &pid.to_string()])
+            .arg(format!("-iTCP:{port}"))
+            .args(["-sTCP:LISTEN", "-t"])
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+    }
+
+    /// Elsewhere the connect and a server that still runs have to do.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn owns_listener(_pid: u32, _port: u16) -> bool {
+        true
     }
 
     /// `method path` with `token`: a reader of the response's status line and what follows it.

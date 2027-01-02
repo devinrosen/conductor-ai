@@ -6,7 +6,6 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -300,11 +299,8 @@ fn add_stores_nothing_for_a_key_or_an_address_it_refuses() {
     let open = format!("http://127.0.0.1:{port}");
     refused(&open, machine, 27, "has no server key yet");
 
-    // Nothing listens on a port that was just free.
-    let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let url = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
-    refused(&url, machine, 36, "studio didn't answer");
+    // Nothing listens on port 1, and no test can start to during this one.
+    refused("http://127.0.0.1:1", machine, 36, "studio didn't answer");
 }
 
 #[test]
