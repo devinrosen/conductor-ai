@@ -241,7 +241,7 @@ fn conflict(body: ErrorResponse) -> Response {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
-            ApiError::Conflict(body) => return conflict(body),
+            ApiError::Conflict(body) => return conflict(*body),
             ApiError::Core(ConductorError::QueueRetryRefused(refusal)) => {
                 return retry_refusal_response(*refusal);
             }
