@@ -2,7 +2,6 @@
 flowchart LR
     subgraph UI["User Interface Layer"]
         U_CLI["CLI\nUser"]
-        U_TUI["TUI\nUser"]
         U_WEB["iPhone app\n(conductor server API)"]
     end
 
@@ -31,7 +30,7 @@ flowchart LR
         JIRA["jira-acli\n(ticket sync)"]
     end
 
-    U_CLI & U_TUI & U_WEB -->|"register / create / start"| Managers
+    U_CLI & U_WEB -->|"register / create / start"| Managers
 
     RM -->|"INSERT / SELECT / DELETE"| T_repos
     WM -->|"INSERT / SELECT / UPDATE"| T_wt
@@ -55,4 +54,4 @@ flowchart LR
     T_feedback --> AM
     T_wfruns --> WFM
 
-    Managers -->|"results / structs"| U_CLI & U_TUI & U_WEB
+    Managers -->|"results / structs"| U_CLI & U_WEB

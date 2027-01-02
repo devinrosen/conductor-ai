@@ -14,7 +14,7 @@
 2026-12-23T02:32:21.1383667Z [36;1mpkgs=()[0m
 2026-12-23T02:32:21.1383958Z [36;1mif [ "$CORE" = true ]; then pkgs+=(-p conductor-core); fi[0m
 2026-12-23T02:32:21.1384360Z [36;1mif [ "$CLI" = true ]; then pkgs+=(-p conductor-cli); fi[0m
-2026-12-23T02:32:21.1384900Z [36;1mif [ "$TUI" = true ]; then pkgs+=(-p conductor-tui); fi[0m
+2026-12-23T02:32:21.1384900Z [36;1mif [ "$SERVER" = true ]; then pkgs+=(-p conductor-server); fi[0m
 2026-12-23T02:32:21.1385267Z [36;1mif [ "$WEB" = true ]; then pkgs+=(-p conductor-web); fi[0m
 2026-12-23T02:32:21.1385631Z [36;1mif [ "$RUST" != true ] || [ ${#pkgs[@]} -eq 0 ]; then[0m
 2026-12-23T02:32:21.1386007Z [36;1m  echo "No crate tests to run for this change set."[0m
@@ -32,10 +32,10 @@
 2026-12-23T02:32:21.1415564Z   RUST: true
 2026-12-23T02:32:21.1415762Z   CORE: true
 2026-12-23T02:32:21.1415947Z   CLI: true
-2026-12-23T02:32:21.1416131Z   TUI: true
+2026-12-23T02:32:21.1416131Z   SERVER: true
 2026-12-23T02:32:21.1416312Z   WEB: true
 2026-12-23T02:32:21.1416496Z ##[endgroup]
-2026-12-23T02:32:21.1858817Z cargo nextest archive -p conductor-core -p conductor-cli -p conductor-tui -p conductor-web
+2026-12-23T02:32:21.1858817Z cargo nextest archive -p conductor-core -p conductor-cli -p conductor-server -p conductor-web
 2026-12-23T02:32:22.3297374Z [1m[92m    Updating[0m crates.io index
 2026-12-23T02:32:23.5612182Z [1m[92m   Compiling[0m proc-macro2 v1.0.106
 2026-12-23T02:32:23.5613351Z [1m[92m   Compiling[0m unicode-ident v1.0.24
@@ -76,7 +76,7 @@
 2026-12-23T02:35:22.4089177Z    [1m[94m= [0m[1mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
 2026-12-23T02:35:22.4090230Z [1m[96mhelp[0m: consider removing the dependency on `notify`
 2026-12-23T02:35:22.4091179Z [1m[33mwarning[0m: `conductor-core` (manifest) generated 1 warning
-2026-12-23T02:35:22.4368503Z [31;1merror[0m: command `[1m/home/runner/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo '--color=always' test --no-run '--message-format=json-render-diagnostics' '--package=conductor-core' '--package=conductor-cli' '--package=conductor-tui' '--package=conductor-web'[0m` exited with code [1m101[0m
+2026-12-23T02:35:22.4368503Z [31;1merror[0m: command `[1m/home/runner/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo '--color=always' test --no-run '--message-format=json-render-diagnostics' '--package=conductor-core' '--package=conductor-cli' '--package=conductor-server' '--package=conductor-web'[0m` exited with code [1m101[0m
 2026-12-23T02:35:22.4389078Z ##[error]Process completed with exit code 101.
 2026-12-23T02:35:22.4517565Z Post job cleanup.
 2026-12-23T02:35:22.5383279Z [command]/usr/bin/git version

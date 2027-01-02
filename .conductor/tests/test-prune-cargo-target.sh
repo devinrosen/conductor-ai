@@ -37,7 +37,7 @@ new_target() {
   echo x > "$d/deps/libmix-$H_MIX.rlib"
   echo x > "$d/.fingerprint/mix-$H_MIX/lib-mix"
   echo x > "$d/deps/plain.txt"
-  echo x > "$d/conductor-tui"
+  echo x > "$d/conductor"
   echo x > "$t/release/deps/libold_crate-$H_OLD.rlib"
   : > "$d/.cargo-lock"
   old "$d/deps/libold_crate-$H_OLD.rlib" "$d/deps/libold_crate-$H_OLD.rmeta" \
@@ -45,7 +45,7 @@ new_target() {
     "$d/build/old-crate-$H_OLD/out" "$d/build/old-crate-$H_OLD" \
     "$d/.fingerprint/old-crate-$H_OLD/lib-old_crate" "$d/.fingerprint/old-crate-$H_OLD" \
     "$d/deps/libmix-$H_MIX.rlib" "$d/deps/plain.txt" "$d/build/plain-dir" \
-    "$d/conductor-tui" "$t/release/deps/libold_crate-$H_OLD.rlib"
+    "$d/conductor" "$t/release/deps/libold_crate-$H_OLD.rlib"
   echo "$t"
 }
 
@@ -88,7 +88,7 @@ for p in "deps/libold_crate-$H_OLD.rlib" "deps/libold_crate-$H_OLD.rmeta" "deps/
   [ ! -e "$d/$p" ] || fail "old entry kept: $p"
 done
 for p in "deps/libnew_crate-$H_NEW.rlib" ".fingerprint/new_crate-$H_NEW" "deps/libmix-$H_MIX.rlib" \
-  ".fingerprint/mix-$H_MIX" "deps/plain.txt" "build/plain-dir" "conductor-tui" ".cargo-lock"; do
+  ".fingerprint/mix-$H_MIX" "deps/plain.txt" "build/plain-dir" "conductor" ".cargo-lock"; do
   [ -e "$d/$p" ] || fail "entry deleted: $p"
 done
 [ -e "$t/release/deps/libold_crate-$H_OLD.rlib" ] || fail "release/ entry deleted"
@@ -115,7 +115,7 @@ for p in "deps/libold_crate-$H_OLD.rlib" "build/old-crate-$H_OLD" ".fingerprint/
   ".fingerprint/mix-$H_MIX"; do
   [ ! -e "$d/$p" ] || fail "old entry kept: $p"
 done
-for p in "deps/plain.txt" "build/plain-dir" "conductor-tui" ".cargo-lock"; do
+for p in "deps/plain.txt" "build/plain-dir" "conductor" ".cargo-lock"; do
   [ -e "$d/$p" ] || fail "entry deleted: $p"
 done
 [ -e "$t/release/deps/libold_crate-$H_OLD.rlib" ] || fail "release/ entry deleted"

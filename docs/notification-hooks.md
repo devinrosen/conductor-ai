@@ -79,9 +79,10 @@ A run that stopped on purpose fires `workflow_run.stopped`, not `workflow_run.fa
 
 Which binaries fire which notification functions, which call `HookRunner::fire_with_dedup()` from `runkon-notify`. `PendingNotifier::poll()` is the exception: it claims each item in `notification_log` itself, then calls `HookRunner::fire()` for the ones it won, so one grouped alert can cover several claims.
 
+The notifications about runs, gates and feedback requests fire from the API server's reaper only (`conductor server run`): a machine that runs no server gets none of them.
+
 ```mermaid
 graph LR
-    TUI["conductor-tui\n(background poll thread)"]
     WEB["conductor server run\n(tokio background task)"]
     CLI["conductor-cli\n(management + worktree commands)"]
 
@@ -95,13 +96,6 @@ graph LR
     FWTR["fire_worktree_removed()"]
     FSKC["fire_server_key_created()"]
 
-    TUI --> FWN
-    TUI --> FAN
-    TUI --> PNF
-    TUI --> PNG
-    TUI --> FGPN
-    TUI --> FSN
-
     WEB --> FWN
     WEB --> FAN
     WEB --> PNF
@@ -109,8 +103,6 @@ graph LR
     WEB --> FGPN
     WEB --> FSN
 
-    TUI --> FWTC
-    TUI --> FWTR
     WEB --> FWTR
     CLI -->|"worktree create"| FWTC
     CLI -->|"worktree delete / cleanup / purge"| FWTR
@@ -280,7 +272,7 @@ erDiagram
 **Write sequence:**
 
 1. `notification_log` — written via `INSERT OR IGNORE` inside `SqliteDedupStore::try_claim`. Composite PK `(entity_id, event_type)` is the cross-process lock. If a row already exists for `(run_id, "workflow_run.completed")`, the second caller's insert returns 0 rows and `fire_with_dedup` skips hook execution entirely.
-2. `gate.waiting` claims `(step_id, "gate_waiting")` for every gate, whether it is announced alone or in a group. A poller claims all the new gates of a run in one transaction, commits, then fires one alert for the gates it won: the single form for one, the grouped form for more. A gate already announced is left out of a later group, so the TUI and the server can see a run's gates at different moments without announcing one twice. `feedback.requested` claims `(request_id, "feedback_requested")`. If a claim fails, nothing fires for that item and the next poll retries it.
+2. `gate.waiting` claims `(step_id, "gate_waiting")` for every gate, whether it is announced alone or in a group. A poller claims all the new gates of a run in one transaction, commits, then fires one alert for the gates it won: the single form for one, the grouped form for more. A gate already announced is left out of a later group, so two servers on one conductor home can see a run's gates at different moments without announcing one twice. `feedback.requested` claims `(request_id, "feedback_requested")`. If a claim fails, nothing fires for that item and the next poll retries it.
 3. The server's live events (SSE) claim their own `web_event.*` event types, so hooks and live events never suppress each other.
 
 **Indexes** (migration `046_notifications.sql`):
@@ -854,7 +846,7 @@ Sent while an agent step runs, when it shows a sign of being stuck (#4090). The 
 | `runner_stopped` | `Idle · queue stopped` | `The runner exited: <reason>.`, or `The queue is paused: <note>.` |
 | `nothing_to_do` | `Idle · nothing to do` | `The queue is empty and nothing is running.`, or `Nothing is running; <n> queued items wait.` when the items left wait for something else (a release, a disk hold). |
 
-One idle spell fires `conductor.idle` once: a change of reason inside the spell fires nothing. `conductor.busy` fires once when work starts again, with how long the spell lasted. The TUI and the API server fire them from their poll loops; the spell is kept in the database (`_conductor_meta`, key `conductor_idle_spell`), so with both running, and after a restart, each spell is announced once. Both are deduped in `notification_log` on the time the spell began. Like `queue.empty`, they need a sink: `[notifications] enabled = true` or a `[[notify.hooks]]` entry. `GET /api/idle` and `idle_changed` on `/api/events` give the same spell to a client ([the web guide](user-guides/getting-started-web.md#idle)), and `conductor statusline` shows its reason.
+One idle spell fires `conductor.idle` once: a change of reason inside the spell fires nothing. `conductor.busy` fires once when work starts again, with how long the spell lasted. The API server fires them from its poll loop, so a machine without a running server gets none; the spell is kept in the database (`_conductor_meta`, key `conductor_idle_spell`), so after a restart each spell is announced once. Both are deduped in `notification_log` on the time the spell began. Like `queue.empty`, they need a sink: `[notifications] enabled = true` or a `[[notify.hooks]]` entry. `GET /api/idle` and `idle_changed` on `/api/events` give the same spell to a client ([the web guide](user-guides/getting-started-web.md#idle)), and `conductor statusline` shows its reason.
 
 ```toml
 [notifications]
@@ -871,7 +863,7 @@ run = 'notify-send "$RUNKON_NOTIFY_FIELD_TITLE" "$RUNKON_NOTIFY_FIELD_BODY"'
 
 The mode's `notify` decides what goes through: `unhandled` (the default) what isn't in an agent's hands, `all` every request at once, `none` nothing. When a mode with `none` ends, one `needs_you.waiting` with `kind = "summary"` and a `count` says how many requests wait; nothing fires when none waits, and the requests it counted aren't told of again one by one.
 
-Each request fires `needs_you.waiting` once, also with several conductor processes running and after a restart: the TUI and the API server fire it from their poll loops, and the request's row in `needs_you_notices` is claimed by one process only. `needs_you.done` fires once when a request that was told of is answered or gone, wherever that happened, so a client can remove its notification; a request never told of fires no `needs_you.done`. `key` is the same in both. Both are deduped in `notification_log` as well, and need a sink like `conductor.idle`, or `[notifications.apns]`: Apple push to the iPhone app follows the same notices, so it can replace a hook such as ntfy ([Apple push](user-guides/getting-started-web.md#apple-push)).
+Each request fires `needs_you.waiting` once, also with several conductor processes running and after a restart: the API server fires it from its poll loop, and the request's row in `needs_you_notices` is claimed by one process only. `needs_you.done` fires once when a request that was told of is answered or gone, wherever that happened, so a client can remove its notification; a request never told of fires no `needs_you.done`. `key` is the same in both. Both are deduped in `notification_log` as well, and need a sink like `conductor.idle`, or `[notifications.apns]`: Apple push to the iPhone app follows the same notices, so it can replace a hook such as ntfy ([Apple push](user-guides/getting-started-web.md#apple-push)).
 
 #### Moving a hook to `needs_you.waiting`
 
@@ -899,11 +891,11 @@ run = 'my-phone-notify --remove "$RUNKON_NOTIFY_FIELD_KEY"'
 
 A script step that says it waits for a person (`event wait person <message>`, [script events](workflow/language.md#script), #4616) is a request of the kind `script_wait`, labelled "Script waits for you", whose body is the script's message, such as `Allow access in the dialog on this Mac`. It is always the person's, also in a watch mode that lets agents answer gates, so `needs_you.waiting` fires for it at once. It fires once for a wait: the script sending the same wait again doesn't fire it again, and a new message does, as a new request. `needs_you.done` fires when the script clears the wait or the step ends. `run_id` is the run of the script's step, and the iPhone app opens that run. Nothing in conductor answers it: the script goes on once the person has done it.
 
-An interactive Claude Code session that waits for a permission to use a tool (its `PermissionRequest` hook, RFC 021) is a request of the kind `permission`, labelled "Permission", whose body is `A Claude session waits for a permission: answer it where the session runs.` (#4802). It is always the person's, so `needs_you.waiting` fires for it at once, once for each request. `needs_you.done` fires when the session's hook closes it (the tool ran, the person wrote the next prompt or the session ended) or it is dismissed. Its `key` is `question|<agent run id>`, as for an agent's question, and the iPhone app opens that agent run. Nothing in conductor answers it: an answer through the API, MCP or the TUI is refused with `answered_in_session`, and nothing changes. The `feedback_requested` live event on `/api/events` has the `kind` `permission` for such a request, and `question` for an agent's question.
+An interactive Claude Code session that waits for a permission to use a tool (its `PermissionRequest` hook, RFC 021) is a request of the kind `permission`, labelled "Permission", whose body is `A Claude session waits for a permission: answer it where the session runs.` (#4802). It is always the person's, so `needs_you.waiting` fires for it at once, once for each request. `needs_you.done` fires when the session's hook closes it (the tool ran, the person wrote the next prompt or the session ended) or it is dismissed. Its `key` is `question|<agent run id>`, as for an agent's question, and the iPhone app opens that agent run. Nothing in conductor answers it: an answer through the API or MCP is refused with `answered_in_session`, and nothing changes. The `feedback_requested` live event on `/api/events` has the `kind` `permission` for such a request, and `question` for an agent's question.
 
 ### Worktree events
 
-`worktree.created` and `worktree.removed` fire from `conductor-core`'s worktree code, so the CLI, MCP, TUI, web, ticket sync, the background merged-PR cleanup and the queue runner's cleanup after a merge all fire them. The fields are listed under each event above.
+`worktree.created` and `worktree.removed` fire from `conductor-core`'s worktree code, so the CLI, MCP, the API server, ticket sync, the background merged-PR cleanup and the queue runner's cleanup after a merge all fire them. The fields are listed under each event above.
 
 - `worktree.created` fires after the checkout, dependency install and database row exist. `worktree adopt` does not fire it.
 - `worktree.removed` fires after the folder and branch are gone: from `worktree delete`, `worktree cleanup` (merged PRs), the queue runner after an item's merge, closed-ticket sync, stale-worktree reaping and `worktree purge`. `path` stays set so a hook can match caches keyed by the checkout path.
@@ -946,7 +938,7 @@ Firing rules:
 
 - Only after a `Stop`; never on `SessionStart` (a new or resumed session is idle before any turn), and never for headless runs.
 - Only once the session has been idle for `delay_secs`. A prompt within the delay clears the idle period and nothing fires.
-- Once per idle period, deduped on `(run_id, idle_since)` in `notification_log`, so the TUI and web running together notify once. A later turn is a new period.
+- Once per idle period, deduped on `(run_id, idle_since)` in `notification_log`, so two processes that see it notify once. A later turn is a new period.
 - Sessions with background tasks still notify; the count is in `background_tasks`.
 - Idle periods older than 24h when first observed are not announced.
 - Needs a sink: `[notifications] enabled = true` or at least one `[[notify.hooks]]`.
@@ -960,7 +952,7 @@ delay_secs = 30     # default; 0 fires immediately
 
 ---
 
-`feedback.requested` and `gate.waiting` hooks fire from the TUI and server poll loops, whether or not `[notifications] enabled` is set. Either one is enough; with both running, each item is announced once. Feedback requests older than 24h when first observed are not announced; a gate that is still waiting is announced at any age.
+`feedback.requested` and `gate.waiting` hooks fire from the API server's poll loop, whether or not `[notifications] enabled` is set; a machine without a running server announces none. Each item is announced once. Feedback requests older than 24h when first observed are not announced; a gate that is still waiting is announced at any age.
 
 `gate.waiting` covers only the gates that wait for a person: a `human_approval` or `human_review` gate that is waiting, unanswered, in a run that hasn't ended, including the runs of queue items (#3928). The wait model behind `conductor needs-you` uses the same test. A `pr_checks`, `pr_approval` or quality gate waits on a resource and sends no `gate.waiting`, so the legacy `[notifications.workflows]` keys `on_gate_ci` and `on_gate_pr_review` no longer affect it. The title names what the person is asked (`Conductor — Gate Waiting: Plan decisions`), and the `kind` and `asks` fields carry it.
 

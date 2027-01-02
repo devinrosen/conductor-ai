@@ -545,7 +545,7 @@ mod tests {
             Some("98a7cdb")
         );
         assert_eq!(
-            parse_version_sha("conductor-tui 0.17.1 (98a7cdb2 2026-11-03)").as_deref(),
+            parse_version_sha("conductor 0.17.1 (98a7cdb2 2026-11-03)").as_deref(),
             Some("98a7cdb2")
         );
         assert_eq!(parse_version_sha("conductor 0.1.0 (unknown unknown)"), None);

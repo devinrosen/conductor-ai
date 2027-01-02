@@ -13,7 +13,6 @@ git config core.hooksPath .githooks
 cargo build                     # Build all crates
 cargo build --release           # Release build
 cargo build --bin conductor     # Build CLI only
-cargo build --bin conductor-tui # Build TUI only
 
 cargo test                      # Run all tests
 cargo test --lib github         # Run specific module tests
@@ -38,7 +37,7 @@ CI and every machine use the same pinned Rust, and at least the same cargo-nexte
 
 | Tool | Pinned in | What it does |
 |---|---|---|
-| Rust, with clippy and rustfmt | [`rust-toolchain.toml`](../rust-toolchain.toml) | rustup uses exactly this version for every `cargo` and `rustc` call in the checkout, also from `install-cli.sh`, `build.sh` and `restart.sh` |
+| Rust, with clippy and rustfmt | [`rust-toolchain.toml`](../rust-toolchain.toml) | rustup uses exactly this version for every `cargo` and `rustc` call in the checkout, also from `install-cli.sh` and `build.sh` |
 | cargo-nextest | `nextest-version` in [`.config/nextest.toml`](../.config/nextest.toml) | an older nextest stops, a newer one runs; `ci.yml` installs exactly this version |
 
 conductor-core's `tool_versions` tests fail when `ci.yml` installs another nextest version, or when one of its steps selects a Rust toolchain. `RUSTUP_TOOLCHAIN` and `cargo +<version>` override the Rust pin, so don't set them for a check that has to match CI.
@@ -88,6 +87,8 @@ Existing `target/` directories can stay. The first build in each recompiles once
 
 ### What a change compiles
 
+The measurements below were taken before 0.56.0, when the workspace still had the TUI's crate; it is named "the TUI" in them.
+
 `scripts/measure-rebuild.py COMMIT` clones a commit, builds the tests once, then appends one line to a file and builds again (`cargo test --workspace --no-run --features conductor-core/test-helpers`), twice per edit.
 
 **0.52.1 against 0.52.2,** the release that merged the integration test programs and split off conductor-base and conductor-verify. Measured on an M4 Pro, 12 cores, with nothing else building, in the order 0.52.1, 0.52.2, 0.52.2, 0.52.1. Seconds of all four builds of each edit:
@@ -113,9 +114,9 @@ Other builds were going during the "before" run (load 10 to 17, against 8 to 10 
 
 What cargo compiles, from the `Compiling` lines of the second build of each edit:
 
-- Edit in conductor-base: before conductor-base, conductor-core, conductor-server, conductor-tui, conductor-cli; after the same with conductor-verify added.
-- Edit in conductor-verify: conductor-verify, conductor-core, conductor-server, conductor-tui, conductor-cli. **conductor-base isn't compiled again.** Before the split the same edit compiled conductor-core, conductor-server, conductor-tui and conductor-cli.
-- Edit in `queue`: conductor-core, conductor-server, conductor-tui, conductor-cli, before and after.
+- Edit in conductor-base: before conductor-base, conductor-core, conductor-server, the TUI, conductor-cli; after the same with conductor-verify added.
+- Edit in conductor-verify: conductor-verify, conductor-core, conductor-server, the TUI, conductor-cli. **conductor-base isn't compiled again.** Before the split the same edit compiled conductor-core, conductor-server, the TUI and conductor-cli.
+- Edit in `queue`: conductor-core, conductor-server, the TUI, conductor-cli, before and after.
 
 The ten slowest pieces of `--timings` (seconds each; pieces run side by side, so they don't add up to the total). Edit in conductor-verify, after the split:
 
@@ -127,10 +128,10 @@ The ten slowest pieces of `--timings` (seconds each; pieces run side by side, so
 | 2.9 | conductor-cli tests of bin `conductor` |
 | 2.6 | conductor-cli bin `conductor` |
 | 2.4 | conductor-server test program `all` |
-| 2.2 | conductor-tui tests of bin `conductor-tui` |
+| 2.2 | the TUI's tests |
 | 2.1 | conductor-server library |
 | 1.8 | conductor-cli test program `all` |
-| 1.6 | conductor-tui bin `conductor-tui` |
+| 1.6 | the TUI's binary |
 
 Edit in `queue` (after; before is within 0.5 s of it for every piece except conductor-core's library at 5.7 and its unit tests at 12.0):
 
@@ -143,24 +144,24 @@ Edit in `queue` (after; before is within 0.5 s of it for every piece except cond
 | 3.9 | conductor-cli bin `conductor` |
 | 3.5 | conductor-server library |
 | 3.3 | conductor-server test program `all` |
-| 2.3 | conductor-tui tests of bin `conductor-tui` |
-| 2.1 | conductor-tui bin `conductor-tui` |
+| 2.3 | the TUI's tests |
+| 2.1 | the TUI's binary |
 | 2.0 | conductor-cli test program `all` |
 
-Edit in conductor-base, after: conductor-core unit tests 8.3, conductor-server unit tests 3.6, conductor-core library 3.4, conductor-cli tests of bin `conductor` 3.1, conductor-server test program `all` 2.6, conductor-tui tests 2.5, conductor-cli bin 2.5, conductor-tui bin 2.2, conductor-server library 1.9, conductor-tui unit tests 1.7.
+Edit in conductor-base, after: conductor-core unit tests 8.3, conductor-server unit tests 3.6, conductor-core library 3.4, conductor-cli tests of bin `conductor` 3.1, conductor-server test program `all` 2.6, the TUI's tests 2.5, conductor-cli bin 2.5, the TUI's binary 2.2, conductor-server library 1.9, the TUI's unit tests 1.7.
 
 **What the table says:**
 
 - 0.52.2 takes about a quarter off a rebuild. The split of conductor-verify is a small part of it. What each of the other changes saved wasn't measured.
-- Moving verify out of conductor-core saved little: about 0.5 s on an edit in verify's own code. Only about 21,000 of conductor-core's 306,000 lines left, and what is slow is not conductor-core's library (3 s) but its unit tests (8 s) and what links on top of it: conductor-server, conductor-cli and conductor-tui, which are compiled again after every change in conductor-core. Together those pieces take more than the crate itself.
+- Moving verify out of conductor-core saved little: about 0.5 s on an edit in verify's own code. Only about 21,000 of conductor-core's 306,000 lines left, and what is slow is not conductor-core's library (3 s) but its unit tests (8 s) and what links on top of it: conductor-server, conductor-cli and the TUI, which are compiled again after every change in conductor-core. Together those pieces take more than the crate itself.
 - An edit in `queue` is the slowest of the three and the split didn't change it, because queue stays in conductor-core.
-- Splitting off the queue and the workflow code, about half of what is left, would make an edit in either compile a smaller crate, but the crates above still link again, and conductor-core's unit tests would still be the largest piece for whatever stays. Expect a saving of a few seconds per edit, not a halving. It pays only if the new crates also stop conductor-cli, conductor-server and conductor-tui from being compiled again, which they won't while those depend on conductor-core, which re-exports everything.
+- Splitting off the queue and the workflow code, about half of what is left, would make an edit in either compile a smaller crate, but the crates above still link again, and conductor-core's unit tests would still be the largest piece for whatever stays. Expect a saving of a few seconds per edit, not a halving. It pays only if the new crates also stop conductor-cli and conductor-server from being compiled again, which they won't while those depend on conductor-core, which re-exports everything.
 
 ### The scripts' shared target directory
 
-`build.sh`, `restart.sh`, `install-cli.sh` and `trace.sh` share `CARGO_TARGET_DIR=~/.conductor/cargo-target`, unless the variable is already set. Deleting a worktree doesn't clean it. Builds that run these scripts at the same time, from different checkouts, wait for each other's lock and overwrite the same binaries in `debug/`.
+`build.sh` and `install-cli.sh` share `CARGO_TARGET_DIR=~/.conductor/cargo-target`, unless the variable is already set. Deleting a worktree doesn't clean it. Builds that run these scripts at the same time, from different checkouts, wait for each other's lock and overwrite the same binaries in `debug/`.
 
-Before it builds, `build.sh` (and so `restart.sh`) runs `scripts/prune-cargo-target.sh`:
+Before it builds, `build.sh` runs `scripts/prune-cargo-target.sh`:
 
 - **Deletes** `debug/` build units untouched for 14 days, and prints how many it removed and the space freed. A unit is one crate build's `deps`, `build`, `.fingerprint` and `incremental` entries, grouped by cargo's hash.
 - **Never touches** `release/` or the top-level binaries.
@@ -369,7 +370,7 @@ The parts of [#3915](https://github.com/devinrosen/conductor-ai/issues/3915) tha
 
 Tests never touch the real conductor home (`~/.conductor`).
 
-A debug build, which is what `cargo test` and `cargo build` make, also refuses to migrate `~/.conductor/conductor.db` when a schema in it is older than the build's, however the path was named ([Schema compatibility](architecture.md#schema-compatibility)). The error names the database and the versions, says that nothing was changed, and gives the scratch home command. Set `CONDUCTOR_ALLOW_DEV_MIGRATION=1` only to migrate the real database with a debug build on purpose. So after pulling a release with a migration, `./restart.sh` (a debug TUI) refuses until `./install-cli.sh` has migrated the database with the release build. A test of the refusal passes its own settings with a temporary user home (`conductor-base/src/db_base/dev_guard.rs`), or sets `HOME` on a spawned binary; none changes the process's environment.
+A debug build, which is what `cargo test` and `cargo build` make, also refuses to migrate `~/.conductor/conductor.db` when a schema in it is older than the build's, however the path was named ([Schema compatibility](architecture.md#schema-compatibility)). The error names the database and the versions, says that nothing was changed, and gives the scratch home command. Set `CONDUCTOR_ALLOW_DEV_MIGRATION=1` only to migrate the real database with a debug build on purpose. A test of the refusal passes its own settings with a temporary user home (`conductor-base/src/db_base/dev_guard.rs`), or sets `HOME` on a spawned binary; none changes the process's environment.
 
 - **Every test binary** sets `CONDUCTOR_HOME` to its own temp dir before `main` runs, through `conductor_core::isolate_test_home!()`. The same hook removes an inherited `CONDUCTOR_DB_PATH`, which would win over that home. A new test binary (a new `tests/*.rs` file or a new crate) must invoke `conductor_core::isolate_test_home!();` at the top level, which needs conductor-core's `test-helpers` feature. `conductor-base` and `conductor-verify` can't use core and have the same macro as `conductor_base::isolate_test_home!()`. Under nextest, `conductor_dir()` panics when `CONDUCTOR_HOME` is unset, so a binary without it fails CI.
 - **A new integration test file of `conductor-cli` or `conductor-server`** goes in the crate's `tests/all/` and gets a `mod` line in `tests/all/main.rs`, which has the macro for all of them. Each program links all of conductor again after an edit in core, so these crates have one ([#4707](https://github.com/devinrosen/conductor-ai/issues/4707)). Only a file whose tests need a process of their own under plain `cargo test`, for example because they set `PATH`, stays a program in `tests/`, with its own macro and the reason in its header comment (`conductor-server/tests/milestones.rs`). To run one file's tests: `cargo test -p conductor-cli --test all pool_run::`.
@@ -504,7 +505,7 @@ Run a smoke by hand only for a workflow that section lists as skipped (a require
 ## Tracing SQLite write-lock holders
 
 Set `CONDUCTOR_DB_TRACE=<absolute log path>` in every process you want to observe
-(CLI, TUI, web, and the session hook's environment). The log is created with mode 0600
+(CLI, API server, and the session hook's environment). The log is created with mode 0600
 and is never opened through a symlink; keep it in a user-private directory, since it
 records the start of each slow statement's SQL. Each process appends one
 tab-separated line per slow statement (`stmt`) or long transaction (`tx`):
@@ -513,7 +514,7 @@ threshold in ms (default 20). With the variable unset nothing is installed.
 
 ```bash
 export CONDUCTOR_DB_TRACE=~/.conductor/db-trace.log
-# run a normal TUI + web + workflow session, then:
+# run a normal API server + workflow session, then:
 sort -t$'\t' -k6 -nr ~/.conductor/db-trace.log | head -30
 ```
 

@@ -15,10 +15,10 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use utoipa::OpenApi;
 
-use crate::common;
+use crate::common::{self, error_body};
 use common::{get_raw, gunzip, key_check, raw_client};
 
-use conductor_server::auth::{KeyCheck, NO_KEY_MESSAGE, SERVER_HAS_NO_KEY};
+use conductor_server::auth::{KeyCheck, SERVER_HAS_NO_KEY};
 use conductor_server::checks::with_checks;
 use conductor_server::fallback::app_router;
 use conductor_server::openapi::ApiDoc;
@@ -798,11 +798,6 @@ fn code_of_status(status: u16) -> &'static str {
         502 => "upstream_failed",
         _ => panic!("{status} isn't in the table of codes"),
     }
-}
-
-/// The whole body of an error of conductor's own routes.
-fn error_body(code: &str, message: &str) -> Value {
-    json!({"code": code, "message": message, "ids": [], "error": message})
 }
 
 async fn get_json(url: String) -> (u16, Value) {
@@ -4028,7 +4023,7 @@ async fn kept_routes_are_served() {
     }
 }
 
-/// A request to `app` with `body`, from `peer`, under `host`, with the extra `headers`.
+/// A request to `app` with a `{}` body, from `peer`, under `host`, with the extra `headers`.
 async fn send_from(
     app: &axum::Router,
     method: &str,
@@ -4037,39 +4032,17 @@ async fn send_from(
     host: &str,
     headers: &[(&str, &str)],
 ) -> axum::response::Response {
-    use axum::body::Body;
-    use axum::extract::ConnectInfo;
-    use axum::http::Request;
-    use tower::ServiceExt;
-
-    let mut request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("host", host)
-        .header("content-type", "application/json");
-    for (name, value) in headers {
-        request = request.header(*name, *value);
-    }
-    let mut request = request.body(Body::from("{}")).unwrap();
-    let peer: SocketAddr = peer.parse().unwrap();
-    request.extensions_mut().insert(ConnectInfo(peer));
-    app.clone().oneshot(request).await.unwrap()
-}
-
-/// Assert that `response` is the 401 of a server without a key, in full. `case` names it.
-async fn assert_no_key_refusal(response: axum::response::Response, case: &str) {
-    use http_body_util::BodyExt;
-
-    assert_eq!(response.status(), 401, "{case}");
-    assert_eq!(response.headers()["www-authenticate"], "Bearer", "{case}");
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let body: Value = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|e| panic!("{case}: {e}: {}", String::from_utf8_lossy(&bytes)));
-    assert_eq!(
-        body,
-        error_body(SERVER_HAS_NO_KEY, NO_KEY_MESSAGE),
-        "{case}"
-    );
+    let mut all = vec![("host", host)];
+    all.extend_from_slice(headers);
+    common::send_request(
+        app,
+        method,
+        uri,
+        Some(peer.parse().unwrap()),
+        &all,
+        Some("{}"),
+    )
+    .await
 }
 
 /// `path` of [`KEPT_ROUTES`] as a request can name it: an ID runkon can read, which no item has.
@@ -4108,7 +4081,7 @@ async fn without_a_key_every_change_is_refused_from_this_machine_and_elsewhere()
             let case = format!("{method} {path} from {peer}");
             let method = method.to_uppercase();
             let response = send_from(&app, &method, &uri, peer, LOCAL_HOST, &[]).await;
-            assert_no_key_refusal(response, &case).await;
+            common::assert_no_key_refusal(response, &case).await;
         }
         checked += 1;
     }
@@ -4177,7 +4150,7 @@ async fn without_a_key_a_read_is_answered_only_to_this_machine() {
             if health {
                 assert_eq!(response.status(), 200, "{case}");
             } else {
-                assert_no_key_refusal(response, &case).await;
+                common::assert_no_key_refusal(response, &case).await;
             }
         }
         checked += 1;
@@ -4418,7 +4391,7 @@ async fn get_caller_answers_the_key_or_open_server() {
         .unwrap();
     assert_eq!(resp.status(), 401);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body, error_body(SERVER_HAS_NO_KEY, NO_KEY_MESSAGE));
+    assert_eq!(body, common::no_key_body());
 
     let keys = make_keys(&server.db_path);
     let listed = conductor_core::server_keys::list(&server.conn()).unwrap();
@@ -5135,7 +5108,7 @@ async fn a_queue_change_from_another_machine_without_a_key_is_refused() {
     assert_eq!(response.headers()["www-authenticate"], "Bearer");
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body, error_body(SERVER_HAS_NO_KEY, NO_KEY_MESSAGE));
+    assert_eq!(body, common::no_key_body());
 }
 
 // ── Bearer token ────────────────────────────────────────────────────────

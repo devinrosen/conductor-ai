@@ -200,12 +200,11 @@ fn a_grandfathered_column_that_is_gone_breaks_the_names_rule() {
 }
 
 /// The crates whose files are scanned for SQL on the workflow tables.
-const CRATES: [&str; 6] = [
+const CRATES: [&str; 5] = [
     "conductor-base",
     "conductor-verify",
     "conductor-core",
     "conductor-cli",
-    "conductor-tui",
     "conductor-server",
 ];
 
