@@ -1932,8 +1932,6 @@ mod tests {
         assert_eq!(gh_error_summary("\n\nboom\n\nusage"), "boom");
     }
 
-    use super::*;
-
     #[test]
     fn rewrite_github_remote_keeps_form() {
         let cases = [
