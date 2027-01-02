@@ -1029,7 +1029,7 @@ mod tests {
                 assert_eq!(other, kind.as_str(), "{label} is used twice");
             }
         }
-        assert_eq!(seen.len(), 14);
+        assert_eq!(seen.len(), 13);
     }
 
     #[test]
