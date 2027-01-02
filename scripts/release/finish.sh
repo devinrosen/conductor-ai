@@ -103,7 +103,9 @@
 #      queue paused, as for the launchd agent. With another KillMode a restart would also stop
 #      the workflow runs the server started, so it stays a manual step with that reason and the
 #      command. A system unit is only named. Then `conductor queue run` with the
-#      new binary when a runner was up before, then
+#      new binary when a runner was up before (with the runner's launchd agent installed,
+#      `conductor queue service install`, it starts the agent, which runs the installed
+#      conductor: the new build, #4597), then
 #      `conductor pipeline fetch X.Y.Z` (downloads the base into the
 #      cache and checks its SHA-256, end to end; skipped when step 1 found the assets
 #      missing), then `conductor queue resume`, only for a pause this script made and only

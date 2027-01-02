@@ -111,6 +111,8 @@ struct Fake {
     /// How many of the next calls fail.
     create_failures: u32,
     busy_creates: u32,
+    /// How many of the next calls fail as `gh` does while the network is down.
+    offline_creates: u32,
     start_failures: u32,
     worktree_failures: u32,
     fingerprints: HashMap<String, String>,
@@ -417,6 +419,14 @@ impl QueueLauncher for FakeLauncher {
         }
         if fails(&mut fake.create_failures) {
             return Err(ConductorError::Workflow("spawn failed".into()));
+        }
+        if fails(&mut fake.offline_creates) {
+            return Err(ConductorError::GhCli(SubprocessFailure::from_message(
+                "gh issue view",
+                "error connecting to api.github.com: dial tcp: lookup api.github.com: \
+                 Temporary failure in name resolution"
+                    .into(),
+            )));
         }
         let run = match request.worktree {
             Some(worktree) => seed_workflow_run_on_worktree(

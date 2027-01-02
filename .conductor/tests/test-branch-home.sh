@@ -246,4 +246,61 @@ home=$(scratch_dir)
 echo junk > "$home/conductor.db"
 CONDUCTOR_HOME="$home" bash -c 'source "$SCRIPTS/lib-branch-home.sh"; real_schema_version' > /dev/null && fail "expected a failure"
 
+# --- db_copy_out_of_wal (#4813) ---------------------------------------------------------------
+# wal_home — a make_home database in WAL mode (header bytes 18 and 19 are 2 2).
+wal_home() {
+  local h
+  h=$(make_home 89)
+  sqlite3 "$h/conductor.db" "PRAGMA journal_mode=WAL" > /dev/null || die "sqlite3 failed"
+  echo "$h"
+}
+header_bytes() { od -An -tu1 -j18 -N2 "$1" | xargs; }
+# out_of_wal HOME DB [DB_PATH] — db_copy_out_of_wal DB with CONDUCTOR_HOME=HOME and, when given,
+# CONDUCTOR_DB_PATH=DB_PATH; STDOUT is its output then "rc=N".
+out_of_wal() {
+  STDOUT=$(env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME="$1" ${3:+CONDUCTOR_DB_PATH="$3"} bash -c '
+    source "$SCRIPTS/lib-branch-home.sh"; db_copy_out_of_wal "$1"; echo "rc=$?"' _ "$2" 2>&1)
+}
+
+case_begin "db_copy_out_of_wal takes a WAL copy out of WAL mode"
+home=$(wal_home)
+copy=$(scratch_dir)/copy.db
+cp "$home/conductor.db" "$copy"
+assert_eq "2 2" "$(header_bytes "$copy")" "the copy's header before"
+out_of_wal "$home" "$copy"
+assert_eq "rc=0" "$STDOUT" "output and exit"
+assert_eq "1 1" "$(header_bytes "$copy")" "the copy's header after"
+assert_eq "real-data" "$(sqlite3 -readonly "$copy" "SELECT v FROM marker" 2>&1)" "a read-only reading of the copy"
+
+case_begin "db_copy_out_of_wal refuses the real database and leaves it unchanged"
+home=$(wal_home)
+real="$home/conductor.db"
+sum=$(cksum < "$real")
+link=$(scratch_dir)/link.db
+ln -s "$real" "$link"
+for path in "$real" "$link" "$home/./conductor.db" "$home//conductor.db"; do
+  out_of_wal "$home" "$path"
+  case "$STDOUT" in
+    "refusing to change the real conductor database ($path)"*"
+rc=1") ;;
+    *) fail "not refused by the path $path: $STDOUT" ;;
+  esac
+done
+# CONDUCTOR_DB_PATH names the real database, whatever CONDUCTOR_HOME says.
+out_of_wal "$(scratch_dir)" "$link" "$real"
+case "$STDOUT" in
+  "refusing to change the real conductor database"*"rc=1") ;;
+  *) fail "not refused with CONDUCTOR_DB_PATH: $STDOUT" ;;
+esac
+assert_eq "$sum" "$(cksum < "$real")" "the real database's bytes"
+assert_eq "2 2" "$(header_bytes "$real")" "the real database's header"
+
+case_begin "db_copy_out_of_wal refuses a missing file and creates none"
+home=$(wal_home)
+missing=$(scratch_dir)/missing.db
+out_of_wal "$home" "$missing"
+assert_eq "no database at $missing
+rc=1" "$STDOUT" "output and exit"
+[ ! -e "$missing" ] || fail "a file was created at $missing"
+
 finish

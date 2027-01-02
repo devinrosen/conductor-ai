@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 
 use ::plist::{Dictionary, Value};
 
-use super::{service_error, Installed, Secret, ServiceSpec, LABEL};
+use super::{service_error, Installed, Job, JobSpec, Secret, ServiceSpec};
 use crate::error::Result;
 use crate::server_token;
 
 /// The server's program until 0.42.
 const OLD_PROGRAM: &str = "conductor-web";
 
-/// The keys [`build`] writes. A property list with any other key was changed or written by hand.
+/// The keys [`build`] writes for the server. A property list with any other key was changed or
+/// written by hand.
 const KEYS: [&str; 8] = [
     "Label",
     "ProgramArguments",
@@ -24,6 +25,22 @@ const KEYS: [&str; 8] = [
     "StandardOutPath",
     "StandardErrorPath",
 ];
+
+/// The keys [`build`] writes for the queue runner.
+const RUNNER_KEYS: [&str; 9] = [
+    "Label",
+    "ProgramArguments",
+    "EnvironmentVariables",
+    "WorkingDirectory",
+    "RunAtLoad",
+    "KeepAlive",
+    "AbandonProcessGroup",
+    "StandardOutPath",
+    "StandardErrorPath",
+];
+
+/// The arguments after the program with which the queue runner's agent runs it.
+const RUNNER_ARGS: [&str; 3] = ["queue", "run", "--foreground"];
 
 /// The two variables an installation stores in the agent file.
 const PATH_VAR: &str = "PATH";
@@ -52,16 +69,31 @@ fn text(path: &Path) -> Result<Value> {
 
 /// The property list of `spec`. Its environment is `PATH` and, when set, `CONDUCTOR_HOME`;
 /// nothing else, since anyone who can read the file can read it.
+///
+/// The server's agent starts at login and again whenever it exits. The queue runner's starts at
+/// login and again only after an exit with an error: `conductor queue stop` makes it exit with 0,
+/// and it stays down. Its runs outlive it: launchd leaves the processes of its group alone when it
+/// stops (`AbandonProcessGroup`), and each run has a session of its own besides.
 pub(super) fn build(spec: &ServiceSpec) -> Result<Dictionary> {
-    let mut args = vec![text(&spec.program)?, "server".into(), "run".into()];
-    if let Some(host) = spec.host {
-        args.extend(["--host".into(), host.to_string().into()]);
-    }
-    if let Some(port) = spec.port {
-        args.extend(["--port".into(), port.to_string().into()]);
-    }
-    if spec.allow_plain_http {
-        args.push("--allow-plain-http".into());
+    let mut args = vec![text(&spec.program)?];
+    match &spec.job {
+        JobSpec::Server {
+            host,
+            port,
+            allow_plain_http,
+        } => {
+            args.extend(["server".into(), "run".into()]);
+            if let Some(host) = host {
+                args.extend(["--host".into(), host.to_string().into()]);
+            }
+            if let Some(port) = port {
+                args.extend(["--port".into(), port.to_string().into()]);
+            }
+            if *allow_plain_http {
+                args.push("--allow-plain-http".into());
+            }
+        }
+        JobSpec::QueueRunner => args.extend(RUNNER_ARGS.map(Value::from)),
     }
 
     let mut env = Dictionary::new();
@@ -71,12 +103,22 @@ pub(super) fn build(spec: &ServiceSpec) -> Result<Dictionary> {
     }
 
     let mut job = Dictionary::new();
-    job.insert("Label".into(), LABEL.into());
+    job.insert("Label".into(), spec.job.kind().label().into());
     job.insert("ProgramArguments".into(), Value::Array(args));
     job.insert("EnvironmentVariables".into(), Value::Dictionary(env));
     job.insert("WorkingDirectory".into(), text(&spec.working_dir)?);
     job.insert("RunAtLoad".into(), true.into());
-    job.insert("KeepAlive".into(), true.into());
+    match &spec.job {
+        JobSpec::Server { .. } => {
+            job.insert("KeepAlive".into(), true.into());
+        }
+        JobSpec::QueueRunner => {
+            let mut keep_alive = Dictionary::new();
+            keep_alive.insert("SuccessfulExit".into(), false.into());
+            job.insert("KeepAlive".into(), Value::Dictionary(keep_alive));
+            job.insert("AbandonProcessGroup".into(), true.into());
+        }
+    }
     job.insert("StandardOutPath".into(), text(&spec.log)?);
     job.insert("StandardErrorPath".into(), text(&spec.log)?);
     Ok(job)
@@ -92,11 +134,12 @@ pub(super) fn to_xml(spec: &ServiceSpec) -> Result<Vec<u8>> {
     Ok(xml)
 }
 
-/// What the property list in `bytes` (XML or binary) runs. One that can't be read gives an
-/// [`Installed`] that says why, so that it can still be replaced or removed.
-pub(super) fn parse(bytes: &[u8]) -> Installed {
+/// What the property list in `bytes` (XML or binary) of the service of `kind` runs. One that
+/// can't be read gives an [`Installed`] that says why, so that it can still be replaced or
+/// removed.
+pub(super) fn parse(bytes: &[u8], kind: Job) -> Installed {
     match Value::from_reader(Cursor::new(bytes)) {
-        Ok(Value::Dictionary(job)) => read(&job),
+        Ok(Value::Dictionary(job)) => read(&job, kind),
         Ok(_) => unreadable("it holds no dictionary".to_string()),
         Err(e) => unreadable(e.to_string()),
     }
@@ -109,7 +152,7 @@ fn unreadable(problem: String) -> Installed {
     }
 }
 
-fn read(job: &Dictionary) -> Installed {
+fn read(job: &Dictionary, kind: Job) -> Installed {
     let string = |key: &str| job.get(key).and_then(Value::as_string);
     let args: Vec<&str> = job
         .get("ProgramArguments")
@@ -128,15 +171,21 @@ fn read(job: &Dictionary) -> Installed {
             .filter(|value| !value.is_empty())
     };
 
-    let runs_server = program.is_some_and(|p| file_name(p) == Some("conductor"))
-        && args.get(1..3) == Some(&["server", "run"][..]);
-    let runs_conductor_web = !runs_server
+    let is_server = kind == Job::Server;
+    let (runs_command, keys): (bool, &[&str]) = match kind {
+        // The server's flags come after the command.
+        Job::Server => (args.get(1..3) == Some(&["server", "run"][..]), &KEYS),
+        Job::QueueRunner => (args.get(1..) == Some(&RUNNER_ARGS[..]), &RUNNER_KEYS),
+    };
+    let runs_job = program.is_some_and(|p| file_name(p) == Some("conductor")) && runs_command;
+    let runs_conductor_web = is_server
+        && !runs_job
         && program
             .iter()
             .chain(&args)
             .any(|word| word.contains(OLD_PROGRAM) || script_names_old_program(word));
-    let by_conductor = runs_server
-        && job.keys().all(|key| KEYS.contains(&key.as_str()))
+    let by_conductor = runs_job
+        && job.keys().all(|key| keys.contains(&key.as_str()))
         && env.is_some_and(|env| env.keys().all(|key| key == PATH_VAR || key == HOME_VAR));
     // The program reads only its own variable.
     let token_vars = if runs_conductor_web {
@@ -144,16 +193,24 @@ fn read(job: &Dictionary) -> Installed {
     } else {
         [server_token::ENV_VAR, server_token::OLD_ENV_VAR]
     };
+    // Only the server's agent has a token to move, or an address.
+    let handled: &[&str] = if is_server {
+        &HANDLED_VARS
+    } else {
+        &[PATH_VAR, HOME_VAR]
+    };
 
     Installed {
         program: program.map(str::to_string),
         host: flag(&args, "--host")
             .or_else(|| env_var("CONDUCTOR_HOST"))
+            .filter(|_| is_server)
             .and_then(|host| host.parse().ok()),
         port: flag(&args, "--port")
             .or_else(|| env_var("CONDUCTOR_PORT"))
+            .filter(|_| is_server)
             .and_then(|port| port.parse().ok()),
-        allow_plain_http: args.contains(&"--allow-plain-http"),
+        allow_plain_http: is_server && args.contains(&"--allow-plain-http"),
         runs_conductor_web,
         by_conductor,
         conductor_home: env_var(HOME_VAR).map(PathBuf::from),
@@ -165,7 +222,7 @@ fn read(job: &Dictionary) -> Installed {
         left_out: env
             .into_iter()
             .flat_map(Dictionary::keys)
-            .filter(|name| !HANDLED_VARS.contains(&name.as_str()))
+            .filter(|name| !handled.contains(&name.as_str()))
             .cloned()
             .collect(),
         log: string("StandardErrorPath")
@@ -174,6 +231,7 @@ fn read(job: &Dictionary) -> Installed {
         token: token_vars
             .into_iter()
             .find_map(env_var)
+            .filter(|_| is_server)
             .map(|token| Secret(token.to_string())),
         problem: None,
     }

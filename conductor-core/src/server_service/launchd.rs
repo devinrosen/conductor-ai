@@ -1,5 +1,6 @@
-//! The service as a launchd user agent. A user agent and not a system daemon: the server needs
-//! the user's keychain, home folder and Tailscale, so it runs while the user is logged in.
+//! A service as a launchd user agent. A user agent and not a system daemon: the server and the
+//! queue runner need the user's keychain, home folder and Tailscale, so they run while the user
+//! is logged in.
 
 use std::ffi::OsStr;
 use std::io::Write;
@@ -7,15 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{plist, service_error, Installed, RunState, ServiceManager, ServiceSpec, LABEL};
+use super::{plist, service_error, Installed, Job, RunState, ServiceManager, ServiceSpec};
 use crate::error::Result;
 use crate::notify::repo_hooks::shell_quote;
 
 /// How often loading the agent is tried: launchd takes a moment to let go of the old one.
 const BOOTSTRAP_TRIES: u32 = 10;
 
-/// The agent [`LABEL`] of one user.
+/// The agent of one [`Job`] of one user, named by [`Job::label`].
 pub struct Launchd {
+    pub(super) job: Job,
     pub(super) launchctl: PathBuf,
     pub(super) agents_dir: PathBuf,
     pub(super) uid: u32,
@@ -26,8 +28,8 @@ pub struct Launchd {
 }
 
 impl Launchd {
-    /// This user's launchd.
-    pub(super) fn system() -> Result<Self> {
+    /// This user's launchd, for `job`.
+    pub(super) fn system(job: Job) -> Result<Self> {
         let home = dirs::home_dir()
             .ok_or_else(|| service_error("can't find the home folder".to_string()))?;
         #[cfg(unix)]
@@ -36,6 +38,7 @@ impl Launchd {
         #[cfg(not(unix))]
         let uid = 0;
         Ok(Self {
+            job,
             launchctl: PathBuf::from("launchctl"),
             agents_dir: home.join("Library").join("LaunchAgents"),
             uid,
@@ -48,8 +51,12 @@ impl Launchd {
         format!("gui/{}", self.uid)
     }
 
+    fn label(&self) -> &'static str {
+        self.job.label()
+    }
+
     fn target(&self) -> String {
-        format!("{}/{LABEL}", self.domain())
+        format!("{}/{}", self.domain(), self.label())
     }
 
     fn launchctl<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Output> {
@@ -68,7 +75,8 @@ impl Launchd {
         while self.state()?.loaded {
             if Instant::now() >= deadline {
                 return Err(service_error(format!(
-                    "launchd didn't stop {LABEL}: {}",
+                    "launchd didn't stop {}: {}",
+                    self.label(),
                     said(&out)
                 )));
             }
@@ -101,9 +109,10 @@ impl Launchd {
             tries += 1;
             if tries >= BOOTSTRAP_TRIES {
                 return Err(service_error(format!(
-                    "launchd didn't load {}: {said}. The server isn't running; try `conductor \
-                     server restart`",
-                    file.display()
+                    "launchd didn't load {}: {said}. The {} isn't running; try `{}`",
+                    file.display(),
+                    self.job.noun(),
+                    self.job.start_command()
                 )));
             }
             std::thread::sleep(self.retry_delay);
@@ -113,13 +122,13 @@ impl Launchd {
 
 impl ServiceManager for Launchd {
     fn definition_path(&self) -> PathBuf {
-        self.agents_dir.join(format!("{LABEL}.plist"))
+        self.agents_dir.join(format!("{}.plist", self.label()))
     }
 
     fn installed(&self) -> Result<Option<Installed>> {
         let path = self.definition_path();
         match std::fs::read(&path) {
-            Ok(bytes) => Ok(Some(plist::parse(&bytes))),
+            Ok(bytes) => Ok(Some(plist::parse(&bytes, self.job))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(service_error(format!("can't read {}: {e}", path.display()))),
         }
@@ -182,7 +191,8 @@ impl ServiceManager for Launchd {
             return Ok(());
         }
         Err(service_error(format!(
-            "launchd didn't restart {LABEL}: {}",
+            "launchd didn't restart {}: {}",
+            self.label(),
             said(&out)
         )))
     }

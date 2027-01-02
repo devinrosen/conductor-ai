@@ -9,7 +9,9 @@
 //! `GET /api/pools` gets conductor's `unpooled` beside runkon's `pools` (#4189): the running steps
 //! in no pool, so that a view by pool accounts for every running ticket. A failure to read them fails the request.
 //! Each holder and waiter whose run (or the root of its run's tree) belongs to a queue item gets
-//! that item's `item_id` (#4264), so a pool card needs no matching of its own.
+//! that item's `item_id` (#4264), so a pool card needs no matching of its own. Each one that is a
+//! command of `queue pool run` gets its `command` (#4808), and the `item_id` of the run that
+//! started it, by the same rule.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -23,6 +25,7 @@ use axum::response::Response;
 use axum::routing::any;
 use axum::Router;
 use conductor_core::db::open_database_read_only;
+use conductor_core::queue::pool_commands::{apply_commands, commands_in};
 use conductor_core::queue::pools::{add_item_ids_with, PoolOps, Topic};
 use conductor_core::queue::step_pools::{unpooled_steps_with, UnpooledStep};
 use conductor_core::queue::{ActionRecord, Caller, QueueActionKind, QueueReads};
@@ -294,8 +297,13 @@ fn read_from_db(
     let items = reads
         .items()
         .map_err(|e| format!("finding the queue items: {e}"))?;
-    add_item_ids_with(&conn, items, &mut list)
+    // The commands are read once for both.
+    let commands =
+        commands_in(&conn, &list).map_err(|e| format!("finding the pools' commands: {e}"))?;
+    add_item_ids_with(&conn, items, &commands, &mut list)
         .map_err(|e| format!("finding the queue items: {e}"))?;
+    apply_commands(&commands, &mut list)
+        .map_err(|e| format!("finding the pools' commands: {e}"))?;
     Ok((list, unpooled))
 }
 

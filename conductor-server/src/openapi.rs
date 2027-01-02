@@ -191,6 +191,9 @@ empty is an `anyOf` with `null`; one that is left out when empty is not in `requ
         ResourceWait,
         // `unpooled` in `GET /api/pools`, which conductor adds to runkon's `PoolList`.
         UnpooledStep,
+        // `command` on a pool holder that is a command (#4808), which conductor adds to runkon's
+        // `HolderView`.
+        conductor_core::queue::pool_commands::PoolCommand,
         // `runner_status` and an item's `detail`, which conductor adds to runkon's queue.
         RunnerStatus,
         conductor_core::queue::DiskHold,
@@ -350,6 +353,7 @@ impl Modify for PoolRoutes {
         openapi.merge(pools);
         add_unpooled(openapi);
         add_item_id(openapi);
+        add_command(openapi);
     }
 }
 
@@ -368,13 +372,43 @@ fn add_item_id(openapi: &mut utoipa::openapi::OpenApi) {
         .description(Some(
             "In `GET /api/pools` only: the queue item the holder belongs to, when it does: a \
              queue item holder's own item, or the item whose run (or the root of that run's \
-             tree) holds or waits for the place, such as its `prepare-merge` run. Absent when \
-             it belongs to no queue item (#4264).",
+             tree) holds or waits for the place, such as its `prepare-merge` run. A command \
+             (`kind` `process`) belongs to the item of the run in its `command`, by the same \
+             rule. Absent when it belongs to no queue item (#4264).",
         ))
         .build();
     holder
         .properties
         .insert("item_id".to_string(), RefOr::T(Schema::Object(item_id)));
+}
+
+/// `command` on runkon's `HolderView`, which [`crate::pools::router`] adds to the holders and
+/// waiters of `GET /api/pools` that are a command of `queue pool run` (#4808).
+fn add_command(openapi: &mut utoipa::openapi::OpenApi) {
+    let holder = openapi
+        .components
+        .as_mut()
+        .and_then(|components| components.schemas.get_mut("HolderView"));
+    let Some(RefOr::T(Schema::Object(holder))) = holder else {
+        return;
+    };
+    let command = AnyOfBuilder::new()
+        .item(Ref::from_schema_name(
+            conductor_core::queue::pool_commands::PoolCommand::name(),
+        ))
+        .item(ObjectBuilder::new().schema_type(Type::Null))
+        .description(Some(
+            "For a holder of `kind` `process` only, a command started with `conductor queue pool \
+             run`: its program, what it is for, and the run and step that started it (#4808). \
+             Its arguments never show. Null for a command that an older conductor started, \
+             about which nothing is known. Absent for a run and a queue item. The same in \
+             `GET /api/pools`, `conductor queue pool list --json` and the MCP tool \
+             `conductor_queue_pool_list`.",
+        ))
+        .build();
+    holder
+        .properties
+        .insert("command".to_string(), RefOr::T(Schema::AnyOf(command)));
 }
 
 /// `unpooled` in runkon's `PoolList`, as [`crate::pools::router`] adds it to `GET /api/pools`.
@@ -1725,6 +1759,26 @@ mod tests {
         );
         for schema in ["QueueStage", "DisplayTone", "DisplayIcon"] {
             assert!(schemas.get(schema).is_some(), "{schema} has no schema");
+        }
+    }
+
+    #[test]
+    fn pool_holders_document_their_command() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let command = &schemas["HolderView"]["properties"]["command"];
+        let shapes = command["anyOf"].as_array().expect("command is an anyOf");
+        assert_eq!(
+            shapes[0]["$ref"], "#/components/schemas/PoolCommand",
+            "{command}"
+        );
+        assert_eq!(shapes[1]["type"], "null", "{command}");
+        assert!(command["description"].as_str().unwrap().contains("process"));
+        for field in ["program", "purpose", "run_id", "step"] {
+            assert!(
+                schemas["PoolCommand"]["properties"].get(field).is_some(),
+                "PoolCommand.{field}"
+            );
         }
     }
 

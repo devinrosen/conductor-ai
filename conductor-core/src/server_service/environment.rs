@@ -1,17 +1,18 @@
-//! The environment of the service: a `PATH` with the tools the server runs, and the
-//! `CONDUCTOR_HOME` of `conductor server install`. The `PATH` is the given one, that of the
-//! replaced agent or a fixed list; the caller's only fills in for a tool found nowhere else.
-//! Everything else stays out, and what the user may have expected to be stored gives a warning.
+//! The environment of a service: a `PATH` with the tools the server or the queue runner runs,
+//! and the `CONDUCTOR_HOME` of `conductor server install` or `conductor queue service install`.
+//! The `PATH` is the given one, that of the replaced agent or a fixed list; the caller's only
+//! fills in for a tool found nowhere else. Everything else stays out, and what the user may have
+//! expected to be stored gives a warning.
 
 use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use super::{log, service_error, ServiceSpec};
+use super::{service_error, Job, JobSpec, ServiceSpec};
 use crate::error::Result;
 use crate::server_token;
 
-/// The programs the server runs.
+/// The programs the server and the queue runner's runs use.
 const TOOLS: [&str; 4] = ["gh", "git", "claude", "tmux"];
 
 /// Folders that belong on every `PATH`.
@@ -65,14 +66,31 @@ impl Caller {
         (self.var)(name).filter(|value| !value.to_string_lossy().trim().is_empty())
     }
 
-    /// The service to install, and the warnings about what isn't stored or wasn't found.
+    /// The server's service to install, and the warnings about what isn't stored or wasn't found.
     /// `replaced_path` is the `PATH` of the agent it replaces ([`super::Service::installed_path`]).
     pub fn spec(
         &self,
         options: InstallOptions,
         replaced_path: Option<&str>,
     ) -> Result<(ServiceSpec, Vec<String>)> {
+        self.spec_for(Job::Server, options, replaced_path)
+    }
+
+    /// The queue runner's service to install, and the warnings, as [`Self::spec`]. It has no
+    /// options: the runner listens on nothing, and its `PATH` is chosen as for a server without
+    /// `--path`.
+    pub fn runner_spec(&self, replaced_path: Option<&str>) -> Result<(ServiceSpec, Vec<String>)> {
+        self.spec_for(Job::QueueRunner, InstallOptions::default(), replaced_path)
+    }
+
+    fn spec_for(
+        &self,
+        job: Job,
+        options: InstallOptions,
+        replaced_path: Option<&str>,
+    ) -> Result<(ServiceSpec, Vec<String>)> {
         let program = self.program();
+        let noun = job.noun();
         let (path, mut warnings) = match options.path {
             Some(path) => {
                 let dirs = entries(&path);
@@ -80,7 +98,7 @@ impl Caller {
                     .into_iter()
                     .filter(|tool| !has_tool(&dirs, tool))
                     .map(|tool| {
-                        format!("the given `--path` has no `{tool}`, which the server needs")
+                        format!("the given `--path` has no `{tool}`, which the {noun} needs")
                     })
                     .collect();
                 (path, warnings)
@@ -91,15 +109,16 @@ impl Caller {
                     .into_iter()
                     .map(|tool| {
                         format!(
-                            "can't find `{tool}`, which the server needs: install it, then run \
-                             `conductor server install` again to store its folder"
+                            "can't find `{tool}`, which the {noun} needs: install it, then run \
+                             `conductor {} install` again to store its folder",
+                            job.command()
                         )
                     })
                     .collect();
                 (path, warnings)
             }
         };
-        warnings.extend(self.warnings_for_unstored_variables());
+        warnings.extend(self.warnings_for_unstored_variables(job));
         let conductor_home = match self.var("CONDUCTOR_HOME") {
             Some(home) => Some(std::path::absolute(&home).map_err(|e| {
                 service_error(format!("can't resolve CONDUCTOR_HOME {home:?}: {e}"))
@@ -107,13 +126,18 @@ impl Caller {
             None => None,
         };
         let spec = ServiceSpec {
+            job: match job {
+                Job::Server => JobSpec::Server {
+                    host: options.host,
+                    port: options.port,
+                    allow_plain_http: options.allow_plain_http,
+                },
+                Job::QueueRunner => JobSpec::QueueRunner,
+            },
             program,
-            host: options.host,
-            port: options.port,
-            allow_plain_http: options.allow_plain_http,
             path,
             conductor_home,
-            log: log::path(&std::path::absolute(&self.conductor_dir).map_err(|e| {
+            log: job.log(&std::path::absolute(&self.conductor_dir).map_err(|e| {
                 service_error(format!(
                     "can't resolve the conductor folder {}: {e}",
                     self.conductor_dir.display()
@@ -176,11 +200,15 @@ impl Caller {
         (dirs.join(":"), missing)
     }
 
-    /// A warning for each set variable that changes a server started by hand and that the service
-    /// doesn't get. Never the value: it may be a token.
-    fn warnings_for_unstored_variables(&self) -> Vec<String> {
+    /// A warning for each set variable that changes a server or runner started by hand and that
+    /// the service of `job` doesn't get. Never the value: it may be a token.
+    fn warnings_for_unstored_variables(&self, job: Job) -> Vec<String> {
         const USE_THE_FLAG: &str = "the service uses the address given with --host and --port";
-        [
+        let runner = [(
+            "CONDUCTOR_DB_PATH",
+            "the runner uses the database in the conductor home",
+        )];
+        let server = [
             (
                 server_token::ENV_VAR,
                 "the service uses the token file (~/.conductor/server-token), or a server key",
@@ -195,11 +223,15 @@ impl Caller {
                 "CONDUCTOR_DB_PATH",
                 "the service uses the database in the conductor home",
             ),
-        ]
-        .into_iter()
-        .filter(|(name, _)| self.var(name).is_some())
-        .map(|(name, instead)| format!("{name} is set here and isn't stored: {instead}"))
-        .collect()
+        ];
+        let vars: &[(&str, &str)] = match job {
+            Job::Server => &server,
+            Job::QueueRunner => &runner,
+        };
+        vars.iter()
+            .filter(|(name, _)| self.var(name).is_some())
+            .map(|(name, instead)| format!("{name} is set here and isn't stored: {instead}"))
+            .collect()
     }
 }
 
@@ -387,7 +419,7 @@ pub(super) mod tests {
             "CONDUCTOR_DB_PATH",
         ];
         let vars: Vec<(&str, &str)> = names.iter().map(|name| (*name, "s3cret")).collect();
-        let warnings = caller(home.path(), &vars).warnings_for_unstored_variables();
+        let warnings = caller(home.path(), &vars).warnings_for_unstored_variables(Job::Server);
         assert_eq!(warnings.len(), names.len(), "{warnings:?}");
         for (warning, name) in warnings.iter().zip(names) {
             assert!(warning.starts_with(name), "{warning}");
@@ -396,7 +428,9 @@ pub(super) mod tests {
         assert!(warnings[0].contains("token file"), "{warnings:?}");
         // Blank counts as unset.
         let blank = caller(home.path(), &[("CONDUCTOR_SERVER_TOKEN", " ")]);
-        assert!(blank.warnings_for_unstored_variables().is_empty());
+        assert!(blank
+            .warnings_for_unstored_variables(Job::Server)
+            .is_empty());
     }
 
     #[test]

@@ -505,18 +505,23 @@ impl StartProblem {
     }
 }
 
-/// A busy database passes by itself; nothing else is known to.
-fn is_busy(e: &ConductorError) -> bool {
-    matches!(
-        e,
-        ConductorError::Database(rusqlite::Error::SqliteFailure(f, _))
-            if matches!(f.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-    )
+/// What passes by itself: a busy database, and a `gh` call or lookup that failed on the network
+/// (no network yet after a login, GitHub out of reach). Such a start is tried again at the next
+/// poll, and counts as no failed start, so no item is parked for it.
+fn passes_by_itself(e: &ConductorError) -> bool {
+    match e {
+        ConductorError::Database(rusqlite::Error::SqliteFailure(f, _)) => {
+            matches!(f.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+        }
+        ConductorError::GhCli(failure) => conductor_base::retry::is_transient(failure),
+        ConductorError::TicketSync(text) => conductor_base::retry::is_transient_text(text),
+        _ => false,
+    }
 }
 
 /// `e`, which stopped a start, for runkon: `message` says it to a person.
 fn start_error(message: String, e: &ConductorError) -> QueueError {
-    if is_busy(e) {
+    if passes_by_itself(e) {
         QueueError::transient(message)
     } else {
         StartProblem::failed(message, e).into_error()
@@ -1350,7 +1355,7 @@ impl ConductorQueueHost {
                 self.hold_runs(until, refused.message.clone());
                 return Ok(Some(refused.message));
             }
-            Err(e) if is_busy(&e) => return Err(host_error(e)),
+            Err(e) if passes_by_itself(&e) => return Err(host_error(e)),
             Err(e) => Some(Err(StartProblem::failed(
                 format!("admission check for {}: {e}", self.label(conn, item)),
                 &e,
@@ -1468,7 +1473,7 @@ impl ConductorQueueHost {
                 state.merge_hold = Some(hold(until));
                 return Ok(Some(refused.message));
             }
-            Err(e) if is_busy(&e) => return Err(host_error(e)),
+            Err(e) if passes_by_itself(&e) => return Err(host_error(e)),
             Err(e) => Err(StartProblem::failed(
                 format!("admission check for a merge: {e}"),
                 &e,
@@ -3405,7 +3410,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                     _ => "run",
                 };
                 let message = format!("starting the {what} for {}: {e}", view.label());
-                if is_busy(&e) {
+                if passes_by_itself(&e) {
                     return QueueError::transient(message);
                 }
                 // As the live queue does: any failed launch is tried again.

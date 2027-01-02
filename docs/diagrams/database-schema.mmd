@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (124 migrations)
+%% Entity-relationship diagram for conductor.db (125 migrations)
 erDiagram
 
     _conductor_meta {
@@ -262,6 +262,15 @@ erDiagram
         text pool
         text until
         text created_at
+    }
+
+    queue_pool_commands {
+        text holder_id PK
+        text program
+        text purpose
+        text run_id
+        text step
+        text written_at
     }
 
     queue_pool_sizes {

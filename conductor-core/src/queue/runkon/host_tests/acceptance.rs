@@ -2958,6 +2958,24 @@ fn a_failed_lookup_keeps_what_was_stored_and_a_reopened_blocker_comes_back() {
     assert_eq!(stored_blockers(&w, &id), ["7", "8"], "reopened");
 }
 
+/// A runner started at a login before the network is up (#4597): the lookups of its first poll
+/// fail, nothing is parked, and the next poll looks again.
+#[test]
+fn a_failed_lookup_at_the_first_poll_parks_nothing_and_the_next_poll_looks_again() {
+    let w = World::new(1);
+    let id = w.add_with("1", true);
+    block_from_outside(&w, &id, "7");
+    close_completed(&w, "7", true);
+    w.github.lock().unwrap().failing_closed.insert("7".into());
+    w.poll();
+    assert_ne!(w.item(&id).state, QueueState::Parked, "{:?}", w.item(&id));
+
+    w.github.lock().unwrap().failing_closed.clear();
+    w.poll_after(61);
+    assert_eq!(stored_blockers(&w, &id), Vec::<String>::new());
+    assert_ne!(w.item(&id).state, QueueState::Parked, "{:?}", w.item(&id));
+}
+
 /// After a pass, the API's answer and `conductor queue status`, which asks GitHub itself, list the
 /// same blockers.
 #[test]
