@@ -510,7 +510,11 @@ fn the_approval_of_conductors_release_pauses_the_queue_until_a_runner_of_that_ve
     let mut f = conductor_queue();
     let run = f.release_by_hand(VERSION);
     f.poll();
-    assert_eq!(f.read_pause(), None, "nothing is paused before the approval");
+    assert_eq!(
+        f.read_pause(),
+        None,
+        "nothing is paused before the approval"
+    );
     f.approve_release(&run);
     f.poll();
     assert_install_pause(&f, VERSION);
