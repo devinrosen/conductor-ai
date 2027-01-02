@@ -146,7 +146,8 @@ impl TestServer {
         .with_state(state);
         let app = match caller {
             DefaultCaller::Person => {
-                let secret = conductor_core::test_helpers::make_person_key(&db_path, TEST_PERSON_KEY);
+                let secret =
+                    conductor_core::test_helpers::make_person_key(&db_path, TEST_PERSON_KEY);
                 let auth = axum::http::HeaderValue::from_str(&format!("Bearer {secret}")).unwrap();
                 app.layer(axum::middleware::from_fn_with_state(auth, send_key))
             }
@@ -4050,7 +4051,11 @@ async fn assert_no_key_refusal(response: axum::response::Response, case: &str) {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes)
         .unwrap_or_else(|e| panic!("{case}: {e}: {}", String::from_utf8_lossy(&bytes)));
-    assert_eq!(body, error_body(SERVER_HAS_NO_KEY, NO_KEY_MESSAGE), "{case}");
+    assert_eq!(
+        body,
+        error_body(SERVER_HAS_NO_KEY, NO_KEY_MESSAGE),
+        "{case}"
+    );
 }
 
 /// `path` of [`KEPT_ROUTES`] as a request can name it: an ID runkon can read, which no item has.
@@ -4094,7 +4099,11 @@ async fn without_a_key_every_change_is_refused_from_this_machine_and_elsewhere()
         checked += 1;
     }
     assert!(checked > 20, "only {checked} changes");
-    assert_eq!(data_version(), before, "a refused change wrote to the database");
+    assert_eq!(
+        data_version(),
+        before,
+        "a refused change wrote to the database"
+    );
     assert!(!conductor_core::server_keys::ever_had_key(&watch).unwrap());
 }
 
@@ -4131,8 +4140,16 @@ async fn without_a_key_a_read_is_answered_only_to_this_machine() {
         let elsewhere: [(&str, &str, &[(&str, &str)]); 5] = [
             (ANOTHER_MACHINE, LOCAL_HOST, &[]),
             (THIS_MACHINE, LISTED, &[]),
-            (THIS_MACHINE, LOCAL_HOST, &[("forwarded", "for=192.168.1.100")]),
-            (THIS_MACHINE, LOCAL_HOST, &[("x-forwarded-for", "192.168.1.100")]),
+            (
+                THIS_MACHINE,
+                LOCAL_HOST,
+                &[("forwarded", "for=192.168.1.100")],
+            ),
+            (
+                THIS_MACHINE,
+                LOCAL_HOST,
+                &[("x-forwarded-for", "192.168.1.100")],
+            ),
             (THIS_MACHINE, LOCAL_HOST, &[("x-forwarded-host", LISTED)]),
         ];
         for (peer, host, headers) in elsewhere {
@@ -4354,7 +4371,10 @@ async fn a_person_key_passes_the_key_check_of_every_change_from_another_machine(
         let (status, reply) =
             answer_for_another_machine(&app, &method, &uri, &body, &keys.person).await;
         assert_ne!(status, 401, "{case}");
-        assert!(!reply.contains(SERVER_HAS_NO_KEY), "{case}: {status} {reply}");
+        assert!(
+            !reply.contains(SERVER_HAS_NO_KEY),
+            "{case}: {status} {reply}"
+        );
         assert!(!reply.contains("role_not_allowed"), "{case}: {reply}");
     }
 }

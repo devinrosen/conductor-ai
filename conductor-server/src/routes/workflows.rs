@@ -1483,8 +1483,8 @@ pub async fn reject_gate(
 
 #[cfg(test)]
 mod tests {
-    use axum::extract::ConnectInfo;
     use super::*;
+    use axum::extract::ConnectInfo;
     use std::sync::Arc;
 
     fn step_for_view() -> WorkflowRunStep {

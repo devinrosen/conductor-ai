@@ -400,8 +400,7 @@ mod tests {
         assert_eq!(body(resp).await, "open");
         // No peer at all is not this machine.
         assert_no_key_refused(status(app(&db), "/api/repos", None).await).await;
-        assert_no_key_refused(status(app(&db), "/api/repos", Some("Bearer whatever")).await)
-            .await;
+        assert_no_key_refused(status(app(&db), "/api/repos", Some("Bearer whatever")).await).await;
         let req = axum::http::Request::builder()
             .uri("/api/repos")
             .header(header::HOST, "localhost:3000")
@@ -472,7 +471,10 @@ mod tests {
             "::1",
         ] {
             let h = headers(&[("host", host)]);
-            assert!(from_this_machine(&h, &uri, peer("127.0.0.1:5000")), "{host}");
+            assert!(
+                from_this_machine(&h, &uri, peer("127.0.0.1:5000")),
+                "{host}"
+            );
             assert!(from_this_machine(&h, &uri, peer("[::1]:5000")), "{host}");
         }
     }
@@ -499,9 +501,16 @@ mod tests {
             "",
         ] {
             let h = headers(&[("host", host)]);
-            assert!(!from_this_machine(&h, &uri, peer("127.0.0.1:5000")), "{host:?}");
+            assert!(
+                !from_this_machine(&h, &uri, peer("127.0.0.1:5000")),
+                "{host:?}"
+            );
         }
-        assert!(!from_this_machine(&HeaderMap::new(), &uri, peer("127.0.0.1:5000")));
+        assert!(!from_this_machine(
+            &HeaderMap::new(),
+            &uri,
+            peer("127.0.0.1:5000")
+        ));
     }
 
     #[test]
@@ -523,7 +532,10 @@ mod tests {
             "X-FORWARDED-FOR",
         ] {
             let h = headers(&[("host", "localhost:3000"), (name, "127.0.0.1")]);
-            assert!(!from_this_machine(&h, &uri, peer("127.0.0.1:5000")), "{name}");
+            assert!(
+                !from_this_machine(&h, &uri, peer("127.0.0.1:5000")),
+                "{name}"
+            );
         }
     }
 

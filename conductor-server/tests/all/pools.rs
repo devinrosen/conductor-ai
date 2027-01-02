@@ -222,7 +222,10 @@ async fn a_size_is_set_and_reset_with_a_person_key() {
     let right = format!("Bearer {}", db.make_key("iPhone"));
     let addr = db.serve(&[], None).await;
     let origin = format!("http://{addr}");
-    let headers = [("origin", origin.as_str()), ("authorization", right.as_str())];
+    let headers = [
+        ("origin", origin.as_str()),
+        ("authorization", right.as_str()),
+    ];
     let (status, body) = set_agent(addr, &headers).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_of(&body)["pools"][0]["capacity"], 3);
@@ -564,7 +567,9 @@ async fn another_host_name_needs_web_hosts() {
 
     // Conductor's other routes check the name too (#4051).
     let queue = reqwest::Client::new().get(format!("http://{addr}/api/queue"));
-    let queue = queue.header("host", TAILSCALE_HOST).header("authorization", &right);
+    let queue = queue
+        .header("host", TAILSCALE_HOST)
+        .header("authorization", &right);
     let queue = queue.send().await.unwrap();
     assert_eq!(queue.status(), 403);
     let queue: Value = queue.json().await.unwrap();
@@ -601,7 +606,10 @@ async fn the_tailscale_name_needs_no_web_hosts() {
     let addr = db.serve(&hosts, None).await;
     let get = |host: &'static str| {
         let request = reqwest::Client::new().get(format!("http://{addr}/api/pools"));
-        request.header("host", host).header("authorization", &right).send()
+        request
+            .header("host", host)
+            .header("authorization", &right)
+            .send()
     };
     let response = get(TAILSCALE_HOST).await.unwrap();
     assert_eq!(response.status(), 200);
@@ -823,7 +831,11 @@ async fn the_external_pool_is_listed_and_its_size_can_not_be_set() {
     let client = reqwest::Client::new();
     let set = client.put(&capacity).json(&json!({"capacity": 3}));
     for request in [set, client.delete(&capacity)] {
-        let response = request.header("authorization", &right).send().await.unwrap();
+        let response = request
+            .header("authorization", &right)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), 422);
         let refused: Value = response.json().await.unwrap();
         assert_eq!(refused["code"], "pool_unlimited", "{refused}");
@@ -906,7 +918,10 @@ async fn a_pool_is_assigned_and_unassigned_with_a_person_key() {
     let right = format!("Bearer {}", db.make_key("iPhone"));
     let addr = db.serve(&[], None).await;
     let origin = format!("http://{addr}");
-    let headers = [("origin", origin.as_str()), ("authorization", right.as_str())];
+    let headers = [
+        ("origin", origin.as_str()),
+        ("authorization", right.as_str()),
+    ];
     let (status, body) = assign_reviews(addr, &headers).await;
     assert_eq!(status, 200, "{body}");
     let body = json_of(&body);
@@ -915,7 +930,9 @@ async fn a_pool_is_assigned_and_unassigned_with_a_person_key() {
     assert_eq!(db.review_pool().as_deref(), Some("agent"));
 
     let url = format!("http://{addr}{ASSIGNMENTS}?workflow=review-pr");
-    let removed = reqwest::Client::new().delete(url).header("authorization", &right);
+    let removed = reqwest::Client::new()
+        .delete(url)
+        .header("authorization", &right);
     let removed = removed.send().await.unwrap();
     assert_eq!(removed.status(), 200);
     let removed: Value = removed.json().await.unwrap();
@@ -1313,7 +1330,11 @@ async fn pool_and_queue_routes_on_a_server_with_keys_are_as_before() {
     for path in ["/api/pools", "/api/queue"] {
         for peer in [here(), other()] {
             let response = call(&app, &Method::GET, path, Some(peer), &machine, None).await;
-            assert_eq!(response.status(), 200, "GET {path} from {peer} with the machine key");
+            assert_eq!(
+                response.status(),
+                200,
+                "GET {path} from {peer} with the machine key"
+            );
             let response = call(&app, &Method::GET, path, Some(peer), &[], None).await;
             assert_empty_401(response, &format!("GET {path} from {peer} without a key")).await;
         }
