@@ -2405,24 +2405,6 @@ fn test_list_workflow_runs_by_repo_id_offset_pagination() {
 }
 
 #[test]
-fn test_list_root_workflow_runs_excludes_children() {
-    let conn = setup_db();
-    insert_workflow_run(&conn, "root1", "root-wf", "running", None);
-    insert_workflow_run(&conn, "child1", "child-wf", "running", Some("root1"));
-    let roots = crate::workflow::list_root_workflow_runs(&conn, 100).unwrap();
-    let ids: Vec<&str> = roots.iter().map(|r| r.id.as_str()).collect();
-    assert!(ids.contains(&"root1"), "root run should appear");
-    assert!(!ids.contains(&"child1"), "child run must not appear");
-}
-
-#[test]
-fn test_list_root_workflow_runs_empty() {
-    let conn = setup_db();
-    let roots = crate::workflow::list_root_workflow_runs(&conn, 100).unwrap();
-    assert!(roots.is_empty());
-}
-
-#[test]
 fn test_get_active_chain_no_children() {
     let conn = setup_db();
     insert_workflow_run(&conn, "root1", "root-wf", "running", None);
@@ -2512,57 +2494,7 @@ fn test_get_step_summaries_empty_run_ids() {
 }
 
 #[test]
-fn test_get_current_step_attempts_labels_the_running_child_step_by_root() {
-    let conn = setup_db();
-    insert_workflow_run(&conn, "root1", "root-wf", "running", None);
-    insert_workflow_run(&conn, "child1", "verify", "running", Some("root1"));
-    let child_def = runkon_flow::dsl::parse_workflow_str(
-        "workflow verify {\n  script verify {\n    run = \"v.sh\"\n  }\n  script verify {\n    run = \"v.sh\"\n  }\n  script verify {\n    run = \"v.sh\"\n  }\n}\n",
-        "verify.wf",
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE workflow_runs SET definition_snapshot = ?1 WHERE id = 'child1'",
-        [serde_json::to_string(&child_def).unwrap()],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO workflow_run_steps \
-         (id, workflow_run_id, step_name, role, position, status, iteration) \
-         VALUES ('done1', 'child1', 'verify', 'actor', 0, 'completed', 0)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO workflow_run_steps \
-         (id, workflow_run_id, step_name, role, position, status, iteration) \
-         VALUES ('run2', 'child1', 'verify', 'actor', 2, 'running', 0)",
-        [],
-    )
-    .unwrap();
-
-    let attempts = crate::workflow::get_current_step_attempts_for_runs(&conn, &["root1"]).unwrap();
-    let a = attempts.get("root1").expect("root keyed attempt");
-    assert_eq!((a.attempt, a.max_attempts), (2, 3));
-    // The combined lookup agrees with the two separate ones.
-    let (summaries, combined) =
-        crate::workflow::get_step_summaries_and_attempts_for_runs(&conn, &["root1"]).unwrap();
-    assert_eq!(combined, attempts);
-    let separate = crate::workflow::get_step_summaries_for_runs(&conn, &["root1"]).unwrap();
-    assert_eq!(summaries["root1"].step_name, separate["root1"].step_name);
-    assert_eq!(
-        summaries["root1"].workflow_chain,
-        separate["root1"].workflow_chain
-    );
-    assert!(
-        crate::workflow::get_current_step_attempts_for_runs(&conn, &[])
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn test_summaries_and_attempts_keep_summaries_when_label_lookup_fails() {
+fn test_get_step_summaries_do_not_read_the_definition_snapshot() {
     let conn = setup_db();
     insert_workflow_run(&conn, "root1", "root-wf", "running", None);
     conn.execute(
@@ -2572,17 +2504,15 @@ fn test_summaries_and_attempts_keep_summaries_when_label_lookup_fails() {
         [],
     )
     .unwrap();
-    // The label lookup reads definition_snapshot; the summary queries never do.
+    // The summary queries never read definition_snapshot.
     conn.execute(
         "ALTER TABLE workflow_runs DROP COLUMN definition_snapshot",
         [],
     )
     .unwrap();
 
-    let (summaries, attempts) =
-        crate::workflow::get_step_summaries_and_attempts_for_runs(&conn, &["root1"]).unwrap();
+    let summaries = crate::workflow::get_step_summaries_for_runs(&conn, &["root1"]).unwrap();
     assert_eq!(summaries["root1"].step_name, "build");
-    assert!(attempts.is_empty(), "labels are skipped, not an error");
 }
 
 #[test]

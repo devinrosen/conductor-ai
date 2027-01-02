@@ -103,21 +103,6 @@ impl<'a> AgentManager<'a> {
         )
     }
 
-    /// List all events across all runs for a worktree, in chronological order.
-    pub fn list_events_for_worktree(&self, worktree_id: &str) -> Result<Vec<AgentRunEvent>> {
-        // Cannot use AGENT_RUN_EVENTS_SELECT here: the JOIN requires the `e.` alias.
-        query_collect(
-            self.conn,
-            "SELECT e.id, e.run_id, e.kind, e.summary, e.started_at, e.ended_at, e.metadata \
-             FROM agent_run_events e \
-             JOIN agent_runs r ON e.run_id = r.id \
-             WHERE r.worktree_id = :worktree_id \
-             ORDER BY e.started_at ASC",
-            named_params! { ":worktree_id": worktree_id },
-            row_to_agent_run_event,
-        )
-    }
-
     /// Return all worktree-scoped agent events, grouped by `worktree_id`.
     /// Single SQL JOIN — no per-worktree round trips.
     pub fn list_all_events_by_worktree(
@@ -230,25 +215,6 @@ impl<'a> AgentManager<'a> {
                 "{AGENT_CREATED_ISSUES_SELECT} WHERE agent_run_id = :agent_run_id ORDER BY created_at ASC"
             ),
             named_params! { ":agent_run_id": agent_run_id },
-            row_to_agent_created_issue,
-        )
-    }
-
-    /// List all issues created by all runs for a worktree.
-    pub fn list_created_issues_for_worktree(
-        &self,
-        worktree_id: &str,
-    ) -> Result<Vec<AgentCreatedIssue>> {
-        // Cannot use AGENT_CREATED_ISSUES_SELECT here: the JOIN requires the `aci.` alias.
-        query_collect(
-            self.conn,
-            "SELECT aci.id, aci.agent_run_id, aci.repo_id, aci.source_type, \
-             aci.source_id, aci.title, aci.url, aci.created_at \
-             FROM agent_created_issues aci \
-             JOIN agent_runs ar ON aci.agent_run_id = ar.id \
-             WHERE ar.worktree_id = :worktree_id \
-             ORDER BY aci.created_at ASC",
-            named_params! { ":worktree_id": worktree_id },
             row_to_agent_created_issue,
         )
     }
@@ -385,34 +351,6 @@ mod tests {
     }
 
     #[test]
-    fn test_list_events_for_worktree() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        let run1 = mgr.create_run(Some("w1"), "First task", None).unwrap();
-        let run2 = mgr.create_run(Some("w1"), "Second task", None).unwrap();
-        let run3 = mgr.create_run(Some("w2"), "Other task", None).unwrap();
-
-        let t = "2024-01-01T00:00:00Z";
-        mgr.create_event(&run1.id, "text", "Planning", t, None)
-            .unwrap();
-        mgr.create_event(&run1.id, "tool", "[Read] file.rs", t, None)
-            .unwrap();
-        mgr.create_event(&run2.id, "result", "$0.0010 · 1 turns · 1.0s", t, None)
-            .unwrap();
-        // run3 belongs to a different worktree
-        mgr.create_event(&run3.id, "text", "Other wt event", t, None)
-            .unwrap();
-
-        let w1_events = mgr.list_events_for_worktree("w1").unwrap();
-        assert_eq!(w1_events.len(), 3);
-
-        let w2_events = mgr.list_events_for_worktree("w2").unwrap();
-        assert_eq!(w2_events.len(), 1);
-        assert_eq!(w2_events[0].summary, "Other wt event");
-    }
-
-    #[test]
     fn test_prompt_event_appears_first() {
         let conn = setup_db();
         let mgr = AgentManager::new(&conn);
@@ -437,10 +375,6 @@ mod tests {
         assert_eq!(events[0].summary, prompt_text);
         assert_eq!(events[1].kind, "system");
         assert_eq!(events[2].kind, "tool");
-
-        let wt_events = mgr.list_events_for_worktree("w1").unwrap();
-        assert_eq!(wt_events[0].kind, "prompt");
-        assert_eq!(wt_events[0].run_id, run.id);
     }
 
     #[test]
@@ -475,10 +409,6 @@ mod tests {
         // No issues yet
         assert!(mgr
             .list_created_issues_for_run(&run1.id)
-            .unwrap()
-            .is_empty());
-        assert!(mgr
-            .list_created_issues_for_worktree("w1")
             .unwrap()
             .is_empty());
 
@@ -519,13 +449,11 @@ mod tests {
         assert_eq!(run1_issues[1].source_id, "102");
         assert_eq!(run1_issues[0].title, "Found a memory leak");
 
-        let w1_issues = mgr.list_created_issues_for_worktree("w1").unwrap();
-        assert_eq!(w1_issues.len(), 2);
-        assert_eq!(w1_issues[0].id, issue1.id);
-        assert_eq!(w1_issues[1].id, issue2.id);
+        assert_eq!(run1_issues[0].id, issue1.id);
+        assert_eq!(run1_issues[1].id, issue2.id);
 
-        let w2_issues = mgr.list_created_issues_for_worktree("w2").unwrap();
-        assert_eq!(w2_issues.len(), 1);
-        assert_eq!(w2_issues[0].source_id, "103");
+        let run2_issues = mgr.list_created_issues_for_run(&run2.id).unwrap();
+        assert_eq!(run2_issues.len(), 1);
+        assert_eq!(run2_issues[0].source_id, "103");
     }
 }

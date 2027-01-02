@@ -145,21 +145,6 @@ impl AgentRun {
         }
     }
 
-    /// Returns true if conductor may stop this run. Interactive sessions are
-    /// never stopped by conductor, whatever their status.
-    pub fn is_stoppable(&self) -> bool {
-        !self.is_interactive()
-            && matches!(
-                self.status,
-                AgentRunStatus::Running | AgentRunStatus::WaitingForFeedback
-            )
-    }
-
-    /// Returns true if this run is waiting for human feedback.
-    pub fn is_waiting_for_feedback(&self) -> bool {
-        self.status == AgentRunStatus::WaitingForFeedback
-    }
-
     /// Project this conductor record into the portable [`runkon_runtimes::RunHandle`]
     /// subset consumed by the runtime layer (`AgentRuntime` / `RunTracker` traits).
     /// Drops conductor-domain fields (`worktree_id`, `repo_id`, `prompt`, `plan`,
@@ -282,19 +267,6 @@ impl AgentRunEvent {
         let start = chrono::DateTime::parse_from_rfc3339(&self.started_at).ok()?;
         let end = chrono::DateTime::parse_from_rfc3339(self.ended_at.as_ref()?).ok()?;
         Some((end - start).num_milliseconds().max(0))
-    }
-
-    /// Extract the `error_text` field from metadata JSON for `tool_error` events.
-    pub fn error_detail_text(&self) -> Option<String> {
-        if self.kind != EVENT_KIND_TOOL_ERROR {
-            return None;
-        }
-        let meta = self.metadata.as_ref()?;
-        let parsed: serde_json::Value = serde_json::from_str(meta).ok()?;
-        parsed
-            .get(META_KEY_ERROR_TEXT)
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
     }
 }
 
@@ -519,25 +491,13 @@ mod tests {
         run.status = AgentRunStatus::Idle;
         assert!(run.is_active());
         assert!(run.is_idle());
-        assert!(!run.is_waiting_for_feedback());
     }
 
     #[test]
-    fn interactive_runs_are_never_stoppable() {
+    fn interactive_runs_refuse_to_stop() {
         let mut run = make_full_run();
         run.runtime = INTERACTIVE_RUNTIME.to_string();
         assert!(run.is_interactive());
-        for status in [
-            AgentRunStatus::Running,
-            AgentRunStatus::WaitingForFeedback,
-            AgentRunStatus::Idle,
-            AgentRunStatus::Completed,
-            AgentRunStatus::Failed,
-            AgentRunStatus::Cancelled,
-        ] {
-            run.status = status;
-            assert!(!run.is_stoppable(), "{status}");
-        }
         for status in [AgentRunStatus::Running, AgentRunStatus::WaitingForFeedback] {
             run.status = status;
             assert!(run.stop_refusal().is_some(), "{status}");
@@ -552,22 +512,6 @@ mod tests {
         assert!(run.stop_refusal().is_some());
         run.status = AgentRunStatus::Running;
         assert!(run.stop_refusal().is_none());
-    }
-
-    #[test]
-    fn is_stoppable_excludes_idle_and_terminal() {
-        let mut run = make_full_run();
-        for (status, expected) in [
-            (AgentRunStatus::Running, true),
-            (AgentRunStatus::WaitingForFeedback, true),
-            (AgentRunStatus::Idle, false),
-            (AgentRunStatus::Completed, false),
-            (AgentRunStatus::Failed, false),
-            (AgentRunStatus::Cancelled, false),
-        ] {
-            run.status = status;
-            assert_eq!(run.is_stoppable(), expected, "{status}");
-        }
     }
 
     #[test]
@@ -592,25 +536,6 @@ mod tests {
             assert!(
                 !run.is_active(),
                 "{status:?} is terminal and must not be active"
-            );
-        }
-    }
-
-    #[test]
-    fn is_waiting_for_feedback_only_true_for_that_variant() {
-        let mut run = make_full_run();
-        run.status = AgentRunStatus::WaitingForFeedback;
-        assert!(run.is_waiting_for_feedback());
-        for status in [
-            AgentRunStatus::Running,
-            AgentRunStatus::Completed,
-            AgentRunStatus::Failed,
-            AgentRunStatus::Cancelled,
-        ] {
-            run.status = status;
-            assert!(
-                !run.is_waiting_for_feedback(),
-                "{status:?} is not WaitingForFeedback"
             );
         }
     }
@@ -727,50 +652,5 @@ mod tests {
         let run = make_run("01JVFJT9K7XPPQ9MH6JV7XRM3M", Some(inside.to_str().unwrap()));
         let result = run.log_path().unwrap();
         assert_eq!(result, log_dir.join("valid.log"));
-    }
-
-    fn make_event(kind: &str, metadata: Option<&str>) -> AgentRunEvent {
-        AgentRunEvent {
-            id: "ev1".into(),
-            run_id: "run1".into(),
-            kind: kind.into(),
-            summary: "test".into(),
-            started_at: "2025-01-01T00:00:00Z".into(),
-            ended_at: None,
-            metadata: metadata.map(String::from),
-        }
-    }
-
-    #[test]
-    fn test_error_detail_text_returns_text_for_tool_error() {
-        let ev = make_event(
-            EVENT_KIND_TOOL_ERROR,
-            Some(r#"{"error_text":"something broke","tool_use_id":"t1"}"#),
-        );
-        assert_eq!(ev.error_detail_text().as_deref(), Some("something broke"));
-    }
-
-    #[test]
-    fn test_error_detail_text_none_for_wrong_kind() {
-        let ev = make_event("tool_use", Some(r#"{"error_text":"something broke"}"#));
-        assert!(ev.error_detail_text().is_none());
-    }
-
-    #[test]
-    fn test_error_detail_text_none_when_no_metadata() {
-        let ev = make_event(EVENT_KIND_TOOL_ERROR, None);
-        assert!(ev.error_detail_text().is_none());
-    }
-
-    #[test]
-    fn test_error_detail_text_none_when_no_error_text_key() {
-        let ev = make_event(EVENT_KIND_TOOL_ERROR, Some(r#"{"tool_use_id":"t1"}"#));
-        assert!(ev.error_detail_text().is_none());
-    }
-
-    #[test]
-    fn test_error_detail_text_none_for_invalid_json() {
-        let ev = make_event(EVENT_KIND_TOOL_ERROR, Some("not json"));
-        assert!(ev.error_detail_text().is_none());
     }
 }
