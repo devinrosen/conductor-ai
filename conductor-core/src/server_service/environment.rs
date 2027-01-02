@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use super::{service_error, Job, ServiceSpec};
+use super::{service_error, Job, JobSpec, ServiceSpec};
 use crate::error::Result;
 use crate::server_token;
 
@@ -126,11 +126,15 @@ impl Caller {
             None => None,
         };
         let spec = ServiceSpec {
-            job,
+            job: match job {
+                Job::Server => JobSpec::Server {
+                    host: options.host,
+                    port: options.port,
+                    allow_plain_http: options.allow_plain_http,
+                },
+                Job::QueueRunner => JobSpec::QueueRunner,
+            },
             program,
-            host: options.host,
-            port: options.port,
-            allow_plain_http: options.allow_plain_http,
             path,
             conductor_home,
             log: job.log(&std::path::absolute(&self.conductor_dir).map_err(|e| {

@@ -9,7 +9,7 @@
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -1016,8 +1016,14 @@ pub fn start_runner(
     config: &Config,
     exe: &Path,
 ) -> anyhow::Result<StartOutcome> {
-    let agent = conductor_core::db::connection_db_path(conn)
-        .and_then(|db| system_runner_agent().filter(|agent| agent.serves(&db)));
+    let mut agent = None;
+    if let Some(db) = conductor_core::db::connection_db_path(conn) {
+        if let Some(installed) = system_runner_agent()? {
+            if installed.serves(&db)? {
+                agent = Some(installed);
+            }
+        }
+    }
     start_runner_with(conn, config, exe, agent.as_ref(), CLAIM_WAIT, &Utc::now)
 }
 
@@ -1070,15 +1076,13 @@ pub fn start_runner_with(
         });
     }
 
-    let started = Instant::now();
-    while started.elapsed() < claim_wait {
-        let status = status_now()?;
-        if status.running && status.pid == Some(pid) {
-            return Ok(StartOutcome::Started { pid, by_agent });
-        }
-        std::thread::sleep(CLAIM_POLL);
-    }
-    Ok(StartOutcome::NoClaim { pid, log, by_agent })
+    let claimed = runner::poll_until(claim_wait, CLAIM_POLL, || {
+        Ok(status_now()?.held_by(pid).then_some(()))
+    })?;
+    Ok(match claimed {
+        Some(()) => StartOutcome::Started { pid, by_agent },
+        None => StartOutcome::NoClaim { pid, log, by_agent },
+    })
 }
 
 /// Wait up to `limit` for the runner `pid` to give the queue up, reading the time from `clock`.
@@ -1162,6 +1166,7 @@ mod tests {
     use conductor_core::server_service::{Installed, RunState, ServiceManager, ServiceSpec};
     use conductor_core::test_helpers::queue_fixture as fx;
     use conductor_core::test_helpers::t0;
+    use std::time::Instant;
 
     #[test]
     fn the_runner_is_started_without_claudecode_or_a_target_dir() {

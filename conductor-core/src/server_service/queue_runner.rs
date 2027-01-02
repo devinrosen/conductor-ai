@@ -8,15 +8,15 @@
 //! `queue stop` does, and waited for, so that launchd never ends it in the middle of a merge.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::Utc;
 use rusqlite::Connection;
 use serde::Serialize;
 
 use super::{
-    launchd, other_definition, own_state, resolved, runs_in, service_error, Build, Job, RunState,
-    ServiceManager, ServiceSpec, QUEUE_LABEL,
+    ensure_log_folder, other_definition, own_state, replaced_agent_note, resolved, runs_in,
+    service_error, system_manager, Build, Job, RunState, ServiceManager, ServiceSpec, QUEUE_LABEL,
 };
 use crate::error::Result;
 use crate::process_registry::{ProcessKind, ProcessRecord, StaleInfo};
@@ -169,29 +169,18 @@ impl QueueRunnerService {
     pub fn install(&self, conn: &Connection, spec: &ServiceSpec) -> Result<RunnerInstalled> {
         own_state(self.manager.as_ref(), QUEUE_LABEL)?;
         let installed = self.manager.installed()?;
-        if let Some(dir) = spec.log.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| {
-                service_error(format!(
-                    "can't create the log folder {}: {e}",
-                    dir.display()
-                ))
-            })?;
-        }
+        ensure_log_folder(&spec.log)?;
         let stopped = self.stop_runner(conn, None, "nothing is installed")?;
         let mut notes = Vec::new();
         let keep_old = installed.as_ref().is_some_and(|old| !old.by_conductor);
         if let Some(kept) = self.manager.install(spec, keep_old)? {
             let left_out = installed.map_or_else(Vec::new, |old| old.left_out);
-            notes.push(if left_out.is_empty() {
-                format!("kept the replaced agent as {}", kept.display())
-            } else {
-                format!(
-                    "the new agent doesn't have these variables of the replaced one: {}; the \
-                     replaced agent, with their values, is kept as {}",
-                    left_out.join(", "),
-                    kept.display()
-                )
-            });
+            notes.push(replaced_agent_note(
+                self.manager.as_ref(),
+                Job::QueueRunner,
+                &left_out,
+                &kept,
+            ));
         }
         let pid = self.wait_for_claim(conn)?;
         if pid.is_none() {
@@ -233,33 +222,34 @@ impl QueueRunnerService {
             return Ok(pid);
         }
         self.manager.restart()?;
-        let deadline = Instant::now() + self.claim_wait;
-        loop {
-            if let Some(pid) = self.manager.state()?.pid {
-                return Ok(pid);
-            }
-            if Instant::now() >= deadline {
-                return Err(service_error(format!(
+        runner::poll_until(self.claim_wait, self.poll, || Ok(self.manager.state()?.pid))?
+            .ok_or_else(|| {
+                service_error(format!(
                     "launchd didn't start {QUEUE_LABEL} within {} seconds; see {}",
                     self.claim_wait.as_secs(),
                     self.default_log().display()
-                )));
-            }
-            std::thread::sleep(self.poll);
-        }
+                ))
+            })
     }
 
     /// Whether the installed agent's runner works on the database `db_path`: that of its stored
     /// `CONDUCTOR_HOME`, else of the conductor home in the user's home folder. A scratch home or
-    /// `CONDUCTOR_DB_PATH` gets a detached runner of its own.
-    pub fn serves(&self, db_path: &Path) -> bool {
-        let Ok(Some(installed)) = self.manager.installed() else {
-            return false;
+    /// `CONDUCTOR_DB_PATH` gets a detached runner of its own. Fails when the agent's definition
+    /// can't be read: a runner must not start beside an agent that can't be looked at.
+    pub fn serves(&self, db_path: &Path) -> Result<bool> {
+        let installed = self.manager.installed().map_err(|e| {
+            service_error(format!(
+                "can't read the queue runner's agent at {}: {e}",
+                self.definition_path().display()
+            ))
+        })?;
+        let Some(installed) = installed else {
+            return Ok(false);
         };
         let home = installed
             .conductor_home
             .unwrap_or_else(|| self.user_home.join(DEFAULT_HOME));
-        resolved(&home.join(DB_FILE)) == resolved(db_path)
+        Ok(resolved(&home.join(DB_FILE)) == resolved(db_path))
     }
 
     /// Ask the running runner to stop, when there is one and it is `only` (when given), and wait
@@ -292,36 +282,33 @@ impl QueueRunnerService {
     /// Wait until the agent's runner holds the queue's claim, and return its pid; `None` when it
     /// doesn't in time.
     fn wait_for_claim(&self, conn: &Connection) -> Result<Option<u32>> {
-        let deadline = Instant::now() + self.claim_wait;
-        loop {
-            if let Some(pid) = self.manager.state()?.pid {
-                let status = runner::runner_status(conn)?;
-                if status.running && status.pid == Some(pid) {
-                    return Ok(Some(pid));
-                }
-            }
-            if Instant::now() >= deadline {
+        runner::poll_until(self.claim_wait, self.poll, || {
+            let Some(pid) = self.manager.state()?.pid else {
                 return Ok(None);
-            }
-            std::thread::sleep(self.poll);
-        }
+            };
+            Ok(runner::runner_status(conn)?.held_by(pid).then_some(pid))
+        })
+    }
+}
+
+impl QueueRunnerService {
+    /// The runner's service of this system, for the `conductor queue service` command (or
+    /// `queue run`) named `command`. On anything but macOS it fails (exit 34).
+    pub fn system(command: &str) -> Result<Self> {
+        let manager = system_manager(Job::QueueRunner, command)?;
+        let home =
+            dirs::home_dir().ok_or_else(|| service_error("can't find the home folder".into()))?;
+        Ok(Self::new(manager, &crate::config::conductor_dir(), &home))
     }
 }
 
 /// The installed agent of this user, for `conductor queue run`; `None` without one, on anything
-/// but macOS, and in core's own tests, which must not reach the real launchd.
-pub fn system_runner_agent() -> Option<QueueRunnerService> {
+/// but macOS, and in core's own tests, which must not reach the real launchd. Fails when launchd
+/// can't be set up, so that a runner isn't started beside an agent that can't be looked at.
+pub fn system_runner_agent() -> Result<Option<QueueRunnerService>> {
     if cfg!(test) || !cfg!(target_os = "macos") {
-        return None;
+        return Ok(None);
     }
-    let manager = launchd::Launchd::system(Job::QueueRunner).ok()?;
-    if !manager.definition_path().exists() {
-        return None;
-    }
-    let home = dirs::home_dir()?;
-    Some(QueueRunnerService::new(
-        Box::new(manager),
-        crate::config::conductor_dir(),
-        &home,
-    ))
+    let service = QueueRunnerService::system("queue run")?;
+    Ok(service.definition_path().exists().then_some(service))
 }

@@ -200,6 +200,13 @@ pub struct RunnerStatus {
     pub disk_hold: Option<DiskHold>,
 }
 
+impl RunnerStatus {
+    /// The live runner with process `pid` holds the queue's claim.
+    pub fn held_by(&self, pid: u32) -> bool {
+        self.running && self.pid == Some(pid)
+    }
+}
+
 /// The queue holds new work because a file system it builds on is nearly full (#4449).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -393,11 +400,23 @@ pub fn wait_for_runner_exit(
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> Result<Option<RunnerStatus>> {
     let alive = crate::process_utils::pid_is_alive;
+    poll_until(limit, poll, || {
+        let status = runner_status_with(conn, clock(), &alive)?;
+        Ok((!status.held_by(pid)).then_some(status))
+    })
+}
+
+/// Call `check` until it gives `Some`, looking every `poll`, for up to `limit`. Its value, or
+/// `None` when `limit` passes first. `check` runs at least once.
+pub fn poll_until<T>(
+    limit: Duration,
+    poll: Duration,
+    mut check: impl FnMut() -> Result<Option<T>>,
+) -> Result<Option<T>> {
     let started = Instant::now();
     loop {
-        let status = runner_status_with(conn, clock(), &alive)?;
-        if !status.running || status.pid != Some(pid) {
-            return Ok(Some(status));
+        if let Some(found) = check()? {
+            return Ok(Some(found));
         }
         if started.elapsed() >= limit {
             return Ok(None);
@@ -1423,5 +1442,47 @@ mod tests {
     fn the_prepared_outcome_step_is_looked_up_by_run() {
         let conn = crate::test_helpers::setup_db();
         crate::test_helpers::assert_steps_looked_up_by_run(&conn, super::PREPARE_AGAIN_SQL);
+    }
+
+    #[test]
+    fn poll_until_checks_once_returns_the_found_value_and_gives_up_at_the_limit() {
+        use std::time::Duration;
+        let zero = Duration::ZERO;
+        let mut calls = 0;
+        let none = super::poll_until(zero, zero, || {
+            calls += 1;
+            Ok(None::<u32>)
+        })
+        .unwrap();
+        assert_eq!((none, calls), (None, 1), "looks once even with no time");
+
+        let mut calls = 0;
+        let found = super::poll_until(Duration::from_secs(5), zero, || {
+            calls += 1;
+            Ok((calls == 3).then_some(calls))
+        })
+        .unwrap();
+        assert_eq!(found, Some(3));
+
+        let err = super::poll_until(Duration::from_secs(5), zero, || {
+            Err::<Option<u32>, _>(crate::error::ConductorError::Service("boom".into()))
+        });
+        assert!(err.is_err(), "an error ends the wait");
+    }
+
+    #[test]
+    fn a_status_is_held_by_its_live_runner_only() {
+        let status = super::RunnerStatus {
+            running: true,
+            pid: Some(7),
+            ..Default::default()
+        };
+        assert!(status.held_by(7));
+        assert!(!status.held_by(8));
+        let stopped = super::RunnerStatus {
+            running: false,
+            ..status
+        };
+        assert!(!stopped.held_by(7));
     }
 }

@@ -75,7 +75,7 @@ fn install(options: InstallOptions) -> Result<()> {
     conductor_server::auth::check_bind(
         host,
         plan.has_token || keys_ever,
-        plan.spec.allow_plain_http,
+        plan.spec.allow_plain_http(),
     )
     .map_err(|e| anyhow!("nothing is installed, since the server would refuse this: {e}"))?
     .log(host);

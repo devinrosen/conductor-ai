@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use ::plist::{Dictionary, Value};
 
-use super::{service_error, Installed, Job, Secret, ServiceSpec};
+use super::{service_error, Installed, Job, JobSpec, Secret, ServiceSpec};
 use crate::error::Result;
 use crate::server_token;
 
@@ -76,20 +76,24 @@ fn text(path: &Path) -> Result<Value> {
 /// stops (`AbandonProcessGroup`), and each run has a session of its own besides.
 pub(super) fn build(spec: &ServiceSpec) -> Result<Dictionary> {
     let mut args = vec![text(&spec.program)?];
-    match spec.job {
-        Job::Server => {
+    match &spec.job {
+        JobSpec::Server {
+            host,
+            port,
+            allow_plain_http,
+        } => {
             args.extend(["server".into(), "run".into()]);
-            if let Some(host) = spec.host {
+            if let Some(host) = host {
                 args.extend(["--host".into(), host.to_string().into()]);
             }
-            if let Some(port) = spec.port {
+            if let Some(port) = port {
                 args.extend(["--port".into(), port.to_string().into()]);
             }
-            if spec.allow_plain_http {
+            if *allow_plain_http {
                 args.push("--allow-plain-http".into());
             }
         }
-        Job::QueueRunner => args.extend(RUNNER_ARGS.map(Value::from)),
+        JobSpec::QueueRunner => args.extend(RUNNER_ARGS.map(Value::from)),
     }
 
     let mut env = Dictionary::new();
@@ -99,16 +103,16 @@ pub(super) fn build(spec: &ServiceSpec) -> Result<Dictionary> {
     }
 
     let mut job = Dictionary::new();
-    job.insert("Label".into(), spec.job.label().into());
+    job.insert("Label".into(), spec.job.kind().label().into());
     job.insert("ProgramArguments".into(), Value::Array(args));
     job.insert("EnvironmentVariables".into(), Value::Dictionary(env));
     job.insert("WorkingDirectory".into(), text(&spec.working_dir)?);
     job.insert("RunAtLoad".into(), true.into());
-    match spec.job {
-        Job::Server => {
+    match &spec.job {
+        JobSpec::Server { .. } => {
             job.insert("KeepAlive".into(), true.into());
         }
-        Job::QueueRunner => {
+        JobSpec::QueueRunner => {
             let mut keep_alive = Dictionary::new();
             keep_alive.insert("SuccessfulExit".into(), false.into());
             job.insert("KeepAlive".into(), Value::Dictionary(keep_alive));

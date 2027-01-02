@@ -216,10 +216,10 @@ impl Mac {
     /// The plan for `spec`. The listener has the address before the agent does, unlike a real
     /// server, so planning goes through a port that is free.
     fn plan_for(&self, spec: ServiceSpec, servers: &[ProcessRecord]) -> Result<InstallPlan> {
-        let free = ServiceSpec {
-            port: Some(free_port()),
-            ..spec.clone()
-        };
+        let mut free = spec.clone();
+        if let JobSpec::Server { port, .. } = &mut free.job {
+            *port = Some(free_port());
+        }
         let mut plan = self.service().plan_install(free, servers)?;
         plan.spec = spec;
         Ok(plan)
@@ -994,7 +994,7 @@ fn the_runners_plist_starts_at_login_restarts_after_an_error_and_holds_path_and_
         ("LANG", "C"),
     ];
     let (spec, warnings) = caller(home.path(), &vars).runner_spec(None).unwrap();
-    assert_eq!(spec.job, Job::QueueRunner);
+    assert_eq!(spec.job, JobSpec::QueueRunner);
     // Of the variables, only the database is named: the runner stores no token, nor needs one.
     let unstored: Vec<&String> = warnings
         .iter()
@@ -1303,12 +1303,17 @@ fn the_agent_serves_the_database_of_its_conductor_home() {
     let service = mac.runner_service();
     let default_db = mac.conductor_dir().join("conductor.db");
     std::fs::create_dir_all(mac.conductor_dir()).unwrap();
-    assert!(!service.serves(&default_db), "nothing is installed");
+    assert!(
+        !service.serves(&default_db).unwrap(),
+        "nothing is installed"
+    );
 
     let conn = crate::test_helpers::create_test_conn();
     service.install(&conn, &mac.runner_spec()).unwrap();
-    assert!(service.serves(&default_db));
-    assert!(!service.serves(&mac.dir.path().join("scratch/conductor.db")));
+    assert!(service.serves(&default_db).unwrap());
+    assert!(!service
+        .serves(&mac.dir.path().join("scratch/conductor.db"))
+        .unwrap());
 
     let scratch = mac.dir.path().join("scratch");
     std::fs::create_dir_all(&scratch).unwrap();
@@ -1317,6 +1322,6 @@ fn the_agent_serves_the_database_of_its_conductor_home() {
         .runner_spec(None)
         .unwrap();
     service.install(&conn, &spec).unwrap();
-    assert!(service.serves(&scratch.join("conductor.db")));
-    assert!(!service.serves(&default_db));
+    assert!(service.serves(&scratch.join("conductor.db")).unwrap());
+    assert!(!service.serves(&default_db).unwrap());
 }

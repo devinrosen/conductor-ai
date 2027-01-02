@@ -6,11 +6,10 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
-use conductor_core::config::conductor_dir;
 use conductor_core::process_registry::{list_live, stale_processes};
 use conductor_core::server_service::environment::Caller;
 use conductor_core::server_service::queue_runner::{QueueRunnerService, QueueServiceStatus};
-use conductor_core::server_service::{system_manager, Job, QUEUE_LABEL};
+use conductor_core::server_service::QUEUE_LABEL;
 
 use crate::commands::QueueServiceCommands;
 
@@ -26,11 +25,7 @@ fn name(command: &QueueServiceCommands) -> &'static str {
 /// The runner's service of this system, for the `conductor queue service` command `command`. On
 /// anything but macOS it fails (exit 34) before anything is read or stopped.
 fn service(command: &QueueServiceCommands) -> Result<QueueRunnerService> {
-    let manager = system_manager(Job::QueueRunner, name(command))?;
-    let Some(home) = dirs::home_dir() else {
-        anyhow::bail!("can't find the home folder");
-    };
-    Ok(QueueRunnerService::new(manager, conductor_dir(), &home))
+    Ok(QueueRunnerService::system(name(command))?)
 }
 
 /// Fail as `command` would on a system without launchd, before the database opens.

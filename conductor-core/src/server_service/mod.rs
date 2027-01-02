@@ -96,6 +96,48 @@ const HEALTHY_WITHIN: Duration = Duration::from_secs(30);
 /// How many lines of the log a failed start shows.
 const TAIL_LINES: usize = 20;
 
+/// Create the folder of the log `log`.
+fn ensure_log_folder(log: &Path) -> Result<()> {
+    if let Some(dir) = log.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            service_error(format!(
+                "can't create the log folder {}: {e}",
+                dir.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// What a person should know after an installation that kept the replaced definition as `kept`:
+/// which of its variables (`left_out`, by name) the new one doesn't have, and how to set one
+/// again.
+fn replaced_agent_note(
+    manager: &dyn ServiceManager,
+    job: Job,
+    left_out: &[String],
+    kept: &Path,
+) -> String {
+    if left_out.is_empty() {
+        return format!("kept the replaced agent as {}", kept.display());
+    }
+    let [unload, load] = manager.reload_commands();
+    format!(
+        "the new agent doesn't have these variables of the replaced one: {}\n  \
+         The replaced agent, with their values, is kept as {}\n  \
+         To set one again, add it to EnvironmentVariables in {}, then load that file again:\n    \
+         {unload}\n    \
+         {load}\n  \
+         `{}` doesn't reload an edited file, and the next `conductor {} install` leaves the \
+         variable out again",
+        left_out.join(", "),
+        kept.display(),
+        manager.definition_path().display(),
+        job.start_command(),
+        job.command()
+    )
+}
+
 fn service_error(message: String) -> ConductorError {
     ConductorError::Service(message)
 }
@@ -115,18 +157,37 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// What a service to install runs, with what only that job has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobSpec {
+    /// The server's address and `--allow-plain-http`. Each is stored only when given; else the
+    /// server's own default applies.
+    Server {
+        host: Option<IpAddr>,
+        port: Option<u16>,
+        allow_plain_http: bool,
+    },
+    /// The queue runner, which has no options.
+    QueueRunner,
+}
+
+impl JobSpec {
+    /// Which job it is.
+    pub fn kind(&self) -> Job {
+        match self {
+            JobSpec::Server { .. } => Job::Server,
+            JobSpec::QueueRunner => Job::QueueRunner,
+        }
+    }
+}
+
 /// The service to install.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceSpec {
     /// What it runs.
-    pub job: Job,
+    pub job: JobSpec,
     /// The full path of `conductor`.
     pub program: PathBuf,
-    /// The server's address and `--allow-plain-http`, which a queue runner has none of. Stored
-    /// only when given; else the server's own default applies.
-    pub host: Option<IpAddr>,
-    pub port: Option<u16>,
-    pub allow_plain_http: bool,
     pub path: String,
     pub conductor_home: Option<PathBuf>,
     pub log: PathBuf,
@@ -134,8 +195,24 @@ pub struct ServiceSpec {
 }
 
 impl ServiceSpec {
+    /// The address the server listens on. A queue runner listens on nothing; it gets the server's
+    /// default.
     pub fn address(&self) -> SocketAddr {
-        address(self.host, self.port)
+        match &self.job {
+            JobSpec::Server { host, port, .. } => address(*host, *port),
+            JobSpec::QueueRunner => address(None, None),
+        }
+    }
+
+    /// Whether the server is to run with `--allow-plain-http`.
+    pub fn allow_plain_http(&self) -> bool {
+        matches!(
+            self.job,
+            JobSpec::Server {
+                allow_plain_http: true,
+                ..
+            }
+        )
     }
 }
 
@@ -361,21 +438,15 @@ impl Service {
                 file.display()
             ));
         }
-        if let Some(dir) = plan.spec.log.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| {
-                service_error(format!(
-                    "can't create the log folder {}: {e}",
-                    dir.display()
-                ))
-            })?;
-        }
+        ensure_log_folder(&plan.spec.log)?;
         let before = log::mark(&plan.spec.log);
         if let Some(kept) = self.manager.install(&plan.spec, plan.keep_old)? {
-            notes.push(if plan.left_out.is_empty() {
-                format!("kept the replaced agent as {}", kept.display())
-            } else {
-                self.left_out_note(&plan.left_out, &kept)
-            });
+            notes.push(replaced_agent_note(
+                self.manager.as_ref(),
+                Job::Server,
+                &plan.left_out,
+                &kept,
+            ));
         }
         let address = plan.spec.address();
         let pid = self
@@ -394,24 +465,6 @@ impl Service {
             address,
             notes,
         })
-    }
-
-    /// What a person should know about the variables `names` of the replaced definition, which is
-    /// now `kept`: that the new one doesn't have them, and how to set one again.
-    fn left_out_note(&self, names: &[String], kept: &Path) -> String {
-        let [unload, load] = self.manager.reload_commands();
-        format!(
-            "the new agent doesn't have these variables of the replaced one: {}\n  \
-             The replaced agent, with their values, is kept as {}\n  \
-             To set one again, add it to EnvironmentVariables in {}, then load that file again:\n    \
-             {unload}\n    \
-             {load}\n  \
-             `conductor server restart` doesn't reload an edited file, and the next `conductor \
-             server install` leaves the variable out again",
-            names.join(", "),
-            kept.display(),
-            self.definition_path().display()
-        )
     }
 
     /// Stop and remove the service. `false` when there was none.
