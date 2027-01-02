@@ -816,7 +816,9 @@ async fn the_external_pool_is_listed_and_its_size_can_not_be_set() {
     let addr = db.serve(&[], None).await;
 
     let url = format!("http://{addr}/api/pools");
-    let list: Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+    let client = reqwest::Client::new();
+    let listed = client.get(&url).header("authorization", &right);
+    let list: Value = listed.send().await.unwrap().json().await.unwrap();
     let pools = list["pools"].as_array().unwrap();
     let pool = pools.iter().find(|pool| pool["key"] == "external");
     let pool = pool.unwrap_or_else(|| panic!("{list}"));
@@ -828,7 +830,6 @@ async fn the_external_pool_is_listed_and_its_size_can_not_be_set() {
     assert_eq!(holder["item_id"], item.as_str(), "{pool}");
 
     let capacity = format!("{url}/external/capacity");
-    let client = reqwest::Client::new();
     let set = client.put(&capacity).json(&json!({"capacity": 3}));
     for request in [set, client.delete(&capacity)] {
         let response = request

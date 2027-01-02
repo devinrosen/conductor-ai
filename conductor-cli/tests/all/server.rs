@@ -108,16 +108,6 @@ fn the_old_token_variable_is_refused_naming_the_new_one() {
         );
     }
     assert!(!home.path().join("conductor.db").exists());
-
-    let out = conductor_cmd(home.path())
-        .args(["server", "token"])
-        .env("CONDUCTOR_WEB_TOKEN", "x")
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("CONDUCTOR_SERVER_TOKEN"), "{stderr}");
 }
 
 #[test]

@@ -1183,8 +1183,11 @@ mod tests {
     async fn a_caller_that_may_not_change_the_queue_causes_no_fetch() {
         let fetch = Arc::new(StubTicketFetch::default().with_tickets("test/repo", &["draft-7"]));
         let (_db, state) = alpha_with(&fetch);
-        let (status, refused) = add(&state, &["draft-7"], "192.168.1.100:4000").await;
-        assert_eq!(status, 403, "{refused}");
+        // The server has a key, and the request brings none. (A server without one is refused
+        // by the check in front of every route, `crate::auth`.)
+        conductor_core::test_helpers::make_person_key(&state.db_path, "iPhone");
+        let (status, refused) = add(&state, &["draft-7"], LOCALHOST).await;
+        assert_eq!(status, 401, "{refused}");
         assert_eq!(fetch.fetches(), 0);
         assert!(queued(&state).is_empty());
     }
