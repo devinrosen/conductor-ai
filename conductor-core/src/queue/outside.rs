@@ -270,7 +270,7 @@ impl ServerRecord {
 }
 
 /// The process that serves the runs started outside the queue while no queue runner is live.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct OutsideRunner {
     pub pid: u32,

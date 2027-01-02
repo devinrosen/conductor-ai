@@ -153,7 +153,7 @@ pub fn ensure_worktree(conn: &Connection, config: &Config, item: &QueueItem) -> 
 // ---------------------------------------------------------------------------------------
 
 /// The queue runner's lease and whether its process is live, as `queue status` shows it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RunnerStatus {
     /// A process holds the claim, is alive and has heartbeated recently.

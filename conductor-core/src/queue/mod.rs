@@ -146,6 +146,7 @@ pub mod runkon;
 pub mod runner;
 pub mod show;
 pub mod start_hold;
+pub mod status_row;
 pub mod status_view;
 pub mod step_pools;
 pub(crate) mod store;
@@ -231,6 +232,7 @@ pub use run_ops::{
 pub use run_wait::{paused_wait, run_wait_for, run_wait_for_with, RunPage};
 pub use runner::{DiskHold, RunnerStatus};
 pub use show::{format_show, show_item, show_json, QueueShow};
+pub use status_row::{RowTone, StatusRow};
 pub use status_view::{BriefItem, ResolvedFilter, StatusFilter, StatusParts, StatusView};
 pub(crate) use store::{
     find_item, forget_deleted_tickets, list_done_since, list_live_items, live_item_for_ticket,
@@ -720,20 +722,11 @@ impl QueueItem {
     /// text; `None` when it never was.
     pub fn sent_back_text(&self) -> Option<String> {
         let last = self.send_backs.last()?;
-        let at = crate::usage::parse_time(&last.at)
-            .map(|t| {
-                t.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d %H:%M")
-                    .to_string()
-            })
-            .unwrap_or_else(|| last.at.clone());
-        let times = match self.send_backs.len() {
-            1 => "1 time".to_string(),
-            n => format!("{n} times"),
-        };
-        Some(format!(
-            "Sent back to {} {times}, last {at}: {}",
-            last.to, last.text
+        Some(sent_back_line(
+            self.send_backs.len(),
+            &last.to,
+            &last.at,
+            &last.text,
         ))
     }
 
@@ -745,11 +738,30 @@ impl QueueItem {
 
     /// [`Self::shown_state`] at `now`.
     pub fn shown_state_at(&self, now: chrono::DateTime<Utc>) -> &'static str {
-        match park_kind_at(self, now) {
-            Some(kind) => kind.as_str(),
-            None => self.state.as_str(),
-        }
+        shown_word(self.state, park_kind_at(self, now))
     }
+}
+
+/// The text of [`QueueItem::sent_back_text`]: sent back `times` times, the last one to the phase
+/// `to` at `at` for `text`.
+fn sent_back_line(times: usize, to: &str, at: &str, text: &str) -> String {
+    let at = crate::usage::parse_time(at)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| at.to_string());
+    let times = match times {
+        1 => "1 time".to_string(),
+        n => format!("{n} times"),
+    };
+    format!("Sent back to {to} {times}, last {at}: {text}")
+}
+
+/// The word people read for an item in `state` that is parked as `kind`.
+fn shown_word(state: QueueState, kind: Option<ParkKind>) -> &'static str {
+    kind.map_or(state.as_str(), ParkKind::as_str)
 }
 
 /// Whether the runner still has something to do for `item` at `now`: its state is left to run

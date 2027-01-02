@@ -203,6 +203,16 @@ pub enum ConductorError {
     /// Nothing was posted.
     #[error("agents may not create issues in {repo}. Don't create it another way: put what you wanted to file in your result. The owner can allow it with `conductor repo allow-agent-issues {repo}`.")]
     AgentIssuesNotAllowed { repo: String },
+
+    /// Another conductor server (`conductor server remote`) didn't answer in time, or what
+    /// answered isn't conductor (#4809). The message is the whole sentence.
+    #[error("{0}")]
+    RemoteUnavailable(String),
+
+    /// Another conductor server refused the key stored for it (#4809). The message is the whole
+    /// sentence and never has the key.
+    #[error("{0}")]
+    RemoteKeyRefused(String),
 }
 
 impl From<runkon_runtimes::RuntimeError> for ConductorError {
@@ -294,7 +304,8 @@ impl ConductorError {
     ///   20-29  = user input / entity-not-found errors
     ///   30-39  = subprocess / external tool failures (33 = entity state / precondition error,
     ///            35 = an agent's issue in a repo that doesn't allow them; the command exits 1, so
-    ///            no process returns it)
+    ///            no process returns it; 36 = another conductor server didn't answer, 37 = it
+    ///            refused the key)
     ///   40-49  = configuration errors (43 = unknown/invalid config value type)
     ///   50-59  = agent subsystem
     ///   60-69  = workflow subsystem
@@ -327,6 +338,8 @@ impl ConductorError {
             Self::QueueRecheckRefused(_) => 33,
             Self::Service(_) => 34,
             Self::AgentIssuesNotAllowed { .. } => 35,
+            Self::RemoteUnavailable(_) => 36,
+            Self::RemoteKeyRefused(_) => 37,
             Self::Config(_) => 40,
             Self::AgentConfig(_) => 41,
             Self::Schema(_) => 42,
@@ -440,6 +453,8 @@ mod tests {
                 },
             )),
             ConductorError::AgentIssuesNotAllowed { repo: "r".into() },
+            ConductorError::RemoteUnavailable("no answer".into()),
+            ConductorError::RemoteKeyRefused("refused".into()),
         ]
     }
 
@@ -479,6 +494,16 @@ mod tests {
                 "{variant:?} takes the exit code of a database that is gone"
             );
         }
+    }
+
+    #[test]
+    fn another_servers_errors_have_their_codes_and_only_their_own_words() {
+        let off = ConductorError::RemoteUnavailable("studio didn't answer".into());
+        assert_eq!(off.exit_code(), 36);
+        assert_eq!(off.to_string(), "studio didn't answer");
+        let refused = ConductorError::RemoteKeyRefused("studio refused the key".into());
+        assert_eq!(refused.exit_code(), 37);
+        assert_eq!(refused.to_string(), "studio refused the key");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use super::*;
-use crate::queue::{self, QueueItem};
+use crate::queue::{self, QueueItem, QueueState};
 use crate::test_helpers::{create_test_conn, insert_test_repo, t0};
 use crate::workflow::{RunningStep, WaitGateSummary};
 

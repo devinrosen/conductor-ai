@@ -11,6 +11,9 @@ Options:
       --json
           Output JSON (the body of GET /api/needs-you)
 
+      --server <NAME>
+          Ask another conductor server instead: a name from `conductor server remote list`. The output has the same form; where it came from goes to stderr. Exits 36 when that server doesn't answer, 37 when it refuses the key, and 27 for an unknown name
+
   -h, --help
           Print help
 ```

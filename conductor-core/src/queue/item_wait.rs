@@ -79,13 +79,31 @@ pub(crate) fn item_held_by_pause(item: &QueueItem, pause: &QueuePause) -> bool {
 /// (#4217). [`super::QueueStatus`]'s `in_flight` and `queue wait` both ask this, so they agree on
 /// when a paused queue has drained.
 pub(crate) fn under_way(item: &QueueItem, pause: Option<&QueuePause>) -> bool {
+    under_way_by(
+        item.state,
+        check::is_checking(item),
+        item.may_finish(),
+        &item.label(),
+        pause,
+    )
+}
+
+/// The rule of [`under_way`] over plain facts: whether its check runs (`checking`), whether no hold
+/// keeps its merge (`may_finish`), and its `label`, by which a pause leaves it out.
+pub(super) fn under_way_by(
+    state: QueueState,
+    checking: bool,
+    may_finish: bool,
+    label: &str,
+    pause: Option<&QueuePause>,
+) -> bool {
     // A ticket the pause leaves out (`--except`, #3911) merges as usual.
-    let finishes = !pause.is_some_and(|p| p.holds_merges() && !p.excepts(item));
-    check::is_checking(item)
-        || match item.state {
+    let finishes = !pause.is_some_and(|p| p.holds_merges() && !p.excepts_label(label));
+    checking
+        || match state {
             QueueState::Running | QueueState::Preparing | QueueState::Merging => true,
             QueueState::Approved => finishes,
-            QueueState::Prepared => item.may_finish() && finishes,
+            QueueState::Prepared => may_finish && finishes,
             _ => false,
         }
 }

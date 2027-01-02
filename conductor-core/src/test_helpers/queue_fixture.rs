@@ -730,6 +730,10 @@ pub fn mask_delays(value: &Value) -> Value {
 fn mask_minutes_so_far(text: &str) -> Option<String> {
     let (so_far, why) = text.split_once(" min, ")?;
     let (step, minutes) = so_far.rsplit_once(' ')?;
+    if minutes == "<n>" {
+        // Already masked.
+        return Some(text.to_string());
+    }
     minutes.parse::<f64>().ok()?;
     Some(format!("{step} <n> min, {why}"))
 }

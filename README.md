@@ -129,6 +129,7 @@ For full details on the DSL grammar, constructs, structured output, and design t
 - **New machine or account** — from nothing installed to a first ticket, in order. See [docs/user-guides/new-account-setup.md](docs/user-guides/new-account-setup.md).
 - **CLI** — manage repos, worktrees, and run workflows from the terminal. See [docs/user-guides/getting-started-cli.md](docs/user-guides/getting-started-cli.md).
 - **API server** — run `conductor server run` for the iPhone app, with remote access over Tailscale. See [docs/user-guides/getting-started-web.md](docs/user-guides/getting-started-web.md).
+- **Two machines** — read one machine's queue from the other. See [docs/user-guides/two-machines.md](docs/user-guides/two-machines.md).
 
 ## Configuration
 
