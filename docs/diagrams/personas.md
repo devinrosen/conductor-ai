@@ -11,7 +11,7 @@
 - Sync and triage tickets from GitHub or Jira
 - Attach to live agent tmux windows for direct interaction
 **Entry points:**
-- TUI (`conductor-tui`) — primary interactive interface; keyboard-driven dashboard and worktree detail views
+- Mac app — the place to look around: worktrees, runs, gates and logs
 - CLI (`conductor`) — one-shot and scripted commands (`worktree create`, `workflow run`, `agent launch`, etc.)
 - iPhone app — through the API server (`conductor server run`), with a real-time SSE event stream
 **Goals:**
@@ -23,7 +23,7 @@
 
 ## Claude Code User
 
-**Description:** A developer who interacts with Conductor entirely through Claude Code's MCP integration, using conversational commands instead of a standalone TUI or CLI.
+**Description:** A developer who interacts with Conductor entirely through Claude Code's MCP integration, using conversational commands instead of the CLI or the apps.
 **Capabilities:**
 - Access conductor state via MCP resources (`conductor://repos`, `conductor://tickets/{repo}`, etc.)
 - Create worktrees from tickets conversationally
@@ -90,7 +90,7 @@
 - Monitor workflow run history and step logs across all repos
 **Entry points:**
 - CLI (`conductor workflow validate`, `conductor workflow run`, `conductor repo register`)
-- TUI workflow column — watch runs and pending gates; start a workflow from the `w` picker
+- `conductor workflow list`/`show` and the apps — watch runs and pending gates
 - Direct file editing of `.conductor/` directory in the repo
 **Goals:**
 - Define reliable, repeatable automated pipelines for common development tasks (ticket-to-PR, diagram generation, UX analysis, etc.)

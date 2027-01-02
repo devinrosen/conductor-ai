@@ -1,6 +1,6 @@
 # Architecture
 
-Conductor manages repos, git worktrees, tickets and Claude agent runs on one machine, and runs agent workflows against them. Its state lives in a SQLite database in `~/.conductor/`. It ships as a CLI, which is also the MCP server and the API server that the iPhone app uses (`conductor server run`), and a TUI. Workflows run on [runkon](https://github.com/runkon/runkon), a workflow engine that started inside conductor and is now published separately on crates.io.
+Conductor manages repos, git worktrees, tickets and Claude agent runs on one machine, and runs agent workflows against them. Its state lives in a SQLite database in `~/.conductor/`. It ships as a CLI, which is also the MCP server and the API server that the Mac and iPhone apps use (`conductor server run`). Workflows run on [runkon](https://github.com/runkon/runkon), a workflow engine that started inside conductor and is now published separately on crates.io.
 
 ## Layers
 
@@ -8,10 +8,10 @@ Conductor manages repos, git worktrees, tickets and Claude agent runs on one mac
 ┌─────────────────────────────────────────────────────────────────────┐
 │                          USER SURFACES                              │
 │                                                                     │
-│     conductor (CLI)       conductor server run     conductor-tui    │
-│      + MCP server          (axum API server)         (ratatui)      │
-└──────────────┬────────────────────┬────────────────────┬────────────┘
-               └────────────────────┼────────────────────┘
+│            conductor (CLI)              conductor server run        │
+│             + MCP server                 (axum API server)          │
+└────────────────────┬──────────────────────────────┬─────────────────┘
+                     └──────────────┬───────────────┘
                                     ▼
         ┌────────────────────────────────────────────────────┐
         │              conductor-core (library)              │
@@ -67,7 +67,6 @@ Every surface links `conductor-core` directly. There is no daemon, no IPC and no
 | `conductor-verify` | The code behind `conductor pipeline verify`: the parser of `verify.toml`, the plan of what a change needs checked, and the runner. It uses only `conductor-base` ([below](#verify-in-conductor-verify)) |
 | `conductor-core` | All domain logic: managers, workflow coordination, notifications. It re-exports the modules of `conductor-base` and `conductor-verify` |
 | `conductor-cli` | clap commands over core. `conductor mcp serve` serves repos, worktrees, tickets and runs as MCP tools and resources over stdio |
-| `conductor-tui` | ratatui terminal UI. Blocking work runs off the main thread ([tui-threading.md](tui-threading.md)) |
 | `conductor-server` | Library with the axum API server that `conductor server run` starts: the `/api` routes and live events the iPhone app uses. It serves no pages |
 
 The runkon crates, all versioned together:
@@ -89,7 +88,7 @@ The runkon crates, all versioned together:
 
 ### What goes through runkon-ops
 
-The CLI, the MCP tools, the TUI and the API server do these through `runkon-ops`, so all four follow the same rules: list and size the pools, read and change the queue, answer a gate, cancel a run and resume a run. Conductor adds its own checks and its own words to them. A person may also answer a `pr_checks` or `pr_approval` gate, which a resolver decides, through `runkon-ops`; the one answer conductor writes itself is to a gate row stored before gates had a type, which runkon doesn't find.
+The CLI, the MCP tools and the API server do these through `runkon-ops`, so all three follow the same rules: list and size the pools, read and change the queue, answer a gate, cancel a run and resume a run. Conductor adds its own checks and its own words to them. A person may also answer a `pr_checks` or `pr_approval` gate, which a resolver decides, through `runkon-ops`; the one answer conductor writes itself is to a gate row stored before gates had a type, which runkon doesn't find.
 
 These stay conductor's own:
 
@@ -140,7 +139,6 @@ Three answers verify needs come from `.conductor/pipeline.toml`, which `conducto
 ## How a workflow run executes
 
 1. A surface starts the run:
-   - The TUI calls `spawn_workflow_in_background` (`conductor-tui/src/app/workflow_management.rs`) and runs it on a background thread.
    - MCP `conductor_run_workflow` validates the workflow, then starts the run in its own `conductor` process on the installed binary and waits for it to report the run ID, so the run outlives the MCP connection.
    - The CLI runs it in the foreground.
 2. `conductor-core::workflow::coordinator` loads the definition, applies input defaults and hands the run to `runkon-flow`.
@@ -211,12 +209,12 @@ Don't drop these in a cleanup:
 | Unused | Why it stays |
 |---|---|
 | `conversations`, `agent_runs.conversation_id` | Dropping the table makes every insert into `agent_runs` fail on its foreign key (#3795) |
-| `agent_run_steps`, `agent_runs.plan` | No longer written, but the TUI shows the plans of old runs from `agent_run_steps` (#3810) |
+| `agent_run_steps`, `agent_runs.plan` | No longer written. The TUI showed the plans of old runs from `agent_run_steps` (#3810) until it was removed in 0.56.0; dropping them is a migration of its own |
 | `push_subscriptions` | Left in place when browser push was removed (#3805) |
 
 ### Schema compatibility
 
-A binary refuses to open a database whose schema version is newer than it knows. So the first binary built from a branch with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, the TUI, the API server and the `conductor` that workflow script steps call. Upgrade them together ([releasing.md](releasing.md#after-pulling-a-release)), and never run a new-migration branch's build against the real home. Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset.
+A binary refuses to open a database whose schema version is newer than it knows. So the first binary built from a branch with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, the API server and the `conductor` that workflow script steps call. Upgrade them together ([releasing.md](releasing.md#after-pulling-a-release)), and never run a new-migration branch's build against the real home. Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset.
 
 Up to migration 115, conductor migrated the workflow tables itself (runkon#131) and didn't run runkon-flow's own `migrate` on them, so what a runkon-flow schema version added came from a conductor migration. Migration 108 brings them to runkon-flow's schema 7 (runkon 0.22.0-alpha): the step columns `progress`, `last_output_at`, `script_file` and `script_layer`, which every step read names, the `workflow_runs` indexes that `list_runs` reads by, and `runkon_wake`, the wake counter the pool, queue and workflow tables share. Migration 109 brings them to schema 8 (runkon 0.23.0-alpha): `workflow_step_usage`, where the engine records each agent step attempt's tokens and cost, which `list_runs` sums per run, and its `run_id` index. It also records version 8 in runkon-flow's own `runkon_flow_schema_versions`. Migration 110 brings them to schema 9 (runkon 0.24.0-alpha) and records it there: it rebuilds conductor's older `workflow_run_waits` in runkon-flow's shape and keeps its rows, with a queue-slot wait as a `pool` wait for `agent`. runkon-flow's store then opens the pool waits itself, and conductor writes only the `stopped` gap of a run it resumes, because it reopens the run before the engine starts. The usage-limit pauses moved to `conductor_usage_waits`: runkon-flow's reader refuses a `kind` it doesn't know, so one such row would break every read of that run's waits. Conductor's own cost figures (`run-stats`, the queue and the app) still come from `agent_runs` and the run's figures.
 

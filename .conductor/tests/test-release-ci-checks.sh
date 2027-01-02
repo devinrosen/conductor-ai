@@ -75,7 +75,6 @@ cargo clippy -p conductor-base
 cargo clippy -p conductor-verify
 cargo clippy -p conductor-core
 cargo clippy -p conductor-cli
-cargo clippy -p conductor-tui
 cargo clippy -p conductor-server
 cargo fmt
 pipeline script tests
@@ -207,7 +206,7 @@ while IFS='|' read -r name label command <&3; do
   done
 done 3<<'EOF'
 cargo build --workspace|build|cargo build --workspace
-cargo clippy -p conductor-tui|clippy|cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p conductor-server|clippy|cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt|format|cargo fmt --all --check
 pipeline script tests|Pipeline Scripts|run.sh FULL=no every file
 pipeline base tests|Pipeline Base|run.sh FULL=1 test-pipeline-base.sh
@@ -230,7 +229,7 @@ while :; do
     NAMES="$NAMES$name"$'\n'
   done <<< "$missing"
 done
-assert_eq 10 "$asked" "names asked for"
+assert_eq 9 "$asked" "names asked for"
 NAMES="$saved"
 
 # ---------------------------------------------------------------- the tests

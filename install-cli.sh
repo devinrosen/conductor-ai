@@ -10,7 +10,9 @@
 # `conductor dev reinstall`.
 #
 # When conductor-web, the separate server binary of 0.42 and older, is installed,
-# this uninstalls it, so that an outdated server can't be started by mistake.
+# this uninstalls it, so that an outdated server can't be started by mistake. So it
+# does conductor-tui: the TUI was removed in 0.56.0, and an old one can't open the
+# new database. A conductor-tui in cargo's bin folder that cargo doesn't list is removed.
 #
 # With --root DIR it only builds: the same `cargo install`, with `--root DIR`, puts the
 # new conductor in DIR/bin and replaces nothing installed (no uninstall, no reconnect).
@@ -58,6 +60,14 @@ installed=$(cargo install --list)
 if printf '%s\n' "$installed" | grep '^conductor-web v' >/dev/null; then
   echo "==> Uninstalling conductor-web: the server is now \`conductor server run\`..."
   cargo uninstall conductor-web
+fi
+tui="${CARGO_HOME:-$HOME/.cargo}/bin/conductor-tui"
+if printf '%s\n' "$installed" | grep '^conductor-tui v' >/dev/null; then
+  echo "==> Uninstalling conductor-tui: the TUI was removed in 0.56.0, and an old one can't open the new database..."
+  cargo uninstall conductor-tui
+elif [ -f "$tui" ] || [ -L "$tui" ]; then
+  echo "==> Removing $tui: the TUI was removed in 0.56.0, and an old one can't open the new database..."
+  rm -f "$tui"
 fi
 
 echo "==> A conductor MCP server from 0.52.1 on switches to it by itself; reconnect an older one (/mcp reconnect conductor in Claude Code)."

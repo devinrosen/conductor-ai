@@ -46,8 +46,8 @@ conductor repo register git@github.com:devinrosen/conductor-ai.git
 # Sync issues from GitHub
 conductor tickets sync conductor-ai
 
-# In the TUI: navigate to the ticket, press w, select ticket-to-pr
-conductor-tui
+# Run ticket-to-pr on a ticket (its ID from `conductor tickets list conductor-ai`)
+conductor workflow run ticket-to-pr --ticket <ticket-id>
 ```
 
 The `ticket-to-pr` workflow will:

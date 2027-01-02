@@ -99,7 +99,7 @@ The server has only the routes for the iPhone app, plus `/health` and the API re
 
 Until the server has a [server key](#server-keys), it takes no changes, and answers reads only from its own machine ([Without a key](#without-a-key)). With keys, each key's [role](#roles) decides what it may call.
 
-For anything else, such as registering repos, creating worktrees or starting runs, use the CLI, the TUI or the MCP server. Tickets can be synced now with `POST /api/tickets/sync` ([ticket sync](#ticket-sync)).
+For anything else, such as registering repos, creating worktrees or starting runs, use the CLI or the MCP server. Tickets can be synced now with `POST /api/tickets/sync` ([ticket sync](#ticket-sync)).
 
 ### Filtering the run list
 
@@ -338,7 +338,7 @@ The routes of 0.42 are gone:
 - **A spell.** Idle counts once it has lasted `[notifications] idle_after_secs` in `config.toml` (default 180). Before that, and while anything runs, the answer is `{"idle":false}`.
 - **`since`** is when the spell began. It stays the same for as long as the spell lasts, also after the server restarts: a client that has told about that `since` already doesn't tell again.
 - **`reason`** is the first that applies: `needs_you`, `queue_done`, `usage_limit`, `runner_stopped` or `nothing_to_do`. It can change inside a spell. `title`, `body`, `url` and `details` are those of the `conductor.idle` hook event ([Notification hooks](../notification-hooks.md#conductoridle-and-conductorbusy)); each value in `details` is a string.
-- **`/api/events` sends `idle_changed`** within a few seconds when a spell begins and when it ends, whichever process saw it (the server or the TUI). Like `queue_changed` it has no details: fetch `/api/idle` again. A change of reason inside a spell sends none. Events aren't replayed, so also fetch after connecting and after a `lagged` event, and compare `since` with the spell you know.
+- **`/api/events` sends `idle_changed`** within a few seconds when a spell begins and when it ends, as the server saw it. Like `queue_changed` it has no details: fetch `/api/idle` again. A change of reason inside a spell sends none. Events aren't replayed, so also fetch after connecting and after a `lagged` event, and compare `since` with the spell you know.
 
 ### Apple push
 
@@ -357,7 +357,7 @@ The key is read from `key_path` to sign a token, and is never logged; an error n
 - **`POST /api/push/devices`** registers a device: `{"token": "<hex>", "environment": "production", "kinds": ["needs_you", "idle"], "server_ref": "home"}`. `environment` is `development` for a development build, whose pushes go to the APNs sandbox. `kinds` defaults to both; an empty list takes none, and an unknown kind is a `422` that names it. `server_ref`, at most 64 characters, is the app's own name for this server: every push to the device repeats it, so an app with several servers can say which one a push is from. Registering the same token again replaces its whole entry, which is how the app changes its kinds. It answers `200` with the device.
 - **`DELETE /api/push/devices/{token}`** removes it, with `204`, also for a token that isn't registered. A token APNs answers `410` or `BadDeviceToken` for is removed by the server.
 
-What is sent, each once, whichever process (the server or the TUI) saw it first. A push says what is, with no actions: deciding means reading the plan or the PR first.
+What is sent, each once. A push says what is, with no actions: deciding means reading the plan or the PR first.
 
 | Kind | When | Push | Custom data |
 |---|---|---|---|
@@ -401,14 +401,13 @@ slow_request_ms = 1000
 
 ## Ticket sync
 
-The server syncs the tickets of every registered repo from its issue sources, as `conductor tickets sync` does: new tickets, edits, "blocked by" links and closed tickets. Nobody has to open the TUI for it.
+The server syncs the tickets of every registered repo from its issue sources, as `conductor tickets sync` does: new tickets, edits, "blocked by" links and closed tickets. A machine that runs no server gets no timed sync: run `conductor tickets sync` there.
 
 - **When.** The first round runs 10 seconds after the server starts, then one every `sync_interval_minutes` under `[general]` in `~/.conductor/config.toml`. The default is 15. The value is read when the server starts.
-- **`sync_interval_minutes = 0`** turns the timer off, in the server and in the TUI. `conductor tickets sync` and the TUI's `s` key still sync.
+- **`sync_interval_minutes = 0`** turns the timer off. `conductor tickets sync` still syncs.
 - **One round at a time.** A round that takes longer than the interval delays the next one; two never run side by side.
 - **A failing repo stops nothing.** The other repos are synced, and the error is logged with the repo. The same error of the same repo is logged at WARN once, and again only when it changes or after the repo has synced.
 - **Live event.** A repo whose sync added or closed a ticket is followed by `milestones_changed` on `/api/events`, since `/api/milestones` is the response built from the tickets. There is no ticket event of its own.
-- **The TUI stands down.** While a server runs on this conductor home, the TUI's timer syncs nothing; without one, it syncs on the same interval. Its `s` key works either way.
 - **Sync now.** `POST /api/tickets/sync` syncs every repo, and `POST /api/tickets/sync?repo=<slug>` one, without waiting for the timer. It takes no body and answers when the sync is done: `{"repos": [{"repo": "alpha", "repo_id": "01…", "synced": 12, "added": 1, "closed": 2, "error": null}]}`, one entry per repo in the order of `GET /api/repos`. `synced`, `added` and `closed` count the tickets of the sources that succeeded; `error` is `null`, or the errors of the sources that failed, each after its source type (`github: …`). A failing repo doesn't stop the others. It may be called as `POST /api/queue` may: from this machine, or with a key in use once the server has had one.
 - **One sync per repo at a time.** The timer, `POST /api/tickets/sync` and `POST /api/queue` share it: a sync asked for while one of the repo runs waits for that one and gets its result. A sync goes on when the client stops waiting. Send the same request again to wait for it again; once it has ended, a new one starts. A sync that added or closed a ticket emits `milestones_changed`, once per repo.
 - **Queueing a ticket filed a moment ago.** `POST /api/queue` with a ticket the server doesn't know yet syncs its repo first, once for all such tickets of the repo, then adds them. A ticket still unknown then is refused with a 422 `invalid_request` whose message says the repo was synced and has no such open ticket, and nothing is added.

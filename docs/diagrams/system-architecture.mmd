@@ -1,8 +1,7 @@
 %% Updated 2026-04-10 — High-level component/module graph for conductor-ai
 graph TD
-    subgraph Binaries["Entry points (conductor-cli / conductor-tui / conductor-server)"]
+    subgraph Binaries["Entry points (conductor-cli / conductor-server)"]
         CLI["conductor-cli\n(clap subcommands)"]
-        TUI["conductor-tui\n(ratatui + crossterm)"]
         WEB["conductor server run\n(conductor-server, axum API server)"]
     end
 
@@ -43,7 +42,6 @@ graph TD
     end
 
     CLI --> RM & WM & AM & TS & WFM
-    TUI --> RM & WM & AM & TS & WFM
     WEB --> RM & WM & AM & TS & WFM
 
     Managers --> DB

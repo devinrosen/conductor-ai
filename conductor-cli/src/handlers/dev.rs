@@ -53,13 +53,12 @@ fn resolve_checkout(path: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 fn validate_checkout(dir: &Path) -> Result<()> {
-    for krate in ["conductor-cli", "conductor-tui"] {
-        if !dir.join(krate).join("Cargo.toml").is_file() {
-            bail!(
-                "{} is not a conductor-ai checkout (missing {krate}/Cargo.toml)",
-                dir.display()
-            );
-        }
+    let krate = "conductor-cli";
+    if !dir.join(krate).join("Cargo.toml").is_file() {
+        bail!(
+            "{} is not a conductor-ai checkout (missing {krate}/Cargo.toml)",
+            dir.display()
+        );
     }
     Ok(())
 }
@@ -77,22 +76,34 @@ fn install_commands(checkout: &Path) -> Vec<InstallStep> {
                 .collect(),
         )
     };
-    vec![
-        cargo_install("conductor-cli"),
-        cargo_install("conductor-tui"),
-    ]
+    vec![cargo_install("conductor-cli")]
 }
 
-/// Whether `list`, the output of `cargo install --list`, has the server binary of conductor 0.42
-/// or older. Its packages are the lines that aren't indented: `<name> v<version>[ (<source>)]:`.
-fn lists_old_server(list: &str) -> bool {
-    list.lines()
-        .any(|line| line.split_once(' ').map(|(name, _)| name) == Some("conductor-web"))
+/// The packages conductor no longer ships, each with why it is uninstalled. An old one can only
+/// be started by mistake: it is outdated, and it can't open a newer database.
+const RETIRED: [(&str, &str); 2] = [
+    ("conductor-web", "the server is now `conductor server run`"),
+    (
+        "conductor-tui",
+        "the TUI was removed in 0.56.0; use the commands or the apps",
+    ),
+];
+
+/// The packages of [`RETIRED`] that `list`, the output of `cargo install --list`, has. Its
+/// packages are the lines that aren't indented: `<name> v<version>[ (<source>)]:`.
+fn listed_retired(list: &str) -> Vec<(&'static str, &'static str)> {
+    RETIRED
+        .into_iter()
+        .filter(|(krate, _)| {
+            list.lines()
+                .any(|line| line.split_once(' ').map(|(name, _)| name) == Some(*krate))
+        })
+        .collect()
 }
 
-/// Uninstall `conductor-web` when it is installed, so that an outdated server can't be started by
-/// mistake: the server is part of `conductor` now.
-fn uninstall_old_server() -> Result<()> {
+/// Uninstall the retired packages that are installed: `conductor-web`, the server of conductor
+/// 0.42 or older, and `conductor-tui`.
+fn uninstall_retired() -> Result<()> {
     let out = Command::new("cargo")
         .args(["install", "--list"])
         .output()
@@ -100,16 +111,15 @@ fn uninstall_old_server() -> Result<()> {
     if !out.status.success() {
         bail!("`cargo install --list` failed ({})", out.status);
     }
-    if !lists_old_server(&String::from_utf8_lossy(&out.stdout)) {
-        return Ok(());
-    }
-    println!("\n$ cargo uninstall conductor-web   (the server is now `conductor server run`)");
-    let status = Command::new("cargo")
-        .args(["uninstall", "conductor-web"])
-        .status()
-        .context("failed to run cargo uninstall")?;
-    if !status.success() {
-        bail!("`cargo uninstall conductor-web` failed ({status})");
+    for (krate, reason) in listed_retired(&String::from_utf8_lossy(&out.stdout)) {
+        println!("\n$ cargo uninstall {krate}   ({reason})");
+        let status = Command::new("cargo")
+            .args(["uninstall", krate])
+            .status()
+            .context("failed to run cargo uninstall")?;
+        if !status.success() {
+            bail!("`cargo uninstall {krate}` failed ({status})");
+        }
     }
     Ok(())
 }
@@ -142,14 +152,6 @@ fn print_build_gap(checkout: &Path) {
     }
     if let Some(n) = git_output(checkout, &["rev-list", "--count", "HEAD..origin/main"]) {
         println!("  origin/main is {n} commit(s) ahead of HEAD (no fetch was done)");
-    }
-    if let Ok(out) = Command::new("conductor-tui").arg("--version").output() {
-        if out.status.success() {
-            println!(
-                "Installed TUI:       {}",
-                String::from_utf8_lossy(&out.stdout).trim()
-            );
-        }
     }
 }
 
@@ -198,7 +200,7 @@ fn reinstall(check: bool, force: bool, path: Option<PathBuf>) -> Result<()> {
         }
     }
 
-    uninstall_old_server()?;
+    uninstall_retired()?;
 
     println!("\nInstall complete.");
     let stale = conductor_core::process_registry::stale_processes();
@@ -331,9 +333,8 @@ mod tests {
     #[test]
     fn install_commands_without_web() {
         let steps = install_commands(Path::new("/repo"));
-        assert_eq!(steps.len(), 2);
+        assert_eq!(steps.len(), 1);
         assert!(steps[0].1.contains(&"conductor-cli".to_string()));
-        assert!(steps[1].1.contains(&"conductor-tui".to_string()));
         assert!(steps.iter().all(|(cwd, a)| cwd == Path::new("/repo")
             && a.contains(&"--locked".to_string())
             && a.contains(&"--force".to_string())));
@@ -361,10 +362,24 @@ mod tests {
         let others =
             "conductor-cli v0.43.0 (/repo/conductor-cli):\n    conductor\n    gen-cli-docs\n\
                       conductor-web-tools v1.0.0:\n    conductor-web\n";
-        assert!(!lists_old_server(""));
-        assert!(!lists_old_server(others));
+        assert!(listed_retired("").is_empty());
+        assert!(listed_retired(others).is_empty());
         let old = "conductor-web v0.42.0 (/repo/conductor-web):\n    conductor-web\n";
-        assert!(lists_old_server(&format!("{others}{old}")));
+        let listed = listed_retired(&format!("{others}{old}"));
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "conductor-web");
+    }
+
+    #[test]
+    fn an_old_tui_is_uninstalled_only_when_it_is_installed() {
+        let others = "conductor-cli v0.56.0 (/repo/conductor-cli):\n    conductor\n\
+                      conductor-tui-themes v1.0.0:\n    conductor-tui\n";
+        assert!(listed_retired(others).is_empty());
+        let old = "conductor-tui v0.55.0 (/repo/conductor-tui):\n    conductor-tui\n";
+        let listed = listed_retired(&format!("{others}{old}"));
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "conductor-tui");
+        assert!(listed[0].1.contains("removed"), "{}", listed[0].1);
     }
 
     fn record(pid: u32, kind: ProcessKind) -> ProcessRecord {

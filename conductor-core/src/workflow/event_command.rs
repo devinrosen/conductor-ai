@@ -9,7 +9,7 @@
 //!
 //! The command is runkon's ([`runkon_events::command::run`]), so conductor writes no event
 //! format. It is the same build as the engine that runs the step: each binary that runs an engine
-//! (`conductor`, `conductor-tui`) answers as `runkon-event` when it is started through a link of
+//! (`conductor`) answers as `runkon-event` when it is started through a link of
 //! that name ([`run_if_called_as_event_command`]), and at its start puts such a link to itself
 //! under the conductor home ([`install`]): `<home>/event-command/<key>/runkon-event`.
 //!

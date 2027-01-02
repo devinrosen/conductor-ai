@@ -22,7 +22,7 @@ What conductor is now, and what that means for what gets built. It supersedes [V
 - **Claude, through MCP,** is how the owner works with conductor day to day. New features for people go to MCP first.
 - **The Apple app** is how a person sees and answers conductor outside a Claude session. On the iPhone it covers what needs a person away from the desk: gates, sign-offs, failures, the queue and run progress. On the Mac it grows into the desktop surface: first a menu bar app, then a native Mac window with what the desk needs that the phone doesn't, such as a run's step log. `conductor server run` is the API server behind it and keeps only the routes the app uses.
 - **The CLI** is for setup, scripts and the pipeline's own steps.
-- **The TUI is frozen** (decided 2026-12-17): it builds and gets fixes, and loses what nobody uses, but gets no new features. It reads one machine's database directly, so it stays the tool for looking at a machine over SSH; the desktop surface is the Mac app.
+- **The TUI was removed** (decided 2027-01-02, #4482, in 0.56.0). To look at another machine without it: `conductor queue status --server <name>` and `conductor needs-you --server <name>` read that machine's conductor server; over SSH, every reading command (`conductor queue status`, `needs-you`, `workflow list` and `show`, `worktree list`, …) reads that machine's database directly, with no server running; and the Mac and iPhone apps are the place to look around.
 - **No web pages.** They were removed in 0.30.0, with the web-based desktop app; the native Mac app above replaces that, on the same server's API.
 
 ## How work is chosen

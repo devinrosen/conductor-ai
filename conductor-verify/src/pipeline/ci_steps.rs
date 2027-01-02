@@ -314,7 +314,7 @@ fn a_ran_step_that_doesnt_match_its_job_is_found() {
         // A renamed check, and a crate verify doesn't know.
         ("\"ran: cargo fmt\"", "\"ran: cargo format\"", "no check"),
         (
-            "\"ran: cargo clippy -p conductor-tui\"",
+            "\"ran: cargo clippy -p conductor-server\"",
             "\"ran: cargo clippy -p conductor-gui\"",
             "no command",
         ),
