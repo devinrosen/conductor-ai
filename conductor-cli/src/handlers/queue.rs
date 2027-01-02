@@ -126,7 +126,8 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                     &version,
                     &queue::release_queue::LiveReleaseLookup,
                     Utc::now(),
-                )?;
+                )
+                .map_err(release_refusal)?;
                 println!("{}", queued.text());
                 return Ok(());
             }
@@ -268,7 +269,8 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                     )
                     .exit()
             };
-            let removed = queue::release_queue::unqueue_release(conn, config, repo, &version)?;
+            let removed = queue::release_queue::unqueue_release(conn, config, repo, &version)
+                .map_err(release_refusal)?;
             println!("{}", removed.text());
         }
         QueueCommands::Remove {
@@ -794,6 +796,16 @@ fn brief_lines(rows: &[StatusRow], painter: Painter) -> Vec<String> {
             .to_string()
         })
         .collect()
+}
+
+/// A refused `--release` action exits with the code of its error, 27 for invalid input, adding
+/// or removing nothing (#4454). Other errors pass through.
+fn release_refusal(error: conductor_core::error::ConductorError) -> anyhow::Error {
+    if matches!(error, conductor_core::error::ConductorError::InvalidInput(_)) {
+        eprintln!("Error: {error:#}");
+        std::process::exit(error.exit_code());
+    }
+    error.into()
 }
 
 /// The runner's lines above the status table, as the tests read them (no run waits at a gate).
