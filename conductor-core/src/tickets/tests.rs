@@ -2319,11 +2319,7 @@ fn linked_tickets(
 
 /// Helper: one ticket's dependency edges, by source_id.
 impl TicketSyncer<'_> {
-    fn get_dependencies_by_source_id(
-        &self,
-        _repo_id: &str,
-        source_id: &str,
-    ) -> Result<TicketDeps> {
+    fn get_dependencies_by_source_id(&self, _repo_id: &str, source_id: &str) -> Result<TicketDeps> {
         let ticket_id = get_ticket_id(self.conn, source_id);
         Ok(TicketDeps {
             blocked_by: linked_tickets(self.conn, &ticket_id, "blocks", true),

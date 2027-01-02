@@ -95,10 +95,10 @@ pub use manager::failure_chain::{
 };
 pub(crate) use manager::failure_chain::{run_errors, runs_stopped_by_a_rejection};
 pub use manager::fan_out::{
-    cancel_fan_out_items, get_existing_fan_out_item_ids, get_fan_out_items,
-    insert_fan_out_item, insert_fan_out_item_with_context,
-    refresh_fan_out_counters, reset_running_items_without_child_run, set_fan_out_total,
-    skip_fan_out_items_by_item_ids, update_fan_out_item_running, update_fan_out_item_terminal,
+    cancel_fan_out_items, get_existing_fan_out_item_ids, get_fan_out_items, insert_fan_out_item,
+    insert_fan_out_item_with_context, refresh_fan_out_counters,
+    reset_running_items_without_child_run, set_fan_out_total, skip_fan_out_items_by_item_ids,
+    update_fan_out_item_running, update_fan_out_item_terminal,
 };
 pub use manager::gate_plan::{
     read_gate_plan, resolve_gate_plan_target, GatePlan, GatePlanTarget, GATE_PLAN_MAX_BYTES,
@@ -122,21 +122,20 @@ pub use manager::queries::{
     active_run_counts_by_repo, count_running_root_runs, effective_run_statuses,
     find_step_by_name_and_iteration, find_waiting_gate, find_waiting_gates_for_runs,
     get_active_chain_for_run, get_active_run_for_worktree, get_active_steps_for_runs,
-    get_completed_run_timelines, get_list_steps_for_runs,
-    get_plan_estimates_for_runs, get_progress_steps_for_runs, get_step_by_id,
-    get_step_summaries_for_runs, get_steps_for_runs,
+    get_completed_run_timelines, get_list_steps_for_runs, get_plan_estimates_for_runs,
+    get_progress_steps_for_runs, get_step_by_id, get_step_summaries_for_runs, get_steps_for_runs,
     get_workflow_run, get_workflow_run_ids_for_agent_runs, get_workflow_run_status,
     get_workflow_spike_baseline, get_workflow_spike_baseline_at, get_workflow_steps,
-    is_run_cancelled, is_workflow_cancelled, list_active_workflow_runs, list_active_workflow_runs_for_repo, list_all_waiting_gate_steps,
-    list_all_workflow_runs, list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
+    is_run_cancelled, is_workflow_cancelled, list_active_workflow_runs,
+    list_active_workflow_runs_for_repo, list_all_waiting_gate_steps, list_all_workflow_runs,
+    list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
     list_pending_usage_resumes, list_runs_by_status, list_workflow_runs,
     list_workflow_runs_by_repo_id, list_workflow_runs_by_repo_id_filtered,
     list_workflow_runs_filtered, list_workflow_runs_filtered_paginated,
-    list_workflow_runs_for_scope, list_workflow_runs_for_worktree,
-    list_workflow_runs_page, list_workflow_runs_paginated, load_workflow_histories,
-    load_workflow_history, plan_estimates_of_steps, resolve_run_context, run_list_slugs,
-    ticket_search_text, HistoriesAndWaits, HistoryKey, ListSteps, RunListFlags, RunListSlugs,
-    WorkflowRunListFilter,
+    list_workflow_runs_for_scope, list_workflow_runs_for_worktree, list_workflow_runs_page,
+    list_workflow_runs_paginated, load_workflow_histories, load_workflow_history,
+    plan_estimates_of_steps, resolve_run_context, run_list_slugs, ticket_search_text,
+    HistoriesAndWaits, HistoryKey, ListSteps, RunListFlags, RunListSlugs, WorkflowRunListFilter,
 };
 pub(crate) use manager::queries::{
     failed_root_runs_since, get_last_failed_steps, get_run_tree_unenriched,
