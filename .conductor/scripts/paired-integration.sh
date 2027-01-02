@@ -271,9 +271,8 @@ check_migration() {
     add_failure "migration: the build can't open a copy of the database: $(first_error)"
     return 1
   fi
-  # Out of WAL mode: `sqlite3 -readonly`, here and in the smokes, can't open a WAL database that
-  # no process holds open.
-  sqlite3 "${HOME_COPY}/conductor.db" 'PRAGMA journal_mode = DELETE' >> "${LOG}" 2>&1 < /dev/null
+  # Out of WAL mode, for `sqlite3 -readonly` here and in the smokes (db_copy_out_of_wal).
+  db_copy_out_of_wal "${HOME_COPY}/conductor.db" >> "${LOG}" 2>&1
   if ! run_logged "schema versions" "${BIN}" pipeline schema-versions; then
     add_failure "migration: the build's schema versions can't be read: $(first_error)"
     return 1
