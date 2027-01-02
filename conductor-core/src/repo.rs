@@ -1569,11 +1569,21 @@ mod tests {
         let conn = setup_db();
         let config = Config::default();
         let repo = RepoManager::new(&conn, &config)
-            .register("by-id", "/tmp/by-id", "https://example.com/a/by-id.git", None)
+            .register(
+                "by-id",
+                "/tmp/by-id",
+                "https://example.com/a/by-id.git",
+                None,
+            )
             .unwrap();
-        let removed = remove_repo(&conn, RepoKey::Id(&repo.id), &FixedVisibility::default()).unwrap();
-        assert_eq!((removed.repo_id, removed.slug), (repo.id.clone(), repo.slug));
-        let err = remove_repo(&conn, RepoKey::Id(&repo.id), &FixedVisibility::default()).unwrap_err();
+        let removed =
+            remove_repo(&conn, RepoKey::Id(&repo.id), &FixedVisibility::default()).unwrap();
+        assert_eq!(
+            (removed.repo_id, removed.slug),
+            (repo.id.clone(), repo.slug)
+        );
+        let err =
+            remove_repo(&conn, RepoKey::Id(&repo.id), &FixedVisibility::default()).unwrap_err();
         assert!(matches!(err, ConductorError::RepoNotFound { .. }));
     }
 

@@ -370,7 +370,9 @@ async fn an_owner_that_gh_could_read_as_a_flag_is_a_400_and_gh_is_not_asked() {
     let server =
         Server::with(|state| state.with_github(Arc::new(StubGithub::failing("must not be asked"))));
     for owner in ["--json", "-q", "a%20b", "a%2Fb"] {
-        let (status, body) = server.get(&format!("/api/github/repos?owner={owner}")).await;
+        let (status, body) = server
+            .get(&format!("/api/github/repos?owner={owner}"))
+            .await;
         assert_eq!(status, 400, "{owner}: {body}");
         assert_eq!(body["code"], "invalid_request", "{owner}");
     }

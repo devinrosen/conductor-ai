@@ -1901,7 +1901,10 @@ mod tests {
     fn github_owner_that_gh_could_read_as_a_flag_is_refused() {
         for bad in ["", "--json", "-q", "a b", "acme/x", "a;b", "--template=x"] {
             assert!(validate_github_owner(bad).is_err(), "{bad:?}");
-            assert!(discover_github_repos_up_to(Some(bad), 1).is_err(), "{bad:?}");
+            assert!(
+                discover_github_repos_up_to(Some(bad), 1).is_err(),
+                "{bad:?}"
+            );
         }
         for ok in ["acme", "my-org", "a_b", "a.b", "Sam99"] {
             assert!(validate_github_owner(ok).is_ok(), "{ok:?}");
