@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (125 migrations)
+%% Entity-relationship diagram for conductor.db (126 migrations)
 erDiagram
 
     _conductor_meta {
@@ -276,6 +276,18 @@ erDiagram
     queue_pool_sizes {
         text pool PK
         int capacity
+    }
+
+    queue_releases {
+        text id PK
+        text repo_id FK
+        text version
+        text state
+        text run_id
+        text reason
+        text added_at
+        text started_at
+        text ended_at
     }
 
     queue_watches {
@@ -570,6 +582,7 @@ erDiagram
     repos ||--o{ tickets : "has"
     repos ||--o| milestone_syncs : "synced"
     repos ||--o| ticket_closed_reads : "closed issues read"
+    repos ||--o{ queue_releases : "queued releases"
     repos ||--o{ milestones : "has"
     repos ||--o{ features : "has"
     repos ||--o{ agent_created_issues : "has"

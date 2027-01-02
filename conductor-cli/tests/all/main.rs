@@ -14,6 +14,7 @@ mod pause_run;
 mod plugin_tests;
 mod pool_run;
 mod queue_contract;
+mod queue_release;
 mod script_progress;
 mod script_wait;
 mod server;

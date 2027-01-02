@@ -24,7 +24,7 @@ fn issue(number: &str, title: &str, open: bool) -> MilestoneIssue {
 impl Fixture {
     /// Queue ticket `n` of alpha into `base`, waiting for release `after` to ship, as `queue add
     /// --after-release <after>` stores it.
-    fn add_after_release(&self, n: usize, base: &str, after: &str) {
+    pub(super) fn add_after_release(&self, n: usize, base: &str, after: &str) {
         self.add("alpha", &n.to_string(), base, None);
         self.edit(n, |p| {
             p.after_release = Some(AfterRelease {
@@ -36,12 +36,12 @@ impl Fixture {
         });
     }
 
-    fn set_release_pr(&self, version: &str, pr: ReleasePr) {
+    pub(super) fn set_release_pr(&self, version: &str, pr: ReleasePr) {
         self.fake().release_prs.insert(version.into(), pr);
     }
 
     /// Ship release `version`: its PR merged, and its tag is on the default branch.
-    fn ship(&self, version: &str) {
+    pub(super) fn ship(&self, version: &str) {
         self.ship_with_tag(version, &format!("v{version}"));
     }
 
@@ -53,7 +53,7 @@ impl Fixture {
             .insert(tag.to_string(), format!("sha-{version}"));
     }
 
-    fn set_milestone(&self, title: &str, issues: Vec<MilestoneIssue>) {
+    pub(super) fn set_milestone(&self, title: &str, issues: Vec<MilestoneIssue>) {
         self.fake().milestones.insert(
             title.into(),
             Milestone {
@@ -75,7 +75,7 @@ impl Fixture {
     }
 
     /// Item `n` merged now, as the queue stores a merge.
-    fn merged_now(&self, n: usize) {
+    pub(super) fn merged_now(&self, n: usize) {
         let now = self.now.get();
         self.change(n, |item| {
             item.park = None;
@@ -94,7 +94,7 @@ impl Fixture {
     }
 
     /// Let the release watch, which runs at most once a minute, run again, and settle.
-    fn watch_again(&self) {
+    pub(super) fn watch_again(&self) {
         self.advance(60);
         self.settle();
     }
@@ -109,13 +109,13 @@ impl Fixture {
     }
 
     /// The releases `queue status` shows.
-    fn releases(&self) -> Vec<QueueRelease> {
+    pub(super) fn releases(&self) -> Vec<QueueRelease> {
         runner_status_with(&self.conn, self.now.get(), &|_| true)
             .unwrap()
             .releases
     }
 
-    fn release(&self, version: &str) -> QueueRelease {
+    pub(super) fn release(&self, version: &str) -> QueueRelease {
         self.releases()
             .into_iter()
             .find(|r| r.version == version)
@@ -126,7 +126,7 @@ impl Fixture {
         self.fake().ensured.clone()
     }
 
-    fn has_run(&self, label: &str) -> bool {
+    pub(super) fn has_run(&self, label: &str) -> bool {
         self.item_of(label).workflow_run_id.is_some()
     }
 }

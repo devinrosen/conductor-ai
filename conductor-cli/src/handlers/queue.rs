@@ -116,7 +116,21 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             first,
             last,
             after_release,
+            release,
         } => {
+            if let Some(version) = release {
+                let queued = queue::release_queue::queue_release(
+                    conn,
+                    config,
+                    &repo,
+                    &version,
+                    &queue::release_queue::LiveReleaseLookup,
+                    Utc::now(),
+                )
+                .map_err(release_refusal)?;
+                println!("{}", queued.text());
+                return Ok(());
+            }
             let options = AddOptions {
                 repo,
                 tickets,
@@ -241,7 +255,28 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 println!("{}", queue::format_recap(&recap));
             }
         }
-        QueueCommands::Remove { tickets } => {
+        QueueCommands::Remove {
+            tickets,
+            release: Some(version),
+        } => {
+            let [repo] = tickets.as_slice() else {
+                use clap::CommandFactory;
+                crate::commands::Cli::command()
+                    .error(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        "--release takes the repo's slug and no tickets: \
+                         conductor queue remove <repo> --release <VERSION>",
+                    )
+                    .exit()
+            };
+            let removed = queue::release_queue::unqueue_release(conn, config, repo, &version)
+                .map_err(release_refusal)?;
+            println!("{}", removed.text());
+        }
+        QueueCommands::Remove {
+            tickets,
+            release: None,
+        } => {
             for item in queue::remove_items(conn, &tickets)? {
                 println!("Removed {} from the queue", item.label());
             }
@@ -676,7 +711,13 @@ pub(crate) fn render_status(
         let status = view.json_for_read(conn, config, entries, runner, mode, now)?;
         return Ok(format!("{}\n", serde_json::to_string_pretty(&status)?));
     }
-    let mut out = status_header(runner, Some(mode.line()), now);
+    let gate_waiting = |run_id: &str| {
+        conductor_core::workflow::find_waiting_gate(conn, run_id)
+            .ok()
+            .flatten()
+            .is_some()
+    };
+    let mut out = status_header(runner, Some(mode.line()), now, &gate_waiting);
     if request.brief {
         let hidden = view.keep(&mut entries);
         out.push_str(&render_brief_text(&entries, hidden, painter, now));
@@ -757,8 +798,31 @@ fn brief_lines(rows: &[StatusRow], painter: Painter) -> Vec<String> {
         .collect()
 }
 
-/// The runner's lines above the status table.
+/// A refused `--release` action exits with the code of its error, 27 for invalid input, adding
+/// or removing nothing (#4454). Other errors pass through.
+fn release_refusal(error: conductor_core::error::ConductorError) -> anyhow::Error {
+    if matches!(
+        error,
+        conductor_core::error::ConductorError::InvalidInput(_)
+    ) {
+        eprintln!("Error: {error:#}");
+        std::process::exit(error.exit_code());
+    }
+    error.into()
+}
+
+/// The runner's lines above the status table, as the tests read them (no run waits at a gate).
+#[cfg(test)]
 pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
+    render_runner_with(r, now, &|_| false)
+}
+
+/// [`render_runner`], with whether the run of a queued release waits at a gate (#4454).
+fn render_runner_with(
+    r: &RunnerStatus,
+    now: DateTime<Utc>,
+    gate_waiting: &dyn Fn(&str) -> bool,
+) -> String {
     let age = |t: &Option<String>| {
         t.as_deref()
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -809,6 +873,9 @@ pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
                 "approved items wait too"
             }
         ));
+        if let Some(version) = &pause.until_conductor {
+            out.push_str(&format!("\n{}", install_pause_line(version)));
+        }
     }
     for size in &r.pools_set_live {
         out.push_str(&format!(
@@ -848,15 +915,28 @@ pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
     if let Some(e) = &r.last_error {
         out.push_str(&format!("\n  last error: {e}"));
     }
-    for line in release_lines(&r.releases) {
+    for line in release_lines(&r.releases, gate_waiting) {
         out.push_str(&format!("\n{line}"));
     }
     out
 }
 
+/// What `queue status` says of the install pause of conductor `version` (#4454).
+fn install_pause_line(version: &str) -> String {
+    format!(
+        "Paused until conductor {version} is installed: run scripts/release/finish.sh {version}, \
+         then conductor queue run"
+    )
+}
+
 /// The releases the queue waits for or targets (#3819), as the runner last found them: one line
-/// each, then its open issues and those not queued.
-fn release_lines(releases: &[queue::release_wait::QueueRelease]) -> Vec<String> {
+/// each, then its open issues and those not queued. A queued release (#4454) says where it is
+/// instead; `gate_waiting` says whether a run waits at a gate.
+fn release_lines(
+    releases: &[queue::release_wait::QueueRelease],
+    gate_waiting: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    use queue::release_queue::{describe, QueuedReleaseState};
     let mut lines = Vec::new();
     for release in releases {
         let ready = if release.ready { "; ready to ship" } else { "" };
@@ -865,10 +945,24 @@ fn release_lines(releases: &[queue::release_wait::QueueRelease]) -> Vec<String> 
         } else {
             format!("; {} waiting for it", release.waiting.join(", "))
         };
-        lines.push(format!(
-            "Release {} {}: {}{ready}{waiting}",
-            release.repo, release.version, release.state
-        ));
+        match &release.queued {
+            Some(queued) => {
+                let at_gate = match &queued.state {
+                    QueuedReleaseState::Running { run_id } => gate_waiting(run_id),
+                    _ => false,
+                };
+                lines.push(format!(
+                    "Release {} {}: {}{waiting}",
+                    release.repo,
+                    release.version,
+                    describe(release, queued, at_gate)
+                ));
+            }
+            None => lines.push(format!(
+                "Release {} {}: {}{ready}{waiting}",
+                release.repo, release.version, release.state
+            )),
+        }
         if !release.open_issues.is_empty() {
             lines.push(format!("  open issues: {}", release.open_issues.join("; ")));
         }
@@ -1086,10 +1180,12 @@ fn render_table(rows: impl Iterator<Item = (StatusRow, bool)>, painter: Painter)
 /// [`render_status`], without the device suites and the finished items, which aren't sent.
 pub(crate) fn render_remote_status(text: RemoteQueueText, brief: bool, painter: Painter) -> String {
     let now = Utc::now();
+    // Another server's runs aren't in this database.
     let mut out = status_header(
         &text.runner,
         text.watch_mode.as_ref().map(|mode| mode.line()),
         now,
+        &|_| false,
     );
     let rows: Vec<StatusRow> = text.rows.into_iter().filter(|r| !r.finished).collect();
     out.push_str(&unfinished_rows_text(rows, brief, painter));
@@ -1099,8 +1195,13 @@ pub(crate) fn render_remote_status(text: RemoteQueueText, brief: bool, painter: 
 
 /// The runner line, then the watch mode line when there is a `mode`: the top of `queue status`
 /// as text, whether the queue is this machine's or another server's.
-fn status_header(runner: &RunnerStatus, mode: Option<String>, now: DateTime<Utc>) -> String {
-    let mut out = format!("{}\n", render_runner(runner, now));
+fn status_header(
+    runner: &RunnerStatus,
+    mode: Option<String>,
+    now: DateTime<Utc>,
+    gate_waiting: &dyn Fn(&str) -> bool,
+) -> String {
+    let mut out = format!("{}\n", render_runner_with(runner, now, gate_waiting));
     if let Some(mode) = mode {
         out.push_str(&format!("Watch mode: {mode}\n"));
     }
@@ -1378,6 +1479,89 @@ mod tests {
         assert!(text.contains("last error: boom"));
     }
 
+    /// A queued release's `Release` line in each of its states (#4454).
+    #[test]
+    fn a_queued_release_says_where_it_is_on_its_release_line() {
+        use queue::release_queue::{QueuedRelease, QueuedReleaseState};
+        use queue::release_wait::QueueRelease;
+        let release = |state: QueuedReleaseState| QueueRelease {
+            repo: "conductor-ai".into(),
+            version: "0.55.0".into(),
+            state: "no release PR from release/0.55.0 into main yet".into(),
+            open_issues: vec!["#41 One".into(), "#42 Two".into()],
+            queued: Some(QueuedRelease {
+                id: "01MB9F0Z5T3V8Q2X7C4N6K1RJD".into(),
+                added_at: "2027-01-02T09:00:00Z".into(),
+                state,
+            }),
+            ..QueueRelease::default()
+        };
+        let line = |state: QueuedReleaseState, at_gate: bool| {
+            release_lines(&[release(state)], &|_| at_gate)[0].clone()
+        };
+        assert_eq!(
+            line(QueuedReleaseState::Waiting, false),
+            "Release conductor-ai 0.55.0: queued, starts when #41 and #42 are closed"
+        );
+        let running = || QueuedReleaseState::Running {
+            run_id: "01MB9G".into(),
+        };
+        assert_eq!(
+            line(running(), true),
+            "Release conductor-ai 0.55.0: running (run 01MB9G), waits at its gate for a person"
+        );
+        assert_eq!(
+            line(running(), false),
+            "Release conductor-ai 0.55.0: running (run 01MB9G)"
+        );
+        assert_eq!(
+            line(
+                QueuedReleaseState::Failed {
+                    run_id: Some("01MB9G".into()),
+                    reason: "rejected at the gate: the notes miss #41".into(),
+                },
+                false
+            ),
+            "Release conductor-ai 0.55.0: failed, rejected at the gate: the notes miss #41 \
+             (run 01MB9G)"
+        );
+        // A release that isn't queued keeps today's line.
+        let plain = QueueRelease {
+            queued: None,
+            ..release(QueuedReleaseState::Waiting)
+        };
+        assert_eq!(
+            release_lines(&[plain], &|_| false)[0],
+            "Release conductor-ai 0.55.0: no release PR from release/0.55.0 into main yet"
+        );
+    }
+
+    #[test]
+    fn the_install_pause_says_what_ends_it() {
+        let now = t0();
+        let paused = RunnerStatus {
+            pause: Some(queue::QueuePause {
+                reason: Some("installing conductor 0.55.0".into()),
+                since: "2027-01-02T10:00:00+00:00".into(),
+                until: None,
+                until_conductor: Some("0.55.0".into()),
+                let_merges_finish: true,
+                except: Vec::new(),
+                paused_runs: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let text = render_runner(&paused, now);
+        assert!(
+            text.contains(
+                "Paused until conductor 0.55.0 is installed: run scripts/release/finish.sh \
+                 0.55.0, then conductor queue run"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("approved items still merge"), "{text}");
+    }
+
     #[test]
     fn runner_lines_show_the_disk_space_hold_with_its_path_and_free_space() {
         let now = t0();
@@ -1417,6 +1601,7 @@ mod tests {
                 reason: Some("cutting 0.34.2".into()),
                 since: "2026-12-17T10:00:00+00:00".into(),
                 until: Some("2026-12-17T12:00:00+00:00".into()),
+                until_conductor: None,
                 let_merges_finish: true,
                 except: Vec::new(),
                 paused_runs: Vec::new(),

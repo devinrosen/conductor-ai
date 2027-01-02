@@ -47,7 +47,14 @@ pub struct QueuePause {
     /// When it was paused (RFC 3339).
     pub since: String,
     /// When the pause ends by itself (RFC 3339), set by `--for`; `null` until `queue resume`.
+    /// Never set together with `until_conductor`.
     pub until: Option<String>,
+    /// The version of conductor whose install ends the pause (#4454): the pause the runner sets
+    /// when a person approves the gate of a release of conductor itself, which a runner of that
+    /// version or later ends once it starts. `null` for every other pause. Never set together
+    /// with `until`.
+    #[serde(default)]
+    pub until_conductor: Option<String>,
     /// Approved items still merge while paused, so the queue drains. Without it they wait too.
     pub let_merges_finish: bool,
     /// The tickets the pause leaves out (`--except`, #3911), as given: `N` or `repo#N`. They start,
@@ -116,6 +123,7 @@ impl QueuePause {
             reason: Some(pause.reason.clone()).filter(|r| r != NO_REASON),
             since: pause.since.to_rfc3339(),
             until: pause.until.map(|u| u.to_rfc3339()),
+            until_conductor: None,
             let_merges_finish: matches!(
                 pause.allow,
                 PauseAllow::FinishPhases | PauseAllow::StartedRunsAndFinishPhases
@@ -149,6 +157,9 @@ pub(super) struct OwnPause {
     pub since: Option<String>,
     pub until: Option<String>,
     pub let_merges_finish: bool,
+    /// The conductor whose install ends runkon's pause that `since` started (#4454). Kept only
+    /// for that pause: one that replaced it has another `since`, and doesn't get it.
+    pub until_conductor: Option<String>,
 }
 
 impl OwnPause {
@@ -173,6 +184,8 @@ impl OwnPause {
             reason: self.reason.clone(),
             since: since.to_string(),
             until: self.until.clone(),
+            // An except-mode pause never has it.
+            until_conductor: None,
             let_merges_finish: self.let_merges_finish,
             except: self.except.clone(),
             paused_runs: self.paused_runs.clone(),
@@ -208,8 +221,8 @@ pub(super) fn read_own_pause(conn: &Connection) -> Result<OwnPause> {
     }
     let row = conn
         .query_row(
-            "SELECT except_tickets, paused_runs, reason, since, until, let_merges_finish \
-             FROM conductor_queue_pause WHERE id = 1",
+            "SELECT except_tickets, paused_runs, reason, since, until, let_merges_finish, \
+             until_conductor FROM conductor_queue_pause WHERE id = 1",
             [],
             |r| {
                 Ok((
@@ -220,6 +233,7 @@ pub(super) fn read_own_pause(conn: &Connection) -> Result<OwnPause> {
                         since: r.get(3)?,
                         until: r.get(4)?,
                         let_merges_finish: r.get::<_, i64>(5)? != 0,
+                        until_conductor: r.get(6)?,
                         ..Default::default()
                     },
                 ))
@@ -238,18 +252,20 @@ pub(super) fn read_own_pause(conn: &Connection) -> Result<OwnPause> {
 
 /// Store conductor's parts of the queue pause, or delete them when there are none.
 pub(super) fn write_own_pause(conn: &Connection, own: &OwnPause) -> Result<()> {
-    if own.except.is_empty() && own.paused_runs.is_empty() {
+    if own.except.is_empty() && own.paused_runs.is_empty() && own.until_conductor.is_none() {
         conn.execute("DELETE FROM conductor_queue_pause", [])?;
         return Ok(());
     }
     let list = |items: &[String]| serde_json::to_string(items).unwrap_or_else(|_| "[]".into());
     conn.execute(
         "INSERT INTO conductor_queue_pause \
-         (id, except_tickets, paused_runs, reason, since, until, let_merges_finish) \
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6) \
+         (id, except_tickets, paused_runs, reason, since, until, let_merges_finish, \
+         until_conductor) \
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7) \
          ON CONFLICT(id) DO UPDATE SET except_tickets = excluded.except_tickets, \
          paused_runs = excluded.paused_runs, reason = excluded.reason, since = excluded.since, \
-         until = excluded.until, let_merges_finish = excluded.let_merges_finish",
+         until = excluded.until, let_merges_finish = excluded.let_merges_finish, \
+         until_conductor = excluded.until_conductor",
         rusqlite::params![
             list(&own.except),
             list(&own.paused_runs),
@@ -257,6 +273,7 @@ pub(super) fn write_own_pause(conn: &Connection, own: &OwnPause) -> Result<()> {
             own.since,
             own.until,
             i64::from(own.let_merges_finish),
+            own.until_conductor,
         ],
     )?;
     Ok(())
@@ -339,17 +356,29 @@ pub fn parse_pause_for(s: &str) -> Result<i64> {
 }
 
 /// The pause in force at `now`: `None` when there is none or its `until` has passed. runkon's
-/// pause, with the runs `--in-flight` paused, or else conductor's except-mode pause (#3911).
+/// pause, with the runs `--in-flight` paused and, for the install pause, the conductor whose
+/// install ends it (#4454), or else conductor's except-mode pause (#3911).
 pub fn read_pause_at(conn: &Connection, now: DateTime<Utc>) -> Result<Option<QueuePause>> {
     let stored = Stores::on(conn)?.queue.pause()?;
     let own = read_own_pause(conn)?;
     if let Some(pause) = stored.filter(|p| p.is_active(now)) {
+        let pause = QueuePause::from_runkon(&pause);
         return Ok(Some(QueuePause {
-            paused_runs: own.paused_runs,
-            ..QueuePause::from_runkon(&pause)
+            paused_runs: own.paused_runs.clone(),
+            until_conductor: own.install_pause_of(&pause),
+            ..pause
         }));
     }
     Ok(own.in_force(now))
+}
+
+impl OwnPause {
+    /// The conductor whose install ends runkon's `pause`: only when this record was written for
+    /// that pause (the same `since`), and never for a pause with an `until`.
+    fn install_pause_of(&self, pause: &QueuePause) -> Option<String> {
+        let ours = self.since.as_deref() == Some(pause.since.as_str()) && pause.until.is_none();
+        self.until_conductor.clone().filter(|_| ours)
+    }
 }
 
 /// The pause in force now.
@@ -503,6 +532,7 @@ mod tests {
                 reason: None,
                 since: later.to_rfc3339(),
                 until: None,
+                until_conductor: None,
                 let_merges_finish: false,
                 except: Vec::new(),
                 paused_runs: Vec::new(),
@@ -510,6 +540,74 @@ mod tests {
         );
         assert!(second.holds_merges());
         assert_eq!(read_pause_at(&conn, later).unwrap(), Some(second));
+    }
+
+    #[test]
+    fn the_install_pause_has_no_until_and_a_pause_for_a_while_has_no_until_conductor() {
+        // #4454: no pause has both `until` and `until_conductor`.
+        let conn = create_test_conn();
+        let now = at("2026-12-17T10:00:00Z");
+        let install = crate::queue::pause_for_install(&conn, "0.56.0", now)
+            .unwrap()
+            .expect("nothing was in force");
+        assert_eq!(install.until_conductor.as_deref(), Some("0.56.0"));
+        assert_eq!(install.until, None);
+        assert!(!install.holds_merges(), "approved items still merge");
+
+        // A pause for a while replaces it in every way: runkon's and conductor's record.
+        let later = at("2026-12-17T10:05:00Z");
+        let person = pause_queue(
+            &conn,
+            &PauseRequest {
+                for_: Some("1h".into()),
+                ..Default::default()
+            },
+            later,
+        )
+        .unwrap();
+        assert!(person.until.is_some());
+        assert_eq!(person.until_conductor, None);
+        let read = read_pause_at(&conn, later).unwrap().unwrap();
+        assert!(read.until.is_some());
+        assert_eq!(read.until_conductor, None);
+        assert_eq!(read_own_pause(&conn).unwrap().until_conductor, None);
+    }
+
+    #[test]
+    fn a_stale_install_record_under_another_runkon_pause_isnt_shown() {
+        // A pause written to runkon's store by another client (the API's `PUT`, runkon's CLI)
+        // leaves conductor's record as it was: its `since` differs, so it isn't the install pause.
+        let conn = create_test_conn();
+        let now = at("2026-12-17T10:00:00Z");
+        crate::queue::pause_for_install(&conn, "0.56.0", now).unwrap();
+        let mut own = read_own_pause(&conn).unwrap();
+        own.since = Some(at("2026-12-17T09:00:00Z").to_rfc3339());
+        write_own_pause(&conn, &own).unwrap();
+        let read = read_pause_at(&conn, now).unwrap().unwrap();
+        assert_eq!(read.until_conductor, None);
+    }
+
+    #[test]
+    fn the_install_pause_leaves_a_pause_in_force_as_it_is() {
+        let conn = create_test_conn();
+        let now = at("2026-12-17T10:00:00Z");
+        let person = pause_queue(
+            &conn,
+            &PauseRequest {
+                reason: Some("mine".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        let later = at("2026-12-17T10:01:00Z");
+        assert_eq!(
+            crate::queue::pause_for_install(&conn, "0.56.0", later).unwrap(),
+            None
+        );
+        assert_eq!(read_pause_at(&conn, later).unwrap(), Some(person));
+        assert_eq!(crate::queue::end_install_pause(&conn, later).unwrap(), None);
+        assert!(read_pause_at(&conn, later).unwrap().is_some(), "not ended");
     }
 
     #[test]

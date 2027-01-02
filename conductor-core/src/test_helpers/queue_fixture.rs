@@ -122,6 +122,10 @@ pub const UNSET_IN_STATUS: &[&str] = &[
     "watch_mode.limits.cost_cap_usd",
     // `off` lets an agent mark no item as being fixed: `fixes` is null (#4629).
     "watch_mode.limits.fixes",
+    // The seeded release isn't queued itself, and the pause isn't conductor's install pause
+    // (#4454); the host tests of queued releases and the pause tests cover them.
+    "runner.releases[].queued",
+    "runner.pause.until_conductor",
 ];
 
 /// [`UNSET_IN_STATUS`] for `GET /api/queue`, whose items have those fields in their `detail`
@@ -162,6 +166,10 @@ pub const UNSET_IN_QUEUE_VIEW: &[&str] = &[
     "watch_mode.limits.cost_cap_usd",
     // `off` lets an agent mark no item as being fixed: `fixes` is null (#4629).
     "watch_mode.limits.fixes",
+    // As in [`UNSET_IN_STATUS`] (#4454); `get_queue_shows_each_form_of_a_queued_release` in the
+    // server's tests covers them.
+    "runner_status.releases[].queued",
+    "runner_status.pause.until_conductor",
 ];
 
 /// The fields that the delayed step of [`EPSILON_SLOW`] doesn't have: it is a script, which shows
@@ -375,6 +383,7 @@ fn release() -> QueueRelease {
         open_issues: vec!["#4 Ticket 4".into(), "#98 Not queued yet".into()],
         not_queued: vec!["#98 Not queued yet".into()],
         waiting: vec![BLOCKED.into()],
+        queued: None,
     }
 }
 

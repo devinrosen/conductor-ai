@@ -32,7 +32,8 @@
 #      `conductor` every run's script steps call (and a migration release locks out the old
 #      processes). Read `conductor queue status --json` (unreadable: stop, nothing paused);
 #      `conductor queue pause --let-merges-finish --reason "installing X.Y.Z"` unless the queue
-#      is paused already (that pause is kept as it is, and never ended here); wait until
+#      is paused already (that pause is kept as it is, and never ended here: the install pause
+#      of a queued release, #4454, is one, and the new build's runner ends it); wait until
 #      `in_flight` is false, polling every FINISH_QUEUE_POLL_SECS (default 10) for up to
 #      FINISH_QUEUE_WAIT_SECS (default 1800), then stop with what is still in flight (an item
 #      `preparing` its merge is named too). Then the live top-level runs of `conductor workflow

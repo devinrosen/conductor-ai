@@ -60,6 +60,24 @@ pub struct BranchSuitesStart {
     pub since: String,
 }
 
+/// The run of the `release` workflow for a queued release that
+/// [`QueueLauncher::start_release`] starts (#4454).
+#[derive(Debug, Clone, Copy)]
+pub struct ReleaseStartRequest<'a> {
+    pub repo: &'a Repo,
+    pub version: &'a str,
+}
+
+/// What [`QueueLauncher::start_release`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseStart {
+    /// The run started.
+    Started { run_id: String },
+    /// The worktree `chore-release-<version>` exists and can't be used, and was left as it is:
+    /// why, naming it. The release fails; trying again would find the same.
+    Refused { reason: String },
+}
+
 /// The side effects of [`ConductorQueueHost`](super::host::ConductorQueueHost) and
 /// [`QueueDriver`](super::passes::QueueDriver).
 pub trait QueueLauncher: Send + Sync {
@@ -283,6 +301,24 @@ pub trait QueueLauncher: Send + Sync {
         Err(crate::error::ConductorError::InvalidInput(format!(
             "this runner can't run the device suites of {}",
             request.base
+        )))
+    }
+
+    /// Start the `release` workflow of the queued release `request` asks for (#4454), in the
+    /// worktree `chore-release-<version>`, as a run outside the queue, and return it without
+    /// waiting for it. A usage refusal is `Err(ConductorError::UsageAdmissionRefused)`, tried
+    /// again later. `conductor-cli`'s launcher prepares the worktree with
+    /// [`crate::queue::release_queue::prepare_release_worktree`] and starts the run in its own
+    /// process.
+    fn start_release(
+        &self,
+        _conn: &Connection,
+        _config: &Config,
+        request: &ReleaseStartRequest<'_>,
+    ) -> Result<ReleaseStart> {
+        Err(crate::error::ConductorError::InvalidInput(format!(
+            "this runner can't start release {} of {}",
+            request.version, request.repo.slug
         )))
     }
 }

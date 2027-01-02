@@ -58,6 +58,7 @@ use super::mapping::{
     is_prepared, merge_after, set_merge_hold, upgrade_sent_back_park, waits_for_retry, RunkonItem,
 };
 use super::merged_cleanup::MergedCleanups;
+use super::release_start::ReleaseStarts;
 use super::release_watch::{
     Batch, Found, ReleaseLookups, RELEASE_LOOKUP_BUDGET, RELEASE_LOOKUP_GRACE,
     RELEASE_WATCH_AFTER_DONE_SECS,
@@ -318,7 +319,7 @@ const MIN_CONDUCTOR_REREAD: std::time::Duration = std::time::Duration::from_secs
 /// runkon's runner with the passes it has no question for. One per process, like the runner:
 /// what it remembers between polls isn't stored, and a restart starts over.
 pub struct QueueDriver {
-    host: Arc<ConductorQueueHost>,
+    pub(super) host: Arc<ConductorQueueHost>,
     runner: ConductorRunner,
     follow_ups: FollowUps,
     last_outside_merge: Option<DateTime<Utc>>,
@@ -358,7 +359,19 @@ pub struct QueueDriver {
     unchecked_releases: Vec<(String, String)>,
     /// What the release watch last found of each watched release, with the key
     /// `queue.release_ready` is deduped on when it is ready (#4748).
-    release_found: HashMap<(String, String), (QueueRelease, Option<String>)>,
+    pub(super) release_found: HashMap<(String, String), (QueueRelease, Option<String>)>,
+    /// The queued releases that aren't done (#4454), by repo id and version: watched too.
+    pub(super) queued_releases: Vec<(String, String)>,
+    /// When the start of each queued release, by its row's id, was last tried and failed: tried
+    /// again at most once every [`READINESS_EVERY`].
+    pub(super) release_start_tries: HashMap<String, DateTime<Utc>>,
+    /// The starts of queued releases on their threads (#4454).
+    pub(super) release_starts: ReleaseStarts,
+    /// The build of conductor this runner is (#4454): a runner of the version an install pause
+    /// waits for ends it.
+    pub(super) build: String,
+    /// The approved release runs the install pause has no concern with: not read again.
+    install_skip: HashSet<String>,
     /// What the release watch found, in queue order, for the notes.
     releases: Vec<QueueRelease>,
     /// The ready keys of the ready releases among them, for the queue wait (#4748).
@@ -396,6 +409,11 @@ impl QueueDriver {
             release_lookups: ReleaseLookups::default(),
             unchecked_releases: Vec::new(),
             release_found: HashMap::new(),
+            queued_releases: Vec::new(),
+            release_start_tries: HashMap::new(),
+            release_starts: ReleaseStarts::default(),
+            build: crate::build_info::VERSION.to_string(),
+            install_skip: HashSet::new(),
             releases: Vec::new(),
             ready_keys: Vec::new(),
             needs_conductor: Vec::new(),
@@ -419,8 +437,14 @@ impl QueueDriver {
         &self.runner
     }
 
+    /// Be a runner of conductor `build`, for the tests of the install pause (#4454).
+    #[cfg(test)]
+    pub(super) fn set_build(&mut self, build: &str) {
+        self.build = build.to_string();
+    }
+
     /// Wait until every thread the driver started is over, and with it its database connection:
-    /// the merged cleanup in flight (#4461) and the release lookups (#4478). Every fixture that
+    /// the merged cleanup in flight (#4461) and the release lookups (#4478) and the release starts (#4454). Every fixture that
     /// owns a driver calls this before its database is removed or its driver replaced (#4682), so
     /// a new thread that holds a connection has to be waited for here, and each fixture waits
     /// for it too. Takes no result, so it doesn't move the queue on.
@@ -428,6 +452,7 @@ impl QueueDriver {
     pub(super) fn wait_for_threads(&self) {
         self.merged_cleanups.wait_for_running();
         self.release_lookups.wait_for_running();
+        self.release_starts.wait_for_running();
     }
 
     /// Whether the thread of the merged cleanup in flight has ended, or `None` when none runs. For
@@ -453,7 +478,11 @@ impl QueueDriver {
         }
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 17] = [
+        let before: [(&str, Pass); 19] = [
+            (
+                "holding the queue while conductor is installed",
+                Self::watch_install_pause,
+            ),
             ("checking the free disk space", Self::check_disk),
             (
                 "looking for merges made outside the queue",
@@ -506,6 +535,7 @@ impl QueueDriver {
                 "watching the releases the items wait for",
                 Self::watch_releases,
             ),
+            ("starting the queued releases", Self::follow_queued_releases),
             (
                 "building conductor from the base branches",
                 Self::watch_branch_builds,
@@ -1505,6 +1535,7 @@ impl QueueDriver {
         let starts = due && !self.release_lookups.is_running();
         if starts {
             self.last_release_watch = Some(now);
+            self.read_queued_releases(conn, report);
             let host = self.host.clone();
             let snapshot = host.snapshot(conn)?;
             let watched = self.watched(&snapshot, now);
@@ -1560,13 +1591,40 @@ impl QueueDriver {
 
     /// The releases to watch at `now` ([`watched_releases`]).
     fn watched(&self, snapshot: &Snapshot, now: DateTime<Utc>) -> Vec<(String, String)> {
-        watched_releases(
+        let mut watched = watched_releases(
             snapshot,
             self.started(now),
             now,
             &self.shipped_releases,
             &self.settled_releases,
+        );
+        // A queued release is watched until it is done (#4454).
+        for key in &self.queued_releases {
+            if !watched.contains(key) {
+                watched.push(key.clone());
+            }
+        }
+        watched
+    }
+
+    /// The install pause's pass (#4454): end it once this runner is the version it waits for, or
+    /// its release failed; pause for a newly approved release of conductor.
+    fn watch_install_pause(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        crate::queue::install_pause::watch_install_pause(
+            conn,
+            &host.config,
+            &self.build,
+            now,
+            &mut self.install_skip,
         )
+        .map_err(host_error)?;
+        Ok(())
     }
 
     /// Keep what was found of the `watched` releases only, and hand it to the host and the notes.
@@ -1721,6 +1779,7 @@ impl QueueDriver {
             open_issues: open_issues.clone(),
             not_queued,
             waiting: waiting.iter().map(|(_, view)| view.label()).collect(),
+            queued: None,
         };
         let base = format!("{RELEASE_PREFIX}{version}");
         // Nothing unfinished goes into a release that origin doesn't know either: its items were

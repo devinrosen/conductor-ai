@@ -5,11 +5,10 @@
 //! up a poll. What goes wrong is logged and tried again, and in the end left to the server's timer.
 //! Nothing here changes an item, and nothing is reported as the runner's last error.
 
-use std::sync::mpsc;
-
 use chrono::{DateTime, Duration, Utc};
 use runkon_queue::ItemId;
 
+use super::handoff::{Handoff, Polled};
 use super::host::ConductorQueueHost;
 use crate::db;
 use crate::queue::QueueItem;
@@ -34,11 +33,7 @@ struct Pending {
 /// The cleanup on the thread.
 struct Running {
     of: Pending,
-    rx: mpsc::Receiver<Result<MergedWorktreeCleanup, String>>,
-    /// Dropped with it, which detaches the thread. Kept so that the tests can wait for the thread
-    /// to end before their database goes (#4461).
-    #[cfg_attr(not(test), allow(dead_code))]
-    thread: std::thread::JoinHandle<()>,
+    handoff: Handoff<Result<MergedWorktreeCleanup, String>>,
 }
 
 /// The worktrees of merged items that wait for their cleanup. Not stored: what a stopped runner
@@ -73,16 +68,14 @@ impl MergedCleanups {
     /// is due. Never waits.
     pub(super) fn step(&mut self, host: &ConductorQueueHost, now: DateTime<Utc>) {
         if let Some(running) = self.running.take() {
-            match running.rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => {
+            match running.handoff.poll(std::time::Duration::ZERO) {
+                Polled::Waiting => {
                     self.running = Some(running);
                     return;
                 }
-                Ok(Ok(outcome)) => self.ended(running.of, outcome, now),
-                Ok(Err(e)) => self.try_again(running.of, &e, now),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.try_again(running.of, "it ended without a result", now);
-                }
+                Polled::Ready(Ok(outcome)) => self.ended(running.of, outcome, now),
+                Polled::Ready(Err(e)) => self.try_again(running.of, &e, now),
+                Polled::Lost => self.try_again(running.of, "it ended without a result", now),
             }
         }
         let next = self
@@ -96,51 +89,34 @@ impl MergedCleanups {
     }
 
     fn start(&mut self, host: &ConductorQueueHost, of: Pending, now: DateTime<Utc>) {
-        let (tx, rx) = mpsc::channel();
         let path = host.db.clone();
         let config = host.config.clone();
         let launcher = host.launcher.clone();
         let worktree_id = of.worktree_id.clone();
-        let spawned = std::thread::Builder::new()
-            .name("queue-merged-cleanup".to_string())
-            .spawn(move || {
-                let result = db::open_database(&path)
-                    .and_then(|conn| launcher.clean_merged(&conn, &config, &worktree_id))
-                    .map_err(|e| e.to_string());
-                // The runner may have stopped meanwhile.
-                let _ = tx.send(result);
-            });
+        let spawned = Handoff::spawn("queue-merged-cleanup", move || {
+            db::open_database(&path)
+                .and_then(|conn| launcher.clean_merged(&conn, &config, &worktree_id))
+                .map_err(|e| e.to_string())
+        });
         match spawned {
-            Ok(thread) => self.running = Some(Running { of, rx, thread }),
+            Ok(handoff) => self.running = Some(Running { of, handoff }),
             Err(e) => self.try_again(of, &e.to_string(), now),
         }
     }
 
     /// Wait until the thread of the running cleanup, if there is one, has ended, and with it its
-    /// database connection, which is closed before the result is sent. Takes no result and starts
-    /// nothing. Panics if it doesn't end within 30 s, unless the test is panicking already.
+    /// database connection. Takes no result and starts nothing.
     #[cfg(test)]
     pub(super) fn wait_for_running(&self) {
-        let Some(running) = &self.running else {
-            return;
-        };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !running.thread.is_finished() {
-            if std::time::Instant::now() >= deadline {
-                if std::thread::panicking() {
-                    eprintln!("queue: a merged cleanup never ended");
-                    return;
-                }
-                panic!("a merged cleanup never ended");
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(1));
+        if let Some(running) = &self.running {
+            running.handoff.wait_finished("a merged cleanup");
         }
     }
 
     /// Whether the thread of the running cleanup has ended, or `None` when none runs.
     #[cfg(test)]
     pub(super) fn is_running_thread_finished(&self) -> Option<bool> {
-        self.running.as_ref().map(|r| r.thread.is_finished())
+        self.running.as_ref().map(|r| r.handoff.is_finished())
     }
 
     fn ended(&mut self, of: Pending, outcome: MergedWorktreeCleanup, now: DateTime<Utc>) {

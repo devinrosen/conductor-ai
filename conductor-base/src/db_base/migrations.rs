@@ -6,7 +6,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 126;
+pub const LATEST_SCHEMA_VERSION: u32 = 127;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -557,6 +557,7 @@ pub(crate) const LATER_MIGRATIONS: &[LaterMigration] = &[
     (124, add_server_keys),
     (125, add_ticket_flow),
     (126, add_pool_commands),
+    (127, add_queue_releases),
 ];
 
 /// Migration 118: `conductor_milestone_trends`, the figures of each finished milestone that
@@ -644,6 +645,17 @@ fn add_ticket_flow(tx: &Connection) -> Result<()> {
 /// step, by the pool holder's ID.
 fn add_pool_commands(tx: &Connection) -> Result<()> {
     tx.execute_batch(include_str!("migrations/126_pool_commands.sql"))?;
+    Ok(())
+}
+
+/// Migration 127 (#4454): the releases queued with `queue add --release` (`queue_releases`), and
+/// on `conductor_queue_pause` the version of conductor whose install ends the pause
+/// (`until_conductor`), NULL for the row there before.
+fn add_queue_releases(tx: &Connection) -> Result<()> {
+    tx.execute_batch(include_str!("migrations/127_queue_releases.sql"))?;
+    if table_exists(tx, "conductor_queue_pause")? {
+        add_columns_if_missing(tx, "conductor_queue_pause", &[("until_conductor", "TEXT")])?;
+    }
     Ok(())
 }
 
@@ -7059,7 +7071,10 @@ mod tests {
 
         run(&conn).expect("126 must migrate a database at 125");
 
-        assert_eq!(read_schema_version(&conn).unwrap(), 126);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
         for column in [
             "holder_id",
             "program",
@@ -7082,13 +7097,69 @@ mod tests {
         // Again with the table there.
         set_version(&conn, 125);
         run(&conn).expect("126 must tolerate what is there");
-        assert_eq!(read_schema_version(&conn).unwrap(), 126);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM queue_pool_commands", [], |row| {
                 row.get(0)
             })
             .unwrap();
         assert_eq!(rows, 1, "the rows stay");
+    }
+
+    // ── Migration 127 (queued releases) ─────────────────────────────────────
+
+    #[test]
+    fn migration_127_adds_the_queued_releases_and_the_install_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        let before_127 = &LATER_MIGRATIONS[..LATER_MIGRATIONS
+            .iter()
+            .position(|(version, _)| *version == 127)
+            .unwrap()];
+        run_own_with(&conn, &RUNKON_FLOW, before_127).expect("migrate to 126");
+        assert_eq!(read_schema_version(&conn).unwrap(), 126);
+        assert!(!table_exists(&conn, "queue_releases").unwrap());
+        assert!(!column_exists(&conn, "conductor_queue_pause", "until_conductor").unwrap());
+        conn.execute_batch(
+            "INSERT INTO conductor_queue_pause (id, except_tickets, paused_runs, let_merges_finish)
+             VALUES (1, '[\"12\"]', '[]', 0);",
+        )
+        .unwrap();
+
+        run(&conn).expect("127 must migrate a database at 126");
+
+        assert_eq!(read_schema_version(&conn).unwrap(), 127);
+        for column in [
+            "id",
+            "repo_id",
+            "version",
+            "state",
+            "run_id",
+            "reason",
+            "added_at",
+            "started_at",
+            "ended_at",
+        ] {
+            assert!(
+                column_exists(&conn, "queue_releases", column).unwrap(),
+                "{column}"
+            );
+        }
+        let until: Option<String> = conn
+            .query_row(
+                "SELECT until_conductor FROM conductor_queue_pause WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(until, None, "the pause there before ends with no install");
+        // Again with the table and the column there.
+        set_version(&conn, 126);
+        run(&conn).expect("127 must tolerate what is there");
+        assert_eq!(read_schema_version(&conn).unwrap(), 127);
     }
 }
 

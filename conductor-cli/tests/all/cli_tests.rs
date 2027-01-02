@@ -8898,6 +8898,7 @@ fn queue_wait_release_ready() {
                 open_issues: Vec::new(),
                 not_queued: Vec::new(),
                 waiting: vec!["alpha#51".into(), "alpha#52".into()],
+                queued: None,
             },
             "r1",
             members,

@@ -13,5 +13,6 @@
   ],
   "reason": "one ticket first",
   "since": "<time>",
-  "until": null
+  "until": null,
+  "until_conductor": null
 }

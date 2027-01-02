@@ -1491,3 +1491,25 @@ fn insert_recap_merged(
     })
     .unwrap();
 }
+
+/// A person approved the gate step `step_id` at `at` (#4454): it is completed, and an approval
+/// already there stays.
+pub fn approve_gate_step(conn: &Connection, step_id: &str, at: DateTime<Utc>) {
+    conn.execute(
+        "UPDATE workflow_run_steps SET status = 'completed', \
+         gate_approved_at = COALESCE(gate_approved_at, ?2), \
+         gate_approved_by = COALESCE(gate_approved_by, 'devin') WHERE id = ?1",
+        params![step_id, at.to_rfc3339()],
+    )
+    .unwrap();
+}
+
+/// A person rejected the gate step `step_id` with `feedback` at `at` (#4454), as runkon records it.
+pub fn reject_gate_step(conn: &Connection, step_id: &str, feedback: &str, at: DateTime<Utc>) {
+    conn.execute(
+        "UPDATE workflow_run_steps SET status = 'failed', gate_approved_by = 'devin', \
+         gate_feedback = ?2, ended_at = ?3 WHERE id = ?1",
+        params![step_id, feedback, at.to_rfc3339()],
+    )
+    .unwrap();
+}
