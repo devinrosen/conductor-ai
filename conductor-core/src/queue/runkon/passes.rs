@@ -473,7 +473,7 @@ impl QueueDriver {
         }
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 18] = [
+        let before: [(&str, Pass); 19] = [
             (
                 "holding the queue while conductor is installed",
                 Self::watch_install_pause,
