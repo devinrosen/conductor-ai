@@ -337,7 +337,7 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   queue with `conductor_queue_wait` and handles what needs a person.
 - `conductor needs-you` (MCP: `conductor_needs_you`) lists what needs a person across repos:
   the queue's items at a gate, failed, held for sign-off, not ready or already fixed, with gates
-  and failed runs outside the queue and agent questions (see
+  and failed runs outside the queue and Claude sessions' permission requests (see
   [What needs you](user-guides/getting-started-cli.md#what-needs-you)). A request that a gate asks
   has a `gate` object with the `run_id` and `step_id` to answer, `null` otherwise; it is the same
   object in an item's `person_request`.
@@ -1459,7 +1459,7 @@ agent did them, their time, their note and, for a change over the API, the serve
 | `pool_assign`, `pool_unassign` | `PUT` and `DELETE /api/pool-assignments`; `detail` is the workflow, the pool and the repo |
 | `ticket_sync` | `POST /api/tickets/sync`; `detail` is the repo, or `all repos` |
 | `run_cancel`, `run_pause`, `run_resume`, `run_dismiss` | The run routes `cancel`, `pause` (its reason is the note), `resume` and `dismiss` (`detail` `undo` for `undo=true`); `run_id` is the run |
-| `agent_answer` | `POST /api/worktrees/{id}/agent/feedback/{feedback_id}/respond`; `detail` is the question and its agent run. The answer isn't copied |
+| `agent_answer` | An answer to an agent's question (`POST /api/worktrees/{id}/agent/feedback/{feedback_id}/respond`); `detail` is the question and its agent run. The answer isn't copied. Recorded until 0.55; the route was removed in 0.56.0 (#4829), so nothing records it now |
 | `push_device_add`, `push_device_remove` | `POST /api/push/devices` (`detail` is its environment) and `DELETE /api/push/devices/{token}`. The token is never stored |
 | `repo_add`, `repo_remove` | `POST /api/repos` (`detail` is the name and the source; recorded when the add starts) and `DELETE /api/repos/{id}` (`repo_id` is the repo, `detail` its name) |
 

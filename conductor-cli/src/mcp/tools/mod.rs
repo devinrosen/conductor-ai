@@ -85,7 +85,6 @@ const OTHER_TOOLS: &[&str] = &[
     // Blocks by design until the run finishes or times out, so it must not get the read timeout.
     "conductor_wait_run",
     "conductor_resume_run",
-    "conductor_submit_agent_feedback",
     "conductor_list_prs",
     // Reads the DB, but also fetches PR detail with a synchronous `gh` call.
     "conductor_get_worktree",
@@ -475,8 +474,8 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_list_agent_runs",
             "List agent runs with optional filters for repo, worktree, and/or status. \
-             Use status=waiting_for_feedback to discover runs that are awaiting human input; \
-             pass the run_id to conductor_submit_agent_feedback to unblock them. \
+             Use status=waiting_for_feedback for a Claude session waiting for a permission, \
+             answered in the session. \
              Use status=idle for interactive sessions between turns (alive, awaiting the developer). \
              When repo is omitted, runs across all repos are returned. \
              Supports pagination via limit (default 50) and offset (default 0). \
@@ -1948,7 +1947,7 @@ fn all_tools() -> Vec<Tool> {
             "conductor_needs_you",
             "Every open request for a person to answer, across repos, oldest first: gates on \
              runs outside the queue, queue items at a gate, failed, held for sign-off, not \
-             ready or already fixed, agent questions, runs outside the queue that failed, \
+             ready or already fixed, runs outside the queue that failed, \
              stopped or need a resume in the last 2 days and that nobody has dealt with (kind \
              `failed`, subject `run`), and running script steps that wait for a \
              person (kind `script_wait`, whose `asks` is the script's message and which has no \
@@ -1963,8 +1962,8 @@ fn all_tools() -> Vec<Tool> {
              JSON as `conductor needs-you --json` and `GET /api/needs-you`. \
              Answer a request with `conductor_approve_gate` / `conductor_reject_gate` (with \
              `gate`'s `run_id` and `step_id`, or a queue item's `ticket` and the `step_id`), \
-             `conductor_queue_approve`, `conductor_queue_retry` or \
-             `conductor_submit_agent_feedback`; a failed run outside the queue with \
+             `conductor_queue_approve` or `conductor_queue_retry`; a failed run outside the \
+             queue with \
              `conductor_resume_run` (when its `retry` action has the option `resume`), \
              `conductor_run_workflow` or `conductor_dismiss_run`, which takes it off this list. \
              With `server` it reads another machine's requests, which none of these tools can \
@@ -2041,18 +2040,6 @@ fn all_tools() -> Vec<Tool> {
                     false,
                 ),
             ])),
-        ),
-        Tool::new(
-            "conductor_submit_agent_feedback",
-            "Submit feedback to an agent run that is waiting for input \
-             (status: waiting_for_feedback). Finds the pending feedback request \
-             for the given run_id and delivers the response, resuming the agent. \
-             An interactive Claude session's permission request is refused with \
-             `answered_in_session`, and nothing changes: it is answered where the session runs.",
-            schema(&[
-                ("run_id", "Agent run ID that is waiting for feedback", true),
-                ("feedback", "The feedback or answer to deliver to the agent", true),
-            ]),
         ),
         Tool::new(
             "conductor_get_worktree",
@@ -2440,7 +2427,6 @@ pub(super) fn dispatch_tool(
         "conductor_list_workflows" => workflows::tool_list_workflows(conductor, args),
         "conductor_list_repos" => repos::tool_list_repos(conductor),
         "conductor_resume_run" => runs::tool_resume_run(conductor, args),
-        "conductor_submit_agent_feedback" => agents::tool_submit_agent_feedback(conductor, args),
         "conductor_get_worktree" => worktrees::tool_get_worktree(conductor, args),
         "conductor_get_step_log" => runs::tool_get_step_log(conductor, args),
         "conductor_run_stats" => runs::tool_run_stats(conductor, args),
@@ -2695,6 +2681,27 @@ mod tests {
             Some(true),
             "unknown tool should return is_error=true"
         );
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert!(text.contains("Unknown tool"), "got: {text}");
+    }
+
+    /// Agents' questions were removed (#4829): the tool that answered them is an unknown tool,
+    /// and no tool's description names it. Spelled in pieces so a search for it finds no code.
+    #[test]
+    fn the_tool_that_answered_agents_questions_is_gone() {
+        let gone = concat!("conductor_submit", "_agent_feedback");
+        for tool in conductor_tools() {
+            assert_ne!(tool.name, gone);
+            let description = tool.description.as_deref().unwrap_or_default();
+            assert!(!description.contains(gone), "{}: {description}", tool.name);
+        }
+        assert!(!READ_ONLY_TOOLS.iter().chain(OTHER_TOOLS).any(|t| *t == gone));
+        let (_f, conductor) = make_test_conductor();
+        let result = dispatch_tool(&conductor, gone, &empty_args(), None);
+        assert_eq!(result.is_error, Some(true));
         let text = result.content[0]
             .as_text()
             .map(|t| t.text.as_str())

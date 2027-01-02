@@ -41,18 +41,6 @@ sequenceDiagram
             Claude-->>Tmux: writes to log file
             Core->>Core: scan log (polling)
         end
-        alt Agent needs feedback
-            Claude-->>Core: [NEEDS_FEEDBACK] in log
-            Core->>DB: INSERT feedback_requests (status=pending)
-            Core->>DB: UPDATE agent_runs (status=waiting_for_feedback)
-            DB-->>UI: feedback_request event
-            UI-->>User: feedback prompt shown
-            User->>UI: provide feedback response
-            UI->>Core: feedback respond()
-            Core->>DB: UPDATE feedback_requests (status=responded)
-            Core->>Tmux: inject response into agent
-            Core->>DB: UPDATE agent_runs (status=running)
-        end
         Claude-->>Core: result event JSON in log
         Core->>DB: UPDATE agent_runs (status=completed, result_text, cost_usd)
         Core-->>UI: run completed

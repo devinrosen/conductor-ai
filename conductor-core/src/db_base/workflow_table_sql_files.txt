@@ -149,10 +149,10 @@ conductor-core/src/usage/limit.rs
 conductor-core/src/usage/mod.rs
 conductor-core/src/usage/rate.rs
 conductor-core/src/usage/waiter.rs
-conductor-core/src/waits/agent_question.rs
 conductor-core/src/waits/gate_kind.rs
 conductor-core/src/waits/run_gate.rs
 conductor-core/src/waits/script_wait.rs
+conductor-core/src/waits/session_permission.rs
 conductor-core/src/waits/usage_hold.rs
 conductor-core/src/workflow/constants.rs
 conductor-core/src/workflow/coordinator.rs

@@ -21,8 +21,7 @@ pub fn who_may_act(kind: &PersonRequestKind) -> Eligible {
         | Gate
         | NotReady
         | Failed
-        | AlreadyFixed
-        | Question => Eligible::Person,
+        | AlreadyFixed => Eligible::Person,
         // A failed run on a base branch belongs to no queue item: always a person's (#4491).
         BranchSuitesFailed => Eligible::Person,
         // Only a person at the machine can do what the script waits for (#4616).

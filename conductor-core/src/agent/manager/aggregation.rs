@@ -321,9 +321,12 @@ mod tests {
         let _run1 = mgr.create_run(Some("w1"), "Task 1", None).unwrap();
         let _run2 = mgr.create_run(Some("w1"), "Task 2", None).unwrap();
         let run3 = mgr.create_run(Some("w2"), "Task 3", None).unwrap();
-        // Set run3 to waiting_for_feedback via request_feedback
-        mgr.request_feedback(&run3.id, "What should I do?", None)
-            .unwrap();
+        // Set run3 to waiting_for_feedback
+        conn.execute(
+            "UPDATE agent_runs SET status = 'waiting_for_feedback' WHERE id = ?1",
+            [&run3.id],
+        )
+        .unwrap();
 
         // Also create a completed run — should not appear in counts
         let run4 = mgr.create_run(Some("w1"), "Task 4", None).unwrap();

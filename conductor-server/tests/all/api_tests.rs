@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::SubsecRound as _;
-use conductor_core::agent::{AgentManager, FeedbackOption, FeedbackRequestParams, FeedbackType};
+use conductor_core::agent::AgentManager;
 use conductor_core::config::Config;
 use conductor_core::queue::pools::open_pools;
 use conductor_core::queue::{self, QueueState};
 use conductor_core::test_helpers::TestDb;
 use conductor_core::tickets::TicketSyncer;
-use conductor_core::waits::{collect_waits, AgentQuestionSource, GateSource, Wait};
+use conductor_core::waits::{collect_waits, GateSource, SessionPermissionSource, Wait};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use utoipa::OpenApi;
@@ -398,23 +398,6 @@ fn seed_agent_run(conn: &Connection) {
     seed_repo_and_worktree(conn);
     let mgr = AgentManager::new(conn);
     mgr.create_run(Some("w1"), "test prompt", None).unwrap();
-}
-
-// ── Agent feedback route tests ───────────────────────────────────────
-
-#[tokio::test]
-async fn test_submit_feedback_nonexistent() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!(
-            "{base}/api/worktrees/w1/agent/feedback/bad-id/respond"
-        ))
-        .json(&serde_json::json!({ "response": "test" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 404);
 }
 
 /// Early in a run only its first steps have rows. The remaining time still covers the steps
@@ -1001,23 +984,25 @@ async fn contract_agent_runs() {
     assert_eq!(body["message"], body["error"]);
 }
 
+/// The feedback list of a run still gives the rows agents' questions left before 0.56.0, with
+/// their options and timeout, which nothing writes now.
 #[tokio::test]
-async fn contract_feedback_list_and_respond() {
+async fn contract_feedback_list() {
     let server = TestServer::spawn(|conn| {
         seed_agent_run(conn);
         let mgr = AgentManager::new(conn);
         let run = mgr.latest_runs_by_worktree().unwrap().remove("w1").unwrap();
-        mgr.request_feedback(
-            &run.id,
-            "Which one?",
-            Some(&FeedbackRequestParams {
-                feedback_type: FeedbackType::SingleSelect,
-                options: Some(vec![FeedbackOption {
-                    value: "a".into(),
-                    label: "Option A".into(),
-                }]),
-                timeout_secs: Some(600),
-            }),
+        conn.execute(
+            "UPDATE agent_runs SET status = 'waiting_for_feedback' WHERE id = ?1",
+            [&run.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO feedback_requests (id, run_id, prompt, status, created_at, \
+             feedback_type, options_json, timeout_secs) VALUES ('fb1', ?1, 'Which one?', \
+             'pending', '2026-12-30T10:00:00Z', 'single_select', \
+             '[{\"value\":\"a\",\"label\":\"Option A\"}]', 600)",
+            [&run.id],
         )
         .unwrap();
     })
@@ -1027,7 +1012,7 @@ async fn contract_feedback_list_and_respond() {
     let run_id = runs[0]["id"].as_str().unwrap();
     let list_url = format!("{}/api/agent/runs/{run_id}/feedback", server.base);
 
-    let (status, list) = get_json(list_url.clone()).await;
+    let (status, list) = get_json(list_url).await;
     assert_eq!(status, 200);
     assert_eq!(list.as_array().unwrap().len(), 1);
     let pending = &list[0];
@@ -1042,37 +1027,12 @@ async fn contract_feedback_list_and_respond() {
         json!([{"value": "a", "label": "Option A"}])
     );
     assert_eq!(pending["timeout_secs"], 600);
-
-    let id = pending["id"].as_str().unwrap();
-    let respond = |wt: &str| {
-        format!(
-            "{}/api/worktrees/{wt}/agent/feedback/{id}/respond",
-            server.base
-        )
-    };
-    let body = json!({ "response": "a" });
-
-    // Another worktree's path must not answer it.
-    let (status, _) = post_json(respond("other"), body.clone()).await;
-    assert_eq!(status, 400);
-    assert_eq!(get_json(list_url.clone()).await.1[0]["status"], "pending");
-
-    let (status, answered) = post_json(respond("w1"), body).await;
-    assert_eq!(status, 200);
-    assert_keys(&answered, &[FEEDBACK_KEYS, &["options", "timeout_secs"]]);
-    assert_eq!(answered["id"], id);
-    assert_eq!(answered["status"], "responded");
-    assert_eq!(answered["response"], "a");
-    assert!(answered["responded_at"].is_string());
-    assert_eq!(get_json(list_url).await.1[0], answered);
-    let (_, run) = get_json(format!("{}/api/agent/runs/{run_id}", server.base)).await;
-    assert_eq!(run["status"], "running", "the agent resumes");
 }
 
-/// A Claude session's permission request is listed as a `permission` with no actions, and an
-/// answer to it is refused with a 409 `answered_in_session` that changes nothing (#4802).
+/// A Claude session's permission request is listed as a `permission` with no actions (#4802),
+/// and the route that answered agents' questions is gone (#4829): a 404 that changes nothing.
 #[tokio::test]
-async fn respond_to_a_session_permission_is_refused() {
+async fn a_session_permission_is_listed_and_the_respond_route_is_a_404() {
     let server = TestServer::spawn(|conn| {
         seed_repo_and_worktree(conn);
         conductor_core::test_helpers::make_session_permission_request(
@@ -1100,7 +1060,7 @@ async fn respond_to_a_session_permission_is_refused() {
         requests[0]["request"],
         json!({
             "kind": "permission",
-            "asks": "A Claude session waits for a permission: answer it where the session runs.",
+            "asks": "This is a Claude session's permission request: answer it where the session runs.",
             "who": "person",
             "subject": { "type": "agent_run", "id": run_id },
             "asker": { "type": "agent_run", "id": run_id },
@@ -1111,7 +1071,7 @@ async fn respond_to_a_session_permission_is_refused() {
         })
     );
 
-    let (status, body) = post_json(
+    let (status, _) = post_json(
         format!(
             "{}/api/worktrees/w1/agent/feedback/{feedback_id}/respond",
             server.base
@@ -1119,16 +1079,7 @@ async fn respond_to_a_session_permission_is_refused() {
         json!({ "response": "yes" }),
     )
     .await;
-    assert_eq!(status, 409);
-    assert_eq!(
-        body,
-        json!({
-            "code": "answered_in_session",
-            "message": "This is a Claude session's permission request: answer it where the session runs. Dismiss it if the session no longer waits.",
-            "ids": [],
-            "error": "This is a Claude session's permission request: answer it where the session runs. Dismiss it if the session no longer waits.",
-        })
-    );
+    assert_eq!(status, 404);
 
     let (fb_status, response, run_status): (String, Option<String>, String) = conn
         .query_row(
@@ -1148,15 +1099,49 @@ async fn respond_to_a_session_permission_is_refused() {
     );
 }
 
+/// A pending request an agent left before the upgrade (#4829) isn't in needs-you, and the run's
+/// page and its feedback list still load, with the row as it was.
+#[tokio::test]
+async fn a_pending_request_of_an_agent_run_from_before_the_upgrade_isnt_in_needs_you() {
+    let server = TestServer::spawn(|conn| {
+        seed_repo_and_worktree(conn);
+        conductor_core::test_helpers::insert_test_agent_run(conn, "ar1", "w1");
+        conductor_core::test_helpers::insert_pre_upgrade_question(
+            conn,
+            "ar1",
+            "Which base?",
+            "2026-12-30T10:00:00Z",
+        );
+    })
+    .await;
+
+    let (status, body) = get_json(format!("{}/api/needs-you", server.base)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["requests"], json!([]), "{body}");
+
+    let (status, run) = get_json(format!("{}/api/agent/runs/ar1", server.base)).await;
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(run["id"], "ar1");
+    assert_eq!(run["status"], "waiting_for_feedback");
+    let (status, list) = get_json(format!("{}/api/agent/runs/ar1/feedback", server.base)).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list[0]["prompt"], "Which base?");
+    assert_eq!(list[0]["status"], "pending");
+}
+
 /// A plain text request leaves `options` and `timeout_secs` out.
 #[tokio::test]
 async fn contract_feedback_without_options() {
     let server = TestServer::spawn(|conn| {
         seed_repo_and_worktree(conn);
         conductor_core::test_helpers::insert_test_agent_run(conn, "ar1", "w1");
-        AgentManager::new(conn)
-            .request_feedback("ar1", "Why?", None)
-            .unwrap();
+        conductor_core::test_helpers::insert_pending_request(
+            conn,
+            "ar1",
+            "Why?",
+            "2026-12-30T10:00:00Z",
+        );
     })
     .await;
     let (status, list) = get_json(format!("{}/api/agent/runs/ar1/feedback", server.base)).await;
@@ -2645,8 +2630,8 @@ async fn a_settling_item_needs_no_person() {
 }
 
 /// `GET /api/needs-you` lists the person requests `collect_waits()` gives, oldest first: a gate
-/// on a hand-started run, a failed queue item, a ticket held as not ready and an agent
-/// question. The item waiting behind the failed one waits on a resource and isn't listed.
+/// on a hand-started run, a failed queue item, a ticket held as not ready and a Claude
+/// session's permission request. The item waiting behind the failed one waits on a resource and isn't listed.
 #[tokio::test]
 async fn contract_needs_you_lists_what_collect_waits_lists() {
     let server = TestServer::spawn(|conn| {
@@ -2684,18 +2669,16 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
         })
         .unwrap();
 
-        // An agent outside a workflow asks a question.
+        // A Claude session outside a workflow waits for a permission.
         let agent = AgentManager::new(conn)
             .create_run(Some("w1"), "ask", None)
             .unwrap();
-        let feedback = AgentManager::new(conn)
-            .request_feedback(&agent.id, "Which base?", None)
-            .unwrap();
-        conn.execute(
-            "UPDATE feedback_requests SET created_at = '2026-01-03T00:00:00Z' WHERE id = ?1",
-            [&feedback.id],
-        )
-        .unwrap();
+        conductor_core::test_helpers::insert_pending_request(
+            conn,
+            &agent.id,
+            "Allow Bash?",
+            "2026-01-03T00:00:00Z",
+        );
     })
     .await;
     let (status, body) = get_json(format!("{}/api/needs-you", server.base)).await;
@@ -2706,7 +2689,7 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
     let conn = server.conn();
     let config = Config::default();
     let item_source = queue::QueueItemSource::new(&config);
-    let waits = collect_waits(&conn, &[&GateSource, &item_source, &AgentQuestionSource]).unwrap();
+    let waits = collect_waits(&conn, &[&GateSource, &item_source, &SessionPermissionSource]).unwrap();
     assert!(
         waits.iter().any(|(_, w)| matches!(w, Wait::Resource(_))),
         "{waits:?}"
@@ -2721,7 +2704,7 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
     let requests: Vec<Value> = entries.iter().map(|e| e["request"].clone()).collect();
     assert_eq!(requests, people);
     let kinds: Vec<&Value> = requests.iter().map(|r| &r["kind"]).collect();
-    assert_eq!(kinds, ["gate", "failed", "not_ready", "question"]);
+    assert_eq!(kinds, ["gate", "failed", "not_ready", "permission"]);
     // Every request today is a person's.
     assert!(
         requests.iter().all(|r| r["who"] == "person"),
@@ -3799,10 +3782,6 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/agent/runs/{id}"),
     ("get", "/api/agent/runs/{id}/timeline"),
     ("get", "/api/agent/runs/{id}/feedback"),
-    (
-        "post",
-        "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
-    ),
 ];
 
 /// The timings report of `base`, read until `done` holds of it (a request is recorded when its
@@ -4426,20 +4405,13 @@ async fn documented_errors_match_the_server() {
     let server = TestServer::spawn(|conn| {
         seed_check_run(conn, "completed");
         conductor_core::test_helpers::insert_test_agent_run(conn, "ar1", "w1");
-        let mgr = AgentManager::new(conn);
-        mgr.request_feedback("ar1", "Why?", None).unwrap();
-        let asked = mgr.list_feedback_for_run("ar1").unwrap();
-        mgr.submit_feedback(&asked[0].id, "Because").unwrap();
     })
     .await;
     let base = &server.base;
     let (_, runs) = get_json(format!("{base}/api/workflows/runs?status=completed")).await;
     let run = runs[0]["id"].as_str().unwrap();
-    let (_, asked) = get_json(format!("{base}/api/agent/runs/ar1/feedback")).await;
-    let answered = asked[0]["id"].as_str().unwrap();
 
     const WORKTREES: &str = "/api/repos/{id}/worktrees";
-    const RESPOND: &str = "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond";
     const TIMELINE: &str = "/api/agent/runs/{id}/timeline";
     const RUNS: &str = "/api/workflows/runs";
     const LOG: &str = "/api/workflows/runs/{id}/steps/{step_name}/log";
@@ -4451,7 +4423,6 @@ async fn documented_errors_match_the_server() {
     const FIX_ITEM: &str = "/api/queue/{item_id}/fix-from-note";
     const USE_RUN_ITEM: &str = "/api/queue/{item_id}/use-finished-run";
     const RECHECK_ITEM: &str = "/api/queue/{item_id}/recheck";
-    const ANSWER: &str = r#"{"response":"x"}"#;
     const STEP: &str = r#"{"step_id":"nope"}"#;
 
     // (documented path, query, IDs in the path's order, status, content type)
@@ -4477,12 +4448,6 @@ async fn documented_errors_match_the_server() {
     ];
     // (documented path, IDs, request content type, body, status, content type)
     let posts: &[(&str, Ids, &str, &str, u16, &str)] = &[
-        (RESPOND, &["w1", "nope"], JSON, ANSWER, 404, JSON),
-        (RESPOND, &["w2", answered], JSON, ANSWER, 400, JSON),
-        (RESPOND, &["w1", answered], JSON, ANSWER, 500, JSON),
-        (RESPOND, &["w1", answered], JSON, "{", 400, JSON),
-        (RESPOND, &["w1", answered], JSON, "{}", 422, JSON),
-        (RESPOND, &["w1", answered], TEXT, "{}", 415, JSON),
         (CANCEL, &["nope"], JSON, "", 404, JSON),
         (CANCEL, &[run], JSON, "", 500, JSON),
         (RESUME, &["nope"], JSON, "{}", 404, JSON),
@@ -4803,6 +4768,7 @@ async fn removed_routes_answer_the_json_404() {
         ("GET", "/api/worktrees/w1/agent/runs"),
         ("GET", "/api/worktrees/w1/agent/latest"),
         ("POST", "/api/worktrees/w1/agent/start"),
+        ("POST", "/api/worktrees/w1/agent/feedback/f1/respond"),
         ("POST", "/api/worktrees/w1/agent/stop"),
         ("GET", "/api/worktrees/w1/agent/events"),
         ("POST", "/api/worktrees/w1/agent/runs/a1/restart"),

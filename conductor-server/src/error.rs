@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use conductor_core::error::{ConductorError, ANSWERED_IN_SESSION_CODE};
+use conductor_core::error::ConductorError;
 use conductor_core::queue::recheck::{RecheckRefusal, RecheckRefusalReason};
 use conductor_core::queue::{RetryRefusal, RetryRefusalReason};
 use conductor_core::refusals::{RemovalBlocker, RepoInUse};
@@ -27,9 +27,8 @@ pub struct ErrorResponse {
     /// `queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or
     /// `queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled,
     /// refused or replaced) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being
-    /// cancelled). A dismiss: `run_not_dismissable`. An answer to a Claude session's permission
-    /// request, which only the session answers: `answered_in_session`. A `machine` key on a route
-    /// that changes something: `role_not_allowed`. The 401 of a server that has never had a key,
+    /// cancelled). A dismiss: `run_not_dismissable`. A `machine` key on a route that changes
+    /// something: `role_not_allowed`. The 401 of a server that has never had a key,
     /// for any change and for a read from another machine: `server_has_no_key`. A removal of a
     /// repo in use: `repo_in_use`. An add of a repo whose name or remote is registered:
     /// `repo_already_registered`; one that is being added: `repo_being_added`.
@@ -282,10 +281,6 @@ impl IntoResponse for ApiError {
             ApiError::Core(ConductorError::GateAnswerRefused(refusal)) => {
                 return gate_refusal_response(*refusal);
             }
-            ApiError::Core(err @ ConductorError::AnsweredInSession { .. }) => {
-                let body = ErrorResponse::new(ANSWERED_IN_SESSION_CODE, err.to_string());
-                return (StatusCode::CONFLICT, axum::Json(body)).into_response();
-            }
             ApiError::Core(ref err) => {
                 let status = match err {
                     ConductorError::RepoNotFound { .. }
@@ -294,8 +289,7 @@ impl IntoResponse for ApiError {
                     | ConductorError::WorkflowRunNotFound { .. }
                     | ConductorError::GatePlanUnavailable { .. }
                     | ConductorError::ScriptLogGone(_)
-                    | ConductorError::AgentRunNotFound { .. }
-                    | ConductorError::FeedbackNotFound { .. } => StatusCode::NOT_FOUND,
+                    | ConductorError::AgentRunNotFound { .. } => StatusCode::NOT_FOUND,
                     ConductorError::PathNotAllowed { .. } => StatusCode::FORBIDDEN,
                     ConductorError::WorktreeAlreadyExists { .. }
                     | ConductorError::IssueSourceAlreadyExists { .. }
@@ -629,20 +623,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[tokio::test]
-    async fn an_answer_to_a_session_permission_is_a_409_answered_in_session() {
-        let err = ConductorError::AnsweredInSession { id: "f1".into() };
-        let (status, body) = body_json(ApiError::Core(err)).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(
-            body,
-            error_body(
-                "answered_in_session",
-                conductor_core::error::ANSWERED_IN_SESSION_MESSAGE
-            )
-        );
     }
 
     #[test]

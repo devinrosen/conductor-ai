@@ -18,14 +18,9 @@ pub use log_parsing::{
     parse_events_from_line, parse_events_from_value, parse_result_event, read_log_result,
 };
 
-pub use manager::feedback::normalize_feedback_response;
 pub use manager::AgentManager;
 
-pub use status::{
-    parse_feedback_marker, parse_feedback_marker_structured, AgentRunStatus, FeedbackStatus,
-    FeedbackType, ParsedFeedbackMarker, StepStatus, DEFAULT_AGENT_ERROR_MSG, FEEDBACK_MARKER,
-    FEEDBACK_MAX_LEN,
-};
+pub use status::{AgentRunStatus, FeedbackStatus, FeedbackType, StepStatus, DEFAULT_AGENT_ERROR_MSG};
 
 pub use timeline::{
     load_timeline, CommandState, CurrentCommand, ProgressCount, ProgressItem, StepTimeline,
@@ -34,7 +29,7 @@ pub use timeline::{
 
 pub use types::{
     ActiveAgentCounts, AgentCreatedIssue, AgentEvent, AgentRun, AgentRunEvent, ClaudeJsonResult,
-    CostPhase, FeedbackOption, FeedbackRequest, FeedbackRequestParams, LogResult, PlanStep,
+    CostPhase, FeedbackOption, FeedbackRequest, LogResult, PlanStep,
     RunMetrics, TicketAgentTotals, EVENT_KIND_TOOL_ERROR, INTERACTIVE_RUNTIME, META_KEY_ERROR_TEXT,
 };
 

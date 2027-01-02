@@ -129,7 +129,8 @@ pub struct WorkflowRunDetail {
     active_steps: Vec<ActiveStep>,
     /// What a person is asked to answer about the run, as `GET /api/needs-you` reports it: its
     /// oldest gate waiting for a person (with the queue item as subject when the run is a queue
-    /// item's), else the oldest pending agent question in its tree. `null` when there is none.
+    /// item's), else the oldest pending permission request of a Claude session in its tree.
+    /// `null` when there is none.
     person_request: Option<PersonRequest>,
     /// The one answer to what the run waits on (#3929): `{"person": …}`, the same request as
     /// `person_request`, or `{"resource": …}`, something that frees up without a person:
@@ -4006,7 +4007,7 @@ mod list_page_tests {
 
     /// Runs and queue items in every state: two repos, an inactive worktree, child runs two
     /// levels deep (unless `children` is false), failed and stopped chains, a refused stop,
-    /// person gates of several kinds (one without a start), an agent question, a paused tree, a
+    /// person gates of several kinds (one without a start), a permission request, a paused tree, a
     /// run that waits for a place after an answered gate, queue items in each live state, full
     /// pools, history runs, a plan estimate, a dry run, a dismissed run, tickets and percentiles.
     fn seed_core(conn: &Connection, children: bool) {
@@ -4133,7 +4134,7 @@ mod list_page_tests {
             "UPDATE workflow_run_steps SET started_at = NULL WHERE id = ?1",
             "o3-g",
         );
-        // An agent that asked a question.
+        // A session's agent run that waits for a permission.
         wf_run(conn, "o4", "ticket-to-pr", "running", None, r1, w1, 17);
         let o4 = under("o4", "o4-c", "iterate-pr", "running", 18);
         th::insert_test_agent_run(conn, "a1", "w1");
@@ -4149,9 +4150,7 @@ mod list_page_tests {
             Some("a1"),
             None,
         );
-        conductor_core::agent::AgentManager::new(conn)
-            .request_feedback("a1", "Which base?", None)
-            .unwrap();
+        th::insert_pending_request(conn, "a1", "Allow Bash?", &at(18));
         // A paused tree, at a gate.
         wf_run(conn, "o5", "ticket-to-pr", "waiting", None, r1, w1, 19);
         gate(conn, "o5-g", "o5", "human_review", 0, 19);

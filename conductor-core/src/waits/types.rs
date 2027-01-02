@@ -51,8 +51,6 @@ pub enum PersonRequestKind {
     Failed,
     /// The ticket looks already fixed.
     AlreadyFixed,
-    /// An agent asked a question.
-    Question,
     /// The device suites failed twice on a base branch, so the queue merges nothing more into it
     /// (#4491). Its subject is the branch.
     BranchSuitesFailed,
@@ -65,6 +63,11 @@ pub enum PersonRequestKind {
     /// run, the person writes the next prompt or the session ends.
     Permission,
 }
+
+/// What a Claude session's permission request asks ([`PersonRequestKind::Permission`]): every
+/// interface gives this text.
+pub const PERMISSION_ASKS: &str =
+    "This is a Claude session's permission request: answer it where the session runs.";
 
 /// What a person request asks for, in three broad groups. A short summary such as
 /// `conductor statusline` counts requests by group.
@@ -83,7 +86,7 @@ impl PersonRequestGroup {
     /// build doesn't know is in [`Self::Decide`].
     pub fn of_kind(kind: &str) -> Self {
         match kind {
-            "question" | "not_ready" | "script_wait" | "permission" => Self::Answer,
+            "not_ready" | "script_wait" | "permission" => Self::Answer,
             "failed" | "branch_suites_failed" => Self::Fix,
             _ => Self::Decide,
         }
@@ -113,7 +116,6 @@ impl PersonRequestKind {
             Self::NotReady => "not_ready",
             Self::Failed => "failed",
             Self::AlreadyFixed => "already_fixed",
-            Self::Question => "question",
             Self::BranchSuitesFailed => "branch_suites_failed",
             Self::ScriptWait => "script_wait",
             Self::Permission => "permission",
@@ -139,7 +141,6 @@ impl PersonRequestKind {
             Self::NotReady => "Not ready",
             Self::Failed => "Failed",
             Self::AlreadyFixed => "Already fixed",
-            Self::Question => "Question",
             Self::BranchSuitesFailed => "Device suites failed",
             Self::ScriptWait => "Script waits for you",
             Self::Permission => "Permission",
@@ -179,16 +180,13 @@ impl PersonRequestKind {
             Self::AlreadyFixed => {
                 "The ticket looks already fixed: close it as fixed, or start it anyway.".into()
             }
-            Self::Question => "An agent asked a question: reply to it.".into(),
             Self::BranchSuitesFailed => {
                 "The device suites failed twice on a base branch, so the queue merges nothing \
                  more into it: fix it and run them again, or accept the failure."
                     .into()
             }
             Self::ScriptWait => "A script waits for you: see its log.".into(),
-            Self::Permission => {
-                "A Claude session waits for a permission: answer it where the session runs.".into()
-            }
+            Self::Permission => PERMISSION_ASKS.into(),
         }
     }
 }
@@ -555,8 +553,6 @@ pub enum ActionKind {
     StartAnyway,
     /// Answer the questions on the ticket at `url`.
     AnswerOnTicket { url: String },
-    /// Reply to an agent's question.
-    Reply,
     /// Take a failed run outside the queue off the list (#4637):
     /// `POST /api/workflows/runs/{id}/dismiss`, or `conductor workflow dismiss <run>`. The run
     /// stays in the history.
@@ -627,7 +623,6 @@ mod tests {
             NotReady,
             Failed,
             AlreadyFixed,
-            Question,
             ScriptWait,
             Permission,
         ]
@@ -862,7 +857,6 @@ mod tests {
                 ActionKind::AnswerOnTicket { url: "u".into() },
                 json!({"action": "answer_on_ticket", "url": "u", "does": "d"}),
             ),
-            (ActionKind::Reply, json!({"action": "reply", "does": "d"})),
             (
                 ActionKind::Dismiss,
                 json!({"action": "dismiss", "does": "d"}),
@@ -1009,7 +1003,6 @@ mod tests {
             ("not_ready", Answer),
             ("failed", Fix),
             ("already_fixed", Decide),
-            ("question", Answer),
             ("branch_suites_failed", Fix),
             ("script_wait", Answer),
             ("permission", Answer),

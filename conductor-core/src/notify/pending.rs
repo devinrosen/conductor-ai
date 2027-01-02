@@ -1,4 +1,5 @@
-//! `feedback.requested` and `gate.waiting`: an agent or a workflow gate waits for a person.
+//! `feedback.requested` and `gate.waiting`: a Claude session waits for a permission, or a
+//! workflow gate waits for a person.
 //!
 //! Only gates that wait for a person are announced: the pollers list them with
 //! [`list_person_waiting_gates`](crate::workflow::list_person_waiting_gates), so a `pr_checks`,
@@ -260,8 +261,8 @@ mod tests {
     use crate::agent::AgentManager;
     use crate::config::{HookConfig, WorkflowNotificationConfig};
     use crate::test_helpers::{
-        insert_test_agent_run, insert_test_repo, insert_test_wf_run, insert_test_worktree,
-        open_test_db_file, t0,
+        insert_pending_request, insert_test_agent_run, insert_test_repo, insert_test_wf_run,
+        insert_test_worktree, open_test_db_file, t0,
     };
     use crate::workflow::{
         insert_step, list_person_waiting_gates, set_step_gate_info, update_step_status,
@@ -596,10 +597,7 @@ mod tests {
     #[test]
     fn feedback_fires_once_across_processes_and_restarts() {
         let fx = Fixture::new();
-        let id = AgentManager::new(&fx.tui)
-            .request_feedback_at("ar1", "Allow Bash?", None, t0())
-            .unwrap()
-            .id;
+        let id = insert_pending_request(&fx.tui, "ar1", "Allow Bash?", &t0().to_rfc3339());
         let pending = fx.feedback();
         let now = t0();
         let mut tui = PendingNotifier::new();
@@ -614,9 +612,7 @@ mod tests {
     #[test]
     fn stale_feedback_is_not_announced_but_a_stale_gate_is() {
         let fx = Fixture::new();
-        AgentManager::new(&fx.tui)
-            .request_feedback_at("ar1", "Allow Bash?", None, t0())
-            .unwrap();
+        insert_pending_request(&fx.tui, "ar1", "Allow Bash?", &t0().to_rfc3339());
         let g1 = fx.gate("run1", "g1");
         let later = t0() + Duration::seconds(NOTIFY_MAX_AGE_SECS + 60);
         let fired = PendingNotifier::new().poll(
@@ -634,9 +630,7 @@ mod tests {
     #[test]
     fn without_a_sink_nothing_is_claimed_until_one_is_added() {
         let fx = Fixture::new();
-        AgentManager::new(&fx.tui)
-            .request_feedback_at("ar1", "Allow Bash?", None, t0())
-            .unwrap();
+        insert_pending_request(&fx.tui, "ar1", "Allow Bash?", &t0().to_rfc3339());
         let g1 = fx.gate("run1", "g1");
         let (feedback, gates) = (fx.feedback(), fx.view(&[&g1]));
         let mut n = PendingNotifier::new();
@@ -697,9 +691,7 @@ mod tests {
     #[test]
     fn a_failed_claim_rolls_back_the_run_and_is_retried() {
         let fx = Fixture::new();
-        AgentManager::new(&fx.tui)
-            .request_feedback_at("ar1", "Allow Bash?", None, t0())
-            .unwrap();
+        insert_pending_request(&fx.tui, "ar1", "Allow Bash?", &t0().to_rfc3339());
         let (g1, g2) = (fx.gate("run1", "g1"), fx.gate("run1", "g2"));
         let (feedback, gates) = (fx.feedback(), fx.view(&[&g1, &g2]));
         let mut n = PendingNotifier::new();

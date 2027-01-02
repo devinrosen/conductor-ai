@@ -287,7 +287,7 @@ The run continues on its own. If it belongs to a queue item and no queue slot is
 
 ## What needs you
 
-`conductor needs-you` lists every open request for a person, across repos, oldest first: gates on runs outside the queue, queue items at a gate, failed, held for sign-off, not ready or already fixed, agent questions, Claude sessions that wait for a permission (`Permission`: answer it where the session runs), and runs outside the queue that failed. Requests someone has claimed (a failed queue item marked with `conductor queue fixing`) are listed too, with the claim's note and end time. With nothing open it prints `Nothing needs you.`
+`conductor needs-you` lists every open request for a person, across repos, oldest first: gates on runs outside the queue, queue items at a gate, failed, held for sign-off, not ready or already fixed, Claude sessions that wait for a permission (`Permission`: answer it where the session runs), and runs outside the queue that failed. Requests someone has claimed (a failed queue item marked with `conductor queue fixing`) are listed too, with the claim's note and end time. With nothing open it prints `Nothing needs you.`
 
 ```bash
 conductor needs-you
@@ -316,7 +316,7 @@ Resume it with `conductor workflow resume <run>`, start the workflow again, or t
 ● 2 decide ● 1 answer ● 1 fix  │  ▶ 2 running  │  queue 4 · running · parked 1
 ```
 
-- **What needs you:** requests to decide (orange: plans, merges, releases, reviews and other gates), to answer (blue: agent questions and tickets that aren't ready) and to fix (red: failures).
+- **What needs you:** requests to decide (orange: plans, merges, releases, reviews and other gates), to answer (blue: Claude sessions' permission requests and tickets that aren't ready) and to fix (red: failures).
 - **Running:** the top-level workflow runs that are running now.
 - **Queue:** the unfinished queue items, the runner's state, and how many items are parked. The state is the first that applies of `stopped` (no live runner), `paused` (`conductor queue pause`), `held` (the usage limit) and `running`.
 

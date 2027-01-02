@@ -211,6 +211,7 @@ Don't drop these in a cleanup:
 | `conversations`, `agent_runs.conversation_id` | Dropping the table makes every insert into `agent_runs` fail on its foreign key (#3795) |
 | `agent_run_steps`, `agent_runs.plan` | No longer written. The TUI showed the plans of old runs from `agent_run_steps` (#3810) until it was removed in 0.56.0; dropping them is a migration of its own |
 | `push_subscriptions` | Left in place when browser push was removed (#3805) |
+| `feedback_requests.options_json`, `feedback_requests.timeout_secs` | No longer written: only agents' questions had options and timeouts, and they were removed in 0.56.0 (#4829). Old rows keep theirs, and `GET /api/agent/runs/{id}/feedback` still returns them |
 
 ### Schema compatibility
 

@@ -46,7 +46,8 @@ const PARENT_RUN_ENDED: &str = "EXISTS (SELECT 1 FROM agent_runs p \
 impl<'a> AgentManager<'a> {
     /// Reap one orphaned run.
     ///
-    /// Dismisses the run's pending feedback requests (its process can never answer them).
+    /// Dismisses the run's pending feedback requests: a dead session's permission request can
+    /// never be answered.
     /// For interactive runs (RFC 021) there is no stream-json log to recover from, so the run
     /// is marked `failed` keeping its `result_text`, and `fail_msg` is recorded as a `system`
     /// event. Otherwise tries `try_recover_from_log` first and, if no result is found, marks
@@ -1549,13 +1550,19 @@ mod tests {
         let mgr = AgentManager::new(&conn);
 
         let run = mgr.create_run(Some("w1"), "needs input", None).unwrap();
-        let fb = mgr.request_feedback(&run.id, "proceed?", None).unwrap();
+        let fb_id =
+            crate::test_helpers::insert_pending_request(&conn, &run.id, "Allow Bash?", "2027-01-01T10:00:00Z");
+        conn.execute(
+            "UPDATE agent_runs SET subprocess_pid = 999999999 WHERE id = :id",
+            named_params! { ":id": run.id },
+        )
+        .unwrap();
 
         assert_eq!(mgr.reap_orphaned_runs_at(past_min_age()).unwrap(), 1);
 
         let updated = mgr.get_run(&run.id).unwrap().unwrap();
         assert_eq!(updated.status, AgentRunStatus::Failed);
-        let fb = mgr.get_feedback(&fb.id).unwrap().unwrap();
+        let fb = mgr.get_feedback(&fb_id).unwrap().unwrap();
         assert_eq!(fb.status, crate::agent::status::FeedbackStatus::Dismissed);
     }
 

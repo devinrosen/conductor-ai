@@ -5,13 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use chrono::Utc;
-use conductor_core::agent::AgentManager;
 use conductor_core::config::Config;
 use conductor_core::db::migrations::LATEST_SCHEMA_VERSION;
 use conductor_core::queue;
 use conductor_core::test_helpers::{
-    insert_test_agent_run, insert_test_repo, insert_test_wf_run, insert_test_wf_step,
-    insert_test_worktree, make_ticket, open_test_db_file,
+    insert_pending_request, insert_test_agent_run, insert_test_repo, insert_test_wf_run,
+    insert_test_wf_step, insert_test_worktree, make_ticket, open_test_db_file,
 };
 use conductor_core::tickets::TicketSyncer;
 use rusqlite::Connection;
@@ -38,9 +37,7 @@ fn seed(home: &Path) -> Connection {
     insert_test_worktree(&conn, "w1", "r1", "feat-test", "/tmp/ws/feat-test");
 
     insert_test_agent_run(&conn, "a1", "w1");
-    AgentManager::new(&conn)
-        .request_feedback("a1", "Which base?", None)
-        .unwrap();
+    insert_pending_request(&conn, "a1", "Allow Bash?", "2026-12-16T10:00:00Z");
 
     let syncer = TicketSyncer::new(&conn);
     syncer

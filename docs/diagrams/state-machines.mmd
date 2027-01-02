@@ -3,9 +3,8 @@ stateDiagram-v2
     [*] --> AgentRunStatus
     state AgentRunStatus {
         [*] --> Running : create_run()
-        Running --> WaitingForFeedback : agent emits [NEEDS_FEEDBACK]
-        WaitingForFeedback --> Running : feedback responded
-        WaitingForFeedback --> Cancelled : dismissed
+        Running --> WaitingForFeedback : session waits for a permission
+        WaitingForFeedback --> Running : the tool runs, or the next prompt
         Running --> Completed : result event captured
         Running --> Failed : tmux window lost / error
         Running --> Cancelled : user cancels
@@ -56,9 +55,9 @@ stateDiagram-v2
 
     [*] --> FeedbackStatus
     state FeedbackStatus {
-        [*] --> Pending : agent requests feedback
-        Pending --> Responded : human responds
-        Pending --> Dismissed : human dismisses
+        [*] --> Pending : session asks for a permission
+        Pending --> Responded : the tool runs
+        Pending --> Dismissed : next prompt, stop or session end
         Responded --> [*]
         Dismissed --> [*]
     }
