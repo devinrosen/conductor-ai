@@ -60,8 +60,8 @@ fn runkon_routes(
 }
 
 /// A running test server and the database it serves.
-struct TestServer {
-    base: String,
+pub(crate) struct TestServer {
+    pub(crate) base: String,
     db_path: PathBuf,
 }
 
@@ -69,7 +69,7 @@ impl TestServer {
     /// Uses a file-backed SQLite database so that `db_path` on `AppState` points to a
     /// live file — routes that open their own connection inside `spawn_blocking` will
     /// see the same data as the shared `db` handle.
-    async fn spawn(setup: impl Fn(&Connection)) -> Self {
+    pub(crate) async fn spawn(setup: impl Fn(&Connection)) -> Self {
         Self::spawn_inner(setup, None, &[], Config::default()).await
     }
 
@@ -753,7 +753,7 @@ fn error_body(code: &str, message: &str) -> Value {
     json!({"code": code, "message": message, "ids": [], "error": message})
 }
 
-async fn get_json(url: String) -> (u16, Value) {
+pub(crate) async fn get_json(url: String) -> (u16, Value) {
     let resp = reqwest::get(url).await.unwrap();
     (resp.status().as_u16(), resp.json().await.unwrap())
 }
@@ -3444,6 +3444,7 @@ async fn contract_queue_shows_a_pause() {
             "reason": "cutting 0.34.2",
             "since": since.to_rfc3339(),
             "until": until,
+            "until_conductor": null,
             "let_merges_finish": true,
             "except": [],
             "paused_runs": [],

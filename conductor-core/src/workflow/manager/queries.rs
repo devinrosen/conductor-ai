@@ -759,6 +759,22 @@ pub(crate) fn approved_gate_root_runs(
     )
 }
 
+/// The feedback a person gave when rejecting the gate of run `run_id` (#4454): the last gate
+/// step that has an answer and no approval time. `None` when there is none or it is blank.
+pub(crate) fn rejected_gate_feedback(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT gate_feedback FROM workflow_run_steps \
+             WHERE workflow_run_id = :run AND gate_type IS NOT NULL \
+             AND gate_approved_by IS NOT NULL AND gate_approved_at IS NULL \
+             ORDER BY position DESC LIMIT 1",
+            named_params! { ":run": run_id },
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 /// List child workflow runs for a given parent run, ordered by start time.
 pub fn list_child_workflow_runs(
     conn: &Connection,

@@ -8,6 +8,7 @@ use crate::queue::release_queue::{
 };
 use crate::queue::release_wait::{MilestoneIssue, QueueRelease};
 use crate::queue::runner::runner_status_with;
+use crate::queue::test_setters::{approve_gate_step, reject_gate_step};
 use crate::queue::{pause_queue, read_pause_at, resume_queue, Caller, PauseRequest};
 use crate::waits::{PersonRequestKind, Subject};
 
@@ -148,27 +149,14 @@ impl Fixture {
     /// it goes on.
     fn approve_release(&self, run: &str) {
         self.answers(run, true);
-        self.conn
-            .execute(
-                "UPDATE workflow_run_steps SET status = 'completed', \
-                 gate_approved_at = COALESCE(gate_approved_at, ?2), \
-                 gate_approved_by = COALESCE(gate_approved_by, 'devin') WHERE id = ?1",
-                rusqlite::params![format!("{run}-gate"), self.now.get().to_rfc3339()],
-            )
-            .unwrap();
+        approve_gate_step(&self.conn, &format!("{run}-gate"), self.now.get());
         self.set_run_status(run, "running");
     }
 
     /// A person rejects the gate of `run` with `feedback`, and the run fails there, as runkon
     /// records it.
     fn reject_release(&self, run: &str, feedback: &str) {
-        self.conn
-            .execute(
-                "UPDATE workflow_run_steps SET status = 'failed', gate_approved_by = 'devin', \
-                 gate_feedback = ?2, ended_at = ?3 WHERE id = ?1",
-                rusqlite::params![format!("{run}-gate"), feedback, self.now.get().to_rfc3339()],
-            )
-            .unwrap();
+        reject_gate_step(&self.conn, &format!("{run}-gate"), feedback, self.now.get());
         // Its engine ends it: it waits for nothing any more.
         self.set_run_status(run, "failed");
         self.end_run(run, "failed", "gate rejected", 0);
@@ -435,7 +423,7 @@ fn once_a_queued_release_shipped_the_items_after_it_start() {
 fn queue_status_json_has_each_form_of_queued_and_null_for_a_release_that_isnt_queued() {
     let f = Fixture::new(0);
     // Release 0.54.0 is watched for an item that waits for it, and isn't queued.
-    f.add_after_release(1, "release/0.55.0", "0.54.0");
+    f.add_after_release(1, "main", "0.54.0");
     f.set_milestone(VERSION, vec![issue("41", true)]);
     f.queue_release(VERSION);
     f.settle();
@@ -523,8 +511,8 @@ fn the_approval_of_conductors_release_pauses_the_queue_until_a_runner_of_that_ve
     f.to_merging(1);
     f.finish_merge(1);
     f.settle();
-    assert_eq!(f.state(2), QueueState::Pending);
-    assert_eq!(f.item_of("beta#1").state, QueueState::Pending);
+    assert_eq!(f.state(2), QueueState::Ready, "held, not started");
+    assert_eq!(f.item_of("beta#1").state, QueueState::Ready);
     assert_eq!(f.runs(), 1);
 
     // An older runner keeps the pause.

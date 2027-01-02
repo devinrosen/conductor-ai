@@ -533,17 +533,7 @@ pub fn describe(release: &QueueRelease, queued: &QueuedRelease, gate_waiting: bo
 pub fn reason_of_failed_run(conn: &Connection, run_id: &str) -> Result<String> {
     let rejected = crate::workflow::runs_stopped_by_a_rejection(conn, &[run_id.to_string()])?;
     if rejected.contains(run_id) {
-        let feedback: Option<String> = conn
-            .query_row(
-                "SELECT gate_feedback FROM workflow_run_steps \
-                 WHERE workflow_run_id = :run AND gate_type IS NOT NULL \
-                 AND gate_approved_by IS NOT NULL AND gate_approved_at IS NULL \
-                 ORDER BY position DESC LIMIT 1",
-                named_params! { ":run": run_id },
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
+        let feedback = crate::workflow::rejected_gate_feedback(conn, run_id)?;
         let feedback = feedback
             .map(|f| f.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|f| !f.is_empty());
