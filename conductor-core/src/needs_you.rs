@@ -1,7 +1,8 @@
 //! What a person is asked to answer, across conductor (#3926, part 4 of #3922).
 //!
 //! [`needs_you`] gathers every person request [`collect_waits`] gives (run gates, script waits
-//! and failed runs outside the queue, queue items, agent questions, held branches), oldest
+//! and failed runs outside the queue, queue items, Claude sessions' permission requests, held
+//! branches), oldest
 //! first, and adds to each what a client needs to show it ([`RequestAbout`]): the repo, ticket,
 //! workflow, run and PR, and why the run failed. `GET /api/needs-you` returns it as is,
 //! and `conductor needs-you --json` prints the same JSON (#3927).
@@ -14,7 +15,7 @@ use std::collections::HashMap;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::{AgentManager, AgentRun, FeedbackRequest};
+use crate::agent::{AgentManager, AgentRun};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::queue::store::Row;
@@ -25,8 +26,9 @@ use crate::queue::{self, QueueItem, QueueItemSource};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::waits::{
-    collect_waits, try_collect_waits, ActionKind, AgentQuestionSource, FailedRunSource, GateSource,
-    PersonRequest, PersonRequestKind, ResourceWait, ScriptWaitSource, Subject, Wait, WaitSource,
+    collect_waits, try_collect_waits, ActionKind, FailedRunSource, GateSource, PersonRequest,
+    PersonRequestKind, ResourceWait, ScriptWaitSource, SessionPermissionSource, Subject, Wait,
+    WaitSource,
 };
 use crate::workflow::ConductorWorkflowRun;
 use crate::worktree::{Worktree, WorktreeManager};
@@ -36,7 +38,8 @@ use crate::worktree::{Worktree, WorktreeManager};
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct NeedsYou {
     /// Oldest `since` first; requests with the same `since` keep source order (run gates,
-    /// queue items, agent questions, script waits, held branches, failed runs outside the queue).
+    /// queue items, Claude sessions' permission requests, script waits, held branches, failed runs
+    /// outside the queue).
     /// Claimed requests are included, with `request.claim` set.
     pub requests: Vec<NeedsYouEntry>,
 }
@@ -87,8 +90,6 @@ pub enum AnswerTarget {
         gate_prompt: String,
         options: Vec<String>,
     },
-    /// An agent run's pending question.
-    Question(Box<FeedbackRequest>),
     /// A queue item, a base branch or a failed run outside the queue (#4637): the command that
     /// answers it, when there is one to recommend.
     Queue { command: Option<String> },
@@ -96,14 +97,13 @@ pub enum AnswerTarget {
     /// (#4616), and goes on by itself.
     Nothing { asks: String },
     /// A Claude session's permission request (#4802): nothing in conductor answers it, only the
-    /// program the session runs in. `message` says so, as
-    /// [`crate::error::ANSWERED_IN_SESSION_MESSAGE`].
+    /// program the session runs in. `message` says so, as [`crate::waits::PERMISSION_ASKS`].
     InSession { message: String },
-    /// The gate or question was answered since the request was listed.
+    /// The gate was answered since the request was listed.
     Gone,
 }
 
-/// What answers `request`: the agent run's pending question, the open gate of the run that
+/// What answers `request`: the open gate of the run that
 /// asks (else the subject run), or the recommended command of a queue item or a failed run. A
 /// failed lookup is an `Err`, never `Gone`, so a caller can tell a database error from an
 /// answered request.
@@ -115,20 +115,8 @@ pub fn answer_target(conn: &Connection, request: &PersonRequest) -> Result<Answe
     }
     if request.kind == PersonRequestKind::Permission {
         return Ok(AnswerTarget::InSession {
-            message: crate::error::ANSWERED_IN_SESSION_MESSAGE.to_string(),
+            message: crate::waits::PERMISSION_ASKS.to_string(),
         });
-    }
-    if request.kind == PersonRequestKind::Question {
-        let agent_run = match (&request.asker, &request.subject) {
-            (Some(Subject::AgentRun { id }), _) | (_, Subject::AgentRun { id }) => id,
-            _ => return Ok(AnswerTarget::Gone),
-        };
-        return Ok(
-            match AgentManager::new(conn).pending_feedback_for_run(agent_run)? {
-                Some(fb) => AnswerTarget::Question(Box::new(fb)),
-                None => AnswerTarget::Gone,
-            },
-        );
     }
     if let (PersonRequestKind::Failed, Subject::Run { id }) = (&request.kind, &request.subject) {
         return Ok(AnswerTarget::Queue {
@@ -254,7 +242,7 @@ fn gather(
         &[
             &GateSource,
             &item_source,
-            &AgentQuestionSource,
+            &SessionPermissionSource,
             &ScriptWaitSource,
             &queue::branch_suites::HoldSource,
             &FailedRunSource::new(now),
@@ -288,7 +276,7 @@ fn gather_requests(
         &[
             &gate_source,
             &item_source,
-            &AgentQuestionSource,
+            &SessionPermissionSource,
             &script_source,
             &queue::branch_suites::HoldSource,
             &failed_source,
@@ -1050,18 +1038,10 @@ mod tests {
             .id
     }
 
-    /// An agent run on `worktree` with a pending question asked at `at`.
-    fn question(conn: &Connection, agent_run_id: &str, worktree: &str, at: &str) {
+    /// A Claude session's agent run on `worktree` with a pending permission request made at `at`.
+    fn permission(conn: &Connection, agent_run_id: &str, worktree: &str, at: &str) {
         insert_test_agent_run(conn, agent_run_id, worktree);
-        let id = AgentManager::new(conn)
-            .request_feedback(agent_run_id, "Which base?", None)
-            .unwrap()
-            .id;
-        conn.execute(
-            "UPDATE feedback_requests SET created_at = ?2 WHERE id = ?1",
-            [&id, at],
-        )
-        .unwrap();
+        crate::test_helpers::insert_pending_request(conn, agent_run_id, "Allow Bash?", at);
     }
 
     fn request(subject: Subject, asker: Option<Subject>) -> PersonRequest {
@@ -1078,8 +1058,8 @@ mod tests {
         )
     }
 
-    /// A gate on a hand-started run (10:00), a failed queue item (11:00), an agent question
-    /// (12:00), and a pending item that waits on the stopped runner (a resource wait).
+    /// A gate on a hand-started run (10:00), a failed queue item (11:00), a session's permission
+    /// request (12:00), and a pending item that waits on the stopped runner (a resource wait).
     fn seeded() -> (Connection, Config) {
         let conn = setup_db();
         let config = Config::default();
@@ -1116,7 +1096,7 @@ mod tests {
         .unwrap();
         queue(&conn, &config, "9");
 
-        question(&conn, "a1", "w1", "2026-12-16T12:00:00Z");
+        permission(&conn, "a1", "w1", "2026-12-16T12:00:00Z");
         (conn, config)
     }
 
@@ -1187,8 +1167,11 @@ mod tests {
         let got = needs_you(&conn, &config).unwrap();
 
         let item_source = QueueItemSource::new(&config);
-        let waits =
-            collect_waits(&conn, &[&GateSource, &item_source, &AgentQuestionSource]).unwrap();
+        let waits = collect_waits(
+            &conn,
+            &[&GateSource, &item_source, &SessionPermissionSource],
+        )
+        .unwrap();
         assert!(
             waits.iter().any(|(_, w)| matches!(w, Wait::Resource(_))),
             "the fixture has a resource wait: {waits:?}"
@@ -1203,7 +1186,7 @@ mod tests {
         let requests: Vec<PersonRequest> = got.requests.iter().map(|e| e.request.clone()).collect();
         assert_eq!(requests, people);
         let kinds: Vec<_> = requests.iter().map(|r| r.kind.as_str()).collect();
-        assert_eq!(kinds, ["gate", "failed", "question"]);
+        assert_eq!(kinds, ["gate", "failed", "permission"]);
 
         let gate = &got.requests[0].about;
         assert_eq!(
@@ -1530,7 +1513,7 @@ mod tests {
     /// A database with `done` queue items that are merged and `people` items that need a
     /// person, spread over a gate in the item's run, a failed run with its failed step, an
     /// already fixed ticket and a merge sign-off. Beside them: one gate on a run outside the
-    /// queue, one agent question and one running item.
+    /// queue, one session's permission request and one running item.
     fn busy(done: usize, people: usize) -> (Connection, Config) {
         let conn = setup_db();
         let config = Config::default();
@@ -1622,8 +1605,8 @@ mod tests {
             "human_approval",
             "waiting",
         );
-        // An agent question, and an item whose run is running.
-        question(&conn, "asker", "w1", "2026-12-16T12:00:00Z");
+        // A session's permission request, and an item whose run is running.
+        permission(&conn, "asker", "w1", "2026-12-16T12:00:00Z");
         let running = queue::insert_item(&conn, "r1", "running");
         run(&conn, "running-run", "ticket-to-pr", "running", None);
         queue::edit_item(&conn, &running, |item| {
@@ -1701,7 +1684,7 @@ mod tests {
             listed(&conn, &config, PersonRequestKind::Permission),
             [serde_json::json!({
                 "kind": "permission",
-                "asks": "A Claude session waits for a permission: answer it where the session runs.",
+                "asks": "This is a Claude session's permission request: answer it where the session runs.",
                 "who": "person",
                 "subject": { "type": "agent_run", "id": run_id },
                 "asker": { "type": "agent_run", "id": run_id },
@@ -1711,7 +1694,6 @@ mod tests {
                 "gate": null,
             })]
         );
-        assert!(listed(&conn, &config, PersonRequestKind::Question).is_empty());
         assert_eq!(PersonRequestKind::Permission.label(), "Permission");
         assert_eq!(
             open_request_kinds(&conn, &config, chrono::Utc::now()).unwrap(),
@@ -1722,7 +1704,8 @@ mod tests {
             .unwrap()
             .requests
             .remove(0);
-        let message = crate::error::ANSWERED_IN_SESSION_MESSAGE;
+        let message =
+            "This is a Claude session's permission request: answer it where the session runs.";
         assert!(matches!(
             answer_target(&conn, &entry.request).unwrap(),
             AnswerTarget::InSession { message: m } if m == message
@@ -1734,16 +1717,35 @@ mod tests {
         use crate::session::hook::{apply_hook_event, HookEnv, HookEvent};
         let conn = setup_db();
         let config = Config::default();
+        let env = || HookEnv {
+            attended: true,
+            claude_pid: None,
+            tmux_pane: None,
+        };
         let (_, feedback_id) = crate::test_helpers::make_session_permission_request(
             &conn,
             "s1",
             "/tmp/ws/feat-test",
             "2027-01-01T18:02:11Z",
         );
-        AgentManager::new(&conn)
-            .dismiss_feedback(&feedback_id)
-            .unwrap();
+        // The session stops without the tool: the hook dismisses the request.
+        let stop = serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": "s1",
+            "cwd": "/tmp/ws/feat-test",
+            "last_assistant_message": "ok",
+        });
+        apply_hook_event(
+            &conn,
+            &HookEvent::from_payload(&stop, env(), "2027-01-01T18:02:30Z".into()),
+        )
+        .unwrap();
         assert!(listed(&conn, &config, PersonRequestKind::Permission).is_empty());
+        let fb = AgentManager::new(&conn)
+            .get_feedback(&feedback_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fb.status, crate::agent::FeedbackStatus::Dismissed);
 
         // Another session asks, and the person allows the tool where the session runs.
         let (run_id, feedback_id) = crate::test_helpers::make_session_permission_request(
@@ -1763,14 +1765,9 @@ mod tests {
             "tool_name": "Bash",
             "tool_input": {"command": "rm -rf x"},
         });
-        let env = HookEnv {
-            attended: true,
-            claude_pid: None,
-            tmux_pane: None,
-        };
         apply_hook_event(
             &conn,
-            &HookEvent::from_payload(&post, env, "2027-01-01T18:03:05Z".into()),
+            &HookEvent::from_payload(&post, env(), "2027-01-01T18:03:05Z".into()),
         )
         .unwrap();
         assert!(listed(&conn, &config, PersonRequestKind::Permission).is_empty());
@@ -1784,33 +1781,31 @@ mod tests {
     }
 
     #[test]
-    fn a_question_of_a_run_that_isnt_interactive_stays_a_question_with_its_reply() {
+    fn a_pending_request_of_an_agent_run_from_before_the_upgrade_isnt_listed() {
         let conn = setup_db();
         let config = Config::default();
         insert_test_agent_run(&conn, "asker", "w1");
-        let fb = AgentManager::new(&conn)
-            .request_feedback("asker", "Which base?", None)
-            .unwrap();
-        let got = listed(&conn, &config, PersonRequestKind::Question);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0]["kind"], "question");
-        assert_eq!(got[0]["asks"], "An agent asked a question: reply to it.");
-        assert_eq!(got[0]["actions"][0]["action"], "reply");
-        assert!(listed(&conn, &config, PersonRequestKind::Permission).is_empty());
+        let fb_id = crate::test_helpers::insert_pre_upgrade_question(
+            &conn,
+            "asker",
+            "Which base?",
+            "2026-12-16T12:00:00Z",
+        );
 
-        let entry = needs_you_at(&conn, &config, chrono::Utc::now(), &|_| true)
+        let got = needs_you_at(&conn, &config, chrono::Utc::now(), &|_| true).unwrap();
+        assert!(got.requests.is_empty(), "{:?}", got.requests);
+        assert!(open_request_kinds(&conn, &config, chrono::Utc::now())
             .unwrap()
-            .requests
-            .remove(0);
-        assert!(matches!(
-            answer_target(&conn, &entry.request).unwrap(),
-            AnswerTarget::Question(q) if q.id == fb.id
-        ));
-        let answered = AgentManager::new(&conn)
-            .submit_feedback(&fb.id, "main")
-            .unwrap();
-        assert_eq!(answered.response.as_deref(), Some("main"));
-        assert!(listed(&conn, &config, PersonRequestKind::Question).is_empty());
+            .is_empty());
+
+        // The row stays, and the run still reads.
+        let mgr = AgentManager::new(&conn);
+        let fb = mgr.get_feedback(&fb_id).unwrap().unwrap();
+        assert_eq!(fb.status, crate::agent::FeedbackStatus::Pending);
+        assert_eq!(
+            mgr.get_run("asker").unwrap().unwrap().status,
+            crate::agent::AgentRunStatus::WaitingForFeedback
+        );
     }
 
     fn script_waits(conn: &Connection, config: &Config) -> Vec<serde_json::Value> {
@@ -2050,7 +2045,7 @@ mod tests {
             vec![
                 ("gate".to_string(), null.clone()),
                 ("failed".to_string(), failed),
-                ("question".to_string(), null.clone()),
+                ("permission".to_string(), null.clone()),
             ]
         };
         assert_eq!(errors(&conn), want(null.clone()));
@@ -2209,7 +2204,7 @@ mod tests {
         let (many, many_config) = busy(5, 50);
         let (few_got, few_count, few_report) = counted(&few, &few_config);
         let (many_got, many_count, many_report) = counted(&many, &many_config);
-        // Each of them, the outside gate and the question.
+        // Each of them, the outside gate and the permission request.
         assert_eq!(few_got.requests.len(), 5 + 2, "{few_got:?}");
         assert_eq!(many_got.requests.len(), 50 + 2, "{many_got:?}");
         assert!(many_count <= 34, "{many_report}");
@@ -2220,7 +2215,7 @@ mod tests {
     }
 
     /// A database with several items in each state, a gated item whose run is paused, a gate
-    /// in a paused tree outside the queue, questions in and outside a workflow and a held
+    /// in a paused tree outside the queue, permission requests in and outside a workflow and a held
     /// branch: the list the request-only read gives is the one the whole read gave before
     /// (#4494), with each request's `about` and handling read one request at a time as before.
     #[test]
@@ -2266,16 +2261,19 @@ mod tests {
             )
             .unwrap();
         }
-        // A question from an agent run of a workflow's step.
+        // A permission request from an agent run of a workflow's step.
         insert_test_agent_run(&conn, "step-agent", "w1");
         conn.execute(
             "UPDATE workflow_run_steps SET child_run_id = 'step-agent' WHERE id = 'gate-p0'",
             [],
         )
         .unwrap();
-        AgentManager::new(&conn)
-            .request_feedback("step-agent", "Which way?", None)
-            .unwrap();
+        crate::test_helpers::insert_pending_request(
+            &conn,
+            "step-agent",
+            "Which way?",
+            "2026-12-16T12:30:00Z",
+        );
         // Failed runs outside the queue (#4637).
         failed_trees(&conn, 4);
 

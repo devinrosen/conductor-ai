@@ -790,7 +790,6 @@ mod description {
                     },
                     json!({ "action": "answer_on_ticket", "url": "https://example.com/1" }),
                 ),
-                (ActionKind::Reply, json!({ "action": "reply" })),
                 (ActionKind::Dismiss, json!({ "action": "dismiss" })),
             ],
         );
@@ -930,7 +929,6 @@ mod description {
                 bare(NotReady, "not_ready"),
                 bare(Failed, "failed"),
                 bare(AlreadyFixed, "already_fixed"),
-                bare(Question, "question"),
                 bare(BranchSuitesFailed, "branch_suites_failed"),
                 bare(ScriptWait, "script_wait"),
                 bare(Permission, "permission"),

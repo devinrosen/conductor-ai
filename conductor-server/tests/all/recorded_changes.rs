@@ -9,14 +9,13 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
 use chrono::{DateTime, Utc};
-use conductor_core::agent::AgentManager;
 use conductor_core::config::Config;
 use conductor_core::queue::pools::open_pools;
 use conductor_core::queue::{self, Actor, GateAnswer};
 use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
 use conductor_core::test_helpers::{
-    insert_test_approval_gate, insert_test_pushback_gate, insert_test_worktree, make_machine_key,
-    make_person_key, open_test_db_file, revoke_key, StubTicketFetch,
+    insert_test_approval_gate, insert_test_pushback_gate, make_machine_key, make_person_key,
+    open_test_db_file, revoke_key, StubTicketFetch,
 };
 use conductor_server::auth::{with_auth, KeyCheck};
 use conductor_server::fallback::app_router;
@@ -489,36 +488,7 @@ fn cases() -> Vec<Case> {
             conductor_core::test_helpers::insert_test_repo(&s.conn, "free", "free", "/nonexistent");
             ("/api/repos/free".into(), String::new())
         }),
-        case(
-            "post",
-            "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
-            "agent_answer",
-            |s| {
-                let feedback = agent_question(s);
-                let path = format!("/api/worktrees/wt-agent/agent/feedback/{feedback}/respond");
-                (path, body(json!({"response": "a"})))
-            },
-        ),
     ]
-}
-
-/// A pending question of an agent run in the worktree `wt-agent`; returns its id.
-fn agent_question(s: &Server) -> String {
-    let repo = queue::get_item(&s.conn, s.fixture.item(fx::FAILED))
-        .unwrap()
-        .repo_id;
-    insert_test_worktree(
-        &s.conn,
-        "wt-agent",
-        &repo,
-        "wt-agent",
-        "/nonexistent/wt-agent",
-    );
-    let mgr = AgentManager::new(&s.conn);
-    let run = mgr.create_run(Some("wt-agent"), "a prompt", None).unwrap();
-    mgr.request_feedback(&run.id, "Which one?", None)
-        .unwrap()
-        .id
 }
 
 /// The changing operations of the API's document: every method but GET, with its path.
@@ -610,7 +580,7 @@ async fn a_pause_over_the_api_is_recorded_with_its_reason_and_end() {
 /// A call the route itself refuses, with the person key, adds no row.
 #[tokio::test]
 async fn a_change_the_route_refuses_adds_no_row() {
-    let refused: [(&str, Call); 5] = [
+    let refused: [(&str, Call); 4] = [
         ("POST", |s| {
             (s.item_path(fx::READY, "/retry"), body(json!({})))
         }),
@@ -625,11 +595,6 @@ async fn a_change_the_route_refuses_adds_no_row() {
         }),
         ("DELETE", |_| {
             ("/api/pools/release/capacity".into(), String::new())
-        }),
-        ("POST", |s| {
-            let feedback = agent_question(s);
-            let path = format!("/api/worktrees/other/agent/feedback/{feedback}/respond");
-            (path, body(json!({"response": "a"})))
         }),
     ];
     for (method, call) in refused {

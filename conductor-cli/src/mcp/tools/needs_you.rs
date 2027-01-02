@@ -54,14 +54,19 @@ mod tests {
         let (_f, conductor) = make_test_conductor();
         let mgr = AgentManager::new(&conductor.conn);
         let run = mgr.create_run(None, "do something", None).unwrap();
-        mgr.request_feedback(&run.id, "Which base?", None).unwrap();
+        conductor_core::test_helpers::insert_pending_request(
+            &conductor.conn,
+            &run.id,
+            "Allow Bash?",
+            "2027-01-01T18:02:11Z",
+        );
 
         let got = tool_json(&conductor);
         let want =
             serde_json::to_value(needs_you(&conductor.conn, &conductor.config).unwrap()).unwrap();
         assert_eq!(got, want);
         assert_eq!(got["requests"].as_array().unwrap().len(), 1);
-        assert_eq!(got["requests"][0]["request"]["kind"], "question");
+        assert_eq!(got["requests"][0]["request"]["kind"], "permission");
     }
 
     #[test]
@@ -89,7 +94,7 @@ mod tests {
             got["requests"][0]["request"],
             json!({
                 "kind": "permission",
-                "asks": "A Claude session waits for a permission: answer it where the session runs.",
+                "asks": "This is a Claude session's permission request: answer it where the session runs.",
                 "who": "person",
                 "subject": { "type": "agent_run", "id": run_id },
                 "asker": { "type": "agent_run", "id": run_id },

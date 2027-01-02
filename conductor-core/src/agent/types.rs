@@ -346,14 +346,6 @@ pub struct FeedbackRequest {
     pub timeout_secs: Option<i64>,
 }
 
-/// Parameters for creating a new feedback request (builder-style).
-#[derive(Debug, Clone, Default)]
-pub struct FeedbackRequestParams {
-    pub feedback_type: FeedbackType,
-    pub options: Option<Vec<FeedbackOption>>,
-    pub timeout_secs: Option<i64>,
-}
-
 /// Aggregated agent stats for a ticket (across all linked worktrees).
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

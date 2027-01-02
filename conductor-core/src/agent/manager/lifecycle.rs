@@ -1153,8 +1153,11 @@ mod tests {
         let mgr = AgentManager::new(&conn);
 
         let run = mgr.create_run(Some("w1"), "task", None).unwrap();
-        mgr.request_feedback(&run.id, "what should I do?", None)
-            .expect("request_feedback must succeed");
+        conn.execute(
+            "UPDATE agent_runs SET status = 'waiting_for_feedback' WHERE id = ?1",
+            [&run.id],
+        )
+        .unwrap();
 
         // Confirm transition to WaitingForFeedback.
         let fetched = mgr.get_run(&run.id).unwrap().unwrap();

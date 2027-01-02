@@ -223,7 +223,7 @@ mod tests {
         );
         assert_eq!(run.subject_label(), "run-9");
         let agent = entry(
-            PersonRequestKind::Question,
+            PersonRequestKind::Permission,
             "2026-12-16T11:00:00Z",
             Subject::AgentRun { id: "a1".into() },
             RequestAbout::default(),
@@ -237,8 +237,8 @@ mod tests {
             now(),
         );
         let lines: Vec<&str> = out.lines().collect();
-        assert!(lines[0].starts_with("1h 0m  Gate      run-9  "), "{out}");
-        assert!(lines[1].starts_with("1h 0m  Question  a1     "), "{out}");
+        assert!(lines[0].starts_with("1h 0m  Gate        run-9  "), "{out}");
+        assert!(lines[1].starts_with("1h 0m  Permission  a1     "), "{out}");
     }
 
     #[test]

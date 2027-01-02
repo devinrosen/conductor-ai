@@ -24,7 +24,7 @@ use super::store::Stores;
 use super::{QueueItem, QueueState};
 use crate::error::Result;
 use crate::waits::{
-    first_questions_in_trees, run_usage_limit, run_wait, tree_gate_request, PersonRequest,
+    first_requests_in_trees, run_usage_limit, run_wait, tree_gate_request, PersonRequest,
     ResourceWait, Subject, Wait,
 };
 use crate::workflow::{ConductorWorkflowRun, GateKind, WaitingOn, WorkflowRunStatus};
@@ -39,7 +39,7 @@ use crate::workflow::{ConductorWorkflowRun, GateKind, WaitingOn, WorkflowRunStat
 /// does, or for another merge when the item is a held `merging` one; for its PR; for its usage
 /// limit. [`RunPage::step_pools`] has the pools that [`StepPools::now_if`] reads. Each kind of data is read once for the page: the live
 /// queue and the pools through one store, the ancestry of the runs with the rows of those runs, the
-/// person gates of all their trees, the agent questions of the trees without a gate, and the
+/// person gates of all their trees, the Claude sessions' permission requests of the trees without a gate, and the
 /// answers that the runs that wait for a place gave up their place after.
 pub struct RunPage {
     waits: HashMap<String, Option<Wait>>,
@@ -212,7 +212,7 @@ struct Asked {
     /// The run whose tree holds the gates: the queue item's run, else the root.
     tree_root: String,
     subject: Subject,
-    /// Whether a pending agent question counts when no gate does: not for a queue item's run.
+    /// Whether a pending permission request counts when no gate does: not for a queue item's run.
     questions: bool,
 }
 
@@ -336,7 +336,7 @@ impl PageData<'_> {
         if question_roots.is_empty() {
             return out;
         }
-        match first_questions_in_trees(conn, &question_roots) {
+        match first_requests_in_trees(conn, &question_roots) {
             Ok(questions) => {
                 for (run_id, of_run) in &asked {
                     let request = out.get_mut(*run_id).expect("every live run is asked");
@@ -345,7 +345,7 @@ impl PageData<'_> {
                     }
                 }
             }
-            Err(e) => tracing::warn!("agent questions for the run waits failed: {e}"),
+            Err(e) => tracing::warn!("permission requests for the run waits failed: {e}"),
         }
         out
     }
@@ -858,8 +858,9 @@ mod tests {
 
     #[test]
     fn the_page_waits_agree_with_each_runs_own_lookup() {
-        use crate::agent::AgentManager;
-        use crate::test_helpers::{insert_test_agent_run, insert_test_wf_step, paused_by};
+        use crate::test_helpers::{
+            insert_pending_request, insert_test_agent_run, insert_test_wf_step, paused_by,
+        };
 
         // Merges: one held behind another, one waiting for another pool, one for its own.
         let conn = setup_db();
@@ -913,7 +914,7 @@ mod tests {
         queue_item(&conn, "2", "merged", Some("old"), None);
         assert_page_agrees(&conn);
 
-        // Outside the queue: person gates, a question, a pause, a PR gate, a usage limit, and a
+        // Outside the queue: person gates, a permission request, a pause, a PR gate, a usage limit, and a
         // run started outside the queue that waits for a place after an answered gate.
         let conn = setup_db();
         run(&conn, "root", "ticket-to-pr", "running", None);
@@ -933,9 +934,7 @@ mod tests {
             Some("a1"),
             None,
         );
-        AgentManager::new(&conn)
-            .request_feedback("a1", "Which base?", None)
-            .unwrap();
+        insert_pending_request(&conn, "a1", "Allow Bash?", "2026-12-16T10:00:01Z");
         run(&conn, "paused", "ticket-to-pr", "waiting", None);
         gate(&conn, "pg", "paused", "human_review", "waiting");
         conn.execute(
