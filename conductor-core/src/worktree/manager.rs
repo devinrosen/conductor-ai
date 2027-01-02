@@ -472,7 +472,7 @@ impl<'a> WorktreeManager<'a> {
 
         // Auto-clone if the local path doesn't exist on disk yet
         if !Path::new(&repo.local_path).exists() {
-            clone_repo(&repo.remote_url, &repo.local_path)?;
+            clone_repo(&repo.remote_url, &repo.local_path, false)?;
         }
 
         let wt_path = Path::new(&repo.workspace_dir).join(&wt_slug);

@@ -9,6 +9,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::events::EventBus;
 use crate::milestone_sync::MilestoneSyncs;
+use crate::repo_adds::{BeforeClone, RepoAdds};
 use crate::ticket_sync::TicketSyncs;
 use crate::timings::Timings;
 
@@ -37,6 +38,10 @@ pub struct AppState {
     /// How often `GET /api/events` checks the key a stream was opened with:
     /// [`REVOKED_KEY_RECHECK`], shorter in tests.
     pub key_recheck: Duration,
+    /// The repos being added over the API, and the adds that failed (#4586).
+    pub repo_adds: Arc<RepoAdds>,
+    /// GitHub as `gh` sees it, for `GET /api/github/owners` and `/repos`; a fake in tests.
+    pub github: Arc<dyn conductor_core::repo::GithubDirectory>,
 }
 
 impl AppState {
@@ -52,6 +57,8 @@ impl AppState {
             ticket_syncs: Default::default(),
             timings: Default::default(),
             key_recheck: REVOKED_KEY_RECHECK,
+            repo_adds: Default::default(),
+            github: Arc::new(conductor_core::repo::LiveGithub),
         }
     }
 
@@ -74,6 +81,19 @@ impl AppState {
         fetch: Arc<dyn conductor_core::tickets::TicketFetch + Send + Sync>,
     ) -> Self {
         self.ticket_syncs = Arc::new(TicketSyncs::new(fetch));
+        self
+    }
+
+    /// This state, with `github` in place of `gh`: for tests.
+    pub fn with_github(mut self, github: Arc<dyn conductor_core::repo::GithubDirectory>) -> Self {
+        self.github = github;
+        self
+    }
+
+    /// This state, with adds over the API that call `hook` before they clone: for tests, which
+    /// hold an add with it.
+    pub fn with_before_clone(mut self, hook: BeforeClone) -> Self {
+        self.repo_adds = Arc::new(RepoAdds::with_before_clone(hook));
         self
     }
 }

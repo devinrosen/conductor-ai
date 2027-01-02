@@ -11,7 +11,7 @@ Commands:
   register            Register a repository
   list                List all repositories
   discover            Discover repos from your GitHub account or an org (requires gh CLI). Omit <owner> to list orgs; pass an org name to list its repos
-  unregister          Unregister a repository
+  unregister          Unregister a repository, with its tickets, worktree records and runs. The folders on disk stay
   update              Change a registered repo's slug, paths or remote URL in place, keeping its id, tickets, worktrees, runs and queue items
   set-model           Set (or clear) the per-repo default model for agent runs
   sources             Manage issue sources for a repository
@@ -79,7 +79,9 @@ Options:
 ## conductor repo unregister
 
 ```text
-Unregister a repository
+Unregister a repository, with its tickets, worktree records and runs. The folders on disk stay.
+
+Refused (exit 38) while the repo has a queue item that isn't finished, or a workflow or agent run that hasn't ended, one at a gate or paused included: let them finish or cancel them first. Finished queue items go with the repo.
 
 Usage: conductor repo unregister <SLUG>
 
@@ -89,7 +91,7 @@ Arguments:
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## conductor repo update

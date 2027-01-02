@@ -1237,8 +1237,32 @@ pub(super) fn delete_remote_branch(repo_path: &str, branch: &str) {
 /// Clone a remote repository into `local_path`.
 /// Uses `git clone -- <remote_url> <local_path>` so that a `remote_url`
 /// starting with `-` cannot be misinterpreted as a flag.
-pub(crate) fn clone_repo(remote_url: &str, local_path: &str) -> Result<()> {
-    check_output(Command::new("git").args(["clone", "--", remote_url, local_path]))?;
+///
+/// A `quiet` clone (a repo added over the API, #4586) never waits for a person: git doesn't ask
+/// for a password (`GIT_TERMINAL_PROMPT=0`), ssh runs in batch mode unless the environment
+/// chooses its ssh itself (`GIT_SSH_COMMAND` or `GIT_SSH`), and only the `https`, `ssh` and
+/// `file` transports are allowed.
+pub(crate) fn clone_repo(remote_url: &str, local_path: &str, quiet: bool) -> Result<()> {
+    let mut cmd = Command::new("git");
+    if quiet {
+        cmd.args([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "protocol.ssh.allow=always",
+            "-c",
+            "protocol.file.allow=always",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null());
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none()
+        {
+            cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        }
+    }
+    check_output(cmd.args(["clone", "--", remote_url, local_path]))?;
     Ok(())
 }
 

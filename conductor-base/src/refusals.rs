@@ -378,6 +378,67 @@ pub struct AdmissionDecision {
     pub message: String,
 }
 
+/// What keeps a repo from being removed (#4586): work of it that hasn't ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemovalBlocker {
+    /// A queue item of the repo that isn't finished.
+    QueueItem {
+        id: String,
+        /// The ticket, as the queue labels it: `my-app#41`.
+        ticket: String,
+        state: String,
+    },
+    /// A workflow run of the repo that hasn't ended; `status` is `paused` for a paused one.
+    WorkflowRun {
+        id: String,
+        workflow: String,
+        status: String,
+    },
+    /// An agent run of the repo that hasn't ended.
+    AgentRun { id: String, status: String },
+}
+
+impl fmt::Display for RemovalBlocker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RemovalBlocker::QueueItem { ticket, state, .. } => {
+                write!(f, "queue item {ticket} ({state})")
+            }
+            RemovalBlocker::WorkflowRun {
+                id,
+                workflow,
+                status,
+            } => write!(f, "run {id} ({workflow}, {status})"),
+            RemovalBlocker::AgentRun { id, status } => write!(f, "agent run {id} ({status})"),
+        }
+    }
+}
+
+/// A refused removal of a repo that is in use (#4586). Nothing was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoInUse {
+    pub slug: String,
+    /// Never empty.
+    pub blockers: Vec<RemovalBlocker>,
+}
+
+impl RepoInUse {
+    /// Stable code for API clients, and the prefix of the MCP tool's error.
+    pub const CODE: &'static str = "repo_in_use";
+
+    /// The sentence to show a person: what is in the way, and what to do.
+    pub fn message(&self) -> String {
+        let blockers: Vec<String> = self.blockers.iter().map(ToString::to_string).collect();
+        format!(
+            "{} is in use: {}. Let them finish or cancel them, then remove the repo.",
+            self.slug,
+            blockers.join(", ")
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +555,39 @@ mod tests {
             missing(&["a", "b"]).to_string(),
             "the answer must name its gate by step ID; waiting now: gates a (run run1, step ID \
              a-id), b (run run1, step ID b-id)"
+        );
+    }
+
+    #[test]
+    fn a_repo_in_use_names_what_is_in_the_way_and_what_to_do() {
+        let refusal = RepoInUse {
+            slug: "my-app".into(),
+            blockers: vec![
+                RemovalBlocker::QueueItem {
+                    id: "q1".into(),
+                    ticket: "my-app#41".into(),
+                    state: "running".into(),
+                },
+                RemovalBlocker::WorkflowRun {
+                    id: "run1".into(),
+                    workflow: "iterate-pr".into(),
+                    status: "paused".into(),
+                },
+                RemovalBlocker::AgentRun {
+                    id: "a1".into(),
+                    status: "running".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            refusal.message(),
+            "my-app is in use: queue item my-app#41 (running), run run1 (iterate-pr, paused), \
+             agent run a1 (running). Let them finish or cancel them, then remove the repo."
+        );
+        assert_eq!(RepoInUse::CODE, "repo_in_use");
+        assert_eq!(
+            serde_json::to_value(&refusal.blockers[0]).unwrap(),
+            serde_json::json!({"kind": "queue_item", "id": "q1", "ticket": "my-app#41", "state": "running"})
         );
     }
 }

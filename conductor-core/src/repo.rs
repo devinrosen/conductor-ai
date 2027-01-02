@@ -8,6 +8,15 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+mod add;
+mod reads;
+mod removal;
+pub use add::{add_repo, check_add, AddCheck, AddRepoRequest, AddRules, AddedRepo};
+pub use reads::{
+    list_with_use, registered_id_for, GithubDirectory, GithubOwners, LiveGithub, RepoWithUse,
+};
+pub use removal::{removal, remove_repo, RemovalBlocker, RemovalCounts, RepoInUse, RepoRemoval};
+
 const REPO_SELECT: &str = "SELECT id, slug, local_path, remote_url, workspace_dir, created_at, \
      COALESCE(allow_agent_issue_creation, 0) as allow_agent_issue_creation, \
      runtime_overrides FROM repos";
@@ -115,17 +124,36 @@ impl<'a> RepoManager<'a> {
     }
 
     fn ensure_slug_free(&self, slug: &str) -> Result<()> {
-        let exists: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM repos WHERE slug = :slug)",
-            named_params! { ":slug": slug },
-            |row| row.get(0),
-        )?;
-        if exists {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM repos WHERE slug = :slug",
+                named_params! { ":slug": slug },
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(repo_id) = existing {
             return Err(ConductorError::RepoAlreadyExists {
                 slug: slug.to_string(),
+                repo_id,
+                remote: None,
             });
         }
         Ok(())
+    }
+
+    /// [`Self::register_checked_with`] with a clone that may ask a person, for the tests of its
+    /// rules; the interfaces add a repo with [`add_repo`].
+    #[cfg(test)]
+    pub(crate) fn register_checked(
+        &self,
+        slug: Option<&str>,
+        arg: &str,
+        local_path: Option<&str>,
+        workspace_dir: Option<&str>,
+        on_clone: impl FnOnce(&str, &str),
+    ) -> Result<Repo> {
+        self.register_checked_with(slug, arg, local_path, workspace_dir, false, on_clone)
     }
 
     /// Register a repo, never recording a `local_path` that doesn't exist.
@@ -137,13 +165,16 @@ impl<'a> RepoManager<'a> {
     /// - An explicit `local_path` must exist.
     /// - Without `local_path`, the derived `<workspace_root>/<slug>/main` is cloned
     ///   first when missing (`on_clone(url, path)` is called before the clone).
-    ///   A failed clone records nothing.
-    pub fn register_checked(
+    ///   A failed clone records nothing, and removes the folders it made.
+    ///
+    /// The clone never waits for a person when `quiet` (`worktree::clone_repo`).
+    pub(crate) fn register_checked_with(
         &self,
         slug: Option<&str>,
         arg: &str,
         local_path: Option<&str>,
         workspace_dir: Option<&str>,
+        quiet: bool,
         on_clone: impl FnOnce(&str, &str),
     ) -> Result<Repo> {
         let checkout = detect_local_checkout(arg)?;
@@ -179,15 +210,30 @@ impl<'a> RepoManager<'a> {
             let p = derive_local_path(self.config, &slug);
             if !Path::new(&p).exists() {
                 on_clone(remote_url, &p);
-                if let Some(parent) = Path::new(&p).parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        ConductorError::InvalidInput(format!(
-                            "failed to create {} for cloning {remote_url} into {p}: {e}",
-                            parent.display()
-                        ))
-                    })?;
+                // The top folder this clone makes: only it goes again when the clone fails.
+                let made = first_missing_ancestor(Path::new(&p));
+                let cloned = Path::new(&p)
+                    .parent()
+                    .map_or(Ok(()), |parent| {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            ConductorError::InvalidInput(format!(
+                                "failed to create {} for cloning {remote_url} into {p}: {e}",
+                                parent.display()
+                            ))
+                        })
+                    })
+                    .and_then(|()| crate::worktree::clone_repo(remote_url, &p, quiet));
+                if let Err(e) = cloned {
+                    if let Some(made) = made.filter(|m| m.exists()) {
+                        if let Err(rm) = std::fs::remove_dir_all(&made) {
+                            tracing::warn!(
+                                "removing {} after a failed clone: {rm}",
+                                made.display()
+                            );
+                        }
+                    }
+                    return Err(e);
                 }
-                crate::worktree::clone_repo(remote_url, &p)?;
             }
             p
         };
@@ -348,36 +394,6 @@ impl<'a> RepoManager<'a> {
     /// Used to locate per-repo runtime configs (RFC 007).
     pub fn runtime_config_dir(repo: &Repo) -> std::path::PathBuf {
         std::path::PathBuf::from(&repo.local_path).join(".conductor")
-    }
-
-    /// Delete the repo with this slug, with its main-checkout session rows.
-    ///
-    /// `agent_runs.repo_id` has no cascade, so those rows (interactive, no worktree) would
-    /// otherwise make the delete fail on the foreign key (#3763).
-    pub fn unregister(&self, slug: &str) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        let repo_id: Option<String> = tx
-            .query_row(
-                "SELECT id FROM repos WHERE slug = :slug",
-                named_params! { ":slug": slug },
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(repo_id) = &repo_id {
-            crate::agent::AgentManager::new(&tx).delete_main_checkout_runs(repo_id)?;
-        }
-        let affected = tx.execute(
-            "DELETE FROM repos WHERE slug = :slug",
-            named_params! { ":slug": slug },
-        )?;
-        if affected == 0 {
-            return Err(ConductorError::RepoNotFound {
-                slug: slug.to_string(),
-            });
-        }
-        tx.commit()?;
-        crate::queue::forget_deleted_tickets(self.conn, &format!("unregistering {slug}"));
-        Ok(())
     }
 
     /// Change a registered repo in place, keeping its `id` so its tickets, worktrees, runs
@@ -609,6 +625,15 @@ impl<'a> RepoManager<'a> {
             stale_config_keys,
         })
     }
+}
+
+/// The highest of `path` and its parents that doesn't exist, below the first one that does:
+/// what creating `path` makes. `None` when `path` exists.
+fn first_missing_ancestor(path: &Path) -> Option<std::path::PathBuf> {
+    path.ancestors()
+        .take_while(|a| !a.as_os_str().is_empty() && !a.exists())
+        .last()
+        .map(Path::to_path_buf)
 }
 
 /// True when `dir` is `stored` or inside it. Compares the raw paths first, then
@@ -882,7 +907,7 @@ fn redact_url_userinfo(url: &str) -> String {
 
 /// Two remote URLs name the same repo: the same GitHub `owner/repo` (ignoring case), or,
 /// for other hosts, equal after trimming a trailing `/` and `.git`.
-fn same_remote(a: &str, b: &str) -> bool {
+pub fn same_remote(a: &str, b: &str) -> bool {
     use crate::github::parse_github_remote;
     match (parse_github_remote(a), parse_github_remote(b)) {
         (Some((ao, ar)), Some((bo, br))) => {
@@ -919,39 +944,65 @@ fn rewrite_path_prefix(path: &str, prefixes: &[(&str, &str)]) -> Option<String> 
         })
 }
 
-/// The workflow runs and queue items of `repo_id` that are in flight, labelled for an error.
-fn active_work_for_repo(conn: &Connection, repo_id: &str) -> Result<Vec<String>> {
-    use crate::workflow::WorkflowRunStatus;
+/// A workflow run of a repo that hasn't ended, from [`unfinished_workflow_runs`].
+pub(crate) struct UnfinishedRun {
+    pub id: String,
+    pub workflow_name: String,
+    pub status: String,
+    /// Someone asked the run to pause.
+    pub paused: bool,
+}
 
-    let numbered = |n: usize| {
-        (0..n)
-            .map(|i| format!("?{}", i + 2))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    let run_statuses = WorkflowRunStatus::active_strings();
-    let mut params: Vec<String> = vec![repo_id.to_string()];
-    params.extend(run_statuses.iter().map(|s| s.to_string()));
+/// The workflow runs of `repo_id`, or of one of its worktrees, whose status is one of
+/// `statuses`, oldest first.
+pub(crate) fn unfinished_workflow_runs(
+    conn: &Connection,
+    repo_id: &str,
+    statuses: &[String],
+) -> Result<Vec<UnfinishedRun>> {
+    let numbered = (0..statuses.len())
+        .map(|i| format!("?{}", i + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut params: Vec<&str> = vec![repo_id];
+    params.extend(statuses.iter().map(String::as_str));
     let sql = format!(
-        "SELECT id, workflow_name, status FROM workflow_runs \
+        "SELECT id, workflow_name, status, pause_requested_by IS NOT NULL FROM workflow_runs \
          WHERE (repo_id = ?1 OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1)) \
-           AND status IN ({}) ORDER BY started_at",
-        numbered(run_statuses.len())
+           AND +status IN ({numbered}) ORDER BY started_at"
     );
-    let mut out = query_collect(
+    query_collect(
         conn,
         &sql,
         rusqlite::params_from_iter(params.iter()),
         |row| {
-            Ok(format!(
-                "workflow run {} ({}, {})",
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?
-            ))
+            Ok(UnfinishedRun {
+                id: row.get(0)?,
+                workflow_name: row.get(1)?,
+                status: row.get(2)?,
+                paused: row.get(3)?,
+            })
         },
-    )?;
+    )
+}
+
+/// The workflow runs and queue items of `repo_id` that are in flight, labelled for an error.
+fn active_work_for_repo(conn: &Connection, repo_id: &str) -> Result<Vec<String>> {
+    use crate::workflow::WorkflowRunStatus;
+
+    let run_statuses: Vec<String> = WorkflowRunStatus::active_strings()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let mut out: Vec<String> = unfinished_workflow_runs(conn, repo_id, &run_statuses)?
+        .into_iter()
+        .map(|run| {
+            format!(
+                "workflow run {} ({}, {})",
+                run.id, run.workflow_name, run.status
+            )
+        })
+        .collect();
 
     out.extend(
         crate::queue::list_live_items(conn)?
@@ -996,7 +1047,7 @@ pub fn derive_local_path(config: &Config, slug: &str) -> String {
 /// [`GhVisibility::default_cache`](crate::private_names::GhVisibility::default_cache); tests pass
 /// [`FixedVisibility`](crate::private_names::FixedVisibility). Best effort for the caller: an
 /// unread visibility is fetched at the next check.
-pub fn refresh_on_register(
+pub(crate) fn refresh_on_register(
     conn: &Connection,
     config: &Config,
     slug: &str,
@@ -1012,7 +1063,7 @@ pub fn refresh_on_register(
 /// The line to show a person after `repo register` (CLI and MCP alike), or `None` when the
 /// visibility was read. A failed refresh is reported too, with the `note: ` prefix included, so
 /// the two callers print the same text.
-pub fn register_visibility_note(
+pub(crate) fn register_visibility_note(
     conn: &Connection,
     config: &Config,
     slug: &str,
@@ -1271,7 +1322,9 @@ mod tests {
         let err = mgr
             .register("dup-repo", "/tmp/b", "https://github.com/org/b.git", None)
             .unwrap_err();
-        assert!(matches!(err, ConductorError::RepoAlreadyExists { slug } if slug == "dup-repo"));
+        assert!(
+            matches!(err, ConductorError::RepoAlreadyExists { slug, remote: None, .. } if slug == "dup-repo")
+        );
     }
 
     #[test]
@@ -1422,40 +1475,59 @@ mod tests {
         )
         .unwrap();
 
-        mgr.unregister("del-repo").unwrap();
+        remove_repo(&conn, "del-repo", &FixedVisibility::default()).unwrap();
         let err = mgr.get_by_slug("del-repo").unwrap_err();
         assert!(matches!(err, ConductorError::RepoNotFound { .. }));
     }
 
-    /// The queue has its own tables, so the repo's items don't go with its tickets by themselves.
+    /// Unregistering refuses while a ticket of the repo is queued (#4586); a finished item goes
+    /// with the repo. The queue has its own tables, so the repo's items don't go with its tickets
+    /// by themselves.
     #[test]
-    fn unregistering_a_repo_takes_its_tickets_out_of_the_queue() {
+    fn unregistering_refuses_while_a_ticket_is_queued_and_takes_a_finished_item_with_it() {
         use runkon_queue::QueueStore as _;
 
         let conn = crate::test_helpers::create_test_conn();
-        crate::queue::insert_item(&conn, "r1", "1");
+        let queued = crate::queue::insert_item(&conn, "r1", "1");
         let kept = crate::queue::insert_item(&conn, "r2", "2");
+        let store_ids = || -> Vec<String> {
+            let stores = crate::queue::store::Stores::on(&conn).unwrap();
+            let mut ids: Vec<String> = stores
+                .queue
+                .list()
+                .unwrap()
+                .iter()
+                .map(|i| i.id.to_string())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let mut both = vec![queued.clone(), kept.clone()];
+        both.sort();
 
-        RepoManager::new(&conn, &Config::default())
-            .unregister("repo-r1")
-            .unwrap();
+        let e = remove_repo(&conn, "repo-r1", &FixedVisibility::default()).unwrap_err();
+        assert!(matches!(e, ConductorError::RepoInUse(_)), "{e}");
+        assert_eq!(store_ids(), both);
+
+        crate::queue::edit_item(&conn, &queued, |i| {
+            i.state = crate::queue::QueueState::Merged;
+        })
+        .unwrap();
+        remove_repo(&conn, "repo-r1", &FixedVisibility::default()).unwrap();
 
         // From the store: the queue leaves out an item whose ticket is gone.
-        let stores = crate::queue::store::Stores::on(&conn).unwrap();
-        let ids: Vec<String> = stores
-            .queue
-            .list()
-            .unwrap()
-            .iter()
-            .map(|i| i.id.to_string())
-            .collect();
-        assert_eq!(ids, [kept]);
+        assert_eq!(store_ids(), [kept]);
     }
 
     #[test]
     fn a_failed_queue_cleanup_does_not_fail_the_unregister() {
         let conn = crate::test_helpers::create_test_conn();
-        crate::queue::insert_item(&conn, "r1", "1");
+        let item = crate::queue::insert_item(&conn, "r1", "1");
+        // A finished item, which doesn't keep the repo from going.
+        crate::queue::edit_item(&conn, &item, |i| {
+            i.state = crate::queue::QueueState::Merged;
+        })
+        .unwrap();
         conn.execute_batch(
             "CREATE TRIGGER keep_items BEFORE DELETE ON runkon_queue_items \
              BEGIN SELECT RAISE(ABORT, 'kept'); END",
@@ -1464,7 +1536,7 @@ mod tests {
         let config = Config::default();
         let mgr = RepoManager::new(&conn, &config);
 
-        mgr.unregister("repo-r1").unwrap();
+        remove_repo(&conn, "repo-r1", &FixedVisibility::default()).unwrap();
 
         assert!(matches!(
             mgr.get_by_slug("repo-r1"),
@@ -1475,10 +1547,7 @@ mod tests {
     #[test]
     fn test_unregister_not_found() {
         let conn = setup_db();
-        let config = Config::default();
-        let mgr = RepoManager::new(&conn, &config);
-
-        let err = mgr.unregister("ghost").unwrap_err();
+        let err = remove_repo(&conn, "ghost", &FixedVisibility::default()).unwrap_err();
         assert!(matches!(err, ConductorError::RepoNotFound { .. }));
     }
 
@@ -1496,7 +1565,8 @@ mod tests {
                 id: "main",
                 worktree_id: None,
                 session_id: Some("s1"),
-                status: "waiting_for_feedback",
+                // An ended session: one that hasn't ended keeps the repo (#4586).
+                status: "completed",
                 runtime: crate::agent::INTERACTIVE_RUNTIME,
                 parent_run_id: None,
                 started_at: "2024-01-01T00:00:00Z",
@@ -1512,10 +1582,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = Config::default();
-        RepoManager::new(&conn, &config)
-            .unregister("my-repo")
-            .unwrap();
+        remove_repo(&conn, "my-repo", &FixedVisibility::default()).unwrap();
         for table in [
             "repos",
             "agent_runs",

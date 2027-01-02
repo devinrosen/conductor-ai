@@ -78,6 +78,10 @@ pub enum ConductorEvent {
     /// reason changes inside a spell.
     #[serde(rename = "idle_changed")]
     IdleChanged {},
+    /// A repo was added or removed, or what `GET /api/repos/adding` lists changed (#4586): fetch
+    /// `/api/repos` and `/api/repos/adding` again.
+    #[serde(rename = "repos_changed")]
+    ReposChanged {},
 }
 
 impl ConductorEvent {
@@ -95,6 +99,7 @@ impl ConductorEvent {
             Self::PoolsChanged {} => "pools_changed",
             Self::MilestonesChanged {} => "milestones_changed",
             Self::IdleChanged {} => "idle_changed",
+            Self::ReposChanged {} => "repos_changed",
         }
     }
 }
@@ -257,6 +262,7 @@ mod tests {
             (ConductorEvent::PoolsChanged {}, json!({})),
             (ConductorEvent::MilestonesChanged {}, json!({})),
             (ConductorEvent::IdleChanged {}, json!({})),
+            (ConductorEvent::ReposChanged {}, json!({})),
         ] {
             assert_eq!(
                 serde_json::to_value(&event).unwrap(),
@@ -332,6 +338,7 @@ mod tests {
             (ConductorEvent::PoolsChanged {}, "pools_changed"),
             (ConductorEvent::MilestonesChanged {}, "milestones_changed"),
             (ConductorEvent::IdleChanged {}, "idle_changed"),
+            (ConductorEvent::ReposChanged {}, "repos_changed"),
         ];
         for (event, expected) in cases {
             assert_eq!(event.event_name(), expected);

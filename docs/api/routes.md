@@ -18,6 +18,8 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | GET | `/api/caller` | Say which key the caller holds, and its role. | reads | `machine` or `person` | anyone who can reach the server |
 | GET | `/api/debug/timings` | What the requests since the server started cost, per route, and who asked. | reads | `machine` or `person` | **localhost only** |
 | GET | `/api/events` | Stream live events, as server-sent events. | reads | `machine` or `person` | anyone who can reach the server |
+| GET | `/api/github/owners` | Show the GitHub account `gh` uses on the server's machine, and its organisations. | reads | `machine` or `person` | anyone who can reach the server |
+| GET | `/api/github/repos` | List an owner's GitHub repos, each with the registered repo it is, if any. | reads | `machine` or `person` | anyone who can reach the server |
 | GET | `/api/idle` | Say whether conductor is idle now, and why. | reads | `machine` or `person` | anyone who can reach the server |
 | GET | `/api/milestones` | List the open milestones of every repo, with their tickets and what blocks those. | reads | `machine` or `person` | anyone who can reach the server |
 | GET | `/api/milestones/ticket` | Show one ticket of an open milestone, with its body. | reads | `machine` or `person` | anyone who can reach the server |
@@ -56,6 +58,10 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | POST | `/api/queue/{item_id}/retry` | Retry a parked item, with an option its park offers or the recommended one | **changes** | `person` | **localhost only** |
 | POST | `/api/queue/{item_id}/use-finished-run` | Take a parked item on from its own ticket run, which completed after the item was parked. | **changes** | `person` | **localhost only** |
 | GET | `/api/repos` | List the registered repos. | reads | `machine` or `person` | anyone who can reach the server |
+| POST | `/api/repos` | Add a repo. | **changes** | `person` | **localhost only** |
+| GET | `/api/repos/adding` | List the repos being added, and the adds that failed. | reads | `machine` or `person` | anyone who can reach the server |
+| DELETE | `/api/repos/{id}` | Remove a repo, with its tickets, worktree records, and workflow and agent runs. | **changes** | `person` | **localhost only** |
+| GET | `/api/repos/{id}/removal` | Show what removing a repo would delete, and what is in the way. | reads | `machine` or `person` | anyone who can reach the server |
 | GET | `/api/repos/{id}/worktrees` | List a repo's worktrees, without the merged and abandoned ones unless asked for. | reads | `machine` or `person` | anyone who can reach the server |
 | GET | `/api/tickets/flow` | How fast GitHub tickets are filed and closed, and how many days of work are open. | reads | `machine` or `person` | anyone who can reach the server |
 | POST | `/api/tickets/sync` | Sync the tickets of every repo, or of one, now. | **changes** | `person` | **localhost only** |

@@ -247,13 +247,19 @@ pub fn list_github_orgs() -> Result<Vec<String>> {
 /// Pass `None` for the authenticated user's personal repos, or `Some("orgname")` for an org.
 /// Returns up to 200 repos.
 pub fn discover_github_repos(owner: Option<&str>) -> Result<Vec<DiscoveredRepo>> {
+    discover_github_repos_up_to(owner, 200)
+}
+
+/// [`discover_github_repos`], up to `limit` repos.
+pub fn discover_github_repos_up_to(owner: Option<&str>, limit: usize) -> Result<Vec<DiscoveredRepo>> {
+    let limit = limit.to_string();
     let mut args = vec!["repo", "list"];
     if let Some(o) = owner {
         args.push(o);
     }
     args.extend([
         "--limit",
-        "200",
+        &limit,
         "--json",
         "name,nameWithOwner,description,url,sshUrl,defaultBranchRef,isPrivate",
     ]);

@@ -17,24 +17,27 @@ pub fn handle_repo(command: RepoCommands, conn: &Connection, config: &Config) ->
             local_path,
             workspace,
         } => {
-            let mgr = RepoManager::new(conn, config);
-            let repo = mgr.register_checked(
-                slug.as_deref(),
-                &remote_url,
-                local_path.as_deref(),
-                workspace.as_deref(),
+            // Also caches the repo's visibility for the private-names check (#4176). Best
+            // effort: an unread visibility is fetched again at the next check.
+            let added = conductor_core::repo::add_repo(
+                conn,
+                config,
+                &conductor_core::repo::AddRepoRequest {
+                    source: remote_url,
+                    slug,
+                    local_path,
+                    workspace_dir: workspace,
+                    rules: conductor_core::repo::AddRules::Local,
+                },
+                &conductor_core::private_names::GhVisibility::default_cache(),
                 |url, path| eprintln!("Cloning {url} into {path}…"),
             )?;
+            let repo = &added.repo;
             println!(
                 "Registered repo: {} ({}) at {}",
                 repo.slug, repo.remote_url, repo.local_path
             );
-            // Cache the repo's visibility for the private-names check (#4176). Best effort:
-            // an unread visibility is fetched again at the next check.
-            let source = conductor_core::private_names::GhVisibility::default_cache();
-            if let Some(note) =
-                conductor_core::repo::register_visibility_note(conn, config, &repo.slug, &source)
-            {
+            if let Some(note) = &added.visibility_note {
                 eprintln!("{note}");
             }
         }
@@ -102,9 +105,13 @@ pub fn handle_repo(command: RepoCommands, conn: &Connection, config: &Config) ->
             }
         }
         RepoCommands::Unregister { slug } => {
-            let mgr = RepoManager::new(conn, config);
-            mgr.unregister(&slug)?;
+            let removed = conductor_core::repo::remove_repo(
+                conn,
+                &slug,
+                &conductor_core::private_names::GhVisibility::default_cache(),
+            )?;
             println!("Unregistered repo: {slug}");
+            println!("{}", removed.deleted_line());
         }
         RepoCommands::Update {
             slug,

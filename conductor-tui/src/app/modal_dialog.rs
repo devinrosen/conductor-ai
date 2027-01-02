@@ -1,6 +1,5 @@
 use conductor_core::issue_source::IssueSourceManager;
 use conductor_core::queue::{resume_run, ResumeError, ResumeOptions};
-use conductor_core::repo::RepoManager;
 use conductor_core::workflow::{resume_workflow_standalone, WorkflowResumeStandalone};
 use conductor_core::worktree::{WorktreeCreateOptions, WorktreeManager};
 
@@ -118,13 +117,16 @@ impl App {
                 self.state.modal = Modal::Progress {
                     message: "Unregistering repo…".to_string(),
                 };
-                let config = self.config.clone();
                 std::thread::spawn(move || {
                     let result = (|| -> anyhow::Result<()> {
                         let db = conductor_core::config::db_path();
                         let conn = conductor_core::db::open_database(&db)?;
-                        let mgr = RepoManager::new(&conn, &config);
-                        mgr.unregister(&repo_slug).map_err(anyhow::Error::from)
+                        conductor_core::repo::remove_repo(
+                            &conn,
+                            &repo_slug,
+                            &conductor_core::private_names::GhVisibility::default_cache(),
+                        )?;
+                        Ok(())
                     })();
                     let _ = bg_tx.send(Action::RepoUnregisterComplete {
                         repo_slug,

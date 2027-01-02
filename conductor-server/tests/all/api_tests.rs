@@ -100,10 +100,14 @@ impl TestServer {
         let conn = conductor_core::db::open_database(&db_path).expect("open temp db");
         setup(&conn);
 
-        // A ticket sync never runs `gh` here.
-        let state = AppState::new(conn, config, db_path.clone(), 64).with_ticket_fetch(
-            std::sync::Arc::new(conductor_core::test_helpers::StubTicketFetch::default()),
-        );
+        // A ticket sync never runs `gh` here, and neither do the GitHub routes.
+        let state = AppState::new(conn, config, db_path.clone(), 64)
+            .with_ticket_fetch(std::sync::Arc::new(
+                conductor_core::test_helpers::StubTicketFetch::default(),
+            ))
+            .with_github(std::sync::Arc::new(
+                conductor_core::test_helpers::StubGithub::default(),
+            ));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3687,6 +3691,12 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/caller"),
     ("get", "/api/events"),
     ("get", "/api/repos"),
+    ("post", "/api/repos"),
+    ("get", "/api/repos/adding"),
+    ("get", "/api/repos/{id}/removal"),
+    ("delete", "/api/repos/{id}"),
+    ("get", "/api/github/owners"),
+    ("get", "/api/github/repos"),
     ("get", "/api/repos/{id}/worktrees"),
     ("get", "/api/worktrees/{id}"),
     ("get", "/api/queue"),
@@ -4139,10 +4149,12 @@ async fn a_machine_key_may_only_read_and_a_person_key_may_do_everything() {
 /// The app over the database file `db` behind the checks in front of every route, the key check
 /// included, as `main.rs` wires it on port 3000.
 fn checked_app_over(db: &Path, conn: Connection) -> axum::Router {
-    // A ticket sync never runs `gh` here.
-    let state = AppState::new(conn, Config::default(), db.to_path_buf(), 64).with_ticket_fetch(
-        Arc::new(conductor_core::test_helpers::StubTicketFetch::default()),
-    );
+    // A ticket sync never runs `gh` here, and neither do the GitHub routes.
+    let state = AppState::new(conn, Config::default(), db.to_path_buf(), 64)
+        .with_ticket_fetch(Arc::new(
+            conductor_core::test_helpers::StubTicketFetch::default(),
+        ))
+        .with_github(Arc::new(conductor_core::test_helpers::StubGithub::default()));
     let config = http_config(3000, &[]);
     let keys = key_check(db, None);
     let routes = runkon_routes(db, &config, &keys);
