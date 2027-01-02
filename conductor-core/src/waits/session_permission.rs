@@ -31,22 +31,28 @@ impl WaitSource for SessionPermissionSource {
     }
 }
 
+/// The workflow run an agent run `a` works for: the newest step that started it. Shared by the
+/// listing and the run-wait gate, which must name the same request and subject.
+const OWNER_SQL: &str = "(SELECT ws.workflow_run_id FROM workflow_run_steps ws \
+                          WHERE ws.child_run_id = a.id \
+                          ORDER BY datetime(ws.started_at) DESC, ws.rowid DESC LIMIT 1)";
+
+/// The rows that are a pending permission request: a pending request of an interactive agent run
+/// that waits for feedback. Binds `:runtime`.
+const PENDING_FROM_WHERE: &str = "FROM feedback_requests f \
+                                  JOIN agent_runs a ON a.id = f.run_id \
+                                  WHERE f.status = 'pending' AND a.status = 'waiting_for_feedback' \
+                                    AND a.runtime = :runtime";
+
 /// The pending permission requests, oldest first: all of them, or with `tree_root` only those of
 /// agent runs that work for a step in that workflow run's tree.
 pub(super) fn pending_requests(
     conn: &Connection,
     tree_root: Option<&str>,
 ) -> Result<Vec<PersonRequest>> {
-    // The workflow run an agent run works for: the newest step that started it.
-    let owner = "(SELECT ws.workflow_run_id FROM workflow_run_steps ws \
-                  WHERE ws.child_run_id = a.id \
-                  ORDER BY datetime(ws.started_at) DESC, ws.rowid DESC LIMIT 1)";
     let base = format!(
-        "SELECT a.id, f.created_at, {owner}
-         FROM feedback_requests f
-         JOIN agent_runs a ON a.id = f.run_id
-         WHERE f.status = 'pending' AND a.status = 'waiting_for_feedback'
-           AND a.runtime = :runtime"
+        "SELECT a.id, f.created_at, {OWNER_SQL}
+         {PENDING_FROM_WHERE}"
     );
     type Row = (String, String, Option<String>);
     let map =
@@ -107,18 +113,13 @@ pub(crate) fn first_requests_in_trees(
     if roots.is_empty() {
         return Ok(out);
     }
-    // The owner as in `pending_requests`, and the root of its tree as `root_run_id` finds it.
+    // The owner and the filter are those of `pending_requests`, and the root of the owner's tree
+    // is as `root_run_id` finds it.
     let sql = format!(
         "{ROOTS_TREE_CTE},
          asked(agent_run_id, created_at, request_id, owner) AS (
-           SELECT a.id, f.created_at, f.id,
-                  (SELECT ws.workflow_run_id FROM workflow_run_steps ws
-                   WHERE ws.child_run_id = a.id
-                   ORDER BY datetime(ws.started_at) DESC, ws.rowid DESC LIMIT 1)
-           FROM feedback_requests f
-           JOIN agent_runs a ON a.id = f.run_id
-           WHERE f.status = 'pending' AND a.status = 'waiting_for_feedback'
-             AND a.runtime = :runtime
+           SELECT a.id, f.created_at, f.id, {OWNER_SQL}
+           {PENDING_FROM_WHERE}
          ),
          up(owner, id, parent, depth) AS (
            SELECT r.id, r.id, r.parent_workflow_run_id, 0 FROM workflow_runs r
