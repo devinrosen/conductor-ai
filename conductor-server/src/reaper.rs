@@ -430,13 +430,8 @@ mod tests {
         let conn = conductor_core::db::open_database(&state.db_path).unwrap();
         let agent_mgr = AgentManager::new(&conn);
         let parent = agent_mgr.create_run(None, "workflow", None).unwrap();
-        conn.execute(
-            "INSERT INTO workflow_runs \
-             (id, workflow_name, worktree_id, parent_run_id, status, dry_run, trigger, \
-              started_at, parent_workflow_run_id) \
-             VALUES ('stuck-run', 'deploy', NULL, :parent_run_id, 'running', 0, 'manual', \
-                     '2025-01-01T00:00:00Z', NULL)",
-            rusqlite::named_params! { ":parent_run_id": parent.id },
+        let run = conductor_core::workflow::create_workflow_run(
+            &conn, "deploy", None, &parent.id, false, "manual", None,
         )
         .unwrap();
         let child = agent_mgr.create_run(None, "step prompt", None).unwrap();
@@ -445,25 +440,25 @@ mod tests {
             rusqlite::named_params! { ":id": child.id },
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO workflow_run_steps \
-             (id, workflow_run_id, step_name, role, position, status, iteration, \
-              started_at, child_run_id) \
-             VALUES ('s1', 'stuck-run', 'code-review', 'actor', 0, 'running', 0, \
-                     '2020-01-01T00:00:00Z', :child_run_id)",
-            rusqlite::named_params! { ":child_run_id": child.id },
+        let step_id = conductor_core::workflow::insert_step_running(
+            &conn,
+            &run.id,
+            "code-review",
+            "actor",
+            false,
+            0,
+            0,
+            0,
         )
         .unwrap();
+        conductor_core::workflow::update_step_child_run_id(&conn, &step_id, &child.id).unwrap();
 
         tick(state.clone(), Seen::default(), nothing_merged).await;
 
-        let (status, ended_at): (String, Option<String>) = conn
-            .query_row(
-                "SELECT status, ended_at FROM workflow_run_steps WHERE id = 's1'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+        let step = conductor_core::workflow::get_step_by_id(&conn, &step_id)
+            .unwrap()
             .unwrap();
+        let (status, ended_at) = (step.status.to_string(), step.ended_at);
         assert_eq!(status, "completed");
         assert!(ended_at.is_some(), "the step has an end time");
     }

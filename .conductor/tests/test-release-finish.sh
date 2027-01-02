@@ -1508,8 +1508,8 @@ assert_exit 0
 assert_eq "conductor-tui 0.9.8" "$("$BK/0.9.8/conductor-tui")" "the backup's copy of the TUI"
 [ ! -e "$TUI" ] || fail "the TUI is still installed"
 assert_stdout_contains "removed the TUI ($TUI): it was removed in 0.56.0, and an old one can't open the new database; the backup holds a copy: $BK/0.9.8"
-backup_line=$(printf '%s\n' "$STDOUT" | grep -n -m1 "^backup of conductor 0.9.8" | cut -d: -f1)
-removed_line=$(printf '%s\n' "$STDOUT" | grep -n -m1 "^removed the TUI" | cut -d: -f1)
+backup_line=$(grep -n -m1 "^backup of conductor 0.9.8" <<< "$STDOUT" | cut -d: -f1)
+removed_line=$(grep -n -m1 "^removed the TUI" <<< "$STDOUT" | cut -d: -f1)
 [ -n "$backup_line" ] && [ -n "$removed_line" ] && [ "$backup_line" -lt "$removed_line" ] \
   || fail "the TUI wasn't removed after the backup: $STDOUT"
 end_backup_case
