@@ -14,7 +14,7 @@ use crate::common;
 #[cfg(unix)]
 use common::server::start_server_with;
 use common::server::{
-    fetch, get, start_server, start_server_with_env, status_of, Running, TIMEOUT,
+    fetch, fetch_with, get, start_server, start_server_with_env, status_of, Running, TIMEOUT,
 };
 use common::{apply_fixed_env, conductor_cmd};
 
@@ -950,20 +950,7 @@ const A_CHANGE: &str = "/api/workflows/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV/cancel";
 
 /// The status code of an empty `POST path`, and everything after the status line.
 fn post(port: u16, path: &str, token: Option<&str>) -> (String, String) {
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
-    write!(
-        stream,
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Content-Length: 0\r\n\
-         Connection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut reader = std::io::BufReader::new(stream);
-    let status = status_of(&mut reader);
-    let mut rest = String::new();
-    reader.read_to_string(&mut rest).unwrap();
-    (status, rest)
+    fetch_with("POST", port, path, token)
 }
 
 /// The body of a response, after its headers.
