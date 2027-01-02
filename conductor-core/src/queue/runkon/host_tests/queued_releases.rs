@@ -658,3 +658,33 @@ fn for_conductor_the_items_after_its_release_start_only_after_the_install_pause(
     assert_eq!(f.read_pause(), None);
     assert!(f.has_run("alpha#2"));
 }
+
+#[test]
+fn a_release_start_slower_than_the_poll_is_applied_in_a_later_poll_and_not_started_twice() {
+    let f = due_release();
+    // Origin doesn't answer: the start holds at its gate past the poll's grace.
+    f.launcher.set_start_gate(true);
+    f.poll();
+    assert_eq!(f.fake().release_start_calls, 1);
+    assert!(f.release_starts().is_empty());
+    assert_eq!(f.queued_state(VERSION), Some(QueuedReleaseState::Waiting));
+
+    // Later polls start no second one, and the row stays waiting.
+    for _ in 0..3 {
+        f.advance(120);
+        f.poll();
+    }
+    assert_eq!(f.fake().release_start_calls, 1, "started twice");
+    assert_eq!(f.queued_state(VERSION), Some(QueuedReleaseState::Waiting));
+
+    // It answers: the result is applied at the next poll.
+    f.launcher.set_start_gate(false);
+    f.wait_for_cleanup();
+    f.poll();
+    let run = f.release_run();
+    assert_eq!(
+        f.queued_state(VERSION),
+        Some(QueuedReleaseState::Running { run_id: run })
+    );
+    assert_eq!(f.fake().release_start_calls, 1);
+}

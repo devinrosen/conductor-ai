@@ -18,6 +18,7 @@
 //!   implements and tests fake.
 
 mod branch_builds;
+mod handoff;
 pub mod host;
 #[cfg(test)]
 mod host_tests;

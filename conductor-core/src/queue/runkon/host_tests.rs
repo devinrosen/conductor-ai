@@ -187,6 +187,8 @@ struct Fake {
     run_builds: Vec<(String, Option<PathBuf>)>,
     /// Each queued release started (#4454): its version and run, in order.
     release_starts: Vec<(String, String)>,
+    /// How often `start_release` was called, also by a call still held at its gate.
+    release_start_calls: usize,
     /// Why the worktree of the next queued release can't be used; `None` starts it.
     release_refusal: Option<String>,
     /// How often a queued release's worktree was refused.
@@ -224,16 +226,36 @@ struct FakeLauncher {
     /// While closed (`true`), `release_pr` waits for it to open, without holding `fake`: a slow
     /// GitHub (#4478).
     release_gate: Arc<(Mutex<bool>, Condvar)>,
+    /// While closed (`true`), `start_release` waits for it to open, without holding `fake`: a
+    /// slow fetch of origin (#4454).
+    start_gate: Arc<(Mutex<bool>, Condvar)>,
     /// How the builds of conductor end (#4752).
     build_ends: BuildEnds,
+}
+
+/// Close or open a gate.
+fn set_gate(gate: &(Mutex<bool>, Condvar), closed: bool) {
+    *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = closed;
+    gate.1.notify_all();
+}
+
+/// Wait while a gate is closed.
+fn pass_gate(gate: &(Mutex<bool>, Condvar)) {
+    let mut closed = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *closed {
+        closed = gate.1.wait(closed).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 impl FakeLauncher {
     /// Close or open the gate that `release_pr` waits at.
     fn set_release_gate(&self, closed: bool) {
-        let (lock, wake) = &*self.release_gate;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = closed;
-        wake.notify_all();
+        set_gate(&self.release_gate, closed);
+    }
+
+    /// Close or open the gate that `start_release` waits at.
+    fn set_start_gate(&self, closed: bool) {
+        set_gate(&self.start_gate, closed);
     }
 }
 
@@ -579,13 +601,7 @@ impl QueueLauncher for FakeLauncher {
         self.fake()
             .release_calls
             .push(format!("release_pr {version}"));
-        {
-            let (lock, wake) = &*self.release_gate;
-            let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while *closed {
-                closed = wake.wait(closed).unwrap_or_else(|e| e.into_inner());
-            }
-        }
+        pass_gate(&self.release_gate);
         Ok(self
             .fake()
             .release_prs
@@ -741,6 +757,8 @@ impl QueueLauncher for FakeLauncher {
         request: &ReleaseStartRequest<'_>,
     ) -> Result<ReleaseStart> {
         use crate::queue::release_queue::worktree_name;
+        self.fake().release_start_calls += 1;
+        pass_gate(&self.start_gate);
         if self.fake().missing_workflows.contains("release") {
             return Err(ConductorError::Workflow(
                 "Workflow 'release' not found in any of the configured workflow directories".into(),
@@ -1084,6 +1102,7 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         // A test that failed with the release gate closed would leave its lookup waiting.
         self.launcher.set_release_gate(false);
+        self.launcher.set_start_gate(false);
         self.wait_for_cleanup();
     }
 }
@@ -1189,6 +1208,7 @@ impl Fixture {
             base_check: Arc::new(Mutex::new(Some(CheckOutcome::Passed { note: None }))),
             on_clean: Mutex::default(),
             release_gate: Arc::default(),
+            start_gate: Arc::default(),
             build_ends: Arc::default(),
         });
         let github = Arc::default();
