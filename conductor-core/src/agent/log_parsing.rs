@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
@@ -433,20 +432,6 @@ pub fn parse_events_from_value(value: &serde_json::Value) -> Vec<AgentEvent> {
         _ => {}
     }
 
-    events
-}
-
-/// Parse a stream-json agent log file into displayable events.
-/// Each line is a JSON object with a `type` field.
-pub fn parse_agent_log(path: &str) -> Vec<AgentEvent> {
-    let Ok(contents) = fs::read_to_string(Path::new(path)) else {
-        return Vec::new();
-    };
-
-    let mut events = Vec::new();
-    for line in contents.lines() {
-        events.extend(parse_events_from_line(line));
-    }
     events
 }
 
@@ -985,24 +970,6 @@ mod tests {
     fn test_count_turns_in_log_missing_file() {
         // A path that does not exist should return 0 rather than panic
         assert_eq!(count_turns_in_log("/nonexistent/path/to/log.jsonl"), 0);
-    }
-
-    #[test]
-    fn test_parse_agent_log_uses_from_line() {
-        let line1 = r#"{"type":"system","subtype":"init","model":"claude-3"}"#;
-        let line2 =
-            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"}]}}"#;
-        let content = format!("{line1}\n{line2}\n");
-
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(tmp.path(), &content).unwrap();
-        let path = tmp.path().to_string_lossy().to_string();
-
-        let events = parse_agent_log(&path);
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].kind, "system");
-        assert_eq!(events[1].kind, "text");
-        assert_eq!(events[1].summary, "Hello");
     }
 
     // ---- count_turns_incremental tests ----

@@ -71,8 +71,9 @@ impl<'a> AgentManager<'a> {
         Ok(map)
     }
 
-    /// Get a feedback request by ID.
-    pub fn get_feedback(&self, feedback_id: &str) -> Result<Option<FeedbackRequest>> {
+    /// Get a feedback request by ID. Only the tests read a request back this way.
+    #[cfg(test)]
+    pub(crate) fn get_feedback(&self, feedback_id: &str) -> Result<Option<FeedbackRequest>> {
         let result = self.conn.query_row(
             &format!("{FEEDBACK_SELECT} WHERE id = :id"),
             named_params! { ":id": feedback_id },

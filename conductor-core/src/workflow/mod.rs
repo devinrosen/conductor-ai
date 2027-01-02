@@ -66,13 +66,6 @@ pub use batch_validate::{
 // Re-export all public types and functions to preserve existing import paths.
 pub use constants::{STEP_ROLE_FOREACH, STEP_ROLE_WORKFLOW};
 pub use runkon_flow::constants::FLOW_OUTPUT_INSTRUCTION;
-/// Returns the list of variable keys that the workflow engine injects automatically
-/// from run context (ticket and repo metadata, plus `workflow_run_id`).
-///
-/// Use this instead of importing `ENGINE_INJECTED_KEYS` directly.
-pub fn injected_variable_keys() -> &'static [&'static str] {
-    engine_keys::ENGINE_INJECTED_KEYS
-}
 
 pub use coordinator::{
     apply_workflow_input_defaults, check_required_workflow_inputs, create_pending_run,
