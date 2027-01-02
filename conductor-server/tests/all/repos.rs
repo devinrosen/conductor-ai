@@ -436,7 +436,7 @@ async fn an_add_from_a_local_bare_repo_clones_registers_and_syncs_it() {
     let (status, _) = server.get("/api/repos").await;
     assert_eq!(status, 200);
     let adding = server.adding_when(|a| !a.is_empty()).await;
-    assert_eq!(adding, [body.clone()]);
+    assert_eq!(adding, std::slice::from_ref(&body));
     // A second add of the same repo is refused while the first runs.
     let (status, second) = server.post("/api/repos", json!({"source": bare})).await;
     assert_eq!(status, 409, "{second}");

@@ -224,7 +224,7 @@ mod tests {
                 "https://github.com/acme/app",
             )
             .unwrap();
-        assert_eq!(adds.list(), [again.clone()]);
+        assert_eq!(adds.list(), std::slice::from_ref(&again));
         adds.finish(&again.id);
         assert!(adds.list().is_empty());
     }
