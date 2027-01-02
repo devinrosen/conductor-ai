@@ -23,16 +23,22 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
 
 ## Commands
 
-- `conductor queue run` starts the runner: one detached process per machine. If one is already
+- `conductor queue run` starts the runner: one process per machine. With the runner's launchd
+  agent installed ([Start the runner after a reboot](#start-the-runner-after-a-reboot)) it starts
+  the agent, and otherwise a detached process. If one is already
   running it says so, cancels a pending stop and clears a usage hold (see
   [Admission holds](#admission-holds)), so the next launch is checked again; a new runner clears
   the hold when it starts. `--foreground` runs the loop in the current
-  process (what the detached process execs; handy for debugging). Output goes to
-  `~/.conductor/logs/queue-runner.log`.
+  process (what the detached process and the agent run; handy for debugging). Output goes to
+  `~/.conductor/logs/queue-runner.log`, which moves to `queue-runner.log.1` at the runner's start
+  when it is over 10 MB.
 - `conductor queue stop` asks the runner to stop starting items and exit at its next poll.
-  Runs already started live in their own processes and keep going. `queue run` starts a new
-  runner, which picks them up again. Until then nothing records a run that ends or merges an
-  approved PR; to hold the queue and keep the runner up, pause it instead. `queue status` says since
+  Runs already started live in their own processes and keep going. The runner exits with 0 and
+  stays down until `queue run` or, with its launchd agent installed, the next login; a new runner
+  picks the runs up again. Until then nothing records a run that ends or merges an
+  approved PR; to hold the queue and keep the runner up, pause it instead. A pause is stored, so a
+  paused queue is still paused after a reboot: `queue pause` is the way to hold the queue across
+  one. `queue status` says since
   when the queue is stopped. Runs started outside the queue still get their places in their pools,
   for their script steps and for the agent steps of an assigned one (see
   [Runs outside the queue in a pool](#runs-outside-the-queue-in-a-pool)).
@@ -623,8 +629,8 @@ going, unless `--in-flight` pauses them too; the queue stops starting new work.
 | Runs in flight | keep going, and their end is recorded; with `--in-flight` they pause at their next step | keep going; nothing records their end until `queue run` |
 | Approved items | wait, or merge with `--let-merges-finish` | wait for a runner |
 | New ticket runs and checks | none | none |
-| Ends with | `queue resume`, or `--for` running out | `queue run` |
-| Stored | yes; outlasts a runner restart | as a request to the live runner only |
+| Ends with | `queue resume`, or `--for` running out | `queue run`, or the next login with the runner's launchd agent installed |
+| Stored | yes; outlasts a runner restart and a reboot | as a request to the live runner only |
 
 The pause holds the queue, not its runs: a run in flight goes on to its end, unless `--in-flight`
 pauses it.
@@ -2375,7 +2381,8 @@ it, or a child run of it, is the same as `conductor queue retry <ticket>` with a
 
 A run whose engine died, in a reboot or a crash, is resumed by the queue runner, and by nothing
 else: the TUI and the API server don't resume runs any more (#4021). Start the runner after a reboot
-(`conductor queue run`). Until then a dead run stays as it is, `running` or `waiting`;
+(`conductor queue run`), or let its launchd agent start it at login
+([Start the runner after a reboot](#start-the-runner-after-a-reboot)). Until then a dead run stays as it is, `running` or `waiting`;
 `conductor workflow wait` reports it as stalled, and `conductor workflow resume` resumes it by hand
 once its lease has run out, unless it is a queue item's run
 ([Resuming a queue item's run](#resuming-a-queue-items-run)).
@@ -2392,8 +2399,7 @@ once its lease has run out, unless it is a queue item's run
   `acceptance-checks.sh`, `quick-check.sh` and `merged-suites.sh`) exit 143 with no result when a
   signal stopped their command, never `has_failures` or `suites_failed`, and so must a repo's own
   ([pipeline/README.md](../pipeline/README.md#the-verify-scripts-contract)). A person's cancel
-  (`conductor workflow cancel`) is recorded at once and never resumed. Starting the runner after
-  the restart stays with #4597.
+  (`conductor workflow cancel`) is recorded at once and never resumed.
 - **How often.** At most `[general] auto_resume_limit` times (3 by default). After that the run is
   failed and its item parked with `interrupted: run <id> died after <n> resumes`. With `0` a run
   that died at a step is failed at once. A resume whose process doesn't start counts as well.
@@ -2410,6 +2416,63 @@ once its lease has run out, unless it is a queue item's run
   and one that waits for a usage-limit reset (its own waiter resumes it).
 
 There is no new admission check: the run was admitted when it started.
+
+### Start the runner after a reboot
+
+On macOS the runner can be a launchd user agent, `com.devinrosen.conductor-queue`, as the API server
+is with `conductor server install` (#4597). It then starts at every login, without a command.
+
+| Command | What it does |
+|---|---|
+| `conductor queue service install` | Writes `~/Library/LaunchAgents/com.devinrosen.conductor-queue.plist` and starts the agent, which runs `conductor queue run --foreground` with the installed conductor's full path. Run again, it replaces the installed one. |
+| `conductor queue service uninstall` | Stops the runner as `queue stop` does, waits for it to exit and removes the agent. Without one it says so and exits 0. |
+| `conductor queue service status` | Installed or not, running or not, its pid, build, whether that build is older than the installed conductor, and the log's path. `--json` too. |
+
+- **At login, and after a crash.** The agent starts at login. launchd starts it again when it
+  exits with an error, and not when it exits with 0, which is what `queue stop` and a runner that
+  finds another one running do. So after `queue stop` the runner stays down until `queue run` or
+  the next login. A pause is stored: a paused queue is still paused after a reboot.
+- **`queue run` starts the agent** when it is installed for the database `queue run` uses,
+  instead of a detached process, so there is one way for the runner to run, on the installed
+  build. `finish.sh` and `upgrade-remote.sh`, which use `queue stop` and `queue run`, start the new
+  build that way. A scratch `CONDUCTOR_HOME` or `CONDUCTOR_DB_PATH` gets a detached runner of its
+  own, as does everyone without the agent. `conductor_queue_run` does the same.
+- **A runner already going.** `install` asks a running runner to stop, the agent's own or a detached
+  one, waits up to 120 seconds for it to exit, and then starts the agent. Runs under way go on.
+  When it doesn't exit, `install` fails, names its pid and leaves no agent behind. `uninstall`
+  waits the same way, and when the runner doesn't exit it fails and leaves the agent installed.
+- **Runs outlive the runner.** Each run has a session and process group of its own, and the agent
+  sets `AbandonProcessGroup`, so launchd ends none of the runs when it stops or restarts the
+  runner.
+- **A login without network yet.** A start that fails because `gh` or the network does counts as no
+  failed start: the runner tries it again at its next poll, and parks no item for it. A lookup
+  that fails is tried again at the next poll too.
+- **The environment.** As for the server's agent: a stored `PATH`, `CONDUCTOR_HOME` when it is set,
+  and no other variable, never a token or key. A `CONDUCTOR_DB_PATH` of the caller isn't stored,
+  and `install` warns about it.
+- **The log** is `~/.conductor/logs/queue-runner.log`, as for a detached runner, moved to `.1` at
+  the start when it is over 10 MB.
+- **Before deleting a conductor home,** run `conductor queue service uninstall`: launchd starts the
+  runner again after an exit with an error, such as the exit 77 of a runner whose database is
+  gone, and the new runner would make the home again.
+- **Other systems.** The three commands exit 34 with a message that they need launchd. A systemd
+  unit set up by hand that runs `conductor queue run --foreground` keeps working, with
+  `Restart=on-failure` for the same rule.
+
+`status --json` has the fields of `conductor server status --json` that fit a runner, with the same
+names. It exits 0 in every state:
+
+| State | `installed` | `loaded` | `running` | `pid`, `build`, `stale_reason` | `program` | `stale` |
+|---|---|---|---|---|---|---|
+| Not installed | false | false | false | `null` | `null` | false |
+| Installed and stopped | true | true | false | `null` | its path | false |
+| Running on the installed build | true | true | true | set, but `stale_reason` is `null` | its path | false |
+| Running on an older build | true | true | true | set | its path | true |
+
+`plist` and `log` are always set, and `loaded_from` is there when an agent with the same name was
+loaded from another file, which conductor leaves alone. A runner started without the agent isn't
+the agent's: `running` is false, and the text form adds `A runner started without the agent is
+running (pid N)`. `conductor queue status` shows that runner, as before.
 
 ## When the database is gone
 

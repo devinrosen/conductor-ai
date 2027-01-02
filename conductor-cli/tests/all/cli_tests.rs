@@ -1814,7 +1814,8 @@ fn an_in_process_run_keeps_the_target_dir_variables() {
 
 /// Start `conductor queue run --foreground` in `home` with `envs` set, stop it once it has
 /// started, and return its stdout, with its pid masked, and its stderr. Panics when it hasn't
-/// exited after a minute, after killing it, so the home is never removed under it (#4431).
+/// exited after a minute, after killing it, so the home is never removed under it (#4431), and
+/// when it exited with anything but 0: launchd starts its agent again after an error (#4597).
 #[cfg(unix)]
 fn queue_run_foreground_until_stopped(
     home: &std::path::Path,
@@ -1882,15 +1883,89 @@ fn queue_run_foreground_until_stopped(
     }
     // `try_wait` already reaped it; waiting again returns the same status and keeps the child
     // waited on along every path.
-    let _ = child.wait();
+    let status = child.wait().unwrap();
     let pid = format!("(pid {},", child.id());
-    let stdout = stdout_reader
+    let stdout: String = stdout_reader
         .join()
         .unwrap()
         .iter()
         .map(|line| format!("{}\n", line.replace(&pid, "(pid _,")))
         .collect();
-    (stdout, stderr_reader.join().unwrap())
+    let stderr = stderr_reader.join().unwrap();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "a stopped runner exits with 0; stdout: {stdout}\nstderr: {stderr}"
+    );
+    (stdout, stderr)
+}
+
+/// #4597: `queue run --foreground` exits with 0 after `queue stop`, so its launchd agent
+/// doesn't start it again.
+#[cfg(unix)]
+#[test]
+fn queue_run_foreground_exits_with_0_after_queue_stop() {
+    let home = tempfile::tempdir().unwrap();
+    // The helper asserts the exit status.
+    let (stdout, _) = queue_run_foreground_until_stopped(home.path(), &[]);
+    assert!(stdout.contains("Queue runner stopped."), "{stdout}");
+}
+
+/// #4597: with another runner holding the queue, `queue run --foreground` says so and exits with
+/// 0, so the launchd agent that starts at a login while a detached runner runs isn't started
+/// again and again.
+#[cfg(unix)]
+#[test]
+fn queue_run_foreground_exits_with_0_when_another_runner_is_running() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("conductor.db");
+    let conn = conductor_core::test_helpers::open_test_db_file(&db);
+    // This test's process, which is alive, holds the claim.
+    let pid = std::process::id();
+    let (hour, now) = (chrono::Duration::hours(1), chrono::Utc::now());
+    conductor_core::queue::seed_runner_at(&conn, pid, "0.55.0", hour, now);
+    drop(conn);
+
+    let out = conductor_cmd(home.path())
+        .args(["queue", "run", "--foreground"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let said = format!("Queue runner already running (pid {pid}); exiting.");
+    assert!(stdout.contains(&said), "stdout: {stdout}\nstderr: {stderr}");
+}
+
+/// #4597: on anything but macOS, `queue service install`, `uninstall` and `status` exit with 34
+/// and say that they need launchd, before the database is opened.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn queue_service_commands_need_launchd() {
+    let home = tempfile::tempdir().unwrap();
+    for name in ["install", "uninstall", "status"] {
+        let out = conductor_cmd(home.path())
+            .args(["queue", "service", name])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(34), "{name}: {stderr}");
+        assert!(out.stdout.is_empty(), "{name}: {out:?}");
+        let expected = format!("`conductor queue service {name}` needs launchd");
+        assert!(stderr.contains(&expected), "{stderr}");
+        assert!(stderr.contains("which only macOS has"), "{stderr}");
+    }
+    let out = conductor_cmd(home.path())
+        .args(["queue", "service", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(34), "{out:?}");
+    let db = home.path().join("conductor.db");
+    assert!(!db.exists(), "the database was opened");
 }
 
 /// #4673: `queue run --foreground` started with a target folder variable set says on stderr, in

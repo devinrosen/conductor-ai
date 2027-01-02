@@ -134,7 +134,11 @@ assert_stderr_contains "no 'release: 0.9.9' commit"
 # $AGENT_JSON (default: not installed), or $AGENT_AFTER, when set, once another `server` command
 # ran, and exits AGENT_STATUS_RC; the other `server` calls log to $CALLS and exit AGENT_RC. The
 # other `queue` calls log to $CALLS and exit
-# PAUSE_RC (pause), RESUME_RC (resume), QUEUE_RUN_RC (run) or 0; `tickets sync` logs to $CALLS
+# PAUSE_RC (pause), RESUME_RC (resume), QUEUE_RUN_RC (run) or 0. With RUNNER_AGENT_DIR set, the
+# queue runner's launchd agent is installed (#4597): `queue stop` logs `runner stopped` to
+# $CALLS.runner, and `queue run` logs `runner build V` there, V being the build in
+# $RUNNER_AGENT_DIR/installed, which the install-cli.sh stub sets to 0.9.9: launchd starts the
+# agent's program, the installed conductor. `tickets sync` logs to $CALLS
 # and exits TICKETS_SYNC_RC (not CONDUCTOR_RC, which the base fetch shares). ps answers
 # `-o tty= -p PID` with $FAKE_TTY (empty: no tty) and passes anything else to /bin/ps; tmux
 # answers `list-panes` with $TMUX_PANES and fails otherwise, so no case can reach a real tmux
@@ -243,7 +247,14 @@ case "$*" in
         fi
         exit "${PAUSE_RC:-0}" ;;
       resume) exit "${RESUME_RC:-0}" ;;
-      run) exit "${QUEUE_RUN_RC:-0}" ;;
+      stop)
+        if [ -n "${RUNNER_AGENT_DIR:-}" ]; then echo "runner stopped" >> "$CALLS.runner"; fi
+        exit 0 ;;
+      run)
+        if [ -n "${RUNNER_AGENT_DIR:-}" ] && [ "${QUEUE_RUN_RC:-0}" = 0 ]; then
+          echo "runner build $(cat "$RUNNER_AGENT_DIR/installed")" >> "$CALLS.runner"
+        fi
+        exit "${QUEUE_RUN_RC:-0}" ;;
     esac
     exit 0 ;;
 esac
@@ -388,8 +399,9 @@ export FINISH_PROC_ROOT="$EMPTY_PROC"
 ASSETS="conductor-pipeline-base-0.9.9.tar.gz conductor-pipeline-base-0.9.9.tar.gz.sha256"
 
 # install-cli.sh stub: logs `install-cli` and exits INSTALL_CLI_RC, recording whether
-# $BACKUP_PROBE exists then in $CALLS.backup-at-install. With --root DIR it logs
-# `install-cli --root`, puts the new build's stub in DIR/bin and exits PREBUILD_RC.
+# $BACKUP_PROBE exists then in $CALLS.backup-at-install, and installs 0.9.9 as the build of the
+# runner's agent when RUNNER_AGENT_DIR is set. With --root DIR it logs `install-cli --root`, puts
+# the new build's stub in DIR/bin and exits PREBUILD_RC.
 write_install_stub() {
   cat > install-cli.sh <<'STUBEOF'
 #!/bin/sh
@@ -401,6 +413,9 @@ fi
 echo install-cli >> "$CALLS"
 if [ -n "${BACKUP_PROBE:-}" ]; then
   if [ -d "$BACKUP_PROBE" ]; then echo yes; else echo no; fi >> "$CALLS.backup-at-install"
+fi
+if [ -n "${RUNNER_AGENT_DIR:-}" ] && [ "${INSTALL_CLI_RC:-0}" = 0 ]; then
+  echo 0.9.9 > "$RUNNER_AGENT_DIR/installed"
 fi
 exit "${INSTALL_CLI_RC:-0}"
 STUBEOF
@@ -1043,6 +1058,29 @@ install-cli
 conductor queue run
 conductor pipeline fetch 0.9.9
 conductor queue resume" "$(cat "$CALLS")" "calls"
+end_queue_case
+
+case_begin "queue hold with the runner's launchd agent installed: stops the runner, which runs the new build afterwards"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+RUNNER_AGENT_DIR=$(scratch_dir)
+export RUNNER_AGENT_DIR
+echo 0.9.8 > "$RUNNER_AGENT_DIR/installed"
+queue_seq "$BUSY_UP" "$IDLE_UP" "$DOWN"
+GH_ASSETS="$ASSETS" FINISH_QUEUE_POLL_SECS=0 run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "stopped the queue runner"
+assert_stdout_contains "started the queue runner again"
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
+conductor queue stop
+install-cli
+conductor queue run
+conductor pipeline fetch 0.9.9
+conductor queue resume" "$(cat "$CALLS")" "calls"
+assert_eq "runner stopped
+runner build 0.9.9" "$(cat "$CALLS.runner")" "the agent's runner"
+unset RUNNER_AGENT_DIR
 end_queue_case
 
 case_begin "queue hold: a queue already paused keeps its pause, and isn't resumed"

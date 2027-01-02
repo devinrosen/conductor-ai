@@ -531,6 +531,28 @@ fn a_busy_database_never_uses_up_an_attempt() {
     assert_eq!(f.notices(PARKED), 0);
 }
 
+/// A runner started at a login before the network is up (#4597): a start whose `gh` call fails
+/// on the network is `Transient` too. It parks nothing over more polls than `max_attempts`, and
+/// the next poll once it passes starts the item.
+#[test]
+fn a_gh_network_failure_at_the_start_parks_nothing_and_the_next_poll_starts_it() {
+    let f = Fixture::new(1);
+    f.fake().offline_creates = MAX_ATTEMPTS + 3;
+    for _ in 0..50 {
+        let left = f.fake().offline_creates;
+        if left == 0 {
+            break;
+        }
+        f.poll();
+        assert_eq!(f.state(1), QueueState::Ready, "{:?}", f.item(1));
+    }
+    let left = f.fake().offline_creates;
+    assert_eq!(left, 0, "the start was tried at each poll");
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.notices(PARKED), 0);
+}
+
 #[test]
 fn a_run_that_was_created_but_never_starts_parks_the_item_and_is_cancelled() {
     let f = Fixture::new(1);

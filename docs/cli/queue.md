@@ -25,11 +25,12 @@ Commands:
   fixing            Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as waiting, the runner doesn't start it and the items behind it keep waiting. A retry, --clear or the time limit ends the mark; after the time limit the item needs a person again. Running it again replaces the note and restarts the clock
   watch-mode        Show or set the watch mode: what an agent may do with queue items on this machine (#3999). Without a mode it shows the one in force, until when, what it allows and the modes there are. With one it sets it, for --for when given, else until it is changed; when the time is up the mode is `off` again. `off` (the default) lets an agent do nothing, `day` lets it answer holds (`queue recheck`) and retry, and `night` also lets it answer plan, review_stop, pipeline and removed_tests gates and set one `queue fixing` mark of an hour; `day` and `night` cap an item's cost at $20. `[queue.watch_modes.<name>]` in config.toml changes them or adds others. A repo's `[queue.agent]` in .conductor/pipeline.toml sets the most any mode allows there; without it an agent may do nothing in that repo. Only a person sets the mode: the call is refused (exit 74) in an agent's shell (CLAUDECODE=1), also with --actor person
   hold              Hold an item's merge until another queued ticket merges (or is closed as fixed). The item keeps its state, its ticket run goes on and its PR is still prepared; only its merge waits, and the prepared items behind it may merge first. If the other ticket fails, needs a person or leaves the queue, the hold ends and the item is parked as a failed merge with the reason once it is approved or prepared (`queue retry` then runs the merge again). For a pending, ready, running, gated, approved, preparing or prepared item; to have a failed item wait, use `queue retry --after`. Running it again replaces the hold
-  run               Start the queue runner: one detached process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, prepares approved PRs side by side with prepare-merge, merges prepared PRs one at a time per repo and base with merge-prepared (verify-and-merge in a repo without it) and moves each item along. It also resumes workflow runs whose process died, queued or not. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
-  stop              Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. To hold the queue and keep the runner up, use `queue pause`
-  pause             Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going, unless --in-flight pauses them too. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
+  run               Start the queue runner: one process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, prepares approved PRs side by side with prepare-merge, merges prepared PRs one at a time per repo and base with merge-prepared (verify-and-merge in a repo without it) and moves each item along. It also resumes workflow runs whose process died, queued or not. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
+  stop              Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. The runner exits with 0 and stays down until `queue run` or, with its launchd agent installed, the next login. To hold the queue and keep the runner up, or to hold it across a reboot, use `queue pause`
+  pause             Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going, unless --in-flight pauses them too. Stored, so it outlasts `queue stop` + `queue run` and a reboot, and holds with no runner running: the way to keep the queue held across a reboot. Pausing a paused queue replaces the pause
   resume            End the queue pause: first resume the runs `queue pause --in-flight` paused, then the runner's next poll starts the next item
   pool              See the queue's pools, with who holds and who waits for a place, and change how many places one has, and which workflows use it, while the runner goes on
+  service           Run the queue runner as a launchd user agent, which starts it at every login (macOS)
   help              Print this message or the help of the given subcommand(s)
 
 Options:
@@ -554,7 +555,9 @@ Options:
 ## conductor queue run
 
 ```text
-Start the queue runner: one detached process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, prepares approved PRs side by side with prepare-merge, merges prepared PRs one at a time per repo and base with merge-prepared (verify-and-merge in a repo without it) and moves each item along. It also resumes workflow runs whose process died, queued or not. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
+Start the queue runner: one process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, prepares approved PRs side by side with prepare-merge, merges prepared PRs one at a time per repo and base with merge-prepared (verify-and-merge in a repo without it) and moves each item along. It also resumes workflow runs whose process died, queued or not. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
+
+With the runner's launchd agent installed (`conductor queue service install`, macOS), the agent starts it, on the installed conductor. Without it, the runner is a detached process.
 
 Before each poll the runner looks whether its database file is still the one it opened. When the file is deleted, or another file replaced it, at two looks in a row, it polls no more, logs why and exits with code 77. Start it again with `conductor queue run`.
 
@@ -571,7 +574,7 @@ Options:
 ## conductor queue stop
 
 ```text
-Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. To hold the queue and keep the runner up, use `queue pause`
+Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. The runner exits with 0 and stays down until `queue run` or, with its launchd agent installed, the next login. To hold the queue and keep the runner up, or to hold it across a reboot, use `queue pause`
 
 Usage: conductor queue stop
 
@@ -583,7 +586,7 @@ Options:
 ## conductor queue pause
 
 ```text
-Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going, unless --in-flight pauses them too. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
+Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going, unless --in-flight pauses them too. Stored, so it outlasts `queue stop` + `queue run` and a reboot, and holds with no runner running: the way to keep the queue held across a reboot. Pausing a paused queue replaces the pause
 
 Usage: conductor queue pause [OPTIONS]
 
@@ -789,6 +792,71 @@ Options:
 
       --label <TEXT>
           What the command is for, such as "Test the parser". The pool list and `queue status` show it in front of the program's name, cut to 80 characters. Everyone who can see the pool list sees it, so it must not hold a secret. Without it, a command started outside a run in a registered worktree shows that worktree
+
+  -h, --help
+          Print help
+```
+
+## conductor queue service
+
+```text
+Run the queue runner as a launchd user agent, which starts it at every login (macOS)
+
+Usage: conductor queue service <COMMAND>
+
+Commands:
+  install    Run the queue runner as a launchd user agent: now, at every login, and again after it exits with an error (macOS)
+  uninstall  Stop the queue runner as `queue stop` does, wait for it to exit, and remove the launchd agent. A runner started without the agent is left alone
+  status     Show whether the queue runner's launchd agent is installed and running, its pid, build, whether that build is older than the installed conductor, and its log. Exits 0 in every state: read `--json`
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor queue service install
+
+```text
+Run the queue runner as a launchd user agent: now, at every login, and again after it exits with an error (macOS)
+
+Writes ~/Library/LaunchAgents/com.devinrosen.conductor-queue.plist and starts the agent, which runs `conductor queue run --foreground` with the installed conductor's full path. Run again, it replaces the installed agent.
+
+A runner that is running, started without the agent or by it, is asked to stop first, as `queue stop` does, and waited for up to 120 seconds; runs under way go on. When it doesn't exit, nothing is installed.
+
+The agent stores a PATH, and CONDUCTOR_HOME when it is set, but no other variable. After `queue stop` the runner stays down until `queue run` or the next login; `queue run` then starts the agent. The runs it started go on when it stops. Its log is ~/.conductor/logs/queue-runner.log.
+
+The agent runs only while you are logged in on the Mac. Run `queue service uninstall` before you delete a conductor home: launchd starts the runner again after an error.
+
+Usage: conductor queue service install
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor queue service uninstall
+
+```text
+Stop the queue runner as `queue stop` does, wait for it to exit, and remove the launchd agent. A runner started without the agent is left alone
+
+Usage: conductor queue service uninstall
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor queue service status
+
+```text
+Show whether the queue runner's launchd agent is installed and running, its pid, build, whether that build is older than the installed conductor, and its log. Exits 0 in every state: read `--json`
+
+Usage: conductor queue service status [OPTIONS]
+
+Options:
+      --json
+          Print the status as JSON
 
   -h, --help
           Print help

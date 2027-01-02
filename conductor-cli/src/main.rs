@@ -77,6 +77,21 @@ fn main() -> Result<()> {
     if let Some(note) = run_env::dropped_note(&set_target_dirs).filter(|_| queue_run) {
         eprintln!("{note}");
     }
+    // The runner's log, of its launchd agent or of a detached runner, is moved aside when it is
+    // full (#4597): first, while nothing has written to it and this is the only thread.
+    if matches!(
+        cli.command,
+        Commands::Queue {
+            command: QueueCommands::Run { foreground: true }
+        }
+    ) {
+        let log = conductor_core::server_service::log::runner_path(
+            conductor_core::config::conductor_dir(),
+        );
+        if let Err(e) = conductor_core::server_service::log::rotate_own_at(&log) {
+            eprintln!("warning: can't move the full queue runner log aside: {e}");
+        }
+    }
 
     // `workflow validate --base-dir` exports CONDUCTOR_PIPELINE_BASE_DIR before any thread
     // starts, so every resolution in this process and its children uses that base (#3594).
@@ -207,6 +222,22 @@ fn main() -> Result<()> {
         return handlers::server::handle_server(command);
     }
 
+    // `queue service` needs launchd, so on another system it fails (exit 34) before the database
+    // opens. `status` reads only launchd and the process registry; `install` and `uninstall`
+    // take the normal path below, since they stop the runner as `queue stop` does (#4597).
+    if let Commands::Queue {
+        command: QueueCommands::Service { command },
+    } = &cli.command
+    {
+        if let Err(e) = handlers::queue_service::check_system(command) {
+            return exit_with_core_code(Err(e));
+        }
+        if let commands::QueueServiceCommands::Status { json } = command {
+            init_tracing_at("warn");
+            return exit_with_core_code(handlers::queue_service::status(*json));
+        }
+    }
+
     // What was removed fails before it opens the database, naming what replaced it.
     handlers::server::refuse_old_names(&cli.command)?;
 
@@ -262,14 +293,16 @@ fn set_up_event_command() {
     }
 }
 
-/// The exit code of an error that has one of its own: an agent's refused queue action (74), and
-/// `queue answer` refused (75) or stopped after posting its comment (76).
+/// The exit code of an error that has one of its own: an agent's refused queue action (74),
+/// `queue answer` refused (75) or stopped after posting its comment (76), and launchd failing
+/// `queue service install` or `uninstall` (34).
 fn refusal_exit_code(error: &anyhow::Error) -> Option<i32> {
     use conductor_core::error::ConductorError;
     match error.downcast_ref::<ConductorError>()? {
         e @ (ConductorError::QueueAgentRefused(_)
         | ConductorError::QueueAnswerRefused(_)
-        | ConductorError::QueueAnswerUnfinished(_)) => Some(e.exit_code()),
+        | ConductorError::QueueAnswerUnfinished(_)
+        | ConductorError::Service(_)) => Some(e.exit_code()),
         _ => None,
     }
 }

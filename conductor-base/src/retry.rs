@@ -111,7 +111,13 @@ where
 /// treated as permanent (safe default).
 #[allow(dead_code)]
 pub fn is_transient(failure: &SubprocessFailure) -> bool {
-    let stderr = failure.stderr.to_lowercase();
+    is_transient_text(&failure.stderr)
+}
+
+/// Whether `text`, what a failed subprocess said, names a failure that passes by itself: the
+/// patterns of [`is_transient`], for an error that only has its text left.
+pub fn is_transient_text(text: &str) -> bool {
+    let stderr = text.to_lowercase();
 
     // Network / DNS errors
     if stderr.contains("could not resolve host")

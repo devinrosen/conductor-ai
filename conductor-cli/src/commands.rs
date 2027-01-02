@@ -1048,13 +1048,15 @@ pub enum QueueCommands {
         #[arg(long)]
         clear: bool,
     },
-    /// Start the queue runner: one detached process per machine that starts ready items
-    /// (up to `[queue] max_concurrent` at a time), watches their runs, prepares approved PRs
-    /// side by side with prepare-merge, merges prepared PRs one at a time per repo and base with
-    /// merge-prepared (verify-and-merge in a repo without it) and moves each item along. It also
-    /// resumes workflow runs whose process died, queued or not. Reports the runner already
-    /// running, cancels its pending stop and clears a usage hold, so the next launch is checked
-    /// again
+    /// Start the queue runner: one process per machine that starts ready items (up to `[queue]
+    /// max_concurrent` at a time), watches their runs, prepares approved PRs side by side with
+    /// prepare-merge, merges prepared PRs one at a time per repo and base with merge-prepared
+    /// (verify-and-merge in a repo without it) and moves each item along. It also resumes
+    /// workflow runs whose process died, queued or not. Reports the runner already running,
+    /// cancels its pending stop and clears a usage hold, so the next launch is checked again
+    ///
+    /// With the runner's launchd agent installed (`conductor queue service install`, macOS), the
+    /// agent starts it, on the installed conductor. Without it, the runner is a detached process.
     ///
     /// Before each poll the runner looks whether its database file is still the one it opened.
     /// When the file is deleted, or another file replaced it, at two looks in a row, it polls no
@@ -1065,14 +1067,16 @@ pub enum QueueCommands {
         foreground: bool,
     },
     /// Ask the queue runner to stop starting items and exit. Runs already started keep going,
-    /// but a stopped runner records none of them ending and merges nothing. To hold the queue
-    /// and keep the runner up, use `queue pause`
+    /// but a stopped runner records none of them ending and merges nothing. The runner exits
+    /// with 0 and stays down until `queue run` or, with its launchd agent installed, the next
+    /// login. To hold the queue and keep the runner up, or to hold it across a reboot, use
+    /// `queue pause`
     Stop,
     /// Pause the queue: the runner keeps running, records the runs that end, resumes runs after
     /// a usage limit or a dead engine and keeps its claim, but starts no ticket run and no
     /// ticket check. Runs in flight keep going, unless --in-flight pauses them too. Stored, so it
-    /// outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused
-    /// queue replaces the pause
+    /// outlasts `queue stop` + `queue run` and a reboot, and holds with no runner running: the
+    /// way to keep the queue held across a reboot. Pausing a paused queue replaces the pause
     #[command(
         after_help = "--in-flight pauses the run of each item under way (ticket runs, preparations and merges) at its next step: the step that runs finishes first. A run someone had paused before is left as it is. `conductor queue resume` resumes the runs this pause paused, before anything new starts, and no others.\n\n--except leaves the named tickets out: they start, go on and merge as usual, and go first in a pool's line. Runs of other items already under way go on unless --in-flight is given.\n\nExamples:\n  conductor queue pause --in-flight --reason \"installing 1.2.0\"\n  conductor queue pause --except 4351 --in-flight\n  conductor queue pause --except alpha#12 alpha#13 --let-merges-finish"
     )]
@@ -1113,6 +1117,46 @@ pub enum QueueCommands {
     /// with code 77. Conductor starts it again when it is needed.
     #[command(hide = true)]
     ServeOutside,
+    /// Run the queue runner as a launchd user agent, which starts it at every login (macOS)
+    Service {
+        #[command(subcommand)]
+        command: QueueServiceCommands,
+    },
+}
+
+/// `conductor queue service`: the queue runner's launchd agent, com.devinrosen.conductor-queue.
+#[derive(Subcommand)]
+pub enum QueueServiceCommands {
+    /// Run the queue runner as a launchd user agent: now, at every login, and again after it
+    /// exits with an error (macOS)
+    ///
+    /// Writes ~/Library/LaunchAgents/com.devinrosen.conductor-queue.plist and starts the agent,
+    /// which runs `conductor queue run --foreground` with the installed conductor's full path.
+    /// Run again, it replaces the installed agent.
+    ///
+    /// A runner that is running, started without the agent or by it, is asked to stop first, as
+    /// `queue stop` does, and waited for up to 120 seconds; runs under way go on. When it doesn't
+    /// exit, nothing is installed.
+    ///
+    /// The agent stores a PATH, and CONDUCTOR_HOME when it is set, but no other variable. After
+    /// `queue stop` the runner stays down until `queue run` or the next login; `queue run` then
+    /// starts the agent. The runs it started go on when it stops. Its log is
+    /// ~/.conductor/logs/queue-runner.log.
+    ///
+    /// The agent runs only while you are logged in on the Mac. Run `queue service uninstall`
+    /// before you delete a conductor home: launchd starts the runner again after an error.
+    Install,
+    /// Stop the queue runner as `queue stop` does, wait for it to exit, and remove the launchd
+    /// agent. A runner started without the agent is left alone
+    Uninstall,
+    /// Show whether the queue runner's launchd agent is installed and running, its pid, build,
+    /// whether that build is older than the installed conductor, and its log. Exits 0 in every
+    /// state: read `--json`
+    Status {
+        /// Print the status as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
