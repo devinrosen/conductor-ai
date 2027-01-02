@@ -251,7 +251,10 @@ pub fn discover_github_repos(owner: Option<&str>) -> Result<Vec<DiscoveredRepo>>
 }
 
 /// [`discover_github_repos`], up to `limit` repos.
-pub fn discover_github_repos_up_to(owner: Option<&str>, limit: usize) -> Result<Vec<DiscoveredRepo>> {
+pub fn discover_github_repos_up_to(
+    owner: Option<&str>,
+    limit: usize,
+) -> Result<Vec<DiscoveredRepo>> {
     let limit = limit.to_string();
     let mut args = vec!["repo", "list"];
     if let Some(o) = owner {

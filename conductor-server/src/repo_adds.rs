@@ -141,8 +141,15 @@ pub async fn start(state: &AppState, request: AddRepoRequest) -> Result<AddEntry
                 state.repo_adds.finish(&id);
                 state.events.emit(ConductorEvent::ReposChanged {});
                 let outcome = state.ticket_syncs.sync(&state, repo).await;
-                for error in outcome.sources.iter().filter_map(|s| s.result.as_ref().err()) {
-                    tracing::warn!("the ticket sync of added repo {}: {error}", outcome.repo_slug);
+                for error in outcome
+                    .sources
+                    .iter()
+                    .filter_map(|s| s.result.as_ref().err())
+                {
+                    tracing::warn!(
+                        "the ticket sync of added repo {}: {error}",
+                        outcome.repo_slug
+                    );
                 }
             }
             Err(message) => {
@@ -188,7 +195,11 @@ mod tests {
     fn a_second_add_of_a_name_or_remote_is_refused_and_a_failed_one_is_replaced() {
         let adds = RepoAdds::default();
         let first = adds
-            .claim("https://github.com/acme/app", "app", "https://github.com/acme/app")
+            .claim(
+                "https://github.com/acme/app",
+                "app",
+                "https://github.com/acme/app",
+            )
             .unwrap();
         for (source, slug) in [
             ("git@github.com:acme/app.git", "other"),
@@ -207,7 +218,11 @@ mod tests {
             }
         );
         let again = adds
-            .claim("https://github.com/acme/app", "app", "https://github.com/acme/app")
+            .claim(
+                "https://github.com/acme/app",
+                "app",
+                "https://github.com/acme/app",
+            )
             .unwrap();
         assert_eq!(adds.list(), [again.clone()]);
         adds.finish(&again.id);

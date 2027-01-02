@@ -256,7 +256,10 @@ mod tests {
         assert!(Path::new(&added.repo.local_path).join(".git").exists());
         assert_eq!(
             cloned,
-            Some((remote.clone(), super::super::derive_local_path(&config, "proj")))
+            Some((
+                remote.clone(),
+                super::super::derive_local_path(&config, "proj")
+            ))
         );
         assert_eq!(repo_count(&conn), 1);
     }
@@ -314,8 +317,12 @@ mod tests {
             )
             .unwrap();
 
-        let by_name = check_add(&conn, &config, &api("https://github.com/acme/other", Some("my-app")))
-            .unwrap_err();
+        let by_name = check_add(
+            &conn,
+            &config,
+            &api("https://github.com/acme/other", Some("my-app")),
+        )
+        .unwrap_err();
         assert!(
             matches!(&by_name, ConductorError::RepoAlreadyExists { slug, repo_id, remote: None }
                 if slug == "my-app" && *repo_id == repo.id),
@@ -384,7 +391,8 @@ mod tests {
             "git@github.com:acme/c.git",
             bare.as_str(),
         ] {
-            check_add(&conn, &config, &api(source, None)).unwrap_or_else(|e| panic!("{source}: {e}"));
+            check_add(&conn, &config, &api(source, None))
+                .unwrap_or_else(|e| panic!("{source}: {e}"));
         }
     }
 }

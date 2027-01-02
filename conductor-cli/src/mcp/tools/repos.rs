@@ -464,7 +464,9 @@ mod tests {
         );
         let still: i64 = conductor
             .conn
-            .query_row("SELECT COUNT(*) FROM repos WHERE id = 'r1'", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM repos WHERE id = 'r1'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(still, 1);
     }

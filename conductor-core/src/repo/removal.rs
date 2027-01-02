@@ -125,7 +125,9 @@ pub fn remove_repo(
         })));
     }
     tx.execute(
-        &format!("{DOOMED_RUNS} DELETE FROM workflow_runs WHERE id IN (SELECT id FROM doomed_runs)"),
+        &format!(
+            "{DOOMED_RUNS} DELETE FROM workflow_runs WHERE id IN (SELECT id FROM doomed_runs)"
+        ),
         [&removal.repo_id],
     )?;
     tx.execute(
@@ -167,10 +169,16 @@ fn removal_blockers(conn: &Connection, repo_id: &str) -> Result<Vec<RemovalBlock
         })
         .collect();
 
-    let unended: Vec<String> = ["pending", "running", "waiting", "needs_resume", "cancelling"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let unended: Vec<String> = [
+        "pending",
+        "running",
+        "waiting",
+        "needs_resume",
+        "cancelling",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     blockers.extend(
         super::unfinished_workflow_runs(conn, repo_id, &unended)?
             .into_iter()
@@ -362,15 +370,14 @@ mod tests {
             "test-repo is in use: queue item test-repo#41 (pending). Let them finish or cancel \
              them, then remove the repo."
         );
-        assert_eq!(
-            ConductorError::RepoInUse(Box::new(refusal)).exit_code(),
-            38
-        );
+        assert_eq!(ConductorError::RepoInUse(Box::new(refusal)).exit_code(), 38);
         assert_nothing_changed(&conn, &before);
 
         // Once it is finished, the repo goes, and the item with it.
-        crate::queue::edit_item(&conn, &item, |i| i.state = crate::queue::QueueState::Cancelled)
-            .unwrap();
+        crate::queue::edit_item(&conn, &item, |i| {
+            i.state = crate::queue::QueueState::Cancelled
+        })
+        .unwrap();
         remove_repo(&conn, "test-repo", &none()).unwrap();
         let live = crate::queue::list_live_items(&conn).unwrap();
         assert!(live.iter().all(|i| i.repo_id != "r1"), "{live:?}");
@@ -457,7 +464,9 @@ mod tests {
             }]
         );
         assert!(
-            refusal.message().contains("run paused (iterate-pr, paused)"),
+            refusal
+                .message()
+                .contains("run paused (iterate-pr, paused)"),
             "{}",
             refusal.message()
         );

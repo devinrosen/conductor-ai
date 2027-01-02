@@ -133,7 +133,9 @@ impl Server {
 
     fn slugs(&self) -> Vec<String> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT slug FROM repos ORDER BY slug").unwrap();
+        let mut stmt = conn
+            .prepare("SELECT slug FROM repos ORDER BY slug")
+            .unwrap();
         stmt.query_map([], |r| r.get(0))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
@@ -193,7 +195,8 @@ async fn a_repo_in_use_shows_its_blockers_and_its_removal_is_refused_with_them()
         insert_test_repo(&conn, "r1", "my-app", "/nonexistent/my-app");
         conductor_core::queue::insert_item(&conn, "r1", "41")
     };
-    let blockers = json!([{"kind": "queue_item", "id": item, "ticket": "my-app#41", "state": "pending"}]);
+    let blockers =
+        json!([{"kind": "queue_item", "id": item, "ticket": "my-app#41", "state": "pending"}]);
 
     let (status, body) = server.get("/api/repos/r1/removal").await;
     assert_eq!(status, 200, "{body}");
@@ -243,7 +246,10 @@ async fn a_free_repo_is_removed_with_what_went_with_it_and_an_unknown_one_is_not
     assert!(server.slugs().is_empty());
     assert_eq!(repos_changed(&mut events), 1);
 
-    for (method, path) in [("GET", "/api/repos/r1/removal"), ("DELETE", "/api/repos/r1")] {
+    for (method, path) in [
+        ("GET", "/api/repos/r1/removal"),
+        ("DELETE", "/api/repos/r1"),
+    ] {
         let (status, body) = server.send(method, path, None, None).await;
         assert_eq!(status, 404, "{method} {path}: {body}");
         assert_eq!(body["code"], "not_found", "{method} {path}");
@@ -280,7 +286,11 @@ fn discovered(n: usize) -> DiscoveredRepo {
     DiscoveredRepo {
         name: format!("app-{n}"),
         full_name: format!("acme/app-{n}"),
-        description: if n == 0 { String::new() } else { format!("app {n}") },
+        description: if n == 0 {
+            String::new()
+        } else {
+            format!("app {n}")
+        },
         clone_url: format!("https://github.com/acme/app-{n}"),
         ssh_url: format!("git@github.com:acme/app-{n}.git"),
         default_branch: "main".into(),
@@ -441,12 +451,18 @@ async fn an_add_from_a_local_bare_repo_clones_registers_and_syncs_it() {
     server.adding_when(|a| a.is_empty()).await;
     assert_eq!(server.slugs(), ["my-app"]);
     assert!(server.workspace().join("my-app/main/.git").exists());
-    assert_eq!(repos_changed(&mut events), 2, "one when it started, one when it was added");
+    assert_eq!(
+        repos_changed(&mut events),
+        2,
+        "one when it started, one when it was added"
+    );
 
     // Registered now: a new add of it is a 409 with the repo.
     let repo_id: String = server
         .conn()
-        .query_row("SELECT id FROM repos WHERE slug = 'my-app'", [], |r| r.get(0))
+        .query_row("SELECT id FROM repos WHERE slug = 'my-app'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     let (status, again) = server.post("/api/repos", json!({"source": bare})).await;
     assert_eq!(status, 409, "{again}");
@@ -472,7 +488,11 @@ async fn a_failed_clone_registers_nothing_leaves_no_folder_and_is_listed_with_gi
     assert!(!message.is_empty());
     assert!(server.slugs().is_empty());
     assert!(!server.workspace().join("gone").exists());
-    assert_eq!(repos_changed(&mut events), 2, "one when it started, one when it failed");
+    assert_eq!(
+        repos_changed(&mut events),
+        2,
+        "one when it started, one when it failed"
+    );
 
     // The same source again replaces the failed entry.
     let (status, again) = server.post("/api/repos", json!({"source": source})).await;
@@ -490,7 +510,10 @@ async fn a_folder_that_was_there_stays_after_a_failed_clone() {
     std::fs::create_dir_all(&existing).unwrap();
     std::fs::write(existing.join("keep"), "mine").unwrap();
     let (status, _) = server
-        .post("/api/repos", json!({"source": "https://127.0.0.1:1/acme/gone.git"}))
+        .post(
+            "/api/repos",
+            json!({"source": "https://127.0.0.1:1/acme/gone.git"}),
+        )
         .await;
     assert_eq!(status, 202);
     server
@@ -517,7 +540,10 @@ async fn sources_that_could_run_a_command_or_leak_a_password_are_refused_at_once
         assert!(!body.to_string().contains("secret"), "{body}");
     }
     let (status, body) = server
-        .post("/api/repos", json!({"source": "https://github.com/acme/x", "slug": "../x"}))
+        .post(
+            "/api/repos",
+            json!({"source": "https://github.com/acme/x", "slug": "../x"}),
+        )
         .await;
     assert_eq!(status, 400, "{body}");
     let (_, adding) = server.get("/api/repos/adding").await;
@@ -604,7 +630,11 @@ async fn without_a_key_only_this_machine_may_add_or_remove() {
     let server = Server::new();
     insert_test_repo(&server.conn(), "r1", "my-app", "/nonexistent/my-app");
     for (method, path, body) in [
-        ("POST", "/api/repos", json!({"source": "https://github.com/acme/x"})),
+        (
+            "POST",
+            "/api/repos",
+            json!({"source": "https://github.com/acme/x"}),
+        ),
         ("DELETE", "/api/repos/r1", json!({})),
     ] {
         let mut request = Request::builder()

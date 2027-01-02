@@ -152,7 +152,12 @@ mod tests {
         let pinned = tempfile::tempdir().unwrap();
         crate::test_helpers::write_pipeline_toml(pinned.path(), "");
         crate::test_helpers::insert_test_repo(&conn, "r1", "a-with", with.path().to_str().unwrap());
-        crate::test_helpers::insert_test_repo(&conn, "r2", "b-pinned", pinned.path().to_str().unwrap());
+        crate::test_helpers::insert_test_repo(
+            &conn,
+            "r2",
+            "b-pinned",
+            pinned.path().to_str().unwrap(),
+        );
         crate::test_helpers::insert_test_repo(&conn, "r3", "c-none", "/nonexistent");
         let first = crate::queue::insert_item(&conn, "r1", "1");
         crate::queue::insert_item(&conn, "r1", "2");
@@ -164,11 +169,21 @@ mod tests {
         let listed = list_with_use(&conn, &Config::default()).unwrap();
         let summary: Vec<(&str, bool, u64)> = listed
             .iter()
-            .map(|r| (r.repo.slug.as_str(), r.has_workflows, r.unfinished_queue_items))
+            .map(|r| {
+                (
+                    r.repo.slug.as_str(),
+                    r.has_workflows,
+                    r.unfinished_queue_items,
+                )
+            })
             .collect();
         assert_eq!(
             summary,
-            [("a-with", true, 1), ("b-pinned", true, 0), ("c-none", false, 0)]
+            [
+                ("a-with", true, 1),
+                ("b-pinned", true, 0),
+                ("c-none", false, 0)
+            ]
         );
         let json = serde_json::to_value(&listed[0]).unwrap();
         assert_eq!(json["slug"], "a-with");
