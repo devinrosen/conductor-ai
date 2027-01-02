@@ -161,7 +161,7 @@ pub fn commands_in(conn: &Connection, list: &Value) -> Result<HashMap<String, Po
         .map(|pools| pools.as_slice())
         .unwrap_or_default()
         .iter()
-        .flat_map(|pool| entries_of(pool))
+        .flat_map(entries_of)
         .filter_map(process_id)
         .collect();
     commands_of(conn, &ids)
