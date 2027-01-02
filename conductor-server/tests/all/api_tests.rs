@@ -59,8 +59,8 @@ fn runkon_routes(
 }
 
 /// A running test server and the database it serves.
-struct TestServer {
-    base: String,
+pub(crate) struct TestServer {
+    pub(crate) base: String,
     db_path: PathBuf,
 }
 
@@ -84,7 +84,7 @@ impl TestServer {
     ///
     /// The server has the person key [`TEST_PERSON_KEY`], and a request without an
     /// `Authorization` of its own brings it, as an app with that key does.
-    async fn spawn(setup: impl Fn(&Connection)) -> Self {
+    pub(crate) async fn spawn(setup: impl Fn(&Connection)) -> Self {
         Self::spawn_inner(setup, None, &[], Config::default(), DefaultCaller::Person).await
     }
 
@@ -783,7 +783,7 @@ fn code_of_status(status: u16) -> &'static str {
     }
 }
 
-async fn get_json(url: String) -> (u16, Value) {
+pub(crate) async fn get_json(url: String) -> (u16, Value) {
     let resp = reqwest::get(url).await.unwrap();
     (resp.status().as_u16(), resp.json().await.unwrap())
 }
@@ -3479,6 +3479,7 @@ async fn contract_queue_shows_a_pause() {
             "reason": "cutting 0.34.2",
             "since": since.to_rfc3339(),
             "until": until,
+            "until_conductor": null,
             "let_merges_finish": true,
             "except": [],
             "paused_runs": [],

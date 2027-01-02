@@ -10,6 +10,7 @@
 //!   about around each poll.
 //! - [`merged_cleanup`]: the cleanup of an item's worktree after its merge, on its own thread.
 //! - [`release_watch`]: the GitHub lookups of the release watch, on their own thread.
+//! - [`queued_releases`]: the runner starts and follows the queued releases (#4454).
 //! - [`run_loop`]: the queue runner, which drives the driver until it is told to stop.
 //! - [`branch_builds`]: when the driver builds conductor from a base branch, and what it holds
 //!   while it does (#4752).
@@ -17,6 +18,7 @@
 //!   implements and tests fake.
 
 mod branch_builds;
+mod handoff;
 pub mod host;
 #[cfg(test)]
 mod host_tests;
@@ -27,6 +29,8 @@ mod merged_cleanup;
 mod notices;
 pub mod passes;
 pub(crate) mod pool_store;
+mod queued_releases;
+mod release_start;
 mod release_watch;
 pub(crate) mod run_loop;
 #[cfg(test)]
@@ -36,7 +40,7 @@ pub use host::ConductorQueueHost;
 pub use item::{
     item_merge_pool, merge_pool, phases, plan, pool_specs, ticket_blockers, ConductorItem,
 };
-pub use launcher::{QueueLauncher, RunRequest};
+pub use launcher::{QueueLauncher, ReleaseStart, ReleaseStartRequest, RunRequest};
 pub use mapping::{from_remembered, from_runkon, to_remembered, RowFacts, TicketNames};
 pub use passes::{ConductorRunner, DriverReport, QueueDriver};
 pub use run_loop::{run_loop, LoopEnd};

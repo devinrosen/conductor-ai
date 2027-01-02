@@ -2715,6 +2715,7 @@ fn in_flight_says_whether_anything_is_still_under_way() {
             reason: None,
             since: "2026-12-17T10:00:00+00:00".into(),
             until: None,
+            until_conductor: None,
             let_merges_finish,
             except: Vec::new(),
             paused_runs: Vec::new(),

@@ -458,6 +458,65 @@ waits, `queue status` says `install conductor <version>, then \`conductor queue 
 `queue.needs_conductor` fires once. After installing it, `conductor queue run` on that version
 starts the items.
 
+## Queueing the release itself
+
+The release can be queued too, once its tickets are (#4454). The runner starts its `release`
+workflow when the milestone is done, beside the queue's other work:
+
+```bash
+conductor queue add conductor-ai --release 0.56.0
+conductor queue remove conductor-ai --release 0.56.0
+```
+
+**When it starts.** Once the [release watch](#waiting-for-a-release-to-ship) finds the release
+ready (its milestone has no open issue, or, without a milestone, all its items merged or were
+closed), every queued item of the repo on `release/<version>` has merged, been closed or been
+cancelled, and the queue isn't paused. Items of other repos and other bases don't hold it, and it
+doesn't hold them. The runner checks at most once a minute. A start that fails for a passing
+cause (a usage limit, a full pool) is tried again a minute later.
+
+**Refused, adding nothing** (exit 27): a version that isn't a plain version, a repo without a
+`release` workflow, a release that shipped already, one queued already, and one that origin has
+no `release/<version>` branch for while no queued item goes into it. `--release` takes no tickets
+and none of the options of a ticket's item (`--milestone`, `--base`, `--after-release`,
+`--workflow`, `--before`, `--after`, `--first`, `--last`, `--force`, `--force-base`,
+`--no-check`); `queue remove --release` with tickets is refused too. Both are usage errors
+(exit 2).
+
+**Its worktree** is `chore-release-<version>`, cut from `release/<version>` when it doesn't exist.
+One that exists is checked first, and never reset:
+
+- clean and at the tip of origin's `release/<version>`: used as it is;
+- clean and behind it: fast-forwarded;
+- with uncommitted changes, or commits that origin's branch doesn't have: the release fails with
+  the reason, which names the worktree and lists the changes or commits, and the worktree stays as
+  it is. Commit, push or drop them, then remove the release and add it again.
+
+**Its gate** is a person's in every [watch mode](#watch-modes-and-the-agent-policy): it is in
+`needs-you`, and an agent's answer to it is refused, as for a release started by hand.
+
+**Where it shows.** `queue status` prints where it is on the release's line: `queued, starts when
+#41 and #42 are closed`, `queued, starts when its milestone is done and its items for
+release/0.56.0 have merged`, `running (run <id>)`, `running (run <id>), waits at its gate for a
+person`, or `failed, <reason> (run <id>)`. In `queue status --json` (`runner.releases[].queued`)
+and `GET /api/queue` (`runner_status.releases[].queued`) it is an object with `id`, `added_at` and
+`state`, one of `{"kind": "waiting"}`, `{"kind": "running", "run_id"}` and `{"kind": "failed",
+"run_id", "reason"}` (`run_id` is `null` when no run started). A release that isn't queued has
+`null`. A queued release the runner hasn't looked up yet is listed with the state `not checked yet
+by the queue runner`.
+
+**When it fails.** Its run failed, was cancelled or stopped, or was rejected at its gate. Both are
+`failed` in `queue status`, with the reason: the run's error, or `rejected at the gate: <the
+note>`. A failed run is in `needs-you` once, as any failed run is; a rejected one isn't, since a
+person rejected it. A resumed run (`conductor workflow resume <run_id>`) is followed again to its
+end: the release shows as running, then done or failed. For a new run, remove the release and add
+it again; the runner starts a new run once it is due. Removing a release whose run goes on leaves
+the run alone, and the answer says so.
+
+**Once it shipped** it leaves the queue, and the items queued with `--after-release <version>`
+start as above. For conductor's own release they start only once the install pause has ended
+([Pause and resume](#pause-and-resume)).
+
 ## Showing one item
 
 `conductor queue show <ticket>` and the MCP tool `conductor_queue_show` give everything about one
@@ -619,6 +678,20 @@ going, unless `--in-flight` pauses them too; the queue stops starting new work.
 - **`queue wait`.** The items the pause holds aren't left to run, so a paused queue with nothing
   in flight returns `nothing_to_run` (0), listing them with the cause `paused` and `next:
   conductor queue resume`.
+- **The install pause** (#4454). When a person approves the gate of conductor's own `release`
+  run (the repo whose GitHub remote is conductor's) for a version newer than the runner, the
+  runner pauses the queue: no item starts in any repo, the items under way finish, and approved
+  ones merge (`--let-merges-finish`). Its reason is `installing conductor <version>`, it has no
+  `until`, and `queue status` adds `Paused until conductor <version> is installed: run
+  scripts/release/finish.sh <version>, then conductor queue run`. The JSON's pause has
+  `until_conductor` (`null` for any other pause); no pause has both `until` and
+  `until_conductor`. A runner of that version or a later one ends it, and an older one doesn't;
+  it ends too when the release's run fails, is cancelled or stopped after the approval, or with
+  `conductor queue resume`, and it doesn't come back for the same approval. A pause in force
+  before the approval is neither replaced nor ended, and a release of another repo pauses nothing.
+  It is recorded in the queue's actions as a person's. `finish.sh` finds the queue paused and
+  keeps the pause, and the runner of the new build ends it: the one `finish.sh` starts again
+  when it stopped one, or else `conductor queue run`.
 - **MCP and web.** `conductor_queue_pause` (`reason`, `for`, `let_merges_finish`, `in_flight`,
   `except`) and `conductor_queue_resume`; `PUT` and `DELETE /api/queue/pause`
   ([body](user-guides/getting-started-web.md#changing-the-queue)).

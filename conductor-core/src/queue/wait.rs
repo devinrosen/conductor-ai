@@ -4733,6 +4733,7 @@ mod tests {
                 open_issues: Vec::new(),
                 not_queued: Vec::new(),
                 waiting: waiting.iter().map(|w| w.to_string()).collect(),
+                queued: None,
             },
             repo_id,
             members,

@@ -9,9 +9,10 @@
 //! opens no database connection.
 
 use std::collections::HashSet;
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::handoff::{Handoff, Polled};
 use super::launcher::QueueLauncher;
 use crate::queue::release_wait::{repo_release_tag, Milestone, ReleasePr, ReleaseState};
 use crate::repo::Repo;
@@ -56,19 +57,10 @@ pub(super) struct Batch {
     pub(super) took: Duration,
 }
 
-/// The batch on the thread.
-struct Running {
-    rx: mpsc::Receiver<Batch>,
-    /// Dropped with it, which detaches the thread. Kept so that the tests can wait for the thread
-    /// to end before their database goes.
-    #[cfg_attr(not(test), allow(dead_code))]
-    thread: std::thread::JoinHandle<()>,
-}
-
 /// The batch of release lookups in flight, at most one. Not stored: a restart starts over.
 #[derive(Default)]
 pub(super) struct ReleaseLookups {
-    running: Option<Running>,
+    running: Option<Handoff<Batch>>,
 }
 
 impl ReleaseLookups {
@@ -78,7 +70,7 @@ impl ReleaseLookups {
     }
 
     /// Look up `releases` on a thread, with `launcher`, starting none after `budget`. An error
-    /// means no thread could be started.
+    /// means no thread could be started. The thread opens no database connection.
     pub(super) fn start(
         &mut self,
         launcher: Arc<dyn QueueLauncher>,
@@ -86,41 +78,23 @@ impl ReleaseLookups {
         queued: HashSet<(String, String)>,
         budget: Duration,
     ) -> std::io::Result<()> {
-        let (tx, rx) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("queue-release-watch".to_string())
-            .spawn(move || {
-                let batch = look_up(launcher.as_ref(), releases, &queued, budget);
-                // The runner may have stopped meanwhile.
-                let _ = tx.send(batch);
-            })?;
-        self.running = Some(Running { rx, thread });
+        self.running = Some(Handoff::spawn("queue-release-watch", move || {
+            look_up(launcher.as_ref(), releases, &queued, budget)
+        })?);
         Ok(())
     }
 
     /// The batch's result, waiting for it at most `wait`. `None` while it runs, or when none runs.
     /// A thread that ended without a result gives an empty batch, so that the next can start.
     pub(super) fn take(&mut self, wait: Duration) -> Option<Batch> {
-        let running = self.running.take()?;
-        // `Err(true)`: the thread ended without a result.
-        let received = if wait.is_zero() {
-            running
-                .rx
-                .try_recv()
-                .map_err(|e| matches!(e, mpsc::TryRecvError::Disconnected))
-        } else {
-            running
-                .rx
-                .recv_timeout(wait)
-                .map_err(|e| matches!(e, mpsc::RecvTimeoutError::Disconnected))
-        };
-        match received {
-            Ok(batch) => Some(batch),
-            Err(false) => {
-                self.running = Some(running);
-                None
+        match self.running.as_ref()?.poll(wait) {
+            Polled::Ready(batch) => {
+                self.running = None;
+                Some(batch)
             }
-            Err(true) => {
+            Polled::Waiting => None,
+            Polled::Lost => {
+                self.running = None;
                 tracing::warn!("queue: the release watch's lookups ended without a result");
                 Some(Batch::default())
             }
@@ -128,22 +102,10 @@ impl ReleaseLookups {
     }
 
     /// Wait until the thread of the batch in flight, if there is one, has ended. Takes no result.
-    /// Panics if it doesn't end within 30 s, unless the test is panicking already.
     #[cfg(test)]
     pub(super) fn wait_for_running(&self) {
-        let Some(running) = &self.running else {
-            return;
-        };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !running.thread.is_finished() {
-            if Instant::now() >= deadline {
-                if std::thread::panicking() {
-                    eprintln!("queue: a release lookup never ended");
-                    return;
-                }
-                panic!("a release lookup never ended");
-            }
-            std::thread::park_timeout(Duration::from_millis(1));
+        if let Some(running) = &self.running {
+            running.wait_finished("a release lookup");
         }
     }
 }

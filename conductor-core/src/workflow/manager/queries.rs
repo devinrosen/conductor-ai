@@ -727,6 +727,54 @@ pub(crate) fn recent_failed_root_runs(
     )
 }
 
+/// The ids of the top-level runs of `workflow_name` that aren't dry runs, started at or after
+/// `since` (RFC 3339), with a gate that a person approved (#4454): one with an approval time whose
+/// answer isn't a resolver's. Oldest first. The queue runner reads the `release` runs with it,
+/// for the install pause.
+pub(crate) fn approved_gate_root_runs(
+    conn: &Connection,
+    workflow_name: &str,
+    since: &str,
+) -> Result<Vec<String>> {
+    query_collect(
+        conn,
+        &format!(
+            "SELECT workflow_runs.id FROM workflow_runs \
+             WHERE workflow_runs.started_at >= :since AND +workflow_runs.workflow_name = :name \
+               AND +{root} AND {NOT_DRY_RUN} \
+               AND EXISTS ( \
+                 SELECT 1 FROM workflow_run_steps s \
+                 WHERE s.workflow_run_id = workflow_runs.id AND s.gate_type IS NOT NULL \
+                   AND s.gate_approved_at IS NOT NULL AND s.gate_approved_by IS NOT NULL \
+                   AND s.gate_approved_by NOT LIKE :resolver || ':%') \
+             ORDER BY workflow_runs.started_at, workflow_runs.id",
+            root = top_level_predicate!(),
+        ),
+        named_params! {
+            ":since": since,
+            ":name": workflow_name,
+            ":resolver": runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX,
+        },
+        |row| row.get(0),
+    )
+}
+
+/// The feedback a person gave when rejecting the gate of run `run_id` (#4454): the last gate
+/// step that has an answer and no approval time. `None` when there is none or it is blank.
+pub(crate) fn rejected_gate_feedback(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT gate_feedback FROM workflow_run_steps \
+             WHERE workflow_run_id = :run AND gate_type IS NOT NULL \
+             AND gate_approved_by IS NOT NULL AND gate_approved_at IS NULL \
+             ORDER BY position DESC LIMIT 1",
+            named_params! { ":run": run_id },
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 /// List child workflow runs for a given parent run, ordered by start time.
 pub fn list_child_workflow_runs(
     conn: &Connection,

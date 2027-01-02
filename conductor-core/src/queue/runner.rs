@@ -355,13 +355,53 @@ pub fn runner_status_with(
         queue_stopped_at: read_stopped(conn)?,
         outside_runner: outside_runner_with(conn, now, alive)?,
         disk_hold: notes.disk_hold,
-        releases: notes.releases,
+        releases: with_queued(conn, notes.releases)?,
         ..RunnerStatus::default()
     };
     if let Some(record) = record {
         show_record(&mut status, &record, now, alive);
     }
     Ok(status)
+}
+
+/// What the runner says of a queued release it hasn't looked up yet.
+pub const NOT_CHECKED_YET: &str = "not checked yet by the queue runner";
+
+/// `releases` as the runner last found them, each with its queued release (#4454), and a queued
+/// release the runner hasn't watched yet at the end. A shipped one shows as not queued.
+pub(crate) fn with_queued(
+    conn: &Connection,
+    mut releases: Vec<QueueRelease>,
+) -> Result<Vec<QueueRelease>> {
+    for row in super::release_queue::list_open(conn)? {
+        let Some(shown) = row.shown() else {
+            continue;
+        };
+        let slug: Option<String> = conn
+            .query_row(
+                "SELECT slug FROM repos WHERE id = :id",
+                named_params! { ":id": row.repo_id },
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(slug) = slug else {
+            continue;
+        };
+        match releases
+            .iter_mut()
+            .find(|r| r.repo == slug && r.version == row.version)
+        {
+            Some(release) => release.queued = Some(shown),
+            None => releases.push(QueueRelease {
+                repo: slug,
+                version: row.version.clone(),
+                state: NOT_CHECKED_YET.to_string(),
+                queued: Some(shown),
+                ..QueueRelease::default()
+            }),
+        }
+    }
+    Ok(releases)
 }
 
 fn show_record(

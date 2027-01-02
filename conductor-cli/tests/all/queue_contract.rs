@@ -46,6 +46,8 @@ const UNSET_ONLY_IN_WAIT: &[&str] = &[
     // Empty unless the runner found a release ready to ship (#4748), which the seeded release
     // isn't; `queue_wait_release_ready` in cli_tests and the core wait tests cover it.
     "releases",
+    // The seeded release isn't queued itself (#4454); the host tests of queued releases cover it.
+    "runner.releases[].queued",
 ];
 
 fn unset_in_wait() -> Vec<&'static str> {

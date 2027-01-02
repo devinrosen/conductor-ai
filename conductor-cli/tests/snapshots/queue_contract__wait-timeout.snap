@@ -33,6 +33,7 @@
           "#4 Ticket 4",
           "#98 Not queued yet"
         ],
+        "queued": null,
         "ready": false,
         "repo": "alpha",
         "shipped": false,

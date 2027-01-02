@@ -2292,6 +2292,7 @@ mod tests {
                 open_issues: Vec::new(),
                 not_queued: Vec::new(),
                 waiting: vec!["alpha#1".into(), "alpha#2".into()],
+                queued: None,
             },
             "r1",
             &["7"],
