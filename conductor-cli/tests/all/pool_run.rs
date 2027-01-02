@@ -618,3 +618,57 @@ fn the_pool_list_and_the_status_show_who_has_the_place_and_who_waits() {
     let said = text(&out.stderr);
     assert!(said.contains("waiting for a place in the pool simulator"));
 }
+
+/// What `queue pool list --json` says of a command (#4808): the run, step and purpose it was
+/// started with, as conductor-core's list has them, none of its arguments, and nothing kept once it
+/// ended.
+#[test]
+fn the_pool_list_says_which_run_and_step_a_command_is_for() {
+    let home = Home::new();
+    home.item_run("41", QueueState::Running, "ticket-run");
+    let script = home.until("go");
+    let args = [
+        "--label",
+        "Test the parser",
+        "--",
+        "/bin/sh",
+        "-c",
+        &script,
+        "--token=s3cret",
+    ];
+    let mut cmd = home.pool_run(&args);
+    cmd.env(RUN_ID_ENV, "ticket-run").env(STEP_ENV, "implement");
+    let running = home.start(cmd);
+    let holder = wait_for("the command has the place", || {
+        home.pool()["holders"].get(0).cloned()
+    });
+    let want = json!({
+        "program": "sh",
+        "purpose": "Test the parser",
+        "run_id": "ticket-run",
+        "step": "implement",
+    });
+    assert_eq!(holder["command"], want, "{holder}");
+    let config = conductor_core::config::Config::default();
+    let core =
+        queue::pools::pool_overview_json(&home.conn, &config.queue, chrono::Utc::now()).unwrap();
+    let pool = core["pools"].as_array().unwrap();
+    let pool = pool.iter().find(|p| p["key"] == "simulator").unwrap();
+    assert_eq!(pool["holders"][0]["holder"], holder["holder"]);
+    assert_eq!(pool["holders"][0]["command"], holder["command"]);
+    let shown = holder.to_string();
+    for hidden in ["s3cret", "--token", "while"] {
+        assert!(!shown.contains(hidden), "{hidden} in {shown}");
+    }
+
+    std::fs::write(home.path("go"), "").unwrap();
+    let out = running.output();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let rows: i64 = home
+        .conn
+        .query_row("SELECT COUNT(*) FROM queue_pool_commands", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0, "the ended command left its row");
+}

@@ -2382,12 +2382,23 @@
       "HolderView": {
         "description": "A holder of a place, or a waiter for one.",
         "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PoolCommand"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a holder of `kind` `process` only, a command started with `conductor queue pool run`: its program, what it is for, and the run and step that started it (#4808). Its arguments never show. Null for a command that an older conductor started, about which nothing is known. Absent for a run and a queue item. The same in `GET /api/pools`, `conductor queue pool list --json` and the MCP tool `conductor_queue_pool_list`."
+          },
           "holder": {
             "$ref": "#/components/schemas/Holder",
             "description": "The run, queue item or process outside any run (`kind: \"process\"`), with its step,\nphase or label."
           },
           "item_id": {
-            "description": "In `GET /api/pools` only: the queue item the holder belongs to, when it does: a queue item holder's own item, or the item whose run (or the root of that run's tree) holds or waits for the place, such as its `prepare-merge` run. Absent when it belongs to no queue item (#4264).",
+            "description": "In `GET /api/pools` only: the queue item the holder belongs to, when it does: a queue item holder's own item, or the item whose run (or the root of that run's tree) holds or waits for the place, such as its `prepare-merge` run. A command (`kind` `process`) belongs to the item of the run in its `command`, by the same rule. Absent when it belongs to no queue item (#4264).",
             "type": "string"
           },
           "label": {
@@ -5130,6 +5141,40 @@
         },
         "required": [
           "kind"
+        ],
+        "type": "object"
+      },
+      "PoolCommand": {
+        "description": "A command that holds or waits for a pool place with `conductor queue pool run` (#4808). Its\narguments are never kept: one may be a secret.",
+        "properties": {
+          "program": {
+            "description": "The command's program without its directory and arguments, as the label shows it:\n`ui-test.sh`.",
+            "type": "string"
+          },
+          "purpose": {
+            "description": "What the command is for: its `--label`. `null` without one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The run whose step started it: the innermost run, as for a `run` holder. `null` outside a\nrun.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "step": {
+            "description": "The step of that run that started it. `null` outside a run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "program"
         ],
         "type": "object"
       },

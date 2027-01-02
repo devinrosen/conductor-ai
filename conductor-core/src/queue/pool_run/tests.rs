@@ -1,4 +1,8 @@
+use serde_json::json;
+
 use super::*;
+use crate::queue::pool_commands::forget_gone_commands;
+use crate::queue::pools::{add_item_ids, pool_overview_json};
 use crate::queue::priority::RankKey;
 use crate::queue::runkon::item::{MERGE_PHASE, RUN_PHASE};
 use crate::queue::test_setters::{
@@ -515,5 +519,294 @@ fn a_max_wait_is_read_as_a_length() {
     for wrong in ["", "soon", "0s", "31d"] {
         let error = parse_max_wait(wrong).unwrap_err().to_string();
         assert!(error.contains("--max-wait"), "{wrong:?}: {error}");
+    }
+}
+
+// ── What the pool list says of a command (#4808) ─────────────────────────────────────────────
+
+impl Db {
+    /// The pool list as `queue pool list --json` gives it, with the `item_id`s that
+    /// `GET /api/pools` adds.
+    fn listed(&self, now: DateTime<Utc>) -> serde_json::Value {
+        let mut list = pool_overview_json(&self.conn, &self.config.queue, now).unwrap();
+        add_item_ids(&self.conn, &mut list).unwrap();
+        list
+    }
+
+    /// The entry of the holder `id` (a process's, a run's or an item's) in the simulator pool at
+    /// `now`, and whether it has a place.
+    fn entry_of(&self, id: &str, now: DateTime<Utc>) -> (serde_json::Value, bool) {
+        let list = self.listed(now);
+        let pool = list["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pool| pool["key"] == POOL)
+            .unwrap_or_else(|| panic!("no pool {POOL}: {list}"))
+            .clone();
+        for (side, has_place) in [("holders", true), ("waiters", false)] {
+            let entries = pool[side].as_array().cloned().unwrap_or_default();
+            let is_it = |e: &serde_json::Value| {
+                ["id", "run_id", "item_id"]
+                    .iter()
+                    .any(|k| e["holder"][*k] == id)
+            };
+            if let Some(entry) = entries.into_iter().find(is_it) {
+                return (entry, has_place);
+            }
+        }
+        panic!("no holder {id} in {pool}");
+    }
+
+    /// The row kept for the holder `id`.
+    fn row_of(&self, id: &str) -> Option<PoolCommand> {
+        pool_commands::commands_of(&self.conn, &[id])
+            .unwrap()
+            .remove(id)
+    }
+}
+
+fn holder_id(line: &PoolLine<'_>) -> String {
+    line.holder.id().to_string()
+}
+
+fn labelled(run: Option<&str>, label: &str) -> Caller {
+    Caller {
+        label: Some(label.to_string()),
+        ..caller(run)
+    }
+}
+
+#[test]
+fn a_command_in_a_queue_items_run_has_its_item_and_command_waiting_and_holding() {
+    let db = db();
+    let now = t0();
+    db.ticket_run();
+    let item = queue_items_of_runs(&db.conn).unwrap()["ticket-run"].clone();
+    let mut first = db.line(None);
+    assert_eq!(start(&mut first, now), Turn::HasPlace);
+    let mut ticket = db.line(Some("ticket-run"));
+    assert_eq!(start(&mut ticket, now), Turn::Waits);
+    let id = holder_id(&ticket);
+    let want = json!({
+        "program": "ui-test.sh",
+        "purpose": null,
+        "run_id": "ticket-run",
+        "step": "implement",
+    });
+
+    let (waiting, has_place) = db.entry_of(&id, now);
+    assert!(!has_place);
+    assert_eq!(waiting["item_id"], item.as_str(), "{waiting}");
+    assert_eq!(waiting["command"], want, "{waiting}");
+    assert_eq!(waiting["holder"]["kind"], "process");
+    assert_eq!(
+        waiting["label"],
+        "ui-test.sh (repo-r1#41, ticket-to-pr at implement)"
+    );
+
+    first.leave().unwrap();
+    let later = after(now, 5);
+    assert_eq!(start(&mut ticket, later), Turn::HasPlace);
+    let (holding, has_place) = db.entry_of(&id, later);
+    assert!(has_place);
+    assert_eq!(holding["item_id"], item.as_str(), "{holding}");
+    assert_eq!(holding["command"], want, "{holding}");
+    // Renewing the place keeps them.
+    assert_eq!(
+        ticket.keep_when(after(later, 20), true).unwrap(),
+        Kept::Kept
+    );
+    let (renewed, _) = db.entry_of(&id, after(later, 20));
+    assert_eq!(renewed["command"], want);
+    assert_eq!(renewed["item_id"], item.as_str());
+}
+
+#[test]
+fn a_command_in_a_child_run_has_the_childs_run_and_the_roots_item() {
+    let db = db();
+    let now = t0();
+    let item = db.item("41", QueueState::Running, "ticket-run");
+    db.run("suites", Some("ticket-run"));
+    let mut line = db.line(Some("suites"));
+    assert_eq!(start(&mut line, now), Turn::HasPlace);
+    let (entry, _) = db.entry_of(&holder_id(&line), now);
+    assert_eq!(entry["item_id"], item.as_str(), "{entry}");
+    assert_eq!(entry["command"]["run_id"], "suites", "{entry}");
+    assert_eq!(entry["command"]["step"], "implement", "{entry}");
+}
+
+#[test]
+fn a_command_in_a_run_without_a_queue_item_has_its_run_and_no_item() {
+    let db = db();
+    let now = t0();
+    db.run("by-hand", None);
+    let mut line = db.line(Some("by-hand"));
+    assert_eq!(start(&mut line, now), Turn::HasPlace);
+    let (entry, _) = db.entry_of(&holder_id(&line), now);
+    assert!(entry.get("item_id").is_none(), "{entry}");
+    assert_eq!(
+        entry["command"],
+        json!({
+            "program": "ui-test.sh",
+            "purpose": null,
+            "run_id": "by-hand",
+            "step": "implement",
+        })
+    );
+}
+
+#[test]
+fn a_command_outside_a_run_has_its_program_and_purpose_and_no_run_or_item() {
+    let db = db();
+    let now = t0();
+    // A run that doesn't exist is none, as for the label.
+    for run in [None, Some("no-such-run")] {
+        let mut line = db.line_of(&labelled(run, "Test the parser"));
+        assert_eq!(start(&mut line, now), Turn::HasPlace, "{run:?}");
+        let (entry, _) = db.entry_of(&holder_id(&line), now);
+        assert!(entry.get("item_id").is_none(), "{entry}");
+        assert_eq!(
+            entry["command"],
+            json!({
+                "program": "ui-test.sh",
+                "purpose": "Test the parser",
+                "run_id": null,
+                "step": null,
+            }),
+            "{run:?}"
+        );
+        line.leave().unwrap();
+    }
+    let mut line = db.line(None);
+    assert_eq!(start(&mut line, now), Turn::HasPlace);
+    let (entry, _) = db.entry_of(&holder_id(&line), now);
+    assert_eq!(entry["command"]["purpose"], serde_json::Value::Null);
+}
+
+#[test]
+fn runs_and_queue_items_have_no_command_and_a_command_without_a_row_has_null() {
+    let db = db();
+    let now = t0();
+    let item = db.item("41", QueueState::Running, "ticket-run");
+    let pool = PoolKey::new(POOL);
+    let store = pool_store(&db.conn, &[(POOL, 3)]);
+    let lease = Duration::minutes(5);
+    let older = Holder::process("01OLDER", "ui-test.sh (pid 7)");
+    for holder in [
+        Holder::run("ticket-run", "suite"),
+        Holder::queue_item(&item, RUN_PHASE),
+        older.clone(),
+    ] {
+        let place = store.acquire(&pool, &holder, 0, lease, now).unwrap();
+        assert!(place.is_some(), "{holder:?}");
+    }
+    let (run, _) = db.entry_of("ticket-run", now);
+    let (queued, _) = db.entry_of(&item, now);
+    for entry in [&run, &queued] {
+        assert!(entry.get("command").is_none(), "{entry}");
+        assert_eq!(entry["item_id"], item.as_str(), "{entry}");
+    }
+    // A command an older conductor started: nothing is known about it.
+    let (older, _) = db.entry_of(older.id(), now);
+    assert_eq!(
+        older.get("command"),
+        Some(&serde_json::Value::Null),
+        "{older}"
+    );
+    assert!(older.get("item_id").is_none(), "{older}");
+}
+
+#[test]
+fn the_row_goes_when_the_command_ends() {
+    let db = db();
+    let now = t0();
+    let mut first = db.line(None);
+    let mut second = db.line(None);
+    assert_eq!(start(&mut first, now), Turn::HasPlace);
+    assert_eq!(start(&mut second, now), Turn::Waits);
+    let (first_id, second_id) = (holder_id(&first), holder_id(&second));
+    assert!(db.row_of(&first_id).is_some());
+    assert!(db.row_of(&second_id).is_some());
+
+    first.leave().unwrap();
+    assert_eq!(db.row_of(&first_id), None, "left with a place");
+    drop(second);
+    assert_eq!(db.row_of(&second_id), None, "left the line");
+}
+
+#[test]
+fn a_killed_commands_row_goes_once_its_lease_ran_out_and_the_cleanup_ran() {
+    let db = db();
+    let now = t0();
+    // Killed: it never leaves.
+    let mut killed = db.line(None);
+    assert_eq!(start(&mut killed, now), Turn::HasPlace);
+    let killed_id = holder_id(&killed);
+    std::mem::forget(killed);
+    let mut killed_waiting = db.line(None);
+    assert_eq!(start(&mut killed_waiting, now), Turn::Waits);
+    let waiting_id = holder_id(&killed_waiting);
+    std::mem::forget(killed_waiting);
+
+    // While its lease lasts, the cleanup keeps it.
+    assert_eq!(forget_gone_commands(&db.conn, after(now, 30)).unwrap(), 0);
+    assert!(db.row_of(&killed_id).is_some());
+
+    // The runner's pass, once the places ran out and were reaped.
+    let late = after(now, 61);
+    pool_store(&db.conn, &[]).reap_expired(late).unwrap();
+    assert!(db.places(late).is_empty());
+    assert_eq!(forget_gone_commands(&db.conn, late).unwrap(), 2);
+    assert_eq!(db.row_of(&killed_id), None);
+    assert_eq!(db.row_of(&waiting_id), None);
+
+    // A row just written, of a command that hasn't asked yet, stays; an old one goes when another
+    // command polls, which reaps the place of the killed one first.
+    let command = PoolCommand {
+        program: "ui-test.sh".to_string(),
+        purpose: None,
+        run_id: None,
+        step: None,
+    };
+    pool_commands::record(&db.conn, "01ABOUTTOASK", &command, after(late, -10)).unwrap();
+    let mut killed = db.line(None);
+    assert_eq!(start(&mut killed, late), Turn::HasPlace);
+    let killed_id = holder_id(&killed);
+    std::mem::forget(killed);
+    let later = after(late, 61);
+    let mut next = db.line(None);
+    assert_eq!(start(&mut next, later), Turn::HasPlace);
+    assert_eq!(db.row_of(&killed_id), None, "the poll forgot it");
+    assert!(db.row_of(&holder_id(&next)).is_some());
+    assert_eq!(
+        db.row_of("01ABOUTTOASK"),
+        None,
+        "older than the lease by then"
+    );
+
+    pool_commands::record(&db.conn, "01ABOUTTOASK", &command, later).unwrap();
+    assert_eq!(forget_gone_commands(&db.conn, after(later, 30)).unwrap(), 0);
+    assert!(db.row_of("01ABOUTTOASK").is_some(), "a fresh row stays");
+}
+
+#[test]
+fn no_argument_of_the_command_is_in_its_entry() {
+    let db = db();
+    let now = t0();
+    db.ticket_run();
+    let command = ["/x/ui-test.sh", "--token", "s3cret"].map(str::to_string);
+    for run in [None, Some("ticket-run")] {
+        let pool = PoolKey::new(POOL);
+        let caller = labelled(run, "Test the parser");
+        let mut line = PoolLine::new(&db.conn, &db.config, pool, &caller, &command).unwrap();
+        assert_eq!(start(&mut line, now), Turn::HasPlace);
+        let (entry, _) = db.entry_of(&holder_id(&line), now);
+        assert_eq!(entry["command"]["program"], "ui-test.sh", "{entry}");
+        let shown = entry.to_string();
+        for hidden in ["--token", "s3cret", "/x/"] {
+            assert!(!shown.contains(hidden), "{hidden} in {shown}");
+        }
+        line.leave().unwrap();
     }
 }
