@@ -709,7 +709,11 @@ pub mod server {
         };
         fds.filter_map(Result::ok)
             .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-            .any(|link| inodes.iter().any(|inode| link.as_os_str() == inode.as_str()))
+            .any(|link| {
+                inodes
+                    .iter()
+                    .any(|inode| link.as_os_str() == inode.as_str())
+            })
     }
 
     /// Whether the process `pid` itself holds the socket that listens on `port`, and not another
