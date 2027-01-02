@@ -42,12 +42,6 @@ pub async fn list_repos(State(state): State<AppState>) -> Result<Json<Vec<RepoWi
     Ok(Json(repos))
 }
 
-/// The slug of the repo `id`, or a 404.
-fn slug_of(conn: &rusqlite::Connection, id: &str) -> conductor_core::error::Result<String> {
-    let config = conductor_core::config::Config::default();
-    Ok(RepoManager::new(conn, &config).get_by_id(id)?.slug)
-}
-
 #[utoipa::path(
     get,
     path = "/api/repos/{id}/removal",
@@ -73,7 +67,7 @@ pub async fn get_removal(
 ) -> Result<Json<RepoRemoval>, ApiError> {
     let removal = on_database(state.db_path.clone(), move |conn| {
         let visibility = conductor_core::private_names::GhVisibility::default_cache();
-        conductor_core::repo::removal(conn, &slug_of(conn, &id)?, &visibility)
+        conductor_core::repo::removal(conn, conductor_core::repo::RepoKey::Id(&id), &visibility)
     })
     .await?;
     Ok(Json(removal))
@@ -111,7 +105,11 @@ pub async fn remove_repo(
     super::ensure_local_without_key(access.as_deref(), peer, "removing a repo")?;
     let removed = on_database(state.db_path.clone(), move |conn| {
         let visibility = conductor_core::private_names::GhVisibility::default_cache();
-        let removed = conductor_core::repo::remove_repo(conn, &slug_of(conn, &id)?, &visibility)?;
+        let removed = conductor_core::repo::remove_repo(
+            conn,
+            conductor_core::repo::RepoKey::Id(&id),
+            &visibility,
+        )?;
         let record = ActionRecord {
             repo_id: Some(removed.repo_id.clone()),
             ..ActionRecord::default()
@@ -279,6 +277,9 @@ pub async fn github_repos(
 ) -> Result<Json<GithubRepoList>, ApiError> {
     let github = state.github.clone();
     let owner = query.owner.filter(|o| !o.is_empty());
+    if let Some(o) = owner.as_deref() {
+        conductor_core::github::validate_github_owner(o)?;
+    }
     let mut found = crate::timings::spawn_blocking(move || {
         github.repos(owner.as_deref(), GITHUB_REPOS_LIMIT + 1)
     })

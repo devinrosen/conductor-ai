@@ -15,7 +15,9 @@ pub use add::{add_repo, check_add, AddCheck, AddRepoRequest, AddRules, AddedRepo
 pub use reads::{
     list_with_use, registered_id_for, GithubDirectory, GithubOwners, LiveGithub, RepoWithUse,
 };
-pub use removal::{removal, remove_repo, RemovalBlocker, RemovalCounts, RepoInUse, RepoRemoval};
+pub use removal::{
+    removal, remove_repo, RemovalBlocker, RemovalCounts, RepoInUse, RepoKey, RepoRemoval,
+};
 
 const REPO_SELECT: &str = "SELECT id, slug, local_path, remote_url, workspace_dir, created_at, \
      COALESCE(allow_agent_issue_creation, 0) as allow_agent_issue_creation, \
@@ -177,23 +179,12 @@ impl<'a> RepoManager<'a> {
         quiet: bool,
         on_clone: impl FnOnce(&str, &str),
     ) -> Result<Repo> {
-        let checkout = detect_local_checkout(arg)?;
-        if checkout.is_some() && local_path.is_some() {
-            return Err(ConductorError::InvalidInput(format!(
-                "`{arg}` is a local checkout; don't also pass --local-path. \
-                 To register a different remote at another path, pass the remote URL \
-                 as the argument."
-            )));
-        }
-        let remote_url = checkout
-            .as_ref()
-            .map(|c| c.remote_url.as_str())
-            .unwrap_or(arg);
-        let slug = slug
-            .map(str::to_string)
-            .unwrap_or_else(|| derive_slug_from_url(remote_url));
-        validate_slug(&slug)?;
-        self.ensure_slug_free(&slug)?;
+        let ResolvedAdd {
+            checkout,
+            remote_url,
+            slug,
+        } = resolve_add(self, slug, arg, local_path)?;
+        let remote_url = remote_url.as_str();
 
         let local = if let Some(c) = &checkout {
             c.path.clone()
@@ -210,10 +201,13 @@ impl<'a> RepoManager<'a> {
             let p = derive_local_path(self.config, &slug);
             if !Path::new(&p).exists() {
                 on_clone(remote_url, &p);
-                // The top folder this clone makes: only it goes again when the clone fails.
-                let made = first_missing_ancestor(Path::new(&p));
-                let cloned = Path::new(&p)
-                    .parent()
+                // Only what this clone makes goes again when it fails: the checkout folder,
+                // and `<workspace_root>/<slug>` when it was missing. Never a shared ancestor
+                // such as the workspace root, which another add may be cloning into.
+                let slug_dir = Path::new(&p).parent().map(Path::to_path_buf);
+                let made_slug_dir = slug_dir.as_ref().filter(|d| !d.exists()).cloned();
+                let cloned = slug_dir
+                    .as_ref()
                     .map_or(Ok(()), |parent| {
                         std::fs::create_dir_all(parent).map_err(|e| {
                             ConductorError::InvalidInput(format!(
@@ -224,7 +218,8 @@ impl<'a> RepoManager<'a> {
                     })
                     .and_then(|()| crate::worktree::clone_repo(remote_url, &p, quiet));
                 if let Err(e) = cloned {
-                    if let Some(made) = made.filter(|m| m.exists()) {
+                    let made = made_slug_dir.unwrap_or_else(|| std::path::PathBuf::from(&p));
+                    if made.exists() {
                         if let Err(rm) = std::fs::remove_dir_all(&made) {
                             tracing::warn!(
                                 "removing {} after a failed clone: {rm}",
@@ -627,13 +622,43 @@ impl<'a> RepoManager<'a> {
     }
 }
 
-/// The highest of `path` and its parents that doesn't exist, below the first one that does:
-/// what creating `path` makes. `None` when `path` exists.
-fn first_missing_ancestor(path: &Path) -> Option<std::path::PathBuf> {
-    path.ancestors()
-        .take_while(|a| !a.as_os_str().is_empty() && !a.exists())
-        .last()
-        .map(Path::to_path_buf)
+/// What an add of `arg` resolves to: the local checkout if `arg` is one, the remote and the name.
+pub(crate) struct ResolvedAdd {
+    pub checkout: Option<LocalCheckout>,
+    pub remote_url: String,
+    pub slug: String,
+}
+
+/// The one place the rules of an add's source and name live (`check_add` and
+/// `register_checked_with` both call it): detect a local checkout, refuse `local_path` beside
+/// one, derive and validate the name, and check it is free.
+pub(crate) fn resolve_add(
+    mgr: &RepoManager<'_>,
+    slug: Option<&str>,
+    arg: &str,
+    local_path: Option<&str>,
+) -> Result<ResolvedAdd> {
+    let checkout = detect_local_checkout(arg)?;
+    if checkout.is_some() && local_path.is_some() {
+        return Err(ConductorError::InvalidInput(format!(
+            "`{arg}` is a local checkout; don't also pass --local-path. \
+             To register a different remote at another path, pass the remote URL \
+             as the argument."
+        )));
+    }
+    let remote_url = checkout
+        .as_ref()
+        .map_or_else(|| arg.to_string(), |c| c.remote_url.clone());
+    let slug = slug
+        .map(str::to_string)
+        .unwrap_or_else(|| derive_slug_from_url(&remote_url));
+    validate_slug(&slug)?;
+    mgr.ensure_slug_free(&slug)?;
+    Ok(ResolvedAdd {
+        checkout,
+        remote_url,
+        slug,
+    })
 }
 
 /// True when `dir` is `stored` or inside it. Compares the raw paths first, then
@@ -953,19 +978,20 @@ pub(crate) struct UnfinishedRun {
     pub paused: bool,
 }
 
-/// The workflow runs of `repo_id`, or of one of its worktrees, whose status is one of
-/// `statuses`, oldest first.
+/// The workflow runs of `repo_id`, or of one of its worktrees, that haven't ended
+/// (`WorkflowRunStatus::active_strings()`), oldest first. The one definition of an unfinished
+/// run for the in-flight error and for the removal's blockers.
 pub(crate) fn unfinished_workflow_runs(
     conn: &Connection,
     repo_id: &str,
-    statuses: &[String],
 ) -> Result<Vec<UnfinishedRun>> {
+    let statuses = crate::workflow::WorkflowRunStatus::active_strings();
     let numbered = (0..statuses.len())
         .map(|i| format!("?{}", i + 2))
         .collect::<Vec<_>>()
         .join(", ");
     let mut params: Vec<&str> = vec![repo_id];
-    params.extend(statuses.iter().map(String::as_str));
+    params.extend(statuses.iter().copied());
     let sql = format!(
         "SELECT id, workflow_name, status, pause_requested_by IS NOT NULL FROM workflow_runs \
          WHERE (repo_id = ?1 OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1)) \
@@ -988,13 +1014,7 @@ pub(crate) fn unfinished_workflow_runs(
 
 /// The workflow runs and queue items of `repo_id` that are in flight, labelled for an error.
 fn active_work_for_repo(conn: &Connection, repo_id: &str) -> Result<Vec<String>> {
-    use crate::workflow::WorkflowRunStatus;
-
-    let run_statuses: Vec<String> = WorkflowRunStatus::active_strings()
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let mut out: Vec<String> = unfinished_workflow_runs(conn, repo_id, &run_statuses)?
+    let mut out: Vec<String> = unfinished_workflow_runs(conn, repo_id)?
         .into_iter()
         .map(|run| {
             format!(
@@ -1542,6 +1562,19 @@ mod tests {
             mgr.get_by_slug("repo-r1"),
             Err(ConductorError::RepoNotFound { .. })
         ));
+    }
+
+    #[test]
+    fn a_repo_is_removed_by_its_id_as_by_its_slug() {
+        let conn = setup_db();
+        let config = Config::default();
+        let repo = RepoManager::new(&conn, &config)
+            .register("by-id", "/tmp/by-id", "https://example.com/a/by-id.git", None)
+            .unwrap();
+        let removed = remove_repo(&conn, RepoKey::Id(&repo.id), &FixedVisibility::default()).unwrap();
+        assert_eq!((removed.repo_id, removed.slug), (repo.id.clone(), repo.slug));
+        let err = remove_repo(&conn, RepoKey::Id(&repo.id), &FixedVisibility::default()).unwrap_err();
+        assert!(matches!(err, ConductorError::RepoNotFound { .. }));
     }
 
     #[test]

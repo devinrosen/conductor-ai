@@ -365,6 +365,17 @@ async fn a_failing_gh_is_a_502_with_its_message() {
     }
 }
 
+#[tokio::test]
+async fn an_owner_that_gh_could_read_as_a_flag_is_a_400_and_gh_is_not_asked() {
+    let server =
+        Server::with(|state| state.with_github(Arc::new(StubGithub::failing("must not be asked"))));
+    for owner in ["--json", "-q", "a%20b", "a%2Fb"] {
+        let (status, body) = server.get(&format!("/api/github/repos?owner={owner}")).await;
+        assert_eq!(status, 400, "{owner}: {body}");
+        assert_eq!(body["code"], "invalid_request", "{owner}");
+    }
+}
+
 /// Holds each add in its clone until the test lets it go, and says when one got there.
 struct Hold {
     entered: Mutex<mpsc::Receiver<()>>,
@@ -488,6 +499,8 @@ async fn a_failed_clone_registers_nothing_leaves_no_folder_and_is_listed_with_gi
     assert!(!message.is_empty());
     assert!(server.slugs().is_empty());
     assert!(!server.workspace().join("gone").exists());
+    // The workspace root is shared with other adds: a failed clone never takes it away.
+    assert!(server.workspace().is_dir());
     assert_eq!(
         repos_changed(&mut events),
         2,

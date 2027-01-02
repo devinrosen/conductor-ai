@@ -6,8 +6,8 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::{
-    derive_slug_from_url, detect_local_checkout, redact_url_userinfo, register_visibility_note,
-    same_remote, validate_slug, Repo, RepoManager,
+    redact_url_userinfo, register_visibility_note, resolve_add, same_remote, Repo, RepoManager,
+    ResolvedAdd,
 };
 use crate::config::Config;
 use crate::db::query_collect;
@@ -69,24 +69,14 @@ pub fn check_add(conn: &Connection, config: &Config, req: &AddRepoRequest) -> Re
             ));
         }
     }
-    let checkout = detect_local_checkout(&req.source)?;
-    if checkout.is_some() && req.local_path.is_some() {
-        return Err(ConductorError::InvalidInput(format!(
-            "`{}` is a local checkout; don't also pass --local-path. \
-             To register a different remote at another path, pass the remote URL \
-             as the argument.",
-            req.source
-        )));
-    }
-    let remote_url = checkout
-        .map(|c| c.remote_url)
-        .unwrap_or_else(|| req.source.clone());
-    let slug = req
-        .slug
-        .clone()
-        .unwrap_or_else(|| derive_slug_from_url(&remote_url));
-    validate_slug(&slug)?;
-    RepoManager::new(conn, config).ensure_slug_free(&slug)?;
+    let ResolvedAdd {
+        remote_url, slug, ..
+    } = resolve_add(
+        &RepoManager::new(conn, config),
+        req.slug.as_deref(),
+        &req.source,
+        req.local_path.as_deref(),
+    )?;
     if req.rules == AddRules::Api {
         if let Some((repo_id, registered_as)) = registered_remote(conn, &remote_url)? {
             return Err(ConductorError::RepoAlreadyExists {
@@ -279,7 +269,25 @@ mod tests {
         .unwrap_err();
         assert!(matches!(e, ConductorError::Git(_)), "{e}");
         assert_eq!(repo_count(&conn), 0);
-        assert!(!dir.path().join("ws").exists());
+        // The folder the add made goes; the workspace root, shared with other adds, stays.
+        assert!(!dir.path().join("ws/x").exists());
+        assert!(dir.path().join("ws").is_dir());
+    }
+
+    #[test]
+    fn a_failed_clone_leaves_another_adds_folder_in_the_workspace_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::create_test_conn();
+        let config = config_in(dir.path());
+        // Another add's clone, under the workspace root this one would have created.
+        let other = dir.path().join("ws/other/main");
+        let req = api("https://127.0.0.1:1/acme/x.git", None);
+        add_repo(&conn, &config, &req, &FixedVisibility::default(), |_, _| {
+            std::fs::create_dir_all(&other).unwrap();
+        })
+        .unwrap_err();
+        assert!(other.is_dir());
+        assert!(!dir.path().join("ws/x").exists());
     }
 
     #[test]

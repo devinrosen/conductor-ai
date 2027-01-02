@@ -160,6 +160,8 @@ impl ErrorResponse {
 
 /// The code of a 409 for an add of a repo that is being added (#4586).
 pub(crate) const REPO_BEING_ADDED: &str = "repo_being_added";
+/// The code of the 409 for an add of a repo whose name or remote is registered.
+pub(crate) const REPO_ALREADY_REGISTERED: &str = "repo_already_registered";
 
 /// A refused gate answer (#3822). For a gate that was already answered, `error` is only who
 /// answered and when, which the iPhone app shows as it is; the waiting gates are beside it.
@@ -231,12 +233,15 @@ pub enum ApiError {
     Upstream(String),
 }
 
+/// A 409 with `body`.
+fn conflict(body: ErrorResponse) -> Response {
+    (StatusCode::CONFLICT, axum::Json(body)).into_response()
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
-            ApiError::Conflict(body) => {
-                return (StatusCode::CONFLICT, axum::Json(body)).into_response();
-            }
+            ApiError::Conflict(body) => return conflict(body),
             ApiError::Core(ConductorError::QueueRetryRefused(refusal)) => {
                 return retry_refusal_response(*refusal);
             }
@@ -257,16 +262,17 @@ impl IntoResponse for ApiError {
             ApiError::Core(ConductorError::RepoInUse(refusal)) => {
                 let message = refusal.message();
                 tracing::warn!("repo removal refused: {message}");
-                let body =
-                    ErrorResponse::new(RepoInUse::CODE, message).with_blockers(refusal.blockers);
-                return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+                return conflict(
+                    ErrorResponse::new(RepoInUse::CODE, message).with_blockers(refusal.blockers),
+                );
             }
             ApiError::Core(ref err @ ConductorError::RepoAlreadyExists { ref repo_id, .. }) => {
                 let message = err.to_string();
                 tracing::warn!("repo add refused: {message}");
-                let body = ErrorResponse::new("repo_already_registered", message)
-                    .with_repo_id(repo_id.clone());
-                return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+                return conflict(
+                    ErrorResponse::new(REPO_ALREADY_REGISTERED, message)
+                        .with_repo_id(repo_id.clone()),
+                );
             }
             ApiError::Internal(msg) => {
                 tracing::error!(error = %msg, "internal request error");
@@ -478,7 +484,7 @@ mod tests {
         let message = taken.to_string();
         let (status, body) = body_json(ApiError::Core(taken)).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        let mut expected = error_body("repo_already_registered", &message);
+        let mut expected = error_body(REPO_ALREADY_REGISTERED, &message);
         expected["repo_id"] = json!("r1");
         assert_eq!(body, expected);
 

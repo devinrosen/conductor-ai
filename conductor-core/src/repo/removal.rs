@@ -71,29 +71,52 @@ const DOOMED_RUNS: &str = "WITH RECURSIVE \
              JOIN workflow_runs w ON w.parent_workflow_run_id = d.id \
      )";
 
-/// The repo's id and remote, or `RepoNotFound`.
-fn find(conn: &Connection, slug: &str) -> Result<(String, String)> {
+/// Which repo a removal is about: by its name, or by its id (the API's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoKey<'a> {
+    Slug(&'a str),
+    Id(&'a str),
+}
+
+impl<'a> From<&'a str> for RepoKey<'a> {
+    fn from(slug: &'a str) -> Self {
+        RepoKey::Slug(slug)
+    }
+}
+
+impl<'a> From<&'a String> for RepoKey<'a> {
+    fn from(slug: &'a String) -> Self {
+        RepoKey::Slug(slug)
+    }
+}
+
+/// The repo's id, slug and remote, or `RepoNotFound`: one query, whichever the key.
+fn find(conn: &Connection, key: RepoKey<'_>) -> Result<(String, String, String)> {
+    let (column, value) = match key {
+        RepoKey::Slug(v) => ("slug", v),
+        RepoKey::Id(v) => ("id", v),
+    };
     conn.query_row(
-        "SELECT id, remote_url FROM repos WHERE slug = :slug",
-        named_params! { ":slug": slug },
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        &format!("SELECT id, slug, remote_url FROM repos WHERE {column} = ?1"),
+        [value],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
     .optional()?
     .ok_or_else(|| ConductorError::RepoNotFound {
-        slug: slug.to_string(),
+        slug: value.to_string(),
     })
 }
 
 /// What removing the repo `slug` would delete, and what keeps it from being removed now.
 /// `private` comes from what `visibility` knows already: this never asks `gh`.
-pub fn removal(
+pub fn removal<'a>(
     conn: &Connection,
-    slug: &str,
+    repo: impl Into<RepoKey<'a>>,
     visibility: &dyn VisibilitySource,
 ) -> Result<RepoRemoval> {
-    let (repo_id, remote_url) = find(conn, slug)?;
+    let (repo_id, slug, remote_url) = find(conn, repo.into())?;
     let queue = queue_blockers(conn, &repo_id)?;
-    removal_with(conn, repo_id, remote_url, slug, visibility, queue)
+    removal_with(conn, repo_id, remote_url, &slug, visibility, queue)
 }
 
 /// [`removal`] with the blockers from the queue read already: the queue's store opens a
@@ -127,15 +150,15 @@ fn removal_with(
 /// finished, or a workflow or agent run that hasn't ended (one at a gate or paused included);
 /// then nothing is changed. The check and the delete are one transaction. The queue items of the
 /// repo that are finished go with it.
-pub fn remove_repo(
+pub fn remove_repo<'a>(
     conn: &Connection,
-    slug: &str,
+    repo: impl Into<RepoKey<'a>>,
     visibility: &dyn VisibilitySource,
 ) -> Result<RepoRemoval> {
-    let (repo_id, remote_url) = find(conn, slug)?;
+    let (repo_id, slug, remote_url) = find(conn, repo.into())?;
     let queue = queue_blockers(conn, &repo_id)?;
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let removal = removal_with(&tx, repo_id, remote_url, slug, visibility, queue)?;
+    let removal = removal_with(&tx, repo_id, remote_url, &slug, visibility, queue)?;
     if !removal.blockers.is_empty() {
         return Err(ConductorError::RepoInUse(Box::new(RepoInUse {
             slug: removal.slug,
@@ -191,18 +214,8 @@ fn queue_blockers(conn: &Connection, repo_id: &str) -> Result<Vec<RemovalBlocker
 /// The workflow and agent runs of the repo `repo_id` that haven't ended.
 fn run_blockers(conn: &Connection, repo_id: &str) -> Result<Vec<RemovalBlocker>> {
     let mut blockers = Vec::new();
-    let unended: Vec<String> = [
-        "pending",
-        "running",
-        "waiting",
-        "needs_resume",
-        "cancelling",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
     blockers.extend(
-        super::unfinished_workflow_runs(conn, repo_id, &unended)?
+        super::unfinished_workflow_runs(conn, repo_id)?
             .into_iter()
             .map(|run| RemovalBlocker::WorkflowRun {
                 status: if run.paused {
