@@ -310,7 +310,12 @@ exit 0
 STUBEOF
 # The backup (#4698). conductor-tui: an installed TUI, so no case copies the developer's own.
 # sqlite3 runs the real one ($REAL_SQLITE3), but with SQLITE_BACKUP_FAIL=1 a `.backup` fails and
-# with SQLITE_QUICK_CHECK_FAIL=1 a quick_check reports a corrupt page. df prints a `df -Pk` table
+# with SQLITE_QUICK_CHECK_FAIL=1 a quick_check reports a corrupt page. Like macOS's sqlite3, a
+# `-readonly` open of a database in WAL mode (header byte 18 is 2) with no -shm file fails with
+# "unable to open database file (14)"; Linux's sqlite3 opens it (#4813). With
+# SQLITE_READONLY_FAIL=1 every `-readonly` open of a trial copy (/.trial-) fails. On its first call after
+# $BACKUP_PROBE/conductor.db exists, it writes that file's cksum to $CALLS.backup-sum: that is
+# before the trial, which only copies the backup. df prints a `df -Pk` table
 # with $DF_AVAIL_KB free when it is set, else runs the real df ($REAL_DF).
 REAL_SQLITE3=$(command -v sqlite3)
 REAL_DF=$(command -v df) || die "df not found"
@@ -318,6 +323,20 @@ export REAL_SQLITE3 REAL_DF
 printf '#!/bin/sh\necho "conductor-tui 0.9.8"\n' > "$RSTUB/conductor-tui"
 cat > "$RSTUB/sqlite3" <<'STUBEOF'
 #!/bin/sh
+if [ -n "${BACKUP_PROBE:-}" ] && [ -f "$BACKUP_PROBE/conductor.db" ] && [ ! -f "$CALLS.backup-sum" ]; then
+  cksum < "$BACKUP_PROBE/conductor.db" > "$CALLS.backup-sum"
+fi
+if [ "${1:-}" = -readonly ]; then
+  case "${SQLITE_READONLY_FAIL:-0}:${2:-}" in
+    1:*/.trial-*)
+      echo "Error: unable to open database \"$2\": unable to open database file" >&2
+      exit 1 ;;
+  esac
+  if [ "$(od -An -tu1 -j18 -N1 "${2:-}" 2>/dev/null | tr -d ' ')" = 2 ] && [ ! -e "$2-shm" ]; then
+    echo "Parse error in 3rd command line argument: unable to open database file (14)" >&2
+    exit 1
+  fi
+fi
 case "$*" in
   *".backup "*)
     if [ "${SQLITE_BACKUP_FAIL:-0}" = 1 ]; then echo "Error: disk I/O error" >&2; exit 1; fi ;;
@@ -342,7 +361,8 @@ STUBEOF
 # prints $NEW_SCHEMAS (default: conductor's schema 5, the seeded database's); `queue status
 # --json` logs its CONDUCTOR_HOME, whether CONDUCTOR_DB_PATH is set and whether the install ran
 # yet to $CALLS.trial, then fails with a migration error when TRIAL_FAIL=1, else sets the
-# database in its CONDUCTOR_HOME to conductor's version in $NEW_SCHEMAS (a stand-in migration).
+# database in its CONDUCTOR_HOME to the versions in $NEW_SCHEMAS (a stand-in migration: a runkon
+# table it lacks is made) and puts it in WAL mode, as the real build does.
 NEW_BUILD_STUB="$RSTUB/new-build-conductor"
 export NEW_BUILD_STUB
 cat > "$NEW_BUILD_STUB" <<'STUBEOF'
@@ -361,6 +381,12 @@ case "$*" in
     fi
     to=$(printf '%s\n' "${NEW_SCHEMAS:-}" | awk -F '\t' '$1 == "conductor" { print $3 }')
     [ -z "$to" ] || sqlite3 "$CONDUCTOR_HOME/conductor.db" "UPDATE _conductor_meta SET value = '$to' WHERE key = 'schema_version'"
+    printf '%s\n' "${NEW_SCHEMAS:-}" | awk -F '\t' 'NF == 3 && $1 != "conductor" { print $2, $3 }' \
+      | while read -r table version; do
+          sqlite3 "$CONDUCTOR_HOME/conductor.db" "CREATE TABLE IF NOT EXISTS $table (version INTEGER PRIMARY KEY);
+            INSERT OR IGNORE INTO $table VALUES ($version)" < /dev/null
+        done
+    sqlite3 "$CONDUCTOR_HOME/conductor.db" "PRAGMA journal_mode = WAL" > /dev/null < /dev/null
     echo '{}'
     exit 0 ;;
 esac
@@ -1663,6 +1689,45 @@ NEW_SCHEMAS=$'conductor\t_conductor_meta\t5\nrunkon-queue\trunkon_queue_schema_v
 assert_exit 0
 assert_stdout_contains "the new build changes the database (runkon-queue schema none -> 3)"
 [ -s "$CALLS.trial" ] || fail "no trial for a runkon table the database lacks"
+end_backup_case
+
+# seed_wal_runkon — the seeded database in WAL mode, with runkon-flow at schema 11 (#4813). Its
+# -wal and -shm files stay (persist_wal), as a live install's do while conductor holds it open, so
+# a read-only sqlite3 opens it; the backup made from it is in WAL mode and has neither.
+seed_wal_runkon() {
+  printf '%s\n' '.filectrl persist_wal 1' 'PRAGMA journal_mode = WAL;' \
+    'CREATE TABLE runkon_flow_schema_versions (version INTEGER PRIMARY KEY);' \
+    'INSERT INTO runkon_flow_schema_versions VALUES (11);' \
+    | "$REAL_SQLITE3" "$FHOME/.conductor/conductor.db" > /dev/null || die "sqlite3 failed"
+  [ -e "$FHOME/.conductor/conductor.db-shm" ] || die "the seeded WAL database has no -shm file"
+}
+wal_flow_13=$'conductor\t_conductor_meta\t5\nrunkon-flow\trunkon_flow_schema_versions\t13'
+
+case_begin "trial: a WAL-mode copy with no -wal and -shm files still says what changed"
+backup_case
+seed_wal_runkon
+NEW_SCHEMAS=$wal_flow_13 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+installed || fail "didn't install: $(cat "$CALLS")"
+assert_stdout_contains "the new build opened a copy of the database: runkon-flow schema 11 -> 13"
+assert_eq "2 2" "$(od -An -tu1 -j18 -N2 "$BK/0.9.8/conductor.db" | xargs)" "the backup's journal mode bytes (WAL)"
+[ ! -e "$BK/0.9.8/conductor.db-wal" ] && [ ! -e "$BK/0.9.8/conductor.db-shm" ] \
+  || fail "the backup, and so the trial's copy of it, has a -wal or -shm file: $(ls -a "$BK/0.9.8")"
+[ -s "$CALLS.backup-sum" ] || fail "the backup's cksum before the trial wasn't recorded"
+assert_eq "$(cat "$CALLS.backup-sum")" "$(cksum < "$BK/0.9.8/conductor.db")" "the backup's bytes after the trial"
+no_trial_dirs "$BK"
+end_backup_case
+
+case_begin "trial: versions that can't be read show sqlite's reason, and the install goes on"
+backup_case
+seed_wal_runkon
+NEW_SCHEMAS=$wal_flow_13 SQLITE_READONLY_FAIL=1 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+installed || fail "didn't install: $(cat "$CALLS")"
+assert_stdout_contains "could not read the schema versions of the copy (Error: unable to open database \""
+assert_stdout_contains "\": unable to open database file), so what changed is unknown"
+assert_stdout_not_contains "unable -> open"
+no_trial_dirs "$BK"
 end_backup_case
 
 case_begin "pre-build: a failed build stops before the pause, nothing installed"

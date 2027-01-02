@@ -49,6 +49,11 @@
 #                               when there is no database; when it can't be read,
 #                               prints why (sqlite3's first error line) and
 #                               returns 1. Read-only.
+#   db_copy_out_of_wal DB     — switches a copy of a database to journal_mode DELETE, so
+#                               that `sqlite3 -readonly` can open it without -wal and -shm
+#                               files (macOS's can't). Refuses a missing file and the real
+#                               database by any path to it (-ef). On failure prints why
+#                               (sqlite3's first line) and returns 1; prints nothing on success.
 #
 # The real database is $CONDUCTOR_DB_PATH when set and non-empty, else
 # ${CONDUCTOR_HOME:-$HOME/.conductor}/conductor.db, as conductor itself resolves it.
@@ -74,6 +79,14 @@ real_db_path() {
   else
     printf '%s' "${CONDUCTOR_HOME:-${HOME}/.conductor}/conductor.db"
   fi
+}
+
+db_copy_out_of_wal() {
+  local out
+  if [ ! -f "$1" ]; then echo "no database at $1"; return 1; fi
+  if [ "$1" -ef "$(real_db_path)" ]; then echo "refusing to change the real conductor database ($1); only a copy is taken out of WAL mode"; return 1; fi
+  out=$(sqlite3 "$1" 'PRAGMA journal_mode = DELETE' 2>&1 < /dev/null)
+  [ "${out}" = delete ] || { printf '%s\n' "${out:-sqlite3 gave no answer}" | head -n 1; return 1; }
 }
 
 # real_schema_version — read-only; "none" when the database doesn't exist. On
@@ -106,20 +119,15 @@ real_schema_version() {
 # version table prints no line, like a missing one. On failure it prints only the reason.
 real_schema_versions() {
   local db v out tables t
-  if ! v=$(real_schema_version); then
-    echo "${v}"
-    return 1
-  fi
+  v=$(real_schema_version) || { echo "${v}"; return 1; }
   if [ "${v}" = none ]; then
     echo none
     return 0
   fi
   out="_conductor_meta ${v}"
   db=$(real_db_path)
-  if ! tables=$(sqlite3 -readonly "${db}" "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'runkon_*_schema_versions' ORDER BY name" 2>&1); then
-    printf '%s\n' "${tables}" | head -n 1
-    return 1
-  fi
+  tables=$(sqlite3 -readonly "${db}" "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'runkon_*_schema_versions' ORDER BY name" 2>&1) \
+    || { printf '%s\n' "${tables}" | head -n 1; return 1; }
   while IFS= read -r t; do
     [ -n "${t}" ] || continue
     if ! v=$(sqlite3 -readonly "${db}" "SELECT MAX(version) FROM \"${t}\"" 2>&1 < /dev/null); then
