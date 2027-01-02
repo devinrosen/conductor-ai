@@ -424,17 +424,25 @@ pub struct RepoInUse {
     pub blockers: Vec<RemovalBlocker>,
 }
 
+/// What is in the way, as the list of an "is in use" sentence.
+fn in_use_blockers(blockers: &[RemovalBlocker]) -> String {
+    blockers
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl RepoInUse {
     /// Stable code for API clients, and the prefix of the MCP tool's error.
     pub const CODE: &'static str = "repo_in_use";
 
     /// The sentence to show a person: what is in the way, and what to do.
     pub fn message(&self) -> String {
-        let blockers: Vec<String> = self.blockers.iter().map(ToString::to_string).collect();
         format!(
             "{} is in use: {}. Let them finish or cancel them, then remove the repo.",
             self.slug,
-            blockers.join(", ")
+            in_use_blockers(&self.blockers)
         )
     }
 }
@@ -549,13 +557,15 @@ impl WorktreeDeleteRefusal {
                 removal.work_sentence()
             ),
             (WorktreeDeleteRefusalReason::InUse, Some(removal)) => {
-                let blockers: Vec<String> =
-                    removal.blockers.iter().map(ToString::to_string).collect();
-                let it = if blockers.len() > 1 { "them" } else { "it" };
+                let it = if removal.blockers.len() > 1 {
+                    "them"
+                } else {
+                    "it"
+                };
                 format!(
                     "{} is in use: {}. Let {it} finish or cancel {it}, then delete the worktree.",
                     self.slug,
-                    blockers.join(", ")
+                    in_use_blockers(&removal.blockers)
                 )
             }
             _ => format!(

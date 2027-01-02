@@ -147,8 +147,18 @@ fn compute(
     let commits = if !has_folder && !branch_exists(&repo.local_path, &wt.branch) {
         Some(Vec::new())
     } else {
-        let merged = merged_head(repo, wt, merged_pr);
-        unpushed_commits(&repo.local_path, wt, merged.as_deref())
+        // A clean worktree has nothing a merged PR could excuse: skip asking GitHub.
+        match unpushed_commits(&repo.local_path, wt, None) {
+            Some(all) if all.is_empty() => Some(all),
+            other => {
+                let merged = merged_head(repo, wt, merged_pr);
+                if merged.is_none() {
+                    other
+                } else {
+                    unpushed_commits(&repo.local_path, wt, merged.as_deref())
+                }
+            }
+        }
     };
     let count = commits.as_ref().map(|c| c.len() as u64);
     let listed = commits.map(|mut c| {

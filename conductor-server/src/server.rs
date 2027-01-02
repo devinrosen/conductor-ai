@@ -74,6 +74,19 @@ where
     }
 }
 
+/// Emits what a watcher found, or logs that it failed.
+fn emit_or_warn<E: std::fmt::Display>(
+    bus: &crate::events::EventBus,
+    res: std::result::Result<Option<ConductorEvent>, E>,
+    what: &str,
+) {
+    match res {
+        Ok(Some(ev)) => bus.emit(ev),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("{what} watcher failed: {e}"),
+    }
+}
+
 async fn serve(options: Options) -> Result<()> {
     // Check the bind address against the token and the keys before opening the database for
     // writing, so a refused start leaves no database behind.
@@ -403,26 +416,10 @@ async fn serve(options: Options) -> Result<()> {
                 }
                 Err(e) => tracing::warn!("db event detector failed: {e}"),
             }
-            match queue_res {
-                Ok(Some(ev)) => events_bus.emit(ev),
-                Ok(None) => {}
-                Err(e) => tracing::warn!("queue watcher failed: {e}"),
-            }
-            match pool_res {
-                Ok(Some(ev)) => events_bus.emit(ev),
-                Ok(None) => {}
-                Err(e) => tracing::warn!("pool assignment watcher failed: {e}"),
-            }
-            match idle_res {
-                Ok(Some(ev)) => events_bus.emit(ev),
-                Ok(None) => {}
-                Err(e) => tracing::warn!("idle watcher failed: {e}"),
-            }
-            match worktree_res {
-                Ok(Some(ev)) => events_bus.emit(ev),
-                Ok(None) => {}
-                Err(e) => tracing::warn!("worktree watcher failed: {e}"),
-            }
+            emit_or_warn(&events_bus, queue_res, "queue");
+            emit_or_warn(&events_bus, pool_res, "pool assignment");
+            emit_or_warn(&events_bus, idle_res, "idle");
+            emit_or_warn(&events_bus, worktree_res, "worktree");
         }
     });
 

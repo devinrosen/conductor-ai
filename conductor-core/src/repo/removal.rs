@@ -247,26 +247,17 @@ pub(crate) fn run_blockers(
     );
 
     let active = crate::agent::status::ACTIVE_STATUSES_SQL;
-    let (sql, id) = match scope {
+    let (filter, id) = match scope {
         BlockerScope::Repo(id) => (
-            format!(
-                "SELECT id, status, started_at FROM agent_runs \
-                 WHERE repo_id = ?1 AND +status IN {active} \
-                 UNION SELECT id, status, started_at FROM agent_runs \
-                 WHERE worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1) \
-                   AND +status IN {active} \
-                 ORDER BY started_at"
-            ),
+            "(repo_id = ?1 OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1))",
             id,
         ),
-        BlockerScope::Worktree(id) => (
-            format!(
-                "SELECT id, status FROM agent_runs \
-                 WHERE worktree_id = ?1 AND +status IN {active} ORDER BY started_at"
-            ),
-            id,
-        ),
+        BlockerScope::Worktree(id) => ("worktree_id = ?1", id),
     };
+    let sql = format!(
+        "SELECT id, status FROM agent_runs \
+         WHERE {filter} AND +status IN {active} ORDER BY started_at"
+    );
     blockers.extend(query_collect(conn, &sql, [id], |row| {
         Ok(RemovalBlocker::AgentRun {
             id: row.get(0)?,
