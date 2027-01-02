@@ -10,7 +10,7 @@ use rusqlite::named_params;
 use crate::db::{query_collect, sql_placeholders};
 use crate::error::Result;
 
-use super::super::db::{optional_row, row_to_feedback_request, FEEDBACK_SELECT};
+use super::super::db::{row_to_feedback_request, FEEDBACK_SELECT};
 use super::super::types::FeedbackRequest;
 use super::AgentManager;
 
@@ -27,20 +27,6 @@ impl<'a> AgentManager<'a> {
             named_params! { ":responded_at": now, ":run_id": run_id },
         )?;
         Ok(changed)
-    }
-
-    /// Get the pending feedback request for a run (if any).
-    pub fn pending_feedback_for_run(&self, run_id: &str) -> Result<Option<FeedbackRequest>> {
-        let result = self.conn.query_row(
-            &format!(
-                "{FEEDBACK_SELECT} WHERE run_id = :run_id AND status = 'pending' \
-                 ORDER BY created_at DESC LIMIT 1"
-            ),
-            named_params! { ":run_id": run_id },
-            row_to_feedback_request,
-        );
-
-        optional_row(result)
     }
 
     /// Batch-fetch pending feedback requests for multiple run IDs at once.
@@ -74,13 +60,16 @@ impl<'a> AgentManager<'a> {
     /// Get a feedback request by ID. Only the tests read a request back this way.
     #[cfg(test)]
     pub(crate) fn get_feedback(&self, feedback_id: &str) -> Result<Option<FeedbackRequest>> {
-        let result = self.conn.query_row(
-            &format!("{FEEDBACK_SELECT} WHERE id = :id"),
-            named_params! { ":id": feedback_id },
-            row_to_feedback_request,
-        );
+        use rusqlite::OptionalExtension;
 
-        optional_row(result)
+        Ok(self
+            .conn
+            .query_row(
+                &format!("{FEEDBACK_SELECT} WHERE id = :id"),
+                named_params! { ":id": feedback_id },
+                row_to_feedback_request,
+            )
+            .optional()?)
     }
 
     /// List all feedback requests for a run, newest first.
@@ -121,20 +110,20 @@ mod tests {
     const AT: &str = "2027-01-01T10:00:00Z";
 
     #[test]
-    fn test_pending_feedback_for_run() {
+    fn test_dismiss_pending_feedback_for_run() {
         let conn = setup_db();
         let mgr = AgentManager::new(&conn);
 
         let run = mgr.create_run(Some("w1"), "Fix the bug", None).unwrap();
+        let pending = || mgr.pending_feedback_for_runs(&[run.id.as_str()]).unwrap();
 
-        assert!(mgr.pending_feedback_for_run(&run.id).unwrap().is_none());
+        assert!(pending().is_empty());
 
         let id = insert_pending_request(&conn, &run.id, "Allow Bash?", AT);
-        let pending = mgr.pending_feedback_for_run(&run.id).unwrap().unwrap();
-        assert_eq!(pending.id, id);
+        assert_eq!(pending()[&run.id].id, id);
 
         assert_eq!(mgr.dismiss_pending_feedback_for_run(&run.id).unwrap(), 1);
-        assert!(mgr.pending_feedback_for_run(&run.id).unwrap().is_none());
+        assert!(pending().is_empty());
     }
 
     #[test]
