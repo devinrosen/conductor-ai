@@ -559,7 +559,8 @@ fields stay as they are. Conductor says what a state means; the client decides h
 - **`item_id` on pool entries.** In `GET /api/pools`, each holder and waiter that belongs to a
   queue item carries that item's `item_id`: a queue item holder (the merge lane's), or a run of
   the item, or a run below one, such as a `prepare-merge` run waiting for an agent or the item's
-  check run. An entry that belongs to no item has no `item_id`.
+  check run. A [command](#a-pool-place-around-a-command) gets the item of the run in its `command`,
+  by the same rule (#4808). An entry that belongs to no item has no `item_id`.
 
 ## Pause and resume
 
@@ -702,7 +703,7 @@ conductor queue pool reset agent               # back to the config's size
 - **Names.** Holders and waiters are shown by their ticket (`alpha#41`), a run with its workflow
   (`alpha#41 (ticket-to-pr)`), and a run without a ticket by its workflow and repo. A command run with
   [`queue pool run`](#a-pool-place-around-a-command) is shown by itself; its `holder` has the kind
-  `process`.
+  `process`, and the entry has a `command` that says which run and step it belongs to (#4808).
 - **Where a live size shows.** `queue status` prints a line for each, such as ``Pool agent: 2 places,
   set live until <time>; config: 1 (`conductor queue pool reset agent`)``. The JSON (`--json`,
   `conductor_queue_status`) has them in `runner.pools_set_live`, and `GET /api/queue` in
@@ -2106,6 +2107,34 @@ It waits in line, runs the command, gives the place back and exits with the comm
   a run. `queue status` prints a line for each, and its JSON has them in `runner.pool_processes`
   (`pool`, `label`, `has_place`, `since`). The label shows the program's name and none of its
   arguments, so a secret in them doesn't show.
+- **`command`** (#4808). In `GET /api/pools`, `queue pool list --json` and the MCP tool
+  `conductor_queue_pool_list`, each holder and waiter that is a command has a `command` beside its
+  label, so a client needs to read nothing from the label, which is for people:
+
+  ```json
+  "command": {
+    "program": "ui-test.sh",
+    "purpose": null,
+    "run_id": "01MB968C4YCJMF8FA38DJQ5DMH",
+    "step": "implement"
+  }
+  ```
+
+  - `program`: the program without its directory and its arguments, as the label shows it. No
+    argument shows in any field.
+  - `purpose`: the `--label`, or `null` without one.
+  - `run_id`, `step`: the run and step that started it, from its environment: the innermost run, as
+    for a `run` holder. Both are `null` outside a run, and for a run that doesn't exist.
+  - `GET /api/pools` also gives such a command the `item_id` of the queue item whose run, or the root
+    of that run's tree, is `run_id`, as [for runs](#showing-an-item-stage-and-display). It is absent
+    when there is none.
+  - A command that an older conductor started has `"command": null`: nothing is known about it. A run
+    and a queue item have no `command`.
+
+  conductor keeps these in a table of its own, `queue_pool_commands`, by the holder's ID. A command
+  writes its row each time it asks for a place and deletes it when it ends. The row of a command that
+  was killed goes once its place and its place in line are gone and the lease ran out: the next command
+  that polls deletes it, and so does the queue runner.
 - **What it is for** (#4385). `--label "Test the parser"` goes in front, and the program's name moves
   into the brackets. Without it, a command started outside a run in a worktree that conductor has
   registered shows `<repo>/<worktree>` there. When the worktree can't be looked up, the command runs

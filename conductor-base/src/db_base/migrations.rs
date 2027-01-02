@@ -6,7 +6,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 125;
+pub const LATEST_SCHEMA_VERSION: u32 = 126;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -556,6 +556,7 @@ pub(crate) const LATER_MIGRATIONS: &[LaterMigration] = &[
     (123, add_agent_stuck_signs),
     (124, add_server_keys),
     (125, add_ticket_flow),
+    (126, add_pool_commands),
 ];
 
 /// Migration 118: `conductor_milestone_trends`, the figures of each finished milestone that
@@ -635,6 +636,14 @@ fn add_ticket_flow(tx: &Connection) -> Result<()> {
             ],
         )?;
     }
+    Ok(())
+}
+
+/// Migration 126 (#4808): what conductor knows about each command that holds or waits for a pool
+/// place with `conductor queue pool run` (`queue_pool_commands`): its program, purpose, run and
+/// step, by the pool holder's ID.
+fn add_pool_commands(tx: &Connection) -> Result<()> {
+    tx.execute_batch(include_str!("migrations/126_pool_commands.sql"))?;
     Ok(())
 }
 
@@ -787,7 +796,7 @@ fn rebuild_workflow_tables(conn: &Connection) -> Result<()> {
 /// rows are copied, a link that can be NULL and names a row that is gone is set to NULL and logged
 /// ([`null_dangling_links`]): the old table may not have had that foreign key. It fails when it
 /// adds any other foreign key violation; one that was there before is left alone. A table that is
-/// missing (a partial schema, in a test) is skipped. Migrations 118 to 125 add no foreign key to
+/// missing (a partial schema, in a test) is skipped. Migrations 118 to 126 add no foreign key to
 /// an existing column, so this is the only place such links need it.
 fn rebuild_workflow_tables_to(conn: &Connection, sql: &str) -> Result<()> {
     if read_schema_version(conn)? >= 117 {
@@ -7000,7 +7009,10 @@ mod tests {
 
         run(&conn).expect("125 must migrate a database at 124");
 
-        assert_eq!(read_schema_version(&conn).unwrap(), 125);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
         assert!(table_exists(&conn, "ticket_closed_reads").unwrap());
         for column in ["repo_id", "counting_from", "read_at"] {
             assert!(
@@ -7025,7 +7037,58 @@ mod tests {
         // Again with the table and the columns there.
         set_version(&conn, 124);
         run(&conn).expect("125 must tolerate what is there");
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+
+    // ── Migration 126 (pool commands) ───────────────────────────────────────
+
+    #[test]
+    fn migration_126_adds_the_pool_commands_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        let before_126 = &LATER_MIGRATIONS[..LATER_MIGRATIONS
+            .iter()
+            .position(|(version, _)| *version == 126)
+            .unwrap()];
+        run_own_with(&conn, &RUNKON_FLOW, before_126).expect("migrate to 125");
         assert_eq!(read_schema_version(&conn).unwrap(), 125);
+        assert!(!table_exists(&conn, "queue_pool_commands").unwrap());
+
+        run(&conn).expect("126 must migrate a database at 125");
+
+        assert_eq!(read_schema_version(&conn).unwrap(), 126);
+        for column in [
+            "holder_id",
+            "program",
+            "purpose",
+            "run_id",
+            "step",
+            "written_at",
+        ] {
+            assert!(
+                column_exists(&conn, "queue_pool_commands", column).unwrap(),
+                "{column}"
+            );
+        }
+        conn.execute(
+            "INSERT INTO queue_pool_commands (holder_id, program, written_at)
+             VALUES ('h1', 'ui-test.sh', '2027-01-01T10:00:00Z')",
+            [],
+        )
+        .unwrap();
+        // Again with the table there.
+        set_version(&conn, 125);
+        run(&conn).expect("126 must tolerate what is there");
+        assert_eq!(read_schema_version(&conn).unwrap(), 126);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM queue_pool_commands", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 1, "the rows stay");
     }
 }
 
