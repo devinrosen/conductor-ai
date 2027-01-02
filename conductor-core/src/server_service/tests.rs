@@ -12,8 +12,10 @@ use super::environment::{
     InstallOptions,
 };
 use super::launchd::Launchd;
+use super::queue_runner::QueueRunnerService;
 use super::*;
 use crate::process_registry::ProcessKind;
+use crate::queue::runner;
 
 /// A process that can't exist, so that looking up its terminal finds nothing.
 const NO_PID: u32 = 99_999_999;
@@ -24,12 +26,14 @@ const FIRST_PID: u32 = 90_000_001;
 /// What the fake `launchctl` does, with its state in the folder `@S@`:
 /// `loaded` (the plist it was loaded from), `pid`, `list` (what `list` prints), `busy` (how many
 /// times `bootstrap` still fails), `no-session` (`bootstrap` finds no login session), `flapping`
-/// (each `print` shows another pid) and `calls`. A start appends the file `says` to the log.
+/// (each `print` shows another pid), `stopped` (its process exited, until the next start) and
+/// `calls`. A start appends the file `says` to the log.
 const LAUNCHCTL: &str = r#"#!/bin/sh
 S='@S@'
 echo "$1" >> "$S/calls"
 start() {
   echo $(( $(cat "$S/pid") + 1 )) > "$S/pid"
+  rm -f "$S/stopped"
   if [ -f "$S/says" ]; then cat "$S/says" >> "$S/home/.conductor/logs/conductor-server.log"; fi
 }
 case "$1" in
@@ -58,10 +62,12 @@ case "$1" in
 esac
 "#;
 
-/// A scratch home with a fake launchd, and a server that answers `/health` when it is told to.
+/// A scratch home with a fake launchd for the agent of `job`, and a server that answers
+/// `/health` when it is told to.
 struct Mac {
     dir: tempfile::TempDir,
     health: Health,
+    job: Job,
 }
 
 /// An HTTP listener that stands in for the server: 200 while `healthy`, else 503.
@@ -100,9 +106,15 @@ impl Health {
 
 impl Mac {
     fn new() -> Self {
+        Self::for_job(Job::Server)
+    }
+
+    /// A Mac whose fake launchd has the agent of `job`.
+    fn for_job(job: Job) -> Self {
         let mac = Self {
             dir: tempfile::tempdir().unwrap(),
             health: Health::start(),
+            job,
         };
         std::fs::create_dir_all(mac.agents()).unwrap();
         std::fs::create_dir_all(mac.log().parent().unwrap()).unwrap();
@@ -132,7 +144,7 @@ impl Mac {
     }
 
     fn plist(&self) -> PathBuf {
-        self.agents().join(format!("{LABEL}.plist"))
+        self.agents().join(format!("{}.plist", self.job.label()))
     }
 
     fn conductor_dir(&self) -> PathBuf {
@@ -148,15 +160,21 @@ impl Mac {
         std::fs::write(self.dir.path().join(name), value).unwrap();
     }
 
+    /// The fake launchd's agent of the Mac's job.
+    fn launchd(&self) -> Launchd {
+        Launchd {
+            job: self.job,
+            launchctl: self.dir.path().join("launchctl"),
+            agents_dir: self.agents(),
+            uid: 501,
+            retry_delay: Duration::from_millis(1),
+            stop_timeout: Duration::from_secs(10),
+        }
+    }
+
     fn service(&self) -> Service {
         Service {
-            manager: Box::new(Launchd {
-                launchctl: self.dir.path().join("launchctl"),
-                agents_dir: self.agents(),
-                uid: 501,
-                retry_delay: Duration::from_millis(1),
-                stop_timeout: Duration::from_secs(10),
-            }),
+            manager: Box::new(self.launchd()),
             conductor_dir: self.conductor_dir(),
             healthy_within: Duration::from_secs(10),
             poll: Duration::from_millis(5),
@@ -405,7 +423,7 @@ fn without_options_the_plist_holds_the_bare_command_and_reads_back() {
     let env = job.get("EnvironmentVariables").unwrap();
     assert!(!env.as_dictionary().unwrap().contains_key("CONDUCTOR_HOME"));
 
-    let read = plist::parse(&plist::to_xml(&spec).unwrap());
+    let read = plist::parse(&plist::to_xml(&spec).unwrap(), Job::Server);
     assert!(read.by_conductor && !read.runs_conductor_web, "{read:?}");
     assert_eq!((read.host, read.port), (None, None));
     assert_eq!(read.address(), spec.address());
@@ -423,7 +441,7 @@ fn an_agent_set_up_by_hand_is_read_whatever_its_form() {
         .to_writer_binary(&mut binary)
         .unwrap();
     for bytes in [xml, binary] {
-        let read = plist::parse(&bytes);
+        let read = plist::parse(&bytes, Job::Server);
         assert!(read.runs_conductor_web && !read.by_conductor, "{read:?}");
         assert_eq!((read.host, read.port), (None, Some(4000)));
         assert_eq!(read.token, Some(Secret("s3cret".into())));
@@ -441,11 +459,11 @@ fn an_agent_set_up_by_hand_is_read_whatever_its_form() {
     ] {
         std::fs::write(&wrapper, script).unwrap();
         mac.by_hand(&agent);
-        let read = plist::parse(&std::fs::read(mac.plist()).unwrap());
+        let read = plist::parse(&std::fs::read(mac.plist()).unwrap(), Job::Server);
         assert_eq!(read.runs_conductor_web, old, "{script}");
         assert!(!read.by_conductor);
     }
-    assert!(plist::parse(b"not a plist").problem.is_some());
+    assert!(plist::parse(b"not a plist", Job::Server).problem.is_some());
 }
 
 // --- install -------------------------------------------------------------------------------------
@@ -932,4 +950,369 @@ fn uninstall_removes_the_agent_and_keeps_the_log_and_token() {
     std::fs::remove_file(mac.dir.path().join("loaded")).unwrap();
     assert!(service.uninstall().unwrap());
     assert!(!mac.plist().exists());
+}
+
+// --- The queue runner's agent (#4597) -----------------------------------------------------------
+
+impl Mac {
+    /// The queue runner's service on the fake launchd, which waits 300 ms for a runner to exit
+    /// and 50 ms for one to claim the queue.
+    fn runner_service(&self) -> QueueRunnerService {
+        let [stop, claim, poll] = [300, 50, 5].map(Duration::from_millis);
+        let service = QueueRunnerService::new(
+            Box::new(self.launchd()),
+            &self.conductor_dir(),
+            &self.home(),
+        );
+        service.with_waits(stop, claim, poll)
+    }
+
+    /// The spec of `conductor queue service install`, called without variables.
+    fn runner_spec(&self) -> ServiceSpec {
+        caller(&self.home(), &[]).runner_spec(None).unwrap().0
+    }
+}
+
+/// The runner with pid `pid` holds the claim of `conn` from now on, for an hour.
+fn runner_holds_the_queue(conn: &rusqlite::Connection, pid: u32) {
+    let hour = chrono::Duration::hours(1);
+    crate::queue::seed_runner_at(conn, pid, "0.55.0 1a2b3c4d", hour, chrono::Utc::now());
+}
+
+#[test]
+fn the_runners_plist_starts_at_login_restarts_after_an_error_and_holds_path_and_home() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let vars = [
+        ("PATH", bin.to_str().unwrap()),
+        ("CONDUCTOR_HOME", "/data/conductor"),
+        ("CONDUCTOR_SERVER_TOKEN", "s3cret"),
+        ("CONDUCTOR_DB_PATH", "/data/other.db"),
+        ("ANTHROPIC_API_KEY", "s3cret"),
+        ("GH_TOKEN", "s3cret"),
+        ("LANG", "C"),
+    ];
+    let (spec, warnings) = caller(home.path(), &vars).runner_spec(None).unwrap();
+    assert_eq!(spec.job, Job::QueueRunner);
+    // Of the variables, only the database is named: the runner stores no token, nor needs one.
+    let unstored: Vec<&String> = warnings
+        .iter()
+        .filter(|w| w.contains("isn't stored"))
+        .collect();
+    assert_eq!(unstored.len(), 1, "{warnings:?}");
+    assert!(
+        unstored[0].starts_with("CONDUCTOR_DB_PATH is set here and isn't stored"),
+        "{warnings:?}"
+    );
+    let gh = "can't find `gh`, which the queue runner needs: install it, then run `conductor \
+              queue service install` again";
+    assert!(warnings.iter().any(|w| w.starts_with(gh)), "{warnings:?}");
+    let job = plist::build(&spec).unwrap();
+
+    let string = |key: &str| job.get(key).unwrap().as_string().unwrap();
+    assert_eq!(string("Label"), "com.devinrosen.conductor-queue");
+    let program = home.path().join("checkout/target/debug/conductor");
+    let args: Vec<&str> = job
+        .get("ProgramArguments")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_string().unwrap())
+        .collect();
+    let program = program.to_str().unwrap();
+    assert_eq!(args, [program, "queue", "run", "--foreground"]);
+    // At login, and again only after an exit with an error: `queue stop` exits with 0.
+    assert_eq!(job.get("RunAtLoad").unwrap().as_boolean(), Some(true));
+    let keep_alive = job.get("KeepAlive").unwrap().as_dictionary().unwrap();
+    assert_eq!(keep_alive.len(), 1, "{keep_alive:?}");
+    let on_success = keep_alive.get("SuccessfulExit").unwrap().as_boolean();
+    assert_eq!(on_success, Some(false));
+    // launchd leaves the runs it started alone when it stops the runner.
+    let abandon = job.get("AbandonProcessGroup").unwrap().as_boolean();
+    assert_eq!(abandon, Some(true));
+
+    let env: Vec<(&str, &str)> = job
+        .get("EnvironmentVariables")
+        .unwrap()
+        .as_dictionary()
+        .unwrap()
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_string().unwrap()))
+        .collect();
+    let path = ["checkout/target/debug", ".local/bin", ".cargo/bin"]
+        .map(|dir| home.path().join(dir).display().to_string())
+        .join(":");
+    assert_eq!(
+        env,
+        [
+            ("PATH", path.as_str()),
+            ("CONDUCTOR_HOME", "/data/conductor")
+        ]
+    );
+    assert_eq!(string("WorkingDirectory"), home.path().to_str().unwrap());
+    let log = log::runner_path(&home.path().join(".conductor"));
+    for key in ["StandardOutPath", "StandardErrorPath"] {
+        assert_eq!(string(key), log.to_str().unwrap());
+    }
+    assert_eq!(job.len(), 9, "{job:?}");
+    let xml = plist::to_xml(&spec).unwrap();
+    let text = String::from_utf8(xml.clone()).unwrap();
+    assert!(!text.contains("s3cret"), "{text}");
+    assert!(!text.contains("other.db"), "{text}");
+
+    // It reads back as the runner's, as conductor wrote it, and isn't a server's.
+    let read = plist::parse(&xml, Job::QueueRunner);
+    assert!(read.by_conductor && !read.runs_conductor_web, "{read:?}");
+    assert_eq!(read.program.as_deref(), Some(program));
+    assert_eq!(read.conductor_home, Some("/data/conductor".into()));
+    assert_eq!(read.log, Some(log));
+    assert!(read.left_out.is_empty(), "{read:?}");
+    assert!(!plist::parse(&xml, Job::Server).by_conductor);
+
+    // Without CONDUCTOR_HOME, only the PATH.
+    let (spec, _) = caller(home.path(), &[]).runner_spec(None).unwrap();
+    let job = plist::build(&spec).unwrap();
+    let env = job.get("EnvironmentVariables").unwrap();
+    let names: Vec<&String> = env.as_dictionary().unwrap().keys().collect();
+    assert_eq!(names, ["PATH"]);
+}
+
+#[test]
+fn an_edited_runner_plist_isnt_conductors() {
+    let home = tempfile::tempdir().unwrap();
+    let (spec, _) = caller(home.path(), &[]).runner_spec(None).unwrap();
+    let mut job = plist::build(&spec).unwrap();
+    job.insert("KeepAlive".into(), true.into());
+    let env = job.get_mut("EnvironmentVariables").unwrap();
+    env.as_dictionary_mut()
+        .unwrap()
+        .insert("GH_TOKEN".into(), "s3cret".into());
+    let mut xml = Vec::new();
+    ::plist::Value::Dictionary(job).to_writer_xml(&mut xml).unwrap();
+    let read = plist::parse(&xml, Job::QueueRunner);
+    assert!(!read.by_conductor, "{read:?}");
+    assert_eq!(read.left_out, ["GH_TOKEN"]);
+    assert_eq!(read.token, None);
+}
+
+#[test]
+fn install_asks_a_running_runner_to_stop_and_waits_for_it_first() {
+    let mac = Mac::for_job(Job::QueueRunner);
+    let conn = crate::test_helpers::create_test_conn();
+    let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = child.id();
+    runner_holds_the_queue(&conn, pid);
+
+    // It exits a moment after it was asked to stop; the agent isn't there yet then.
+    let plist = mac.plist();
+    let exits = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let installed_before = plist.exists();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        installed_before
+    });
+    let [stop, claim, poll] = [20_000, 50, 5].map(Duration::from_millis);
+    let service = mac.runner_service().with_waits(stop, claim, poll);
+    let installed = service.install(&conn, &mac.runner_spec()).unwrap();
+    let installed_first = exits.join().unwrap();
+    assert!(!installed_first, "installed before the runner exited");
+
+    assert_eq!(installed.stopped, Some(pid));
+    let alive = |_: u32| true;
+    let asked = runner::runner_status_with(&conn, chrono::Utc::now(), &alive).unwrap();
+    assert!(asked.stop_requested_at.is_some(), "{asked:?}");
+    assert!(mac.plist().exists());
+    assert_eq!(mac.changes(), ["enable", "bootstrap"]);
+    // The fake agent claims nothing, so a note says where to look.
+    assert_eq!(installed.pid, None);
+    assert!(
+        installed.notes[0].contains("hasn't claimed the queue yet"),
+        "{:?}",
+        installed.notes
+    );
+}
+
+#[test]
+fn install_fails_with_the_pid_of_a_runner_that_doesnt_exit_and_installs_nothing() {
+    let mac = Mac::for_job(Job::QueueRunner);
+    let conn = crate::test_helpers::create_test_conn();
+    // This test's own process, which doesn't exit.
+    let pid = std::process::id();
+    runner_holds_the_queue(&conn, pid);
+
+    let err = mac
+        .runner_service()
+        .install(&conn, &mac.runner_spec())
+        .unwrap_err();
+    assert!(matches!(err, ConductorError::Service(_)), "{err:?}");
+    let err = err.to_string();
+    assert!(
+        err.contains(&format!("the queue runner (pid {pid}) didn't exit")),
+        "{err}"
+    );
+    assert!(err.contains("nothing is installed"), "{err}");
+    assert!(!mac.plist().exists());
+    assert_eq!(mac.changes(), Vec::<String>::new());
+    // The stop it asked for is withdrawn, so the queue isn't left without a runner.
+    let status = runner::runner_status(&conn).unwrap();
+    assert!(status.running);
+    assert_eq!(status.stop_requested_at, None);
+}
+
+#[test]
+fn the_runners_status_has_the_fields_of_each_state() {
+    use serde_json::json;
+
+    let mac = Mac::for_job(Job::QueueRunner);
+    let service = mac.runner_service();
+    let (plist, log) = (mac.plist(), log::runner_path(&mac.conductor_dir()));
+    let status = |runners: &[ProcessRecord], stale: &[StaleInfo]| {
+        serde_json::to_value(service.status(runners, stale).unwrap()).unwrap()
+    };
+
+    assert_eq!(
+        status(&[], &[]),
+        json!({
+            "installed": false, "loaded": false, "running": false, "pid": null,
+            "program": null, "build": null, "stale": false, "stale_reason": null,
+            "plist": plist, "log": log,
+        }),
+        "not installed"
+    );
+
+    let conn = crate::test_helpers::create_test_conn();
+    service.install(&conn, &mac.runner_spec()).unwrap();
+    let program = mac.home().join("checkout/target/debug/conductor");
+    mac.set("stopped", "");
+    assert_eq!(
+        status(&[], &[]),
+        json!({
+            "installed": true, "loaded": true, "running": false, "pid": null,
+            "program": program, "build": null, "stale": false, "stale_reason": null,
+            "plist": plist, "log": log,
+        }),
+        "installed and stopped"
+    );
+
+    std::fs::remove_file(mac.dir.path().join("stopped")).unwrap();
+    let agents = record(ProcessKind::QueueRunner, FIRST_PID, None);
+    let build = json!({ "version": "0.43.0", "git_sha": "abc1234" });
+    assert_eq!(
+        status(std::slice::from_ref(&agents), &[]),
+        json!({
+            "installed": true, "loaded": true, "running": true, "pid": FIRST_PID,
+            "program": program, "build": build, "stale": false, "stale_reason": null,
+            "plist": plist, "log": log,
+        }),
+        "running on the installed build"
+    );
+
+    let stale = StaleInfo {
+        record: agents.clone(),
+        exe_modified_at: None,
+        disk_git_sha: None,
+        reason: "the installed conductor is 0.56.0".into(),
+        is_self: false,
+    };
+    assert_eq!(
+        status(std::slice::from_ref(&agents), &[stale]),
+        json!({
+            "installed": true, "loaded": true, "running": true, "pid": FIRST_PID,
+            "program": program, "build": build, "stale": true,
+            "stale_reason": "the installed conductor is 0.56.0",
+            "plist": plist, "log": log,
+        }),
+        "running on an older build"
+    );
+}
+
+#[test]
+fn a_runner_started_without_the_agent_isnt_the_agents() {
+    let mac = Mac::for_job(Job::QueueRunner);
+    let service = mac.runner_service();
+    let detached = record(ProcessKind::QueueRunner, 4711, None);
+    let server = record(ProcessKind::Server, 4712, None);
+
+    let status = service.status(&[detached.clone(), server.clone()], &[]).unwrap();
+    assert!(!status.running && status.pid.is_none(), "{status:?}");
+    assert_eq!(status.other_runner, Some(4711));
+    assert_eq!(status.build, None);
+    let json = serde_json::to_value(&status).unwrap();
+    assert!(json.get("other_runner").is_none(), "{json}");
+
+    // Beside the agent's own, it is still another.
+    let conn = crate::test_helpers::create_test_conn();
+    service.install(&conn, &mac.runner_spec()).unwrap();
+    let agents = record(ProcessKind::QueueRunner, FIRST_PID, None);
+    let status = service.status(&[agents, detached, server], &[]).unwrap();
+    assert_eq!(status.pid, Some(FIRST_PID));
+    assert_eq!(status.other_runner, Some(4711));
+    assert!(status.build.is_some());
+}
+
+#[test]
+fn uninstall_stops_the_agents_runner_and_removes_the_agent() {
+    let mac = Mac::for_job(Job::QueueRunner);
+    let service = mac.runner_service();
+    let conn = crate::test_helpers::create_test_conn();
+    assert!(!service.uninstall(&conn).unwrap(), "nothing to remove");
+
+    service.install(&conn, &mac.runner_spec()).unwrap();
+    mac.changes();
+    // A runner started without the agent is left alone.
+    runner_holds_the_queue(&conn, std::process::id());
+    assert!(service.uninstall(&conn).unwrap());
+    assert!(!mac.plist().exists());
+    assert_eq!(mac.changes(), ["bootout"]);
+    let status = runner::runner_status(&conn).unwrap();
+    assert!(status.running, "{status:?}");
+    assert_eq!(status.stop_requested_at, None);
+}
+
+#[test]
+fn start_leaves_a_running_agent_and_starts_a_stopped_one() {
+    let mac = Mac::for_job(Job::QueueRunner);
+    let service = mac.runner_service();
+    let conn = crate::test_helpers::create_test_conn();
+    service.install(&conn, &mac.runner_spec()).unwrap();
+    mac.changes();
+    assert_eq!(service.start().unwrap(), FIRST_PID);
+    assert_eq!(mac.changes(), Vec::<String>::new());
+
+    // It exited with 0 after `queue stop`, and launchd keeps it loaded.
+    mac.set("stopped", "");
+    assert_eq!(service.start().unwrap(), FIRST_PID + 1);
+    assert_eq!(mac.changes(), ["kickstart"]);
+
+    // Not loaded any more: it is loaded again.
+    std::fs::remove_file(mac.dir.path().join("loaded")).unwrap();
+    assert_eq!(service.start().unwrap(), FIRST_PID + 2);
+    assert_eq!(mac.changes(), ["enable", "bootstrap"]);
+}
+
+#[test]
+fn the_agent_serves_the_database_of_its_conductor_home() {
+    let mac = Mac::for_job(Job::QueueRunner);
+    let service = mac.runner_service();
+    let default_db = mac.conductor_dir().join("conductor.db");
+    std::fs::create_dir_all(mac.conductor_dir()).unwrap();
+    assert!(!service.serves(&default_db), "nothing is installed");
+
+    let conn = crate::test_helpers::create_test_conn();
+    service.install(&conn, &mac.runner_spec()).unwrap();
+    assert!(service.serves(&default_db));
+    assert!(!service.serves(&mac.dir.path().join("scratch/conductor.db")));
+
+    let scratch = mac.dir.path().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let home = scratch.to_str().unwrap();
+    let (spec, _) = caller(&mac.home(), &[("CONDUCTOR_HOME", home)])
+        .runner_spec(None)
+        .unwrap();
+    service.install(&conn, &spec).unwrap();
+    assert!(service.serves(&scratch.join("conductor.db")));
+    assert!(!service.serves(&default_db));
 }

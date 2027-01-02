@@ -7,7 +7,7 @@ use conductor_core::config::conductor_dir;
 use conductor_core::process_registry::{list_live, stale_processes};
 use conductor_core::server_keys;
 use conductor_core::server_service::environment::{Caller, InstallOptions};
-use conductor_core::server_service::{log, system_manager, Service, Started, Status, LABEL};
+use conductor_core::server_service::{log, system_manager, Job, Service, Started, Status, LABEL};
 use conductor_core::server_token;
 
 use crate::commands::{Commands, DevCommands, ServerCommands, ServerKeyCommands};
@@ -24,7 +24,7 @@ pub fn handle_server(command: ServerCommands) -> Result<()> {
             allow_plain_http,
         } => {
             // First, while nothing has written to the log and this is the only thread.
-            if let Err(e) = log::rotate_own(conductor_dir()) {
+            if let Err(e) = log::rotate_own_at(&log::path(conductor_dir())) {
                 eprintln!("warning: can't move the full server log aside: {e}");
             }
             conductor_server::server::run(conductor_server::server::Options {
@@ -53,7 +53,7 @@ pub fn handle_server(command: ServerCommands) -> Result<()> {
 
 /// The service of this system, for the `conductor server` command `command`.
 fn service(command: &str) -> Result<Service> {
-    Ok(Service::new(system_manager(command)?, conductor_dir()))
+    Ok(Service::new(system_manager(Job::Server, command)?, conductor_dir()))
 }
 
 fn install(options: InstallOptions) -> Result<()> {

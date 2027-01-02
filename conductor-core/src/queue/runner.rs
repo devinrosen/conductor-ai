@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use runkon_queue::{RunnerInfo, RunnerRecord, RunnerStore as _};
@@ -379,6 +379,31 @@ fn show_record(
 /// The runner's state now, checking the PID against the operating system.
 pub fn runner_status(conn: &Connection) -> Result<RunnerStatus> {
     runner_status_with(conn, Utc::now(), &crate::process_utils::pid_is_alive)
+}
+
+/// Wait up to `limit` for the runner `pid` to give the queue up, looking every `poll` and reading
+/// the time from `clock`. Its state then, or `None` when it still has it. `conductor queue run`
+/// waits with it for a runner that was told to stop, and `conductor queue service install` and
+/// `uninstall` for the runner they stop.
+pub fn wait_for_runner_exit(
+    conn: &Connection,
+    pid: u32,
+    limit: Duration,
+    poll: Duration,
+    clock: &dyn Fn() -> DateTime<Utc>,
+) -> Result<Option<RunnerStatus>> {
+    let alive = crate::process_utils::pid_is_alive;
+    let started = Instant::now();
+    loop {
+        let status = runner_status_with(conn, clock(), &alive)?;
+        if !status.running || status.pid != Some(pid) {
+            return Ok(Some(status));
+        }
+        if started.elapsed() >= limit {
+            return Ok(None);
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 /// The `_conductor_meta` key of when the queue was stopped on purpose.

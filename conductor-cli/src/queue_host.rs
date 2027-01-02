@@ -1,8 +1,9 @@
 //! What `conductor queue` and the MCP queue tools share: the commands' messages, the usage check of
 //! a start, and starting the runner process itself (#3495).
 //!
-//! The runner is `conductor queue run --foreground`, detached
-//! ([`run_loop`](conductor_core::queue::runkon::run_loop)), and starts its runs with the
+//! The runner is `conductor queue run --foreground`
+//! ([`run_loop`](conductor_core::queue::runkon::run_loop)), started by its launchd agent when that
+//! is installed (#4597) and detached otherwise, and starts its runs with the
 //! [`CliQueueLauncher`](crate::queue_launcher::CliQueueLauncher).
 
 use std::os::unix::process::CommandExt;
@@ -29,6 +30,8 @@ use conductor_core::queue::runner::{self, RunnerStatus, StopWithdrawn};
 use conductor_core::queue::step_pools::UnpooledStep;
 use conductor_core::queue::{self, QueueItem};
 use conductor_core::repo::Repo;
+use conductor_core::server_service::log::runner_path;
+use conductor_core::server_service::queue_runner::{system_runner_agent, QueueRunnerService};
 use conductor_core::usage::admission::{admit_workflow, AdmissionDecision};
 use conductor_core::usage::{
     render_usage_text, usage_report_with_estimate, ProbeMode, UsageProber,
@@ -374,11 +377,12 @@ pub fn approve(
     ))
 }
 
-/// What [`start_runner`] did.
+/// What [`start_runner`] did. `by_agent`: the runner's launchd agent started it, not a detached
+/// process of the caller.
 #[derive(Debug)]
 pub enum StartOutcome {
     /// A new runner process claimed the queue.
-    Started { pid: u32 },
+    Started { pid: u32, by_agent: bool },
     /// A live runner already holds the claim; a pending stop request and the usage hold were
     /// cleared. `cleared_hold`: a usage hold was in place, so the next launch is checked again.
     AlreadyRunning {
@@ -390,16 +394,46 @@ pub enum StartOutcome {
     StillExiting { pid: u32 },
     /// The process started, and claims the queue once the lease of the runner that died ends,
     /// in at most `secs` seconds.
-    TakesOver { pid: u32, died: u32, secs: i64 },
+    TakesOver {
+        pid: u32,
+        died: u32,
+        secs: i64,
+        by_agent: bool,
+    },
     /// The process started but hadn't claimed the queue in time; see the log.
-    NoClaim { pid: u32, log: std::path::PathBuf },
+    NoClaim {
+        pid: u32,
+        log: std::path::PathBuf,
+        by_agent: bool,
+    },
+}
+
+/// What "Queue runner started" adds when the runner's launchd agent started it.
+fn by_its_agent(by_agent: bool) -> &'static str {
+    if by_agent {
+        " by its launchd agent"
+    } else {
+        ""
+    }
+}
+
+/// What "The queue runner" adds when the runner's launchd agent started it.
+fn of_its_agent(by_agent: bool) -> &'static str {
+    if by_agent {
+        " of the launchd agent"
+    } else {
+        ""
+    }
 }
 
 impl StartOutcome {
     /// The line `queue run` and `conductor_queue_run` report, and whether it is a failure.
     pub fn describe(&self) -> (String, bool) {
         match self {
-            StartOutcome::Started { pid } => (format!("Queue runner started (pid {pid})"), false),
+            StartOutcome::Started { pid, by_agent } => {
+                let by = by_its_agent(*by_agent);
+                (format!("Queue runner started{by} (pid {pid})"), false)
+            }
             StartOutcome::AlreadyRunning {
                 pid,
                 heartbeat_at,
@@ -423,16 +457,23 @@ impl StartOutcome {
                 ),
                 true,
             ),
-            StartOutcome::TakesOver { pid, died, secs } => (
+            StartOutcome::TakesOver {
+                pid,
+                died,
+                secs,
+                by_agent,
+            } => (
                 format!(
-                    "Queue runner started (pid {pid}); it takes over from the runner that died \
-                     (pid {died}) within {secs}s"
+                    "Queue runner started{} (pid {pid}); it takes over from the runner that died \
+                     (pid {died}) within {secs}s",
+                    by_its_agent(*by_agent)
                 ),
                 false,
             ),
-            StartOutcome::NoClaim { pid, log } => (
+            StartOutcome::NoClaim { pid, log, by_agent } => (
                 format!(
-                    "The queue runner (pid {pid}) hasn't claimed the queue yet; see {}",
+                    "The queue runner{} (pid {pid}) hasn't claimed the queue yet; see {}",
+                    of_its_agent(*by_agent),
                     log.display()
                 ),
                 true,
@@ -447,8 +488,10 @@ pub fn stop_message(stopped: Option<u32>) -> String {
     match stopped {
         Some(pid) => format!(
             "Stop requested; the queue runner (pid {pid}) exits at its next poll. \
-             Runs already started keep going. Nothing queued starts until `conductor queue run`; \
-             runs started outside the queue still get their places in a pool."
+             Runs already started keep going. Nothing queued starts until `conductor queue run` \
+             or, with its launchd agent installed, the next login; runs started outside the \
+             queue still get their places in a pool. To hold the queue across a reboot, use \
+             `conductor queue pause`."
         ),
         None => "No queue runner is running.".to_string(),
     }
@@ -960,23 +1003,33 @@ const CLAIM_WAIT: Duration = Duration::from_secs(10);
 /// How often [`start_runner`] looks while it waits.
 const CLAIM_POLL: Duration = Duration::from_millis(200);
 
-/// Start the detached runner with `exe`, unless one is live: then withdraw a pending stop, clear
-/// the usage hold and report it. A live one that was told to stop already exits whatever is
-/// withdrawn, so a new one starts once it has. A new runner clears the hold when it claims the
-/// queue. The one path `conductor queue run` and `conductor_queue_run` share.
+/// Start the runner, unless one is live: then withdraw a pending stop, clear the usage hold and
+/// report it. A live one that was told to stop already exits whatever is withdrawn, so a new one
+/// starts once it has. A new runner clears the hold when it claims the queue. The one path
+/// `conductor queue run` and `conductor_queue_run` share.
+///
+/// When the runner's launchd agent is installed for the caller's database, the agent starts it
+/// (#4597), so there is one way for the runner to run, on the installed build. Otherwise it is
+/// `exe`, detached.
 pub fn start_runner(
     conn: &Connection,
     config: &Config,
     exe: &Path,
 ) -> anyhow::Result<StartOutcome> {
-    start_runner_with(conn, config, exe, &Utc::now)
+    let agent = conductor_core::db::connection_db_path(conn)
+        .and_then(|db| system_runner_agent().filter(|agent| agent.serves(&db)));
+    start_runner_with(conn, config, exe, agent.as_ref(), CLAIM_WAIT, &Utc::now)
 }
 
-/// [`start_runner`], reading the time from `clock` each time it looks at the runner.
+/// [`start_runner`] with the runner's launchd `agent`, if any, waiting up to `claim_wait` for a
+/// new runner to claim the queue and reading the time from `clock` each time it looks at the
+/// runner.
 pub fn start_runner_with(
     conn: &Connection,
     config: &Config,
     exe: &Path,
+    agent: Option<&QueueRunnerService>,
+    claim_wait: Duration,
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> anyhow::Result<StartOutcome> {
     let alive = conductor_core::process_utils::pid_is_alive;
@@ -992,31 +1045,40 @@ pub fn start_runner_with(
                     cleared_hold,
                 });
             }
-            StopWithdrawn::Exiting => match wait_for_exit(conn, pid, CLAIM_WAIT, clock)? {
+            StopWithdrawn::Exiting => match wait_for_exit(conn, pid, claim_wait, clock)? {
                 Some(stopped) => status = stopped,
                 None => return Ok(StartOutcome::StillExiting { pid }),
             },
         }
     }
     let dead = dead_runner(&status, config, clock());
-    let db_path = conductor_core::db::connection_db_path(conn);
-    let log = conductor_core::config::conductor_dir()
-        .join("logs")
-        .join("queue-runner.log");
-    let pid = spawn_queue_runner(exe, db_path.as_deref(), &log)?;
+    let log = runner_path(conductor_core::config::conductor_dir());
+    let by_agent = agent.is_some();
+    let pid = match agent {
+        Some(agent) => agent.start()?,
+        None => {
+            let db_path = conductor_core::db::connection_db_path(conn);
+            spawn_queue_runner(exe, db_path.as_deref(), &log)?
+        }
+    };
     if let Some((died, secs)) = dead {
-        return Ok(StartOutcome::TakesOver { pid, died, secs });
+        return Ok(StartOutcome::TakesOver {
+            pid,
+            died,
+            secs,
+            by_agent,
+        });
     }
 
     let started = Instant::now();
-    while started.elapsed() < CLAIM_WAIT {
+    while started.elapsed() < claim_wait {
         let status = status_now()?;
         if status.running && status.pid == Some(pid) {
-            return Ok(StartOutcome::Started { pid });
+            return Ok(StartOutcome::Started { pid, by_agent });
         }
         std::thread::sleep(CLAIM_POLL);
     }
-    Ok(StartOutcome::NoClaim { pid, log })
+    Ok(StartOutcome::NoClaim { pid, log, by_agent })
 }
 
 /// Wait up to `limit` for the runner `pid` to give the queue up, reading the time from `clock`.
@@ -1027,18 +1089,7 @@ fn wait_for_exit(
     limit: Duration,
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> anyhow::Result<Option<RunnerStatus>> {
-    let alive = conductor_core::process_utils::pid_is_alive;
-    let started = Instant::now();
-    loop {
-        let status = runner::runner_status_with(conn, clock(), &alive)?;
-        if !status.running || status.pid != Some(pid) {
-            return Ok(Some(status));
-        }
-        if started.elapsed() >= limit {
-            return Ok(None);
-        }
-        std::thread::sleep(CLAIM_POLL);
-    }
+    Ok(runner::wait_for_runner_exit(conn, pid, limit, CLAIM_POLL, clock)?)
 }
 
 /// The process ID of a runner that died without giving its lease up, and how many seconds that
@@ -1106,6 +1157,7 @@ fn spawn_queue_runner(exe: &Path, db_path: Option<&Path>, log: &Path) -> anyhow:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conductor_core::server_service::{Installed, RunState, ServiceManager, ServiceSpec};
     use conductor_core::test_helpers::queue_fixture as fx;
     use conductor_core::test_helpers::t0;
 
@@ -1144,10 +1196,23 @@ mod tests {
 
     #[test]
     fn describe_reports_each_outcome_and_which_ones_fail() {
-        let (msg, failed) = StartOutcome::Started { pid: 7 }.describe();
+        let (msg, failed) = StartOutcome::Started {
+            pid: 7,
+            by_agent: false,
+        }
+        .describe();
         assert_eq!(
             (msg.as_str(), failed),
             ("Queue runner started (pid 7)", false)
+        );
+        let (msg, failed) = StartOutcome::Started {
+            pid: 7,
+            by_agent: true,
+        }
+        .describe();
+        assert_eq!(
+            (msg.as_str(), failed),
+            ("Queue runner started by its launchd agent (pid 7)", false)
         );
 
         let running = |heartbeat_at| StartOutcome::AlreadyRunning {
@@ -1179,6 +1244,7 @@ mod tests {
         let (msg, failed) = StartOutcome::NoClaim {
             pid: 9,
             log: "/tmp/q.log".into(),
+            by_agent: false,
         }
         .describe();
         assert!(msg.contains("pid 9") && msg.contains("/tmp/q.log"), "{msg}");
@@ -1192,6 +1258,7 @@ mod tests {
             pid: 12,
             died: 11,
             secs: 40,
+            by_agent: false,
         };
         assert_eq!(
             takes_over.describe(),
@@ -1217,7 +1284,8 @@ mod tests {
 
         // Never started: a live runner is there.
         let exe = Path::new("/nonexistent/conductor-under-test");
-        let outcome = start_runner_with(&conn, &Config::default(), exe, &t0).unwrap();
+        let config = Config::default();
+        let outcome = start_runner_with(&conn, &config, exe, None, CLAIM_WAIT, &t0).unwrap();
         assert!(
             matches!(
                 outcome,
@@ -1235,6 +1303,122 @@ mod tests {
         assert_eq!(status.build.as_deref(), Some("0.35.0 abc1234"));
         assert_eq!(status.stop_requested_at, None);
         assert_eq!(status.admission_hold_until, None);
+    }
+
+    /// The runner's launchd agent, installed, whose start is a runner with this test's pid that
+    /// claims the queue of the database `db`. It counts its starts.
+    struct FakeAgent {
+        db: std::path::PathBuf,
+        pid: std::cell::Cell<Option<u32>>,
+        starts: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl ServiceManager for FakeAgent {
+        fn definition_path(&self) -> std::path::PathBuf {
+            self.db.with_file_name("com.devinrosen.conductor-queue.plist")
+        }
+        fn installed(&self) -> CoreResult<Option<Installed>> {
+            Ok(Some(Installed::default()))
+        }
+        fn state(&self) -> CoreResult<RunState> {
+            Ok(RunState {
+                loaded: true,
+                pid: self.pid.get(),
+                definition: None,
+            })
+        }
+        fn install(&self, _: &ServiceSpec, _: bool) -> CoreResult<Option<std::path::PathBuf>> {
+            unreachable!("queue run doesn't install the agent")
+        }
+        fn remove(&self) -> CoreResult<()> {
+            unreachable!("queue run doesn't remove the agent")
+        }
+        fn restart(&self) -> CoreResult<()> {
+            self.starts.set(self.starts.get() + 1);
+            let pid = std::process::id();
+            let conn = conductor_core::db::open_database(&self.db)?;
+            queue::seed_runner(&conn, pid, "0.56.0 agent", chrono::Duration::hours(1));
+            self.pid.set(Some(pid));
+            Ok(())
+        }
+        fn reload_commands(&self) -> [String; 2] {
+            unreachable!("queue run loads nothing")
+        }
+        fn job_of(&self, _: u32) -> Option<String> {
+            None
+        }
+    }
+
+    /// `queue run` with the agent installed starts it, and no process of its own (#4597).
+    #[test]
+    fn an_installed_agent_is_started_and_nothing_is_spawned() {
+        let (db, conn) = conductor_core::test_helpers::TestDb::open();
+        let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let manager = FakeAgent {
+            db: db.path().to_path_buf(),
+            pid: std::cell::Cell::new(None),
+            starts: std::rc::Rc::clone(&starts),
+        };
+        let home = db.path().parent().unwrap();
+        let [stop, claim, poll] = [1000, 5000, 10].map(Duration::from_millis);
+        let agent = QueueRunnerService::new(Box::new(manager), home, home);
+        let agent = agent.with_waits(stop, claim, poll);
+
+        // Starting it would fail: there is no such program.
+        let exe = Path::new("/nonexistent/conductor-under-test");
+        let config = Config::default();
+        let wait = Duration::from_secs(5);
+        let outcome = start_runner_with(&conn, &config, exe, Some(&agent), wait, &t0).unwrap();
+        let me = std::process::id();
+        assert!(
+            matches!(
+                outcome,
+                StartOutcome::Started { pid, by_agent: true } if pid == me
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(starts.get(), 1);
+        assert_eq!(
+            outcome.describe().0,
+            format!("Queue runner started by its launchd agent (pid {me})")
+        );
+
+        // It runs now: a second `queue run` reports it, and starts nothing.
+        let outcome = start_runner_with(&conn, &config, exe, Some(&agent), wait, &t0).unwrap();
+        assert!(
+            matches!(outcome, StartOutcome::AlreadyRunning { pid, .. } if pid == me),
+            "{outcome:?}"
+        );
+        assert_eq!(starts.get(), 1);
+    }
+
+    /// Without the agent, `queue run` starts a detached process of its own, as before (#4597).
+    #[test]
+    fn without_an_agent_a_detached_runner_is_started() {
+        use conductor_core::test_helpers::create_test_conn;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let exe = dir.path().join("conductor-stub");
+        let script = format!("#!/bin/sh\necho \"$*\" > '{}'\n", ran.display());
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let conn = create_test_conn();
+
+        let config = Config::default();
+        let outcome = start_runner_with(&conn, &config, &exe, None, Duration::ZERO, &t0).unwrap();
+        assert!(
+            matches!(outcome, StartOutcome::NoClaim { by_agent: false, .. }),
+            "{outcome:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut got = String::new();
+        while got.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            got = std::fs::read_to_string(&ran).unwrap_or_default();
+        }
+        assert_eq!(got, "queue run --foreground\n");
     }
 
     #[test]

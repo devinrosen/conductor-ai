@@ -1,44 +1,46 @@
-//! The service's log, which launchd opens and the server writes to through stdout and stderr:
-//! where it is, how it stays bounded, and its last lines for an error message.
+//! A service's log, which launchd opens and the server or the queue runner writes to through
+//! stdout and stderr: where it is, how it stays bounded, and its last lines for an error message.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// A log larger than this is moved aside when the server starts.
+/// A log larger than this is moved aside when the server or the runner starts.
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// How much of the end of a log [`tail`] reads.
 const TAIL_BYTES: u64 = 64 * 1024;
 
-/// The service's log in the conductor directory.
+/// The server's log in the conductor directory.
 pub fn path(conductor_dir: &Path) -> PathBuf {
     conductor_dir.join("logs").join("conductor-server.log")
 }
 
-/// Move the service's log to `conductor-server.log.1` when this process writes to it and it is
-/// over [`MAX_BYTES`], and go on in a new file. Nothing happens on a terminal, or when the output
-/// goes elsewhere.
+/// The queue runner's log in the conductor directory: its launchd agent's, and that of the
+/// detached runner `conductor queue run` starts without one.
+pub fn runner_path(conductor_dir: &Path) -> PathBuf {
+    conductor_dir.join("logs").join("queue-runner.log")
+}
+
+/// Move the log at `log` to `<log>.1` when this process writes to it and it is over
+/// [`MAX_BYTES`], and go on in a new file. Nothing happens on a terminal, or when the output goes
+/// elsewhere.
 ///
-/// launchd opens the log before the server starts, so a rename alone would leave this process
-/// writing to the old file. Call it before anything else writes or starts a thread.
-pub fn rotate_own(conductor_dir: &Path) -> std::io::Result<bool> {
+/// launchd, or the process that started this one, opens the log before it starts, so a rename
+/// alone would leave this process writing to the old file. Call it before anything else writes
+/// or starts a thread.
+pub fn rotate_own_at(log: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
-        rotate(
-            &path(conductor_dir),
-            libc::STDOUT_FILENO,
-            libc::STDERR_FILENO,
-            MAX_BYTES,
-        )
+        rotate(log, libc::STDOUT_FILENO, libc::STDERR_FILENO, MAX_BYTES)
     }
     #[cfg(not(unix))]
     {
-        let _ = conductor_dir;
+        let _ = log;
         Ok(false)
     }
 }
 
-/// [`rotate_own`] for the log at `log`, written through the descriptors `out` and `err`.
+/// [`rotate_own_at`] for the log at `log`, written through the descriptors `out` and `err`.
 #[cfg(unix)]
 fn rotate(log: &Path, out: i32, err: i32, max: u64) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;

@@ -7,6 +7,7 @@ pub mod notifications;
 pub mod pipeline;
 pub mod plan;
 pub mod queue;
+pub mod queue_service;
 pub mod remote;
 pub mod repo;
 pub mod server;

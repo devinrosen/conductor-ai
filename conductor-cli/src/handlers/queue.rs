@@ -446,6 +446,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         ),
         QueueCommands::Pool { command } => handle_pool(command, conn, config)?,
         QueueCommands::ServeOutside => serve_outside(conn, config)?,
+        QueueCommands::Service { command } => super::queue_service::handle(command, conn)?,
     }
     Ok(())
 }

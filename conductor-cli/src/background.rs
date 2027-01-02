@@ -986,6 +986,27 @@ mod tests {
         started.child.wait().unwrap();
     }
 
+    /// A run the queue runner starts has a session, and so a process group, of its own: ending
+    /// the runner's process group, as launchd may when it stops the runner's agent, doesn't end
+    /// the run (#4597).
+    #[test]
+    fn a_detached_run_has_a_session_and_a_process_group_of_its_own() {
+        // It replies, lets the pipe go and stays up.
+        let script = "echo 'RUN1 0.19.0 abc1234' >&$FD; eval \"exec $FD>&-\"; exec sleep 30";
+        let mut started = sh_child(script).unwrap();
+        let pid = libc::pid_t::try_from(started.child.id()).unwrap();
+        // SAFETY: getsid and getpgid only read the process table.
+        let (sid, pgid) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+        // SAFETY: as above, for this process.
+        let (own_sid, own_pgid) = unsafe { (libc::getsid(0), libc::getpgid(0)) };
+        started.child.kill().unwrap();
+        started.child.wait().unwrap();
+        assert_eq!(sid, pid, "the run leads a session of its own");
+        assert_eq!(pgid, pid, "and a process group of its own");
+        assert_ne!(sid, own_sid);
+        assert_ne!(pgid, own_pgid);
+    }
+
     #[test]
     fn spawn_detached_surfaces_a_child_error_line() {
         let err = sh_child("echo 'ERROR:no such workflow' >&$FD").unwrap_err();

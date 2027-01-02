@@ -1,9 +1,12 @@
-//! The API server as a service of the operating system: `conductor server install`, `uninstall`,
-//! `status` and `restart`.
+//! The API server and the queue runner as services of the operating system: `conductor server
+//! install`, `uninstall`, `status` and `restart`, and `conductor queue service install`,
+//! `uninstall` and `status` (#4597).
 //!
-//! [`Service`] holds what the four commands do, on top of a [`ServiceManager`]: the part that
-//! talks to the operating system. launchd ([`launchd::Launchd`]) is the only one so far; a systemd
-//! version implements the same trait and is chosen in [`system_manager`].
+//! [`Service`] holds what the server's four commands do, and
+//! [`queue_runner::QueueRunnerService`] what the runner's do, on top of a [`ServiceManager`]: the
+//! part that talks to the operating system. Each manages one [`Job`]. launchd
+//! ([`launchd::Launchd`]) is the only one so far; a systemd version implements the same trait and
+//! is chosen in [`system_manager`].
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
@@ -21,11 +24,66 @@ pub mod environment;
 pub mod launchd;
 pub mod log;
 mod plist;
+pub mod queue_runner;
 #[cfg(all(test, unix))]
 mod tests;
 
-/// The name of the service.
+/// The name of the server's service.
 pub const LABEL: &str = "com.devinrosen.conductor-server";
+
+/// The name of the queue runner's service.
+pub const QUEUE_LABEL: &str = "com.devinrosen.conductor-queue";
+
+/// What a service runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    /// The API server, `conductor server run`.
+    Server,
+    /// The queue runner, `conductor queue run --foreground`.
+    QueueRunner,
+}
+
+impl Job {
+    /// The name of its service.
+    pub fn label(self) -> &'static str {
+        match self {
+            Job::Server => LABEL,
+            Job::QueueRunner => QUEUE_LABEL,
+        }
+    }
+
+    /// What it is called in a message.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Job::Server => "server",
+            Job::QueueRunner => "queue runner",
+        }
+    }
+
+    /// The `conductor` command whose subcommands manage its service.
+    pub fn command(self) -> &'static str {
+        match self {
+            Job::Server => "server",
+            Job::QueueRunner => "queue service",
+        }
+    }
+
+    /// The command that starts it, in a message.
+    fn start_command(self) -> &'static str {
+        match self {
+            Job::Server => "conductor server restart",
+            Job::QueueRunner => "conductor queue run",
+        }
+    }
+
+    /// Its log in the conductor directory.
+    pub fn log(self, conductor_dir: &Path) -> PathBuf {
+        match self {
+            Job::Server => log::path(conductor_dir),
+            Job::QueueRunner => log::runner_path(conductor_dir),
+        }
+    }
+}
 
 /// The address `conductor server run` binds when none is given.
 pub const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -60,9 +118,12 @@ impl fmt::Debug for Secret {
 /// The service to install.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceSpec {
+    /// What it runs.
+    pub job: Job,
     /// The full path of `conductor`.
     pub program: PathBuf,
-    /// Stored only when given; else the server's own default applies.
+    /// The server's address and `--allow-plain-http`, which a queue runner has none of. Stored
+    /// only when given; else the server's own default applies.
     pub host: Option<IpAddr>,
     pub port: Option<u16>,
     pub allow_plain_http: bool,
@@ -117,7 +178,7 @@ pub struct RunState {
     pub definition: Option<PathBuf>,
 }
 
-/// The part of the operating system that keeps the server running.
+/// The part of the operating system that keeps a [`Job`] running.
 pub trait ServiceManager {
     /// Where the definition is, or would be.
     fn definition_path(&self) -> PathBuf;
@@ -137,18 +198,24 @@ pub trait ServiceManager {
     fn job_of(&self, pid: u32) -> Option<String>;
 }
 
-/// The service manager of this system. `command` is the `conductor server` command that needs it.
-pub fn system_manager(command: &str) -> Result<Box<dyn ServiceManager>> {
+/// The service manager of this system for `job`. `command` is the command of [`Job::command`]
+/// that needs it.
+pub fn system_manager(job: Job, command: &str) -> Result<Box<dyn ServiceManager>> {
     if cfg!(test) {
         panic!("a test must not reach the real launchd: build a Launchd with a fake launchctl");
     }
     if !cfg!(target_os = "macos") {
+        let run = match job {
+            Job::Server => "conductor server run",
+            Job::QueueRunner => "conductor queue run --foreground",
+        };
         return Err(service_error(format!(
-            "`conductor server {command}` needs launchd, which only macOS has; run `conductor \
-             server run` under your own service manager"
+            "`conductor {} {command}` needs launchd, which only macOS has; run `{run}` under \
+             your own service manager",
+            job.command()
         )));
     }
-    Ok(Box::new(launchd::Launchd::system()?))
+    Ok(Box::new(launchd::Launchd::system(job)?))
 }
 
 /// A checked installation that hasn't changed anything yet.
@@ -436,24 +503,14 @@ impl Service {
         log::path(&self.conductor_dir)
     }
 
-    /// The file the loaded service came from, when it isn't the one this process would write: that
-    /// of another home folder, or one a person keeps elsewhere.
+    /// The file the loaded service came from, when it isn't the one this process would write.
     fn other_definition(&self, state: &RunState) -> Option<PathBuf> {
-        let loaded = state.definition.as_ref().filter(|_| state.loaded)?;
-        (resolved(loaded) != resolved(&self.definition_path())).then(|| loaded.clone())
+        other_definition(self.manager.as_ref(), state)
     }
 
     /// The state of the service, refusing one that isn't ours to change.
     fn own_state(&self) -> Result<RunState> {
-        let state = self.manager.state()?;
-        match self.other_definition(&state) {
-            None => Ok(state),
-            Some(other) => Err(service_error(format!(
-                "{LABEL} is loaded from {}, not from {}; unload that one first",
-                other.display(),
-                self.definition_path().display()
-            ))),
-        }
+        own_state(self.manager.as_ref(), LABEL)
     }
 
     /// Refuse while a server runs that isn't the service's, whose process is `own`: only one can
@@ -538,6 +595,26 @@ impl Service {
             "the server didn't answer {url} within {} seconds. {end}",
             self.healthy_within.as_secs()
         )))
+    }
+}
+
+/// The file the service of `manager` was loaded from, when it isn't the one this process would
+/// write: that of another home folder, or one a person keeps elsewhere.
+fn other_definition(manager: &dyn ServiceManager, state: &RunState) -> Option<PathBuf> {
+    let loaded = state.definition.as_ref().filter(|_| state.loaded)?;
+    (resolved(loaded) != resolved(&manager.definition_path())).then(|| loaded.clone())
+}
+
+/// The state of the service `label` of `manager`, refusing one that isn't ours to change.
+fn own_state(manager: &dyn ServiceManager, label: &str) -> Result<RunState> {
+    let state = manager.state()?;
+    match other_definition(manager, &state) {
+        None => Ok(state),
+        Some(other) => Err(service_error(format!(
+            "{label} is loaded from {}, not from {}; unload that one first",
+            other.display(),
+            manager.definition_path().display()
+        ))),
     }
 }
 
