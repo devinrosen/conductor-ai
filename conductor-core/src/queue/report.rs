@@ -459,10 +459,7 @@ pub(super) fn read_milestone_from(
             .root_runs
             .push((run.id.clone(), run.status.to_string(), run.ended_at.clone()));
         found.run_starts.extend(started);
-        let broken = matches!(
-            run.status,
-            WorkflowRunStatus::Failed | WorkflowRunStatus::Cancelled | WorkflowRunStatus::Stopped
-        );
+        let broken = super::install_pause::ended_badly(&run.status);
         if let (true, Some(ended)) = (broken, ended) {
             found.broken.push(BrokenRun {
                 id: run.id,

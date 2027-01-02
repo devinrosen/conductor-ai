@@ -433,3 +433,24 @@ fn a_worktree_with_commits_of_its_own_is_refused_and_left_as_it_is() {
     assert!(reason.contains("my own change"), "{reason}");
     assert_eq!(git_rev(&wt, "HEAD"), head);
 }
+
+#[test]
+fn a_running_row_without_a_run_is_an_error_when_read() {
+    let (_dir, conn, config) = setup(true);
+    let queued = queue_release(&conn, &config, "alpha", "0.55.0", &on_origin(), t0()).unwrap();
+    conn.execute(
+        "UPDATE queue_releases SET state = 'running', run_id = NULL WHERE id = ?1",
+        [&queued.queued.id],
+    )
+    .unwrap();
+    let message = list_queued(&conn).unwrap_err().to_string();
+    assert!(message.contains("running but has no run"), "{message}");
+
+    conn.execute(
+        "UPDATE queue_releases SET state = 'failed', run_id = NULL, reason = NULL WHERE id = ?1",
+        [&queued.queued.id],
+    )
+    .unwrap();
+    let message = find_queued(&conn, "r1", "0.55.0").unwrap_err().to_string();
+    assert!(message.contains("failed but has no reason"), "{message}");
+}

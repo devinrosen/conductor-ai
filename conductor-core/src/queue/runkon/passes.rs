@@ -58,6 +58,7 @@ use super::mapping::{
     is_prepared, merge_after, set_merge_hold, upgrade_sent_back_park, waits_for_retry, RunkonItem,
 };
 use super::merged_cleanup::MergedCleanups;
+use super::release_start::ReleaseStarts;
 use super::release_watch::{
     Batch, Found, ReleaseLookups, RELEASE_LOOKUP_BUDGET, RELEASE_LOOKUP_GRACE,
     RELEASE_WATCH_AFTER_DONE_SECS,
@@ -364,6 +365,8 @@ pub struct QueueDriver {
     /// When the start of each queued release, by its row's id, was last tried and failed: tried
     /// again at most once every [`READINESS_EVERY`].
     pub(super) release_start_tries: HashMap<String, DateTime<Utc>>,
+    /// The starts of queued releases on their threads (#4454).
+    pub(super) release_starts: ReleaseStarts,
     /// The build of conductor this runner is (#4454): a runner of the version an install pause
     /// waits for ends it.
     pub(super) build: String,
@@ -408,6 +411,7 @@ impl QueueDriver {
             release_found: HashMap::new(),
             queued_releases: Vec::new(),
             release_start_tries: HashMap::new(),
+            release_starts: ReleaseStarts::default(),
             build: crate::build_info::VERSION.to_string(),
             install_skip: HashSet::new(),
             releases: Vec::new(),
@@ -440,7 +444,7 @@ impl QueueDriver {
     }
 
     /// Wait until every thread the driver started is over, and with it its database connection:
-    /// the merged cleanup in flight (#4461) and the release lookups (#4478). Every fixture that
+    /// the merged cleanup in flight (#4461) and the release lookups (#4478) and the release starts (#4454). Every fixture that
     /// owns a driver calls this before its database is removed or its driver replaced (#4682), so
     /// a new thread that holds a connection has to be waited for here, and each fixture waits
     /// for it too. Takes no result, so it doesn't move the queue on.
@@ -448,6 +452,7 @@ impl QueueDriver {
     pub(super) fn wait_for_threads(&self) {
         self.merged_cleanups.wait_for_running();
         self.release_lookups.wait_for_running();
+        self.release_starts.wait_for_running();
     }
 
     /// Whether the thread of the merged cleanup in flight has ended, or `None` when none runs. For

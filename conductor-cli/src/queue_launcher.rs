@@ -3,7 +3,7 @@
 //! same `workflow launch-detached` path `conductor_run_workflow` uses, so they keep going when
 //! the runner stops.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
@@ -27,6 +27,7 @@ use conductor_core::workflow::{
     create_pending_run, load_def_for_run, ConductorWorkflowRun, UsageAdmission,
     WorkflowExecStandalone,
 };
+use conductor_core::worktree::Worktree;
 
 use crate::background::LaunchSpec;
 
@@ -214,26 +215,15 @@ impl QueueLauncher for CliQueueLauncher {
             })
             .unwrap_or_else(|| branch_suites::NO_GOOD_COMMIT.to_string());
         let inputs = [("since".to_string(), since.clone())].into_iter().collect();
-        let spec = LaunchSpec::Run {
-            workflow_name: branch_suites::WORKFLOW.to_string(),
-            worktree_id: Some(worktree.id.clone()),
-            working_dir: worktree.path.clone(),
-            repo_path: repo.local_path.clone(),
-            ticket_id: None,
-            repo_id: Some(repo.id.clone()),
+        let run_id = launch_run(
+            conn,
+            repo,
+            &worktree,
+            branch_suites::WORKFLOW,
             inputs,
-            dry_run: false,
-            target_label: Some(format!("{} {}", repo.slug, request.base)),
-            db_path: conductor_core::db::connection_db_path(conn),
-            usage_admission: None,
-        };
-        let launched = crate::background::launch::launch(&spec)
-            .map_err(|e| ConductorError::Workflow(format!("{e:#}")))?;
-        Ok(BranchSuitesStart {
-            run_id: launched.run_id,
-            sha,
-            since,
-        })
+            format!("{} {}", repo.slug, request.base),
+        )?;
+        Ok(BranchSuitesStart { run_id, sha, since })
     }
 
     /// Start a queued release (#4454): usage admission first, then the worktree
@@ -255,25 +245,44 @@ impl QueueLauncher for CliQueueLauncher {
         let inputs = [("version".to_string(), request.version.to_string())]
             .into_iter()
             .collect();
-        let spec = LaunchSpec::Run {
-            workflow_name: release_wait::RELEASE_WORKFLOW.to_string(),
-            worktree_id: Some(worktree.id.clone()),
-            working_dir: worktree.path.clone(),
-            repo_path: repo.local_path.clone(),
-            ticket_id: None,
-            repo_id: Some(repo.id.clone()),
+        let run_id = launch_run(
+            conn,
+            repo,
+            &worktree,
+            release_wait::RELEASE_WORKFLOW,
             inputs,
-            dry_run: false,
-            target_label: Some(format!("{} release {}", repo.slug, request.version)),
-            db_path: conductor_core::db::connection_db_path(conn),
-            usage_admission: None,
-        };
-        let launched = crate::background::launch::launch(&spec)
-            .map_err(|e| ConductorError::Workflow(format!("{e:#}")))?;
-        Ok(ReleaseStart::Started {
-            run_id: launched.run_id,
-        })
+            format!("{} release {}", repo.slug, request.version),
+        )?;
+        Ok(ReleaseStart::Started { run_id })
     }
+}
+
+/// Start `workflow` in `worktree` as a run outside the queue, in its own process, with no usage
+/// admission (the caller made it). Returns the run's id.
+fn launch_run(
+    conn: &Connection,
+    repo: &Repo,
+    worktree: &Worktree,
+    workflow: &str,
+    inputs: HashMap<String, String>,
+    target_label: String,
+) -> CoreResult<String> {
+    let spec = LaunchSpec::Run {
+        workflow_name: workflow.to_string(),
+        worktree_id: Some(worktree.id.clone()),
+        working_dir: worktree.path.clone(),
+        repo_path: repo.local_path.clone(),
+        ticket_id: None,
+        repo_id: Some(repo.id.clone()),
+        inputs,
+        dry_run: false,
+        target_label: Some(target_label),
+        db_path: conductor_core::db::connection_db_path(conn),
+        usage_admission: None,
+    };
+    crate::background::launch::launch(&spec)
+        .map(|launched| launched.run_id)
+        .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
 }
 
 fn launch(spec: &LaunchSpec) -> CoreResult<()> {

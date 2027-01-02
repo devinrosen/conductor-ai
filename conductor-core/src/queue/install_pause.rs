@@ -94,7 +94,8 @@ fn newer(version: &str, than: &str) -> bool {
     crate::pipeline::compare_versions(version, than) == std::cmp::Ordering::Greater
 }
 
-fn ended_badly(status: &WorkflowRunStatus) -> bool {
+/// Whether a run ended without finishing its work: failed, cancelled or stopped.
+pub(crate) fn ended_badly(status: &WorkflowRunStatus) -> bool {
     matches!(
         status,
         WorkflowRunStatus::Failed | WorkflowRunStatus::Cancelled | WorkflowRunStatus::Stopped
@@ -122,9 +123,11 @@ fn run_repo(
     };
     match repo_id {
         // A repo removed meanwhile is none.
-        Some(id) => Ok(crate::repo::RepoManager::new(conn, config)
-            .get_by_id(&id)
-            .ok()),
+        Some(id) => match crate::repo::RepoManager::new(conn, config).get_by_id(&id) {
+            Ok(repo) => Ok(Some(repo)),
+            Err(ConductorError::RepoNotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        },
         None => Ok(None),
     }
 }
@@ -201,6 +204,19 @@ pub(crate) fn watch_install_pause(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_stopped_or_cancelled_run_ended_badly() {
+        for status in [
+            WorkflowRunStatus::Failed,
+            WorkflowRunStatus::Stopped,
+            WorkflowRunStatus::Cancelled,
+        ] {
+            assert!(ended_badly(&status), "{status:?}");
+        }
+        assert!(!ended_badly(&WorkflowRunStatus::Completed));
+        assert!(!ended_badly(&WorkflowRunStatus::Running));
+    }
 
     #[test]
     fn the_same_github_repo_in_any_form_and_case_is_conductors() {

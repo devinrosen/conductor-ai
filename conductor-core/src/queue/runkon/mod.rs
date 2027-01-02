@@ -29,6 +29,7 @@ mod notices;
 pub mod passes;
 pub(crate) mod pool_store;
 mod queued_releases;
+mod release_start;
 mod release_watch;
 pub(crate) mod run_loop;
 #[cfg(test)]

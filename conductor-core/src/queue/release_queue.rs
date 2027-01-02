@@ -59,31 +59,51 @@ pub enum QueuedReleaseState {
     },
 }
 
-/// The stored state of a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The stored state of a row, with the data each state has.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowState {
     Waiting,
-    Running,
-    Failed,
+    Running {
+        run_id: String,
+    },
+    Failed {
+        run_id: Option<String>,
+        reason: String,
+    },
     /// It shipped: kept, never shown.
     Done,
 }
 
 impl RowState {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
             RowState::Waiting => "waiting",
-            RowState::Running => "running",
-            RowState::Failed => "failed",
+            RowState::Running { .. } => "running",
+            RowState::Failed { .. } => "failed",
             RowState::Done => "done",
         }
     }
 
-    fn parse(text: &str) -> Result<Self> {
-        Ok(match text {
+    /// The state stored as `state`, `run_id` and `reason`. A state that lacks the data it needs
+    /// is an error: the row is damaged.
+    fn parse(
+        id: &str,
+        state: &str,
+        run_id: Option<String>,
+        reason: Option<String>,
+    ) -> Result<Self> {
+        let damaged = |what: &str| {
+            ConductorError::Workflow(format!("queue_releases row {id} is {state} but has {what}"))
+        };
+        Ok(match state {
             "waiting" => RowState::Waiting,
-            "running" => RowState::Running,
-            "failed" => RowState::Failed,
+            "running" => RowState::Running {
+                run_id: run_id.ok_or_else(|| damaged("no run"))?,
+            },
+            "failed" => RowState::Failed {
+                run_id,
+                reason: reason.ok_or_else(|| damaged("no reason"))?,
+            },
             "done" => RowState::Done,
             other => {
                 return Err(ConductorError::Workflow(format!(
@@ -101,8 +121,6 @@ pub struct QueueReleaseRow {
     pub repo_id: String,
     pub version: String,
     pub state: RowState,
-    pub run_id: Option<String>,
-    pub reason: Option<String>,
     pub added_at: String,
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
@@ -111,18 +129,15 @@ pub struct QueueReleaseRow {
 impl QueueReleaseRow {
     /// The release as `queue status` shows it: `None` once it is done.
     pub fn shown(&self) -> Option<QueuedRelease> {
-        let state = match self.state {
+        let state = match &self.state {
             RowState::Done => return None,
             RowState::Waiting => QueuedReleaseState::Waiting,
-            RowState::Running => QueuedReleaseState::Running {
-                run_id: self.run_id.clone().unwrap_or_default(),
+            RowState::Running { run_id } => QueuedReleaseState::Running {
+                run_id: run_id.clone(),
             },
-            RowState::Failed => QueuedReleaseState::Failed {
-                run_id: self.run_id.clone(),
-                reason: self
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "it failed".to_string()),
+            RowState::Failed { run_id, reason } => QueuedReleaseState::Failed {
+                run_id: run_id.clone(),
+                reason: reason.clone(),
             },
         };
         Some(QueuedRelease {
@@ -136,26 +151,30 @@ impl QueueReleaseRow {
 const ROW_COLUMNS: &str =
     "id, repo_id, version, state, run_id, reason, added_at, started_at, ended_at";
 
-fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(QueueReleaseRow, String)> {
+/// The columns of a row as stored, before the state is checked.
+type RawRow = (QueueReleaseRow, String, Option<String>, Option<String>);
+
+fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
     Ok((
         QueueReleaseRow {
             id: r.get(0)?,
             repo_id: r.get(1)?,
             version: r.get(2)?,
             state: RowState::Waiting,
-            run_id: r.get(4)?,
-            reason: r.get(5)?,
             added_at: r.get(6)?,
             started_at: r.get(7)?,
             ended_at: r.get(8)?,
         },
         r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
     ))
 }
 
-fn with_state((row, state): (QueueReleaseRow, String)) -> Result<QueueReleaseRow> {
+/// Check the stored state once, when the row is read.
+fn with_state((row, state, run_id, reason): RawRow) -> Result<QueueReleaseRow> {
     Ok(QueueReleaseRow {
-        state: RowState::parse(&state)?,
+        state: RowState::parse(&row.id, &state, run_id, reason)?,
         ..row
     })
 }
@@ -333,7 +352,7 @@ pub fn queue_release(
         )));
     }
     let queued = find_queued(conn, &repo.id, version)?;
-    match queued.as_ref().map(|r| r.state) {
+    match queued.as_ref().map(|r| &r.state) {
         Some(RowState::Done) => {
             return Err(refused(format!(
                 "release {} {version} has shipped already",
@@ -450,7 +469,10 @@ pub fn unqueue_release(
     Ok(ReleaseUnqueued {
         repo: repo.slug,
         version: version.to_string(),
-        running: row.run_id.filter(|_| row.state == RowState::Running),
+        running: match row.state {
+            RowState::Running { run_id } => Some(run_id),
+            _ => None,
+        },
     })
 }
 
@@ -656,10 +678,17 @@ pub fn prepare_release_worktree(
     let name = worktree_name(version);
     let branch = format!("{RELEASE_PREFIX}{version}");
     let manager = WorktreeManager::new(conn, config);
-    let existing = manager
-        .get_by_slug(&repo.id, &name)
-        .ok()
-        .filter(|wt| matches!(wt.status, WorktreeStatus::Active) && Path::new(&wt.path).exists());
+    let existing = match manager.get_by_slug(&repo.id, &name) {
+        Ok(wt) => Some(wt),
+        Err(ConductorError::WorktreeNotFound { .. }) => None,
+        Err(e) => {
+            return Err(ConductorError::Workflow(format!(
+                "looking up the worktree {name} of {}: {e}",
+                repo.slug
+            )))
+        }
+    }
+    .filter(|wt| matches!(wt.status, WorktreeStatus::Active) && Path::new(&wt.path).exists());
     let worktree = match existing {
         Some(wt) => wt,
         None => {

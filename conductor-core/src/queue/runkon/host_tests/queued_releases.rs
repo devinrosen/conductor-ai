@@ -352,7 +352,11 @@ fn removing_a_failed_release_and_adding_it_again_starts_a_new_run() {
     let first = f.release_run();
     f.fail_step(&first, "merge", "boom", 0);
     f.poll();
-    assert_eq!(f.row_state(VERSION), RowState::Failed);
+    assert!(
+        matches!(f.row_state(VERSION), RowState::Failed { .. }),
+        "{:?}",
+        f.row_state(VERSION)
+    );
 
     f.unqueue_release(VERSION);
     f.queue_release(VERSION);
