@@ -14,7 +14,8 @@ use crate::common;
 #[cfg(unix)]
 use common::server::start_server_with;
 use common::server::{
-    fetch, fetch_with, get, start_server, start_server_with_env, status_of, Running, TIMEOUT,
+    fetch, fetch_with, get, start_server, start_server_at, start_server_with_env, status_of,
+    Running, TIMEOUT,
 };
 use common::{apply_fixed_env, conductor_cmd};
 
@@ -61,6 +62,49 @@ fn put_token(home: &Path, name: &str, token: &str) -> PathBuf {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     path
+}
+
+/// A first port that another program holds: the helper moves on to another port, and what answers
+/// there is the server of the given home, the only one that knows its token.
+#[test]
+fn the_server_helper_moves_on_from_a_taken_port() {
+    let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let taken = holder.local_addr().unwrap().port();
+    let home = tempfile::tempdir().unwrap();
+    put_token(home.path(), "web-token", "paired");
+
+    let config = "[server]\ntailscale_hosts = false\n";
+    let (_running, port) =
+        start_server_at(home.path(), config, &[], &[], Stdio::null(), Some(taken));
+
+    assert_ne!(port, taken);
+    let (status, repos) = fetch(port, "/api/repos", Some("paired"));
+    assert_eq!(status, "200", "{repos}");
+    drop(holder);
+}
+
+/// A server that exits for another reason than a taken port fails the helper at once, with what
+/// the server said.
+#[test]
+fn the_server_helper_fails_at_once_when_the_server_exits_for_another_reason() {
+    let home = tempfile::tempdir().unwrap();
+    let started = Instant::now();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        start_server_at(home.path(), "[server\n", &[], &[], Stdio::null(), None)
+    }));
+    let took = started.elapsed();
+
+    let Err(panic) = failed else {
+        panic!("the helper started a server with a config.toml that doesn't parse");
+    };
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    assert!(message.contains("conductor server run exited"), "{message}");
+    assert!(message.contains("config error"), "{message}");
+    assert!(took < Duration::from_secs(15), "took {took:?}: {message}");
 }
 
 #[test]
@@ -410,12 +454,26 @@ fn the_service_is_installed_restarted_and_removed() {
     assert_eq!(status()["installed"], false);
     assert!(run(&["uninstall"]).contains("isn't installed"));
 
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let said = run(&["install", "--port", &port.to_string()]);
+    // A port that was free a moment ago can be taken by another test's server before the
+    // service binds it: then try another one.
+    let mut tries = 0;
+    let (port, said) = loop {
+        tries += 1;
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let out = service_cmd(home.path(), &bin, &["install", "--port", &port.to_string()]);
+        if out.status.success() {
+            break (port, String::from_utf8(out.stdout).unwrap());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let taken =
+            stderr.contains("already listens on") || stderr.contains("Address already in use");
+        assert!(taken && tries < 5, "install: {out:?}");
+        let _ = service_cmd(home.path(), &bin, &["uninstall"]);
+    };
     assert!(
         said.contains(&format!("http://127.0.0.1:{port} (pid ")),
         "{said}"
