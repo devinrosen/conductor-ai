@@ -2698,7 +2698,10 @@ mod tests {
             let description = tool.description.as_deref().unwrap_or_default();
             assert!(!description.contains(gone), "{}: {description}", tool.name);
         }
-        assert!(!READ_ONLY_TOOLS.iter().chain(OTHER_TOOLS).any(|t| *t == gone));
+        assert!(!READ_ONLY_TOOLS
+            .iter()
+            .chain(OTHER_TOOLS)
+            .any(|t| *t == gone));
         let (_f, conductor) = make_test_conductor();
         let result = dispatch_tool(&conductor, gone, &empty_args(), None);
         assert_eq!(result.is_error, Some(true));

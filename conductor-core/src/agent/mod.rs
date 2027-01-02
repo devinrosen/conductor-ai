@@ -20,7 +20,9 @@ pub use log_parsing::{
 
 pub use manager::AgentManager;
 
-pub use status::{AgentRunStatus, FeedbackStatus, FeedbackType, StepStatus, DEFAULT_AGENT_ERROR_MSG};
+pub use status::{
+    AgentRunStatus, FeedbackStatus, FeedbackType, StepStatus, DEFAULT_AGENT_ERROR_MSG,
+};
 
 pub use timeline::{
     load_timeline, CommandState, CurrentCommand, ProgressCount, ProgressItem, StepTimeline,
@@ -29,8 +31,8 @@ pub use timeline::{
 
 pub use types::{
     ActiveAgentCounts, AgentCreatedIssue, AgentEvent, AgentRun, AgentRunEvent, ClaudeJsonResult,
-    CostPhase, FeedbackOption, FeedbackRequest, LogResult, PlanStep,
-    RunMetrics, TicketAgentTotals, EVENT_KIND_TOOL_ERROR, INTERACTIVE_RUNTIME, META_KEY_ERROR_TEXT,
+    CostPhase, FeedbackOption, FeedbackRequest, LogResult, PlanStep, RunMetrics, TicketAgentTotals,
+    EVENT_KIND_TOOL_ERROR, INTERACTIVE_RUNTIME, META_KEY_ERROR_TEXT,
 };
 
 #[cfg(test)]

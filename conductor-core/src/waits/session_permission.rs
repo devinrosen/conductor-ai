@@ -49,9 +49,8 @@ pub(super) fn pending_requests(
            AND a.runtime = :runtime"
     );
     type Row = (String, String, Option<String>);
-    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-    };
+    let map =
+        |r: &rusqlite::Row<'_>| -> rusqlite::Result<Row> { Ok((r.get(0)?, r.get(1)?, r.get(2)?)) };
     let runtime = crate::agent::INTERACTIVE_RUNTIME;
     let rows: Vec<Row> = match tree_root {
         None => {

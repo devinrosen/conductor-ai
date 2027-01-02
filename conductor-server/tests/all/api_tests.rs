@@ -2689,7 +2689,11 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
     let conn = server.conn();
     let config = Config::default();
     let item_source = queue::QueueItemSource::new(&config);
-    let waits = collect_waits(&conn, &[&GateSource, &item_source, &SessionPermissionSource]).unwrap();
+    let waits = collect_waits(
+        &conn,
+        &[&GateSource, &item_source, &SessionPermissionSource],
+    )
+    .unwrap();
     assert!(
         waits.iter().any(|(_, w)| matches!(w, Wait::Resource(_))),
         "{waits:?}"

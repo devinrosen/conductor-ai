@@ -1228,7 +1228,12 @@ mod tests {
     fn running_step_waiting_for_a_person_hides_the_open_command() {
         let log = format!("{TIMELINE_LOG}{PROGRESS_LOG_LINE}");
         let asked = progress_after(&log, WorkflowStepStatus::Running, |conn, id| {
-            crate::test_helpers::insert_pending_request(conn, id, "Proceed?", "2026-12-16T10:00:00Z");
+            crate::test_helpers::insert_pending_request(
+                conn,
+                id,
+                "Proceed?",
+                "2026-12-16T10:00:00Z",
+            );
         });
         let idle = progress_after(&log, WorkflowStepStatus::Running, |conn, id| {
             conn.execute(

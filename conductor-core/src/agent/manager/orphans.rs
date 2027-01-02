@@ -1550,8 +1550,12 @@ mod tests {
         let mgr = AgentManager::new(&conn);
 
         let run = mgr.create_run(Some("w1"), "needs input", None).unwrap();
-        let fb_id =
-            crate::test_helpers::insert_pending_request(&conn, &run.id, "Allow Bash?", "2027-01-01T10:00:00Z");
+        let fb_id = crate::test_helpers::insert_pending_request(
+            &conn,
+            &run.id,
+            "Allow Bash?",
+            "2027-01-01T10:00:00Z",
+        );
         conn.execute(
             "UPDATE agent_runs SET subprocess_pid = 999999999 WHERE id = :id",
             named_params! { ":id": run.id },

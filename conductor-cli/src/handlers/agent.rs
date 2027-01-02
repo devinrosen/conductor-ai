@@ -466,9 +466,12 @@ fn run_agent(
 
             // Record usage-window readings here, the one place that sees every
             // raw claude line once; the parent only sees relayed copies.
-            if let Err(e) =
-                conductor_core::usage::observe_stream_value(conn, run_id, &event, chrono::Utc::now())
-            {
+            if let Err(e) = conductor_core::usage::observe_stream_value(
+                conn,
+                run_id,
+                &event,
+                chrono::Utc::now(),
+            ) {
                 eprintln!("[conductor] Warning: could not record usage reading: {e}");
             }
 

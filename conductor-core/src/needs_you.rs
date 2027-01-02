@@ -1167,8 +1167,11 @@ mod tests {
         let got = needs_you(&conn, &config).unwrap();
 
         let item_source = QueueItemSource::new(&config);
-        let waits =
-            collect_waits(&conn, &[&GateSource, &item_source, &SessionPermissionSource]).unwrap();
+        let waits = collect_waits(
+            &conn,
+            &[&GateSource, &item_source, &SessionPermissionSource],
+        )
+        .unwrap();
         assert!(
             waits.iter().any(|(_, w)| matches!(w, Wait::Resource(_))),
             "the fixture has a resource wait: {waits:?}"
