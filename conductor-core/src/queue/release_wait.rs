@@ -77,6 +77,19 @@ pub fn run_release_version(run: &runkon_flow::types::WorkflowRun) -> Option<&str
     input("version").or_else(|| release_version(input("feature_base_branch")?))
 }
 
+/// Whether `repo`'s checkout or its cached pipeline base has a `release` workflow. One that is
+/// there but broken counts: its run reports it. Nothing is downloaded.
+pub fn repo_has_release_workflow(repo: &Repo) -> bool {
+    !matches!(
+        crate::workflow::load_def_for_validation(
+            &repo.local_path,
+            &repo.local_path,
+            RELEASE_WORKFLOW
+        ),
+        Err(runkon_flow::dsl::WorkflowLoadError::NotFound(_))
+    )
+}
+
 /// The tag a release ships with when `[release] tag` doesn't name it.
 pub const DEFAULT_TAG_TEMPLATE: &str = "v{version}";
 
@@ -221,6 +234,10 @@ pub struct QueueRelease {
     pub not_queued: Vec<String>,
     /// The `<repo>#<n>` of the items added with `--after-release` that wait for it to ship.
     pub waiting: Vec<String>,
+    /// The release as `queue add --release` queued it (#4454): the runner starts it once it is
+    /// ready. `null` when it isn't queued, and once it shipped.
+    #[serde(default)]
+    pub queued: Option<super::release_queue::QueuedRelease>,
 }
 
 /// An item's pipeline base needs a newer conductor than the runner (#3819).

@@ -10,6 +10,7 @@ mod api_tests;
 mod pools;
 mod pull_request;
 mod queue_contract;
+mod queued_releases;
 mod recap_statements;
 mod recorded_changes;
 mod releases_milestone;

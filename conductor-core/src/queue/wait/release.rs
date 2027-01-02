@@ -13,20 +13,24 @@ use super::claim_meta_report;
 use crate::config::Config;
 use crate::error::Result;
 use crate::queue::find_repo;
-use crate::queue::release_wait::{ready_key, QueueRelease};
-use crate::queue::runner::read_notes;
+use crate::queue::release_queue::worktree_name;
+use crate::queue::release_wait::{ready_key, repo_has_release_workflow, QueueRelease};
+use crate::queue::runner::{read_notes, with_queued};
 
 /// The start of the `_conductor_meta` key of the last ready key a wait reported for a release:
 /// `queue_wait_release_ready:<repo slug>:<version>`.
 const RELEASE_READY_REPORTED_KEY: &str = "queue_wait_release_ready";
+
+/// What starts a queued release that is ready (#4454): the runner, with no command.
+pub const QUEUED_START: &str = "queued: the runner starts it";
 
 /// A release ready to ship, as the wait reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadyRelease {
     /// The release, in the shape of `runner.releases` of `queue status --json`.
     pub release: QueueRelease,
-    /// The commands that start the release, when the repo has a `release` workflow. `None`
-    /// when it has none.
+    /// The commands that start the release, when the repo has a `release` workflow, or
+    /// [`QUEUED_START`] for a queued one. `None` when it has none.
     pub start: Option<String>,
 }
 
@@ -42,8 +46,7 @@ pub(super) struct Ready {
 /// issues.
 pub(super) fn ready_releases(conn: &Connection, repos: &[String]) -> Result<Vec<Ready>> {
     let notes = read_notes(conn)?;
-    Ok(notes
-        .releases
+    Ok(with_queued(conn, notes.releases)?
         .into_iter()
         .filter(|r| r.ready && !r.shipped)
         .filter(|r| repos.is_empty() || repos.contains(&r.repo))
@@ -84,16 +87,13 @@ pub(super) fn start_command(
     version: &str,
 ) -> Option<String> {
     let repo = find_repo(conn, config, slug).ok()?;
-    match crate::workflow::load_def_for_validation(&repo.local_path, &repo.local_path, "release") {
-        Err(runkon_flow::dsl::WorkflowLoadError::NotFound(_)) => None,
-        _ => {
-            let worktree = format!("chore-release-{version}");
-            Some(format!(
-                "conductor worktree create {slug} {worktree} --from release/{version}, \
-                 then conductor workflow run release {slug} {worktree}"
-            ))
-        }
-    }
+    repo_has_release_workflow(&repo).then(|| {
+        let worktree = worktree_name(version);
+        format!(
+            "conductor worktree create {slug} {worktree} --from release/{version}, \
+             then conductor workflow run release {slug} {worktree}"
+        )
+    })
 }
 
 /// The ready releases of `readies`, each with the command that starts it.
@@ -105,7 +105,11 @@ pub(super) fn with_start(
     readies
         .into_iter()
         .map(|Ready { release, .. }| {
-            let start = start_command(conn, config, &release.repo, &release.version);
+            // A queued release is started by the runner (#4454).
+            let start = match &release.queued {
+                Some(_) => Some(QUEUED_START.to_string()),
+                None => start_command(conn, config, &release.repo, &release.version),
+            };
             ReadyRelease { release, start }
         })
         .collect()

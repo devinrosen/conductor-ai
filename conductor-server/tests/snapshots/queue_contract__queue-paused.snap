@@ -3329,7 +3329,8 @@
       "paused_runs": [],
       "reason": "cutting a release",
       "since": "<time>",
-      "until": "<time>"
+      "until": "<time>",
+      "until_conductor": null
     },
     "pid": 1,
     "pool_processes": [
@@ -3358,6 +3359,7 @@
           "#4 Ticket 4",
           "#98 Not queued yet"
         ],
+        "queued": null,
         "ready": false,
         "repo": "alpha",
         "shipped": false,

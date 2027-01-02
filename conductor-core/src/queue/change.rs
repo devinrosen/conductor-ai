@@ -1050,6 +1050,8 @@ pub fn pause_queue_reporting(
         .filter(|t| !t.is_empty())
         .collect();
     let mut own = super::pause::read_own_pause(conn)?;
+    // A person's pause replaces the install pause (#4454), and doesn't end with an install.
+    own.until_conductor = None;
     let pause = if except.is_empty() {
         let paused = on_queue(conn, now)?
             .pause(&runkon_request, now)
@@ -1165,7 +1167,8 @@ pub fn restore_pause(
 /// runs `--in-flight` paused is kept.
 pub fn drop_pause_exceptions(conn: &Connection) -> Result<()> {
     let own = super::pause::read_own_pause(conn)?;
-    if own.except.is_empty() {
+    // The install pause's end goes too (#4454): the new pause is a person's.
+    if own.except.is_empty() && own.until_conductor.is_none() {
         return Ok(());
     }
     let own = super::pause::OwnPause {
@@ -1173,6 +1176,59 @@ pub fn drop_pause_exceptions(conn: &Connection) -> Result<()> {
         ..Default::default()
     };
     super::pause::write_own_pause(conn, &own)
+}
+
+/// The reason of the install pause of conductor `version` (#4454).
+pub fn install_pause_reason(version: &str) -> String {
+    format!("installing conductor {version}")
+}
+
+/// Pause the queue at `now` until conductor `version` is installed (#4454): runkon's pause with
+/// approved items still merging and no end time, and `until_conductor` in conductor's record of
+/// it. A pause in force already is left as it is, and `None` returned: a person's pause isn't
+/// replaced. Recorded in `queue_actions` as a person's, whose approval of the release's gate it
+/// follows.
+pub fn pause_for_install(
+    conn: &Connection,
+    version: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<QueuePause>> {
+    if super::pause::read_pause_at(conn, now)?.is_some() {
+        return Ok(None);
+    }
+    let request = PauseRequest {
+        reason: Some(install_pause_reason(version)),
+        for_: None,
+        let_merges_finish: true,
+        in_flight: false,
+        except: Vec::new(),
+    };
+    pause_queue_reporting(conn, &request, now)?;
+    // `since` as the store reads it back, which `read_pause_at` compares with.
+    let Some(stored) = super::pause::read_pause_at(conn, now)? else {
+        return Ok(None);
+    };
+    let mut own = super::pause::read_own_pause(conn)?;
+    own.since = Some(stored.since.clone());
+    own.until_conductor = Some(version.to_string());
+    super::pause::write_own_pause(conn, &own)?;
+    super::pause_log::record_pause(conn, super::Caller::person(), now);
+    super::pause::read_pause_at(conn, now)
+}
+
+/// End the install pause at `now` (#4454), when the pause in force is one. Returns it, `None`
+/// when no install pause is in force: a person's pause isn't ended.
+pub fn end_install_pause(conn: &Connection, now: DateTime<Utc>) -> Result<Option<QueuePause>> {
+    let in_force = super::pause::read_pause_at(conn, now)?;
+    if !in_force
+        .as_ref()
+        .is_some_and(|p| p.until_conductor.is_some())
+    {
+        return Ok(None);
+    }
+    resume_queue_reporting(conn, now)?;
+    super::pause_log::record_resume(conn, super::Caller::person(), now);
+    Ok(in_force)
 }
 
 /// End the pause. Returns the pause that was in force at `now`, `None` when there was none (an

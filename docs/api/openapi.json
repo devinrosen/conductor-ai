@@ -5569,7 +5569,14 @@
             "type": "string"
           },
           "until": {
-            "description": "When the pause ends by itself (RFC 3339), set by `--for`; `null` until `queue resume`.",
+            "description": "When the pause ends by itself (RFC 3339), set by `--for`; `null` until `queue resume`.\nNever set together with `until_conductor`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "until_conductor": {
+            "description": "The version of conductor whose install ends the pause (#4454): the pause the runner sets\nwhen a person approves the gate of a release of conductor itself, which a runner of that\nversion or later ends once it starts. `null` for every other pause. Never set together\nwith `until`.",
             "type": [
               "string",
               "null"
@@ -5694,6 +5701,17 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "queued": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuedRelease"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The release as `queue add --release` queued it (#4454): the runner starts it once it is\nready. `null` when it isn't queued, and once it shipped."
           },
           "ready": {
             "description": "Its milestone has no open issue left (for a repo without one, every queue item for its\nbranch merged or was closed): it is ready to ship.",
@@ -6704,6 +6722,109 @@
           "runner_status",
           "in_flight",
           "watch_mode"
+        ],
+        "type": "object"
+      },
+      "QueuedRelease": {
+        "description": "A queued release as `queue status --json` and `GET /api/queue` show it, in `queued` of its\nentry of `runner.releases`. A release that isn't queued, or that shipped, has `null` there.",
+        "properties": {
+          "added_at": {
+            "description": "When it was queued (RFC 3339).",
+            "type": "string"
+          },
+          "id": {
+            "description": "Its id (a ULID), which a new `queue add --release` after a remove changes.",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/QueuedReleaseState"
+          }
+        },
+        "required": [
+          "id",
+          "added_at",
+          "state"
+        ],
+        "type": "object"
+      },
+      "QueuedReleaseState": {
+        "description": "Where a queued release is.\n\nA client must accept a `kind` it doesn't know.",
+        "discriminator": {
+          "mapping": {
+            "failed": "#/components/schemas/QueuedReleaseStateFailed",
+            "running": "#/components/schemas/QueuedReleaseStateRunning",
+            "waiting": "#/components/schemas/QueuedReleaseStateWaiting"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/QueuedReleaseStateWaiting"
+          },
+          {
+            "$ref": "#/components/schemas/QueuedReleaseStateRunning"
+          },
+          {
+            "$ref": "#/components/schemas/QueuedReleaseStateFailed"
+          }
+        ]
+      },
+      "QueuedReleaseStateFailed": {
+        "description": "It failed: its run failed or was rejected at its gate, or its worktree couldn't be used\n(then `run_id` is `null`). A person resumes the run, which the runner follows again, or\nremoves the release and adds it again for a new run.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "failed"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reason",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "QueuedReleaseStateRunning": {
+        "description": "Its `release` run goes on, or waits at its gate for a person.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "running"
+            ],
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "QueuedReleaseStateWaiting": {
+        "description": "It waits for its milestone: the runner starts it once nothing is open.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "waiting"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
         ],
         "type": "object"
       },

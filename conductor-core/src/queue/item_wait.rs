@@ -1272,6 +1272,7 @@ mod tests {
                 reason: Some("cutting 0.34.2".into()),
                 since: "2026-12-16T11:00:00Z".into(),
                 until: Some("2026-12-16T14:00:00Z".into()),
+                until_conductor: None,
                 let_merges_finish,
                 except: Vec::new(),
                 paused_runs: Vec::new(),

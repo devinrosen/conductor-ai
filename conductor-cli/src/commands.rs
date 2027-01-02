@@ -559,9 +559,10 @@ pub enum SetupCommands {
 
 #[derive(Subcommand)]
 pub enum QueueCommands {
-    /// Queue a milestone's open tickets, or the tickets given, behind what is already queued, or
-    /// with --before or --after as one block next to a queued ticket, or with --first ahead of
-    /// every ticket not yet started. Give at most one of --before, --after, --first and --last.
+    /// Queue a milestone's open tickets, or the tickets given, or with --release the release
+    /// itself. Tickets go behind what is already queued, or with --before or --after as one
+    /// block next to a queued ticket, or with --first ahead of every ticket not yet started.
+    /// Give at most one of --before, --after, --first and --last.
     /// Tickets already queued, or with a merged PR into the base, are skipped, and so are
     /// umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella
     /// explicitly is refused unless `--force`. Order matters only for items not yet started
@@ -574,7 +575,10 @@ pub enum QueueCommands {
         /// Tickets to queue (source id, `#n` or ULID), in order. A ticket conductor doesn't know
         /// yet syncs the repo's tickets first, once for all of them; one still unknown after the
         /// sync is refused, adding nothing
-        #[arg(required_unless_present = "milestone", conflicts_with = "milestone")]
+        #[arg(
+            required_unless_present_any = ["milestone", "release"],
+            conflicts_with = "milestone"
+        )]
         tickets: Vec<String>,
         /// Queue this GitHub milestone's open issues, in issue order
         #[arg(long)]
@@ -627,6 +631,26 @@ pub enum QueueCommands {
         /// --after, the tickets go at that place; that ticket must be of the same repo and base
         #[arg(long, value_name = "VERSION")]
         after_release: Option<String>,
+        /// Queue release VERSION itself instead of tickets: once its milestone has no open issue
+        /// and every queued item for release/<VERSION> merged or was closed, the runner starts
+        /// the `release` workflow in the worktree chore-release-<VERSION>, cut from the release
+        /// branch, as a run outside the queue. An existing worktree is used when it is clean and
+        /// has no commits of its own (fast-forwarded when behind); otherwise the release fails
+        /// and nothing in it is touched. Its gate is a person's. `queue status` shows it on its
+        /// `Release` line. Takes no tickets and none of --milestone, --base, --after-release,
+        /// --workflow, --before, --after, --first, --last, --force, --force-base or --no-check.
+        /// Refused, adding nothing (exit 27): a version without a branch on origin and without a
+        /// queued item, one that shipped, one queued already, and a repo without a `release`
+        /// workflow
+        #[arg(
+            long,
+            value_name = "VERSION",
+            conflicts_with_all = [
+                "tickets", "milestone", "base", "after_release", "workflow", "before", "after",
+                "first", "last", "force", "force_base", "no_check",
+            ]
+        )]
+        release: Option<String>,
     },
     /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
     /// gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are
@@ -768,11 +792,17 @@ pub enum QueueCommands {
         json: bool,
     },
     /// Remove tickets from the queue (refused while a run, gate, merge or ticket check is in
-    /// flight)
+    /// flight), or with --release a queued release
     Remove {
-        /// Tickets: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+        /// Tickets: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. With
+        /// --release, the repo's slug alone
         #[arg(required = true)]
         tickets: Vec<String>,
+        /// Unqueue the queued release VERSION of the repo given (`conductor queue remove <repo>
+        /// --release <VERSION>`). A run it started goes on. With tickets it is refused (exit 2);
+        /// a release that isn't queued is refused with exit 27
+        #[arg(long, value_name = "VERSION")]
+        release: Option<String>,
     },
     /// Remove every pending, ready, failed or waiting item (or only one repo's). Items whose
     /// run, gate, merge or ticket check is in flight are kept and listed; finished items are

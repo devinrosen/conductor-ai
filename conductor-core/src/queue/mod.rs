@@ -120,6 +120,7 @@ pub mod display;
 pub mod follow_up;
 pub(crate) mod gate_answer;
 pub mod hold;
+pub(crate) mod install_pause;
 pub(crate) mod interrupted_fix;
 pub mod item_wait;
 pub mod ops;
@@ -137,6 +138,7 @@ pub mod readiness;
 pub mod reads;
 pub mod recap;
 pub mod recheck;
+pub mod release_queue;
 pub mod release_wait;
 pub(crate) mod replaced;
 pub mod report;
@@ -177,10 +179,11 @@ pub use answer::{
 };
 pub use change::{
     add_items, add_items_at, add_items_checked, add_items_waiting, clear, clear_fixing,
-    drop_pause_exceptions, mark_fixing, move_items_to, pause_queue, pause_queue_reporting,
-    remove_item, remove_items, restore_pause, resume_queue, resume_queue_reporting, retry_item,
-    retry_item_after, retry_item_after_at, retry_item_by_id, ClearReport, FailedResume,
-    QueuePaused, QueueResumed, RetryOptions, QUEUE_PAUSE_BY,
+    drop_pause_exceptions, end_install_pause, install_pause_reason, mark_fixing, move_items_to,
+    pause_for_install, pause_queue, pause_queue_reporting, remove_item, remove_items,
+    restore_pause, resume_queue, resume_queue_reporting, retry_item, retry_item_after,
+    retry_item_after_at, retry_item_by_id, ClearReport, FailedResume, QueuePaused, QueueResumed,
+    RetryOptions, QUEUE_PAUSE_BY,
 };
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use commands::{approve_item, Approval};

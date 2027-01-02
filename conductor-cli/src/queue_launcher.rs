@@ -14,8 +14,10 @@ use conductor_core::queue::branch_build::{
     self, BaseHead, BuildRequest, PendingBuild, ThreadBuild,
 };
 use conductor_core::queue::branch_suites;
+use conductor_core::queue::release_queue::{self, ReleaseWorktree};
 use conductor_core::queue::runkon::launcher::{
-    BranchSuitesRequest, BranchSuitesStart, ResumeReason, RunResume, RunStart,
+    BranchSuitesRequest, BranchSuitesStart, ReleaseStart, ReleaseStartRequest, ResumeReason,
+    RunResume, RunStart,
 };
 use conductor_core::queue::runkon::{QueueLauncher, RunRequest};
 use conductor_core::queue::{self, release_wait, QueueItem};
@@ -231,6 +233,45 @@ impl QueueLauncher for CliQueueLauncher {
             run_id: launched.run_id,
             sha,
             since,
+        })
+    }
+
+    /// Start a queued release (#4454): usage admission first, then the worktree
+    /// `chore-release-<version>` from the release branch, never reset, and the `release` run in
+    /// its own process.
+    fn start_release(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        request: &ReleaseStartRequest<'_>,
+    ) -> CoreResult<ReleaseStart> {
+        let repo = request.repo;
+        self.admit(conn, config, release_wait::RELEASE_WORKFLOW, repo)?;
+        let worktree =
+            match release_queue::prepare_release_worktree(conn, config, repo, request.version)? {
+                ReleaseWorktree::Ready(worktree) => worktree,
+                ReleaseWorktree::Refused { reason } => return Ok(ReleaseStart::Refused { reason }),
+            };
+        let inputs = [("version".to_string(), request.version.to_string())]
+            .into_iter()
+            .collect();
+        let spec = LaunchSpec::Run {
+            workflow_name: release_wait::RELEASE_WORKFLOW.to_string(),
+            worktree_id: Some(worktree.id.clone()),
+            working_dir: worktree.path.clone(),
+            repo_path: repo.local_path.clone(),
+            ticket_id: None,
+            repo_id: Some(repo.id.clone()),
+            inputs,
+            dry_run: false,
+            target_label: Some(format!("{} release {}", repo.slug, request.version)),
+            db_path: conductor_core::db::connection_db_path(conn),
+            usage_admission: None,
+        };
+        let launched = crate::background::launch::launch(&spec)
+            .map_err(|e| ConductorError::Workflow(format!("{e:#}")))?;
+        Ok(ReleaseStart::Started {
+            run_id: launched.run_id,
         })
     }
 }

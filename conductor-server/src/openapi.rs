@@ -1276,7 +1276,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueView");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 20] = [
+        let expected: [(&str, &[&str]); 23] = [
             (
                 "QueueView",
                 &[
@@ -1316,8 +1316,30 @@ mod tests {
             ),
             (
                 "QueuePause",
-                &["reason", "since", "until", "let_merges_finish"],
+                &[
+                    "reason",
+                    "since",
+                    "until",
+                    "until_conductor",
+                    "let_merges_finish",
+                ],
             ),
+            (
+                "QueueRelease",
+                &[
+                    "repo",
+                    "version",
+                    "state",
+                    "shipped",
+                    "ready",
+                    "open_issues",
+                    "not_queued",
+                    "waiting",
+                    "queued",
+                ],
+            ),
+            ("QueuedRelease", &["id", "added_at", "state"]),
+            ("QueuedReleaseStateFailed", &["kind", "run_id", "reason"]),
             (
                 "AddRequest",
                 &[

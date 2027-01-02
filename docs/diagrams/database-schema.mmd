@@ -278,6 +278,18 @@ erDiagram
         int capacity
     }
 
+    queue_releases {
+        text id PK
+        text repo_id FK
+        text version
+        text state
+        text run_id
+        text reason
+        text added_at
+        text started_at
+        text ended_at
+    }
+
     queue_watches {
         text id PK
         text started_at
@@ -570,6 +582,7 @@ erDiagram
     repos ||--o{ tickets : "has"
     repos ||--o| milestone_syncs : "synced"
     repos ||--o| ticket_closed_reads : "closed issues read"
+    repos ||--o{ queue_releases : "queued releases"
     repos ||--o{ milestones : "has"
     repos ||--o{ features : "has"
     repos ||--o{ agent_created_issues : "has"

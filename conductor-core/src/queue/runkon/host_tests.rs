@@ -26,6 +26,7 @@ mod merges;
 mod notices;
 mod prepared_base;
 mod prepares;
+mod queued_releases;
 mod releases;
 mod resumed_runs;
 mod retries;
@@ -52,7 +53,7 @@ use runkon_queue::{
 use rusqlite::{named_params, Connection};
 
 use super::item::{AGENT_POOL, MAX_ATTEMPTS};
-use super::launcher::{BranchSuitesRequest, BranchSuitesStart};
+use super::launcher::{BranchSuitesRequest, BranchSuitesStart, ReleaseStart, ReleaseStartRequest};
 use super::mapping::RunkonItem;
 use super::*;
 use crate::config::{Config, HookConfig};
@@ -184,6 +185,12 @@ struct Fake {
     prunes: Vec<(String, HashSet<PathBuf>)>,
     /// The build each run was started or resumed with, in order.
     run_builds: Vec<(String, Option<PathBuf>)>,
+    /// Each queued release started (#4454): its version and run, in order.
+    release_starts: Vec<(String, String)>,
+    /// Why the worktree of the next queued release can't be used; `None` starts it.
+    release_refusal: Option<String>,
+    /// How often a queued release's worktree was refused.
+    release_refusals: usize,
 }
 
 /// What GitHub says of an issue by an `OWNER`, with no labels: it starts.
@@ -723,6 +730,58 @@ impl QueueLauncher for FakeLauncher {
             sha,
             since,
         })
+    }
+
+    /// A `release` run, `running`, in the worktree `chore-release-<version>`, with the version as
+    /// its input (#4454); or the refusal `release_refusal` says.
+    fn start_release(
+        &self,
+        conn: &Connection,
+        _: &Config,
+        request: &ReleaseStartRequest<'_>,
+    ) -> Result<ReleaseStart> {
+        use crate::queue::release_queue::worktree_name;
+        if self.fake().missing_workflows.contains("release") {
+            return Err(ConductorError::Workflow(
+                "Workflow 'release' not found in any of the configured workflow directories".into(),
+            ));
+        }
+        let refusal = self.fake().release_refusal.clone();
+        if let Some(reason) = refusal {
+            self.fake().release_refusals += 1;
+            return Ok(ReleaseStart::Refused { reason });
+        }
+        let name = worktree_name(request.version);
+        let worktree = format!("w-{name}");
+        let known: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM worktrees WHERE id = ?1)",
+            [&worktree],
+            |r| r.get(0),
+        )?;
+        if !known {
+            insert_test_worktree(
+                conn,
+                &worktree,
+                &request.repo.id,
+                &name,
+                &format!("/tmp/queue-host-test/{worktree}"),
+            );
+        }
+        let run = seed_workflow_run_on_worktree(
+            conn,
+            &worktree,
+            "release",
+            WorkflowRunStatus::Running,
+            None,
+            None,
+        );
+        let inputs = HashMap::from([("version".to_string(), request.version.to_string())]);
+        crate::workflow::set_workflow_run_inputs(conn, &run, &inputs)?;
+        set_started_at(conn, &run, self.now());
+        self.fake()
+            .release_starts
+            .push((request.version.to_string(), run.clone()));
+        Ok(ReleaseStart::Started { run_id: run })
     }
 
     fn branch_build_head(

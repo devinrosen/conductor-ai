@@ -8,13 +8,13 @@ The machine-wide milestone queue: what to work on, in what order
 Usage: conductor queue <COMMAND>
 
 Commands:
-  add               Queue a milestone's open tickets, or the tickets given, behind what is already queued, or with --before or --after as one block next to a queued ticket, or with --first ahead of every ticket not yet started. Give at most one of --before, --after, --first and --last. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
+  add               Queue a milestone's open tickets, or the tickets given, or with --release the release itself. Tickets go behind what is already queued, or with --before or --after as one block next to a queued ticket, or with --first ahead of every ticket not yet started. Give at most one of --before, --after, --first and --last. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
   status            Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`. `--repo` and `--base` show only some items, and `--brief` one line per unfinished item. The device suites list only the current base branches, those with an unfinished item, a run of their suites going on or starting again later, or their merges held, unless `--all` or the plain `--json` asks for every base on record
   show              Show everything about one queue item, in this order and leaving out what doesn't apply: its state with the base branch, PR and cost; what it waits for (the ready check's questions in full, the gate's prompt, run ID and step ID and whether an agent may answer it, or the blockers); why it failed (each run from the item's run down to the failed step, and that step's error); the step at work in each run from the item's run down; its newest review's verdict, commit and blocking findings; and the commands that can come next. Read only: it reads the local database, doesn't ask GitHub (blockers are as the runner last stored them) and records nothing. The text cuts the error at 4,000 characters
   wait              Block until a queue item needs a person (a gate, a failure or a sign-off), an item costs more than --cost-cap, a step takes longer than usual (slow) or stopped making progress (stalled), an agent step shows a sign of being stuck, the runner holds new starts for the usage limit, nothing is left to run, the runner is gone, a release is ready to ship, or the wait times out. Reads the database, and writes only which slow and stalled steps, which stuck signs, which usage hold and which ready releases it has reported, and the wait itself: who started it, what it covers and ignores, and when it returned
   milestone-report  Show how long a milestone took and where the time went: how long its runs were going, working and waiting, the stretches with nothing running and why, each ticket's times, and the chain of tickets that set the end. Reads only the database
   recap             Show what happened since a time: the items that merged and what their runs cost, the items that need a person now, what agents did (gate answers, approvals, retries, fixing marks and rechecks, with their notes), the other events the database keeps, and the cost and run time of the window. Reads only the database
-  remove            Remove tickets from the queue (refused while a run, gate, merge or ticket check is in flight)
+  remove            Remove tickets from the queue (refused while a run, gate, merge or ticket check is in flight), or with --release a queued release
   clear             Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate, merge or ticket check is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
   move              Move one or several tickets, as a block in the order given, before or after another in the queue, first (ahead of every ticket not yet started) or last. Give exactly one of --before, --after, --first and --last. Order matters only for items not yet started: moving a running, gated, preparing or merging item changes nothing until it is retried, and the runner's ready check still runs before any start
   approve           Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before 0.31.0). The queue runner then reruns it with the sign-off and merges the PR. A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`. On an item shown as `not-ready` (its check found the ticket not ready), it starts the item anyway, without checking it again. On a `pending` item that waits only for blockers that aren't synced tickets (their repo isn't registered, or they were never synced), it starts the item without them and prints them; a blocker added later holds it again
@@ -41,7 +41,7 @@ Options:
 ## conductor queue add
 
 ```text
-Queue a milestone's open tickets, or the tickets given, behind what is already queued, or with --before or --after as one block next to a queued ticket, or with --first ahead of every ticket not yet started. Give at most one of --before, --after, --first and --last. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
+Queue a milestone's open tickets, or the tickets given, or with --release the release itself. Tickets go behind what is already queued, or with --before or --after as one block next to a queued ticket, or with --first ahead of every ticket not yet started. Give at most one of --before, --after, --first and --last. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
 
 Usage: conductor queue add [OPTIONS] <REPO> [TICKETS]...
 
@@ -85,6 +85,9 @@ Options:
 
       --after-release <VERSION>
           Wait for release VERSION to ship before the tickets start: its PR into the default branch has merged and tag v<VERSION> is on that branch. The base (release/<milestone> with --milestone, or --base release/<version>) may not exist yet: the runner creates it from the default branch once the release ships, and the tickets start from it. Until then they are pending, and `queue status` names the release. With --before or --after, the tickets go at that place; that ticket must be of the same repo and base
+
+      --release <VERSION>
+          Queue release VERSION itself instead of tickets: once its milestone has no open issue and every queued item for release/<VERSION> merged or was closed, the runner starts the `release` workflow in the worktree chore-release-<VERSION>, cut from the release branch, as a run outside the queue. An existing worktree is used when it is clean and has no commits of its own (fast-forwarded when behind); otherwise the release fails and nothing in it is touched. Its gate is a person's. `queue status` shows it on its `Release` line. Takes no tickets and none of --milestone, --base, --after-release, --workflow, --before, --after, --first, --last, --force, --force-base or --no-check. Refused, adding nothing (exit 27): a version without a branch on origin and without a queued item, one that shipped, one queued already, and a repo without a `release` workflow
 
   -h, --help
           Print help
@@ -281,15 +284,18 @@ JSON (--json), with times in RFC 3339, costs in US dollars, lengths in milliseco
 ## conductor queue remove
 
 ```text
-Remove tickets from the queue (refused while a run, gate, merge or ticket check is in flight)
+Remove tickets from the queue (refused while a run, gate, merge or ticket check is in flight), or with --release a queued release
 
-Usage: conductor queue remove <TICKETS>...
+Usage: conductor queue remove [OPTIONS] <TICKETS>...
 
 Arguments:
   <TICKETS>...
-          Tickets: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+          Tickets: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. With --release, the repo's slug alone
 
 Options:
+      --release <VERSION>
+          Unqueue the queued release VERSION of the repo given (`conductor queue remove <repo> --release <VERSION>`). A run it started goes on. With tickets it is refused (exit 2); a release that isn't queued is refused with exit 27
+
   -h, --help
           Print help
 ```
