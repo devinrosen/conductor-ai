@@ -128,6 +128,7 @@ pub mod parking;
 pub mod pause;
 pub(crate) mod pause_log;
 pub mod person;
+pub mod pool_commands;
 pub mod pool_run;
 pub(crate) mod pool_wait;
 pub mod pools;

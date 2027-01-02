@@ -718,6 +718,90 @@ async fn the_pool_list_names_the_queue_item_of_a_holder_and_a_waiter() {
     }
 }
 
+/// A command of `queue pool run` in a run of a queue item (#4808) has, in `GET /api/pools`, the
+/// `command` that `queue pool list --json` gives it, and the item of its run.
+#[tokio::test]
+async fn the_pool_list_says_which_run_and_item_a_command_is_for() {
+    use conductor_core::queue::pool_run::{check_pool_name, Caller, PoolLine, Turn};
+    use conductor_core::queue::pools::pool_overview_json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conductor.db");
+    let conn = open_test_db_file(&path);
+    let now = Utc::now();
+    let fixture = fx::seed_at(&conn, now);
+    fx::pools_at(&conn, &fixture, now);
+    let item = fixture.item(fx::RUNNING).to_string();
+    let run = conductor_core::queue::get_item(&conn, &item).unwrap().workflow_run_id.unwrap();
+    let state = AppState::new(conn, Config::default(), path.clone(), 64);
+    let db = Db {
+        dir,
+        state,
+        item: item.clone(),
+        now,
+    };
+
+    let conn = conductor_core::db::open_database(&path).unwrap();
+    let config = Config::default();
+    let caller = Caller {
+        run_id: Some(run.clone()),
+        step: Some("implement".to_string()),
+        under: Vec::new(),
+        pid: 4242,
+        label: None,
+        worktree: None,
+    };
+    let command = ["/x/ui-test.sh", "--token", "s3cret"].map(str::to_string);
+    let pool = check_pool_name("simulator").unwrap();
+    let mut line = PoolLine::new(&conn, &config, pool, &caller, &command).unwrap();
+    assert_eq!(line.try_start(Utc::now()).unwrap(), Turn::HasPlace);
+    let id = line.holder_env();
+    let holder_of = |list: &Value| -> Value {
+        let pools = list["pools"].as_array().unwrap().iter();
+        let mut holders = pools.flat_map(|pool| pool["holders"].as_array().unwrap());
+        let found = holders.find(|h| h["holder"]["id"] == id.as_str());
+        found.cloned().unwrap_or_else(|| panic!("no holder {id}: {list}"))
+    };
+
+    let addr = db.serve(&[], None).await;
+    let list: Value = reqwest::get(format!("http://{addr}/api/pools"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let served = holder_of(&list);
+    assert_eq!(
+        served["command"],
+        json!({
+            "program": "ui-test.sh",
+            "purpose": null,
+            "run_id": run,
+            "step": "implement",
+        }),
+        "{served}"
+    );
+    assert_eq!(served["item_id"], item.as_str(), "{served}");
+    let listed = holder_of(&pool_overview_json(&conn, &config.queue, Utc::now()).unwrap());
+    assert_eq!(served["command"], listed["command"]);
+    assert_eq!(served["holder"], listed["holder"]);
+    // `item_id` is in `GET /api/pools` only.
+    assert!(listed.get("item_id").is_none(), "{listed}");
+    let shown = served.to_string();
+    for hidden in ["--token", "s3cret", "/x/"] {
+        assert!(!shown.contains(hidden), "{hidden} in {shown}");
+    }
+    // A run holder has no `command`.
+    let run_holder = list["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|pool| pool["holders"].as_array().unwrap())
+        .find(|h| h["holder"]["kind"] == "run")
+        .unwrap_or_else(|| panic!("{list}"));
+    assert!(run_holder.get("command").is_none(), "{run_holder}");
+}
+
 /// The `external` pool (#4274) is listed with its holder and its item, and has no size to set.
 #[tokio::test]
 async fn the_external_pool_is_listed_and_its_size_can_not_be_set() {

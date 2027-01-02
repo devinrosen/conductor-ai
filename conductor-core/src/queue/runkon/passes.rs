@@ -72,6 +72,7 @@ use crate::queue::follow_up::{FollowUpEvent, FollowUpHost, FollowUps, PendingChe
 use crate::queue::hold::{on_end, EndAction};
 use crate::queue::outside::drop_dead_waiters;
 use crate::queue::parking::{apply_wait_change, reached_from_roots, wait_change, WaitChange};
+use crate::queue::pool_commands::forget_gone_commands;
 use crate::queue::readiness::{
     evaluate_with, merged_own_pr, own_pr_of, prefetch_states_of, stored_done_after, waits_to_start,
 };
@@ -452,7 +453,7 @@ impl QueueDriver {
         }
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 16] = [
+        let before: [(&str, Pass); 17] = [
             ("checking the free disk space", Self::check_disk),
             (
                 "looking for merges made outside the queue",
@@ -492,6 +493,10 @@ impl QueueDriver {
             (
                 "taking runs that are gone out of line",
                 Self::drop_dead_waiters,
+            ),
+            (
+                "forgetting the commands that left the pools",
+                Self::forget_gone_commands,
             ),
             (
                 "putting the approved items in their phase",
@@ -623,6 +628,17 @@ impl QueueDriver {
         _report: &mut DriverReport,
     ) -> HostResult<()> {
         drop_dead_waiters(conn, now).map(|_| ()).map_err(host_error)
+    }
+
+    /// Delete what is known about the commands of `queue pool run` that are in no pool any more
+    /// (#4808), such as one that was killed, when no other command polls to do it.
+    fn forget_gone_commands(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        forget_gone_commands(conn, now).map(|_| ()).map_err(host_error)
     }
 
     /// Act on the base check in flight, if any, and start no other. False once there is none: a

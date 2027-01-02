@@ -453,10 +453,11 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
 fn handle_pool(command: PoolCommands, conn: &Connection, config: &Config) -> Result<()> {
     let text = match command {
         PoolCommands::List { json } => {
-            let overview = queue::pools::pool_overview(conn, &config.queue, Utc::now())?;
             if json {
+                let overview = queue::pools::pool_overview_json(conn, &config.queue, Utc::now())?;
                 serde_json::to_string_pretty(&overview)?
             } else {
+                let overview = queue::pools::pool_overview(conn, &config.queue, Utc::now())?;
                 crate::queue_host::render_overview(&overview)
             }
         }

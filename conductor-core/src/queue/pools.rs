@@ -27,6 +27,7 @@ use super::assignments::{list_assignments, places_of, resolve, Assignment, Runs}
 use super::branch_suites::BRANCH_SUITES_PRIORITY;
 use super::outside::OUTSIDE_PRIORITY;
 use super::pause::parse_length;
+use super::pool_commands::{add_commands, commands_of};
 use super::priority::{decode, stage_of, WaiterKey};
 use super::runkon::item::{compute_places, ConductorItem, AGENT_POOL, COMPUTE_POOL, EXTERNAL_POOL};
 use super::runkon::mapping::RunkonItem;
@@ -236,6 +237,21 @@ pub fn pool_overview(
         assignments: list_assignments(conn, config, now)?,
         waiter_ranks: waiter_ranks(conn, now)?,
     })
+}
+
+/// [`pool_overview`] as `conductor queue pool list --json` and the MCP tool
+/// `conductor_queue_pool_list` give it: with the `command` of each command that holds or waits
+/// ([`add_commands`]).
+pub fn pool_overview_json(
+    conn: &Connection,
+    config: &QueueConfig,
+    now: DateTime<Utc>,
+) -> Result<Value> {
+    let overview = pool_overview(conn, config, now)?;
+    let mut json = serde_json::to_value(&overview)
+        .map_err(|e| ConductorError::Workflow(format!("the pools can't be shown: {e}")))?;
+    add_commands(conn, &mut json)?;
+    Ok(json)
 }
 
 /// Where each pool waiter on `conn`'s database stands at `now` ([`WaiterRank`]). A waiter below
@@ -599,7 +615,7 @@ pub fn item_of_holder(
     seen: &mut HashMap<String, Option<String>>,
     holder: &Holder,
 ) -> Option<String> {
-    item_of_holder_by(runs, holder, |run_id| {
+    item_of_holder_by(runs, holder, None, |run_id| {
         seen.entry(run_id.to_string())
             .or_insert_with(|| {
                 root_run_id(conn, run_id)
@@ -613,21 +629,23 @@ pub fn item_of_holder(
 }
 
 /// The one holder-to-item mapping, given `root_of`, which finds the root of a run that isn't one
-/// of `runs` (`None` when it can't).
+/// of `runs` (`None` when it can't). A process belongs to the item of `command_run`, the run that
+/// started it ([`run_id`](super::pool_commands::PoolCommand::run_id)), by the rule a run has, and
+/// to none without one.
 fn item_of_holder_by(
     runs: &HashMap<String, String>,
     holder: &Holder,
+    command_run: Option<&str>,
     mut root_of: impl FnMut(&str) -> Option<String>,
 ) -> Option<String> {
-    match holder {
-        Holder::QueueItem { item_id, .. } => Some(item_id.clone()),
-        Holder::Run { run_id, .. } => runs
-            .get(run_id)
-            .or_else(|| root_of(run_id).and_then(|root| runs.get(&root)))
-            .cloned(),
-        // One started in a run names the ticket in its label only.
-        Holder::Process { .. } => None,
-    }
+    let run_id = match holder {
+        Holder::QueueItem { item_id, .. } => return Some(item_id.clone()),
+        Holder::Run { run_id, .. } => run_id.as_str(),
+        Holder::Process { .. } => command_run?,
+    };
+    runs.get(run_id)
+        .or_else(|| root_of(run_id).and_then(|root| runs.get(&root)))
+        .cloned()
 }
 
 /// Puts `item_id` on each holder and waiter of the pool list `list` (`GET /api/pools`'s JSON)
@@ -638,7 +656,8 @@ pub fn add_item_ids(conn: &Connection, list: &mut Value) -> Result<()> {
 }
 
 /// [`add_item_ids`] given the live queue `items`. The roots of the runs among the holders and
-/// waiters are read in one query.
+/// waiters, and of the runs that started the commands among them ([`commands_of`]), are read in
+/// one query.
 pub fn add_item_ids_with(conn: &Connection, items: &[QueueItem], list: &mut Value) -> Result<()> {
     let runs = runs_of_items(items);
     let Some(pools) = list.get_mut("pools").and_then(Value::as_array_mut) else {
@@ -665,14 +684,30 @@ pub fn add_item_ids_with(conn: &Connection, items: &[QueueItem], list: &mut Valu
             }
         }
     }
-    let outside: Vec<&str> = holders
+    let process_ids: Vec<&str> = holders
+        .iter()
+        .flatten()
+        .filter(|holder| holder.is_process())
+        .map(Holder::id)
+        .collect();
+    let commands = commands_of(conn, &process_ids)?;
+    let command_run = |holder: &Holder| -> Option<String> {
+        match holder {
+            Holder::Process { id, .. } => commands.get(id)?.run_id.clone(),
+            _ => None,
+        }
+    };
+    let outside: Vec<String> = holders
         .iter()
         .flatten()
         .filter_map(|holder| match holder {
-            Holder::Run { run_id, .. } if !runs.contains_key(run_id) => Some(run_id.as_str()),
-            _ => None,
+            Holder::Run { run_id, .. } => Some(run_id.clone()),
+            Holder::Process { .. } => command_run(holder),
+            Holder::QueueItem { .. } => None,
         })
+        .filter(|run_id| !runs.contains_key(run_id))
         .collect();
+    let outside: Vec<&str> = outside.iter().map(String::as_str).collect();
     let roots: HashMap<String, String> = ancestors_of_many(conn, &outside)?
         .into_iter()
         .map(|(run_id, up)| {
@@ -689,7 +724,10 @@ pub fn add_item_ids_with(conn: &Connection, items: &[QueueItem], list: &mut Valu
             for entry in entries {
                 let holder = holders.next().flatten();
                 let item = holder.and_then(|h| {
-                    item_of_holder_by(&runs, &h, |run_id| roots.get(run_id).cloned())
+                    let started_in = command_run(&h);
+                    item_of_holder_by(&runs, &h, started_in.as_deref(), |run_id| {
+                        roots.get(run_id).cloned()
+                    })
                 });
                 if let (Some(item), Some(fields)) = (item, entry.as_object_mut()) {
                     fields.insert("item_id".to_string(), Value::String(item));

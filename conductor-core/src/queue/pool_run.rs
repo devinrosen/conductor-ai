@@ -25,6 +25,7 @@ use rusqlite::Connection;
 
 use super::outside::{reap_unserved, OUTSIDE_PRIORITY};
 use super::pause::{parse_length, LengthError};
+use super::pool_commands::{self, PoolCommand};
 use super::pools::{
     describe_holder, limit_of, open_pools_of, queue_items_of_runs, run_label, ticket_name,
     HolderView,
@@ -162,6 +163,8 @@ pub struct PoolLine<'c> {
     store: RunPoolStore,
     pool: PoolKey,
     holder: Holder,
+    /// What the pool list's `command` says of it, kept by the holder's ID while it asks.
+    command: PoolCommand,
     priority: i64,
     /// The caller's run and the runs above it, the root last. Empty outside a run.
     tree: Vec<String>,
@@ -188,12 +191,21 @@ impl<'c> PoolLine<'c> {
             None => Vec::new(),
         };
         let label = label(conn, config, &tree, caller, command);
+        // An unknown run counts as none, as for the label and the place in line.
+        let in_run = !tree.is_empty();
+        let command = PoolCommand {
+            program: shown_command(command),
+            purpose: caller.label.clone(),
+            run_id: caller.run_id.clone().filter(|_| in_run),
+            step: caller.step.clone().filter(|_| in_run),
+        };
         Ok(Self {
             conn,
             config,
             store: RunPoolStore::open(&db, &config.queue)?,
             pool,
             holder: Holder::process(crate::new_id(), label),
+            command,
             priority: priority(conn, config, &tree)?,
             tree,
             under: caller.under.clone(),
@@ -251,12 +263,28 @@ impl<'c> PoolLine<'c> {
     /// Take a place, or a place in line. True when it has a place.
     fn ask(&mut self, now: DateTime<Utc>, settled: bool) -> Result<bool> {
         self.asked = true;
+        // Before the first place in line, so that the pool list never shows it without.
+        pool_commands::record(self.conn, self.holder.id(), &self.command, now)?;
         self.place = self.acquire(now)?;
         // The places of processes that were killed may be all that is in the way.
         if self.place.is_none() && reap_unserved(self.conn, self.config, now, settled)? {
             self.place = self.acquire(now)?;
         }
+        self.forget_gone_commands(now);
         Ok(self.place.is_some())
+    }
+
+    /// Delete the rows of the commands that left the pools without a word, killed. A failure
+    /// doesn't stop this one: the runner and the next command try again.
+    fn forget_gone_commands(&self, now: DateTime<Utc>) {
+        let forgotten = self
+            .store
+            .status(now)
+            .map_err(ConductorError::from)
+            .and_then(|statuses| pool_commands::forget_gone(self.conn, &statuses, now));
+        if let Err(e) = forgotten {
+            tracing::warn!("forgetting the commands that left the pools failed: {e}");
+        }
     }
 
     fn acquire(&self, now: DateTime<Utc>) -> Result<Option<Place>> {
@@ -305,6 +333,7 @@ impl<'c> PoolLine<'c> {
             self.place = None;
         }
         self.store.cancel_wait(&self.pool, &self.holder)?;
+        pool_commands::forget(self.conn, self.holder.id())?;
         self.asked = false;
         Ok(())
     }

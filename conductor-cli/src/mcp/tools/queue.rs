@@ -311,7 +311,7 @@ fn queue_recap_at(
 /// The queue's pools and which workflows use them (#4038, #4086). Same JSON as `conductor queue pool list --json`.
 pub(super) fn tool_queue_pool_list(conductor: &Conductor) -> CallToolResult {
     let now = chrono::Utc::now();
-    json_reply(pools::pool_overview(
+    json_reply(pools::pool_overview_json(
         &conductor.conn,
         &conductor.config.queue,
         now,
@@ -953,6 +953,53 @@ mod tests {
 
         let set = tool_queue_pool_set(&c, &args(json!({"pool": "check", "capacity": 2})));
         assert!(json(&set).get("usage").is_none());
+    }
+
+    /// `conductor_queue_pool_list` gives a command's `command` (#4808) as conductor-core's list
+    /// does, which `queue pool list --json` prints.
+    #[test]
+    fn the_pool_list_gives_a_commands_command_as_the_core_list_does() {
+        use conductor_core::queue::pool_run::{check_pool_name, Caller, PoolLine, Turn};
+
+        let (_f, c) = with_pools();
+        let caller = Caller {
+            run_id: None,
+            step: None,
+            under: Vec::new(),
+            pid: 4242,
+            label: Some("Test the parser".to_string()),
+            worktree: None,
+        };
+        let command = ["/x/ui-test.sh", "--token", "s3cret"].map(str::to_string);
+        let pool = check_pool_name("simulator").unwrap();
+        let mut line = PoolLine::new(&c.conn, &c.config, pool, &caller, &command).unwrap();
+        assert_eq!(line.try_start(chrono::Utc::now()).unwrap(), Turn::HasPlace);
+        let id = line.holder_env();
+        let holder_of = |list: &Value| -> Value {
+            let pools = list["pools"].as_array().unwrap().iter();
+            let mut holders = pools.flat_map(|pool| pool["holders"].as_array().unwrap());
+            let found = holders.find(|h| h["holder"]["id"] == id.as_str());
+            found.cloned().unwrap_or_else(|| panic!("no holder {id}: {list}"))
+        };
+
+        let tool: Value = serde_json::from_str(&text(&tool_queue_pool_list(&c))).unwrap();
+        let core = pools::pool_overview_json(&c.conn, &c.config.queue, chrono::Utc::now());
+        let (tool, core) = (holder_of(&tool), holder_of(&core.unwrap()));
+        assert_eq!(
+            tool["command"],
+            json!({
+                "program": "ui-test.sh",
+                "purpose": "Test the parser",
+                "run_id": null,
+                "step": null,
+            })
+        );
+        assert_eq!(tool["command"], core["command"]);
+        // Other holders have none.
+        let list: Value = serde_json::from_str(&text(&tool_queue_pool_list(&c))).unwrap();
+        let agent = &list["pools"].as_array().unwrap()[0];
+        assert_eq!(agent["holders"][0]["holder"]["kind"], "run", "{agent}");
+        assert!(agent["holders"][0].get("command").is_none(), "{agent}");
     }
 
     #[test]
