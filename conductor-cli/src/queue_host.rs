@@ -1089,7 +1089,9 @@ fn wait_for_exit(
     limit: Duration,
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> anyhow::Result<Option<RunnerStatus>> {
-    Ok(runner::wait_for_runner_exit(conn, pid, limit, CLAIM_POLL, clock)?)
+    Ok(runner::wait_for_runner_exit(
+        conn, pid, limit, CLAIM_POLL, clock,
+    )?)
 }
 
 /// The process ID of a runner that died without giving its lease up, and how many seconds that
@@ -1315,7 +1317,8 @@ mod tests {
 
     impl ServiceManager for FakeAgent {
         fn definition_path(&self) -> std::path::PathBuf {
-            self.db.with_file_name("com.devinrosen.conductor-queue.plist")
+            self.db
+                .with_file_name("com.devinrosen.conductor-queue.plist")
         }
         fn installed(&self) -> CoreResult<Option<Installed>> {
             Ok(Some(Installed::default()))
@@ -1409,7 +1412,13 @@ mod tests {
         let config = Config::default();
         let outcome = start_runner_with(&conn, &config, &exe, None, Duration::ZERO, &t0).unwrap();
         assert!(
-            matches!(outcome, StartOutcome::NoClaim { by_agent: false, .. }),
+            matches!(
+                outcome,
+                StartOutcome::NoClaim {
+                    by_agent: false,
+                    ..
+                }
+            ),
             "{outcome:?}"
         );
         let deadline = Instant::now() + Duration::from_secs(30);

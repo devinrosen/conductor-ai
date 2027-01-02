@@ -1090,7 +1090,9 @@ fn an_edited_runner_plist_isnt_conductors() {
         .unwrap()
         .insert("GH_TOKEN".into(), "s3cret".into());
     let mut xml = Vec::new();
-    ::plist::Value::Dictionary(job).to_writer_xml(&mut xml).unwrap();
+    ::plist::Value::Dictionary(job)
+        .to_writer_xml(&mut xml)
+        .unwrap();
     let read = plist::parse(&xml, Job::QueueRunner);
     assert!(!read.by_conductor, "{read:?}");
     assert_eq!(read.left_out, ["GH_TOKEN"]);
@@ -1236,7 +1238,9 @@ fn a_runner_started_without_the_agent_isnt_the_agents() {
     let detached = record(ProcessKind::QueueRunner, 4711, None);
     let server = record(ProcessKind::Server, 4712, None);
 
-    let status = service.status(&[detached.clone(), server.clone()], &[]).unwrap();
+    let status = service
+        .status(&[detached.clone(), server.clone()], &[])
+        .unwrap();
     assert!(!status.running && status.pid.is_none(), "{status:?}");
     assert_eq!(status.other_runner, Some(4711));
     assert_eq!(status.build, None);

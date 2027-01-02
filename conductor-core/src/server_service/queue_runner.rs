@@ -135,7 +135,9 @@ impl QueueRunnerService {
             state = RunState::default();
         }
         let is_agents = |r: &ProcessRecord| state.pid.is_some_and(|pid| runs_in(r, pid));
-        let mut runners = runners.iter().filter(|r| r.kind == ProcessKind::QueueRunner);
+        let mut runners = runners
+            .iter()
+            .filter(|r| r.kind == ProcessKind::QueueRunner);
         let record = runners.clone().find(|r| is_agents(r));
         let other_runner = runners.find(|r| !is_agents(r)).map(|r| r.pid);
         let stale = record.and_then(|r| stale.iter().find(|s| s.record.pid == r.pid));
@@ -317,5 +319,9 @@ pub fn system_runner_agent() -> Option<QueueRunnerService> {
         return None;
     }
     let home = dirs::home_dir()?;
-    Some(QueueRunnerService::new(Box::new(manager), crate::config::conductor_dir(), &home))
+    Some(QueueRunnerService::new(
+        Box::new(manager),
+        crate::config::conductor_dir(),
+        &home,
+    ))
 }

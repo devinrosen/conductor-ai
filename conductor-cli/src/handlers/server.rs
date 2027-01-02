@@ -53,7 +53,10 @@ pub fn handle_server(command: ServerCommands) -> Result<()> {
 
 /// The service of this system, for the `conductor server` command `command`.
 fn service(command: &str) -> Result<Service> {
-    Ok(Service::new(system_manager(Job::Server, command)?, conductor_dir()))
+    Ok(Service::new(
+        system_manager(Job::Server, command)?,
+        conductor_dir(),
+    ))
 }
 
 fn install(options: InstallOptions) -> Result<()> {

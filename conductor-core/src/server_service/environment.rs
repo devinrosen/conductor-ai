@@ -424,7 +424,9 @@ pub(super) mod tests {
         assert!(warnings[0].contains("token file"), "{warnings:?}");
         // Blank counts as unset.
         let blank = caller(home.path(), &[("CONDUCTOR_SERVER_TOKEN", " ")]);
-        assert!(blank.warnings_for_unstored_variables(Job::Server).is_empty());
+        assert!(blank
+            .warnings_for_unstored_variables(Job::Server)
+            .is_empty());
     }
 
     #[test]
