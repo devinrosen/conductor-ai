@@ -12,8 +12,8 @@
 //! `y` is a maximum, not a promise: conditional repeats may never run. A step that can run
 //! only once gets no entry. Every run, child runs included, is labelled from its own
 //! `definition_snapshot` and its own rows, so a child workflow is counted separately from
-//! its caller. The TUI, the server, `conductor workflow wait` and the MCP tools all read
-//! labels from here so they agree.
+//! its caller. The server, `conductor workflow wait` and the MCP tools all read labels from
+//! here so they agree.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -310,30 +310,6 @@ pub fn step_attempts_or_empty(
     })
 }
 
-/// Attempt labels for every step row of `run_id`, keyed by step id.
-pub fn step_attempts_for_run(
-    conn: &Connection,
-    run_id: &str,
-) -> Result<HashMap<String, StepAttempt>> {
-    let Some(def) = load_run_definition(conn, run_id)? else {
-        return Ok(HashMap::new());
-    };
-    let steps = crate::workflow::get_workflow_steps(conn, run_id)?;
-    Ok(compute_step_attempts(&def, &steps))
-}
-
-/// [`step_attempts_for_run`] with the failure policy of [`step_attempts_or_empty`]: logs a
-/// warning naming the run and returns no labels.
-pub fn step_attempts_for_run_or_empty(
-    conn: &Connection,
-    run_id: &str,
-) -> HashMap<String, StepAttempt> {
-    step_attempts_for_run(conn, run_id).unwrap_or_else(|e| {
-        tracing::warn!("run {run_id}: step attempt labels failed: {e}");
-        HashMap::new()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,8 +544,14 @@ workflow parent {
         .unwrap();
     }
 
+    /// The labels of every step row of `run_id`, read back from the database.
+    fn attempts_of_run(conn: &Connection, run_id: &str) -> HashMap<String, StepAttempt> {
+        let steps = crate::workflow::get_workflow_steps(conn, run_id).unwrap();
+        step_attempts_for_steps(conn, run_id, &steps).unwrap()
+    }
+
     #[test]
-    fn step_attempts_for_run_reads_each_runs_own_snapshot() {
+    fn step_attempts_read_each_runs_own_snapshot() {
         let conn = crate::test_helpers::create_test_conn();
         let parent_def = r#"
 workflow parent {
@@ -598,9 +580,9 @@ workflow parent {
             insert_step(&conn, id, "child", name, pos);
         }
 
-        let pm = step_attempts_for_run(&conn, "parent").unwrap();
+        let pm = attempts_of_run(&conn, "parent");
         assert!(pm.is_empty());
-        let cm = step_attempts_for_run(&conn, "child").unwrap();
+        let cm = attempts_of_run(&conn, "child");
         assert_eq!(short(&cm, "cv1").as_deref(), Some("1/3"));
         assert_eq!(short(&cm, "cv2").as_deref(), Some("2/3"));
         assert_eq!(short(&cm, "cf1").as_deref(), Some("1/2"));
@@ -614,9 +596,9 @@ workflow parent {
         insert_step(&conn, "a", "none", "verify", 0);
         insert_step(&conn, "b", "none", "verify", 1);
         insert_step(&conn, "c", "bad", "verify", 0);
-        assert!(step_attempts_for_run(&conn, "none").unwrap().is_empty());
-        assert!(step_attempts_for_run(&conn, "bad").unwrap().is_empty());
-        assert!(step_attempts_for_run(&conn, "missing").unwrap().is_empty());
+        assert!(attempts_of_run(&conn, "none").is_empty());
+        assert!(attempts_of_run(&conn, "bad").is_empty());
+        assert!(attempts_of_run(&conn, "missing").is_empty());
     }
 
     #[test]

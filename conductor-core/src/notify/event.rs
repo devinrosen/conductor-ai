@@ -2,7 +2,7 @@ use runkon_notify::{Event, Severity};
 
 use crate::error::{ConductorError, Result};
 
-use super::catalog::{self, EVENTS};
+use super::catalog;
 use super::{anomalies, gates, runs};
 
 /// Build a synthetic test [`Event`] for the given concrete event name.
@@ -393,20 +393,4 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
     // Builders stamp Utc::now(); honor the injected clock.
     ev.fields.insert("timestamp".into(), now);
     Ok(ev)
-}
-
-/// Build a synthetic test event that will pass through a hook with the given `on` pattern.
-///
-/// Picks the first concrete event name that the pattern matches, falling back to
-/// `workflow_run.completed` for `"*"` or any unrecognized pattern.
-pub fn build_synthetic_for_pattern(pattern: &str, now: impl Into<String>) -> Event {
-    let now = now.into();
-    for spec in EVENTS {
-        if runkon_notify::hooks::on_pattern_matches(pattern, spec.name) {
-            return build_synthetic_event(spec.name, &now)
-                .expect("every EVENTS entry must match a build_synthetic_event() arm");
-        }
-    }
-    build_synthetic_event("workflow_run.completed", now)
-        .expect("workflow_run.completed is always a valid event name")
 }

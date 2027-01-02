@@ -228,11 +228,6 @@ pub fn list_live() -> Vec<ProcessRecord> {
     out
 }
 
-/// An API server that runs on this conductor home, if there is one.
-pub fn running_server() -> Option<ProcessRecord> {
-    list_live().into_iter().find(ProcessRecord::is_server)
-}
-
 fn parse_started_at(s: &str) -> Option<SystemTime> {
     chrono::DateTime::parse_from_rfc3339(s)
         .ok()
@@ -868,17 +863,18 @@ mod tests {
     }
 
     #[test]
-    fn running_server_is_a_live_server_and_no_other_process() {
+    fn only_a_server_record_is_a_server() {
         let _lock = SELF_RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pid = std::process::id();
+        let own = || list_live().into_iter().find(|r| r.pid == pid).unwrap();
         let tui = register(ProcessKind::Tui).unwrap();
-        assert!(running_server().is_none());
+        assert!(!own().is_server());
         drop(tui);
         for kind in [ProcessKind::Server, ProcessKind::Web] {
             let server = register(kind).unwrap();
-            assert_eq!(running_server().map(|r| r.pid), Some(std::process::id()));
+            assert!(own().is_server(), "{kind}");
             drop(server);
         }
-        assert!(running_server().is_none());
     }
 
     #[test]

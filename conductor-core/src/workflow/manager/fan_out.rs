@@ -2,7 +2,7 @@ use chrono::Utc;
 use rusqlite::{named_params, Connection};
 
 use super::helpers::execute_sql;
-use crate::db::{query_collect, sql_placeholders, with_in_clause};
+use crate::db::{query_collect, with_in_clause};
 use crate::error::{ConductorError, Result};
 use runkon_flow::types::FanOutItemRow;
 
@@ -88,35 +88,6 @@ pub fn get_fan_out_items(
     }
     let rows = stmt.query_map(params.as_slice(), fan_out_item_from_row)?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-}
-
-pub fn get_fan_out_items_for_steps(
-    conn: &Connection,
-    step_run_ids: &[&str],
-) -> Result<std::collections::HashMap<String, Vec<FanOutItemRow>>> {
-    if step_run_ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-    let sql = format!(
-        "SELECT id, step_run_id, item_type, item_id, item_ref, child_run_id, \
-             status, dispatched_at, completed_at, context \
-             FROM workflow_run_step_fan_out_items \
-             WHERE step_run_id IN ({}) \
-             ORDER BY step_run_id, id ASC",
-        sql_placeholders(step_run_ids.len())
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        rusqlite::params_from_iter(step_run_ids.iter()),
-        fan_out_item_from_row,
-    )?;
-    let mut map: std::collections::HashMap<String, Vec<FanOutItemRow>> =
-        std::collections::HashMap::new();
-    for row in rows {
-        let item = row?;
-        map.entry(item.step_run_id.clone()).or_default().push(item);
-    }
-    Ok(map)
 }
 
 pub fn get_existing_fan_out_item_ids(conn: &Connection, step_run_id: &str) -> Result<Vec<String>> {

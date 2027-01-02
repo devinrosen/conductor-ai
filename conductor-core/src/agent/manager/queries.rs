@@ -190,20 +190,6 @@ impl<'a> AgentManager<'a> {
 
     // ── Parent/child run tree queries ─────────────────────────────────
 
-    /// List direct child runs of a parent run (newest first).
-    pub fn list_child_runs(&self, parent_run_id: &str) -> Result<Vec<AgentRun>> {
-        let mut runs = query_collect(
-            self.conn,
-            &format!(
-                "{AGENT_RUN_SELECT} WHERE parent_run_id = :parent_run_id ORDER BY started_at DESC"
-            ),
-            named_params! { ":parent_run_id": parent_run_id },
-            row_to_agent_run,
-        )?;
-        self.populate_plans(&mut runs)?;
-        Ok(runs)
-    }
-
     /// List only top-level (root) runs for a worktree — runs with no parent.
     pub fn list_root_runs_for_worktree(&self, worktree_id: &str) -> Result<Vec<AgentRun>> {
         let mut runs = query_collect(
@@ -486,29 +472,6 @@ mod tests {
 
         let fetched = mgr.get_run(&child.id).unwrap().unwrap();
         assert_eq!(fetched.parent_run_id.as_deref(), Some(parent.id.as_str()));
-    }
-
-    #[test]
-    fn test_list_child_runs() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        let parent = mgr.create_run(Some("w1"), "Supervisor", None).unwrap();
-        let _child1 = mgr
-            .create_child_run(Some("w1"), "Child 1", None, &parent.id, None)
-            .unwrap();
-        let _child2 = mgr
-            .create_child_run(Some("w1"), "Child 2", None, &parent.id, None)
-            .unwrap();
-
-        // Unrelated run should not appear
-        let _other = mgr.create_run(Some("w1"), "Independent", None).unwrap();
-
-        let children = mgr.list_child_runs(&parent.id).unwrap();
-        assert_eq!(children.len(), 2);
-        assert!(children
-            .iter()
-            .all(|c| c.parent_run_id.as_deref() == Some(parent.id.as_str())));
     }
 
     #[test]

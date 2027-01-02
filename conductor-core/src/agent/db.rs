@@ -2,7 +2,6 @@ use super::status::StepStatus;
 use super::types::{
     AgentCreatedIssue, AgentRun, AgentRunEvent, FeedbackOption, FeedbackRequest, PlanStep,
 };
-use crate::error::Result;
 
 /// Shared SELECT column list for the `feedback_requests` table.
 pub(super) const FEEDBACK_SELECT: &str =
@@ -274,16 +273,6 @@ pub(super) fn row_to_plan_step(row: &rusqlite::Row) -> rusqlite::Result<PlanStep
         started_at: row.get("started_at")?,
         completed_at: row.get("completed_at")?,
     })
-}
-
-/// Convert a `rusqlite::Result<T>` into `Result<Option<T>>`, treating
-/// `QueryReturnedNoRows` as `Ok(None)`.
-pub(super) fn optional_row<T>(result: rusqlite::Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(val) => Ok(Some(val)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
 }
 
 #[cfg(test)]
@@ -634,20 +623,5 @@ mod tests {
         assert_eq!(issue.title, "Fix the bug");
         assert_eq!(issue.url, "https://github.com/org/repo/issues/42");
         assert_eq!(issue.created_at, "2025-01-01T00:00:00Z");
-    }
-
-    #[test]
-    fn optional_row_returns_none_on_no_rows() {
-        let result: rusqlite::Result<String> = Err(rusqlite::Error::QueryReturnedNoRows);
-        let opt = optional_row(result).unwrap();
-        assert!(opt.is_none());
-    }
-
-    #[test]
-    fn optional_row_propagates_other_errors() {
-        let result: rusqlite::Result<String> =
-            Err(rusqlite::Error::InvalidColumnName("bad".to_string()));
-        let opt = optional_row(result);
-        assert!(opt.is_err());
     }
 }

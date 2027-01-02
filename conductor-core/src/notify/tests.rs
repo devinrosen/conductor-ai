@@ -5,7 +5,7 @@ use runkon_notify::DedupStore;
 use super::*;
 use crate::config::{hooks_as_runkon, HookConfig, NotificationConfig, WorkflowNotificationConfig};
 use crate::notify::dedup::SqliteDedupStore;
-use crate::notify::event::{build_synthetic_event, build_synthetic_for_pattern};
+use crate::notify::event::build_synthetic_event;
 use crate::test_helpers::TestDb;
 use crate::workflow::GateType;
 
@@ -285,24 +285,6 @@ fn build_synthetic_event_unknown_returns_err() {
     let result = build_synthetic_event("bad.event", "t");
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("bad.event"));
-}
-
-#[test]
-fn build_synthetic_for_pattern_wildcard_returns_workflow_completed() {
-    let event = build_synthetic_for_pattern("*", "2024-01-01T00:00:00Z");
-    assert_eq!(event.kind, "workflow_run.completed");
-}
-
-#[test]
-fn build_synthetic_for_pattern_exact_match() {
-    let event = build_synthetic_for_pattern("gate.waiting", "2024-01-01T00:00:00Z");
-    assert_eq!(event.kind, "gate.waiting");
-}
-
-#[test]
-fn build_synthetic_for_pattern_prefix_match() {
-    let event = build_synthetic_for_pattern("agent_run.*", "2024-01-01T00:00:00Z");
-    assert_eq!(event.kind, "agent_run.completed");
 }
 
 // --- is_root field in workflow events ---
