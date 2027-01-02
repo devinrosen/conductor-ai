@@ -9655,7 +9655,7 @@ fn server_token_is_gone_with_and_without_rotate() {
         let out = conductor_cmd(home.path()).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(27), "{args:?}: {out:?}");
         assert_eq!(
-            String::from_utf8(out.stderr).unwrap(),
+            String::from_utf8(out.stderr.clone()).unwrap(),
             "Error: `conductor server token` is gone. Make a key for each device with \
              `conductor server key create <name>`.\n",
             "{args:?}"
