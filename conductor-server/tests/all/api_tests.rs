@@ -4137,7 +4137,12 @@ async fn without_a_key_a_read_is_answered_only_to_this_machine() {
             }
         }
         // From elsewhere, or through a proxy on this machine.
-        let elsewhere: [(&str, &str, &[(&str, &str)]); 5] = [
+        type Caller = (
+            &'static str,
+            &'static str,
+            &'static [(&'static str, &'static str)],
+        );
+        let elsewhere: [Caller; 5] = [
             (ANOTHER_MACHINE, LOCAL_HOST, &[]),
             (THIS_MACHINE, LISTED, &[]),
             (
