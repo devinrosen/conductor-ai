@@ -537,12 +537,13 @@ mod tests {
             [RemovalBlocker::QueueItem {
                 id: item.clone(),
                 ticket: "app#41".into(),
-                state: "failed".into(),
+                // A failed item is stored as parked, with the failure as its reason.
+                state: "parked".into(),
             }]
         );
         // Once it is finished, the worktree is free.
         crate::queue::edit_item(&f.conn, &item, |i| {
-            i.state = crate::queue::QueueState::Cancelled;
+            i.state = crate::queue::QueueState::Closed;
         })
         .unwrap();
         assert!(f.removal().blockers.is_empty());

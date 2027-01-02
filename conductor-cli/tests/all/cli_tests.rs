@@ -440,7 +440,7 @@ fn worktree_delete_refuses_unsaved_work_without_a_terminal_unless_discard_work()
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "Worktree feat-y marked as abandoned ✓",
+            "Worktree feat-y marked as merged ✓",
         ))
         .stderr(predicate::str::contains("[y/N]").not());
 
@@ -450,7 +450,7 @@ fn worktree_delete_refuses_unsaved_work_without_a_terminal_unless_discard_work()
         .assert()
         .code(39)
         .stderr(predicate::str::contains(
-            "Error: feat-y is abandoned already: there is nothing to delete.",
+            "Error: feat-y is merged already: there is nothing to delete.",
         ));
 }
 

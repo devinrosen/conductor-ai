@@ -4892,7 +4892,6 @@ async fn removed_methods_on_kept_paths_answer_405() {
     let client = reqwest::Client::new();
     for (method, path) in [
         ("POST", "/api/repos/r1/worktrees"),
-        ("DELETE", "/api/worktrees/w1"),
         ("POST", "/api/workflows/runs"),
         // The queue's routes of 0.42, whose changes have other methods now (#4148).
         ("POST", "/api/queue/pause"),

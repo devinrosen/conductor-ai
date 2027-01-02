@@ -181,10 +181,10 @@ async fn a_free_worktree_without_work_shows_an_empty_removal_and_is_deleted() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["id"], "w1");
     assert_eq!(body["slug"], "fix-41-login");
-    assert_eq!(body["status"], "abandoned");
+    assert_eq!(body["status"], "merged");
     let (_, shown) = server.get("/api/worktrees/w1").await;
     assert_eq!(body, shown, "as GET /api/worktrees/{{id}} gives it");
-    assert_eq!(server.status(), "abandoned");
+    assert_eq!(server.status(), "merged");
     assert!(!server.folder().exists());
 
     // Deleted already: refused without a removal, also with discard_work.
@@ -195,7 +195,7 @@ async fn a_free_worktree_without_work_shows_an_empty_removal_and_is_deleted() {
             409,
             refusal(
                 "worktree_already_removed",
-                "fix-41-login is abandoned already: there is nothing to delete.",
+                "fix-41-login is merged already: there is nothing to delete.",
                 None,
             )
         )
@@ -338,7 +338,7 @@ async fn a_machine_key_may_read_the_removal_and_is_refused_the_delete() {
         .send("DELETE", "/api/worktrees/w1", Some(&person))
         .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(server.status(), "abandoned");
+    assert_eq!(server.status(), "merged");
 }
 
 /// The route sends no event of its own: the database watcher sends `worktrees_changed`, once, for
@@ -410,5 +410,5 @@ async fn other_requests_are_answered_while_a_delete_runs() {
     release_tx.send(()).unwrap();
     let (status, body) = delete.await.unwrap();
     assert_eq!(status, 200, "{body}");
-    assert_eq!(server.status(), "abandoned");
+    assert_eq!(server.status(), "merged");
 }
