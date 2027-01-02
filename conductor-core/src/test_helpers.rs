@@ -968,6 +968,51 @@ pub fn make_ticket(source_id: &str, title: &str) -> TicketInput {
     }
 }
 
+/// A [`GithubDirectory`](crate::repo::GithubDirectory) that never runs `gh` (#4586): the owners
+/// and repos it is given, or, when `failing` is set, `gh`'s error.
+#[derive(Debug, Clone, Default)]
+pub struct StubGithub {
+    pub owners: crate::repo::GithubOwners,
+    pub repos: Vec<crate::github::DiscoveredRepo>,
+    /// The message of `gh`'s failure, for every call.
+    pub failing: Option<String>,
+}
+
+impl StubGithub {
+    /// A directory whose every call fails as `gh` with `message`.
+    pub fn failing(message: &str) -> Self {
+        StubGithub {
+            failing: Some(message.to_string()),
+            ..Self::default()
+        }
+    }
+
+    fn fail(&self) -> crate::error::Result<()> {
+        match &self.failing {
+            Some(message) => Err(crate::error::ConductorError::GhCli(
+                crate::error::SubprocessFailure::from_message("gh", message.clone()),
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+impl crate::repo::GithubDirectory for StubGithub {
+    fn owners(&self) -> crate::error::Result<crate::repo::GithubOwners> {
+        self.fail()?;
+        Ok(self.owners.clone())
+    }
+
+    fn repos(
+        &self,
+        _owner: Option<&str>,
+        limit: usize,
+    ) -> crate::error::Result<Vec<crate::github::DiscoveredRepo>> {
+        self.fail()?;
+        Ok(self.repos.iter().take(limit).cloned().collect())
+    }
+}
+
 /// A [`TicketFetch`](crate::tickets::TicketFetch) that never runs `gh`: GitHub sources return the
 /// tickets given for their repo (`owner/name`), or none, and the repos given as failing fail. A
 /// non-GitHub source returns none. It counts the fetches, and runs `during_fetch` inside each one

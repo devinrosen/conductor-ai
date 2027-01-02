@@ -1534,6 +1534,7 @@ agent did them, their time, their note and, for a change over the API, the serve
 | `run_cancel`, `run_pause`, `run_resume`, `run_dismiss` | The run routes `cancel`, `pause` (its reason is the note), `resume` and `dismiss` (`detail` `undo` for `undo=true`); `run_id` is the run |
 | `agent_answer` | `POST /api/worktrees/{id}/agent/feedback/{feedback_id}/respond`; `detail` is the question and its agent run. The answer isn't copied |
 | `push_device_add`, `push_device_remove` | `POST /api/push/devices` (`detail` is its environment) and `DELETE /api/push/devices/{token}`. The token is never stored |
+| `repo_add`, `repo_remove` | `POST /api/repos` (`detail` is the name and the source; recorded when the add starts) and `DELETE /api/repos/{id}` (`repo_id` is the repo, `detail` its name) |
 
 - An MCP tool records an agent.
 - The CLI records an agent when `CLAUDECODE=1` is set, as it is in a Claude Code session, and a

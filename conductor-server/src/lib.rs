@@ -22,6 +22,7 @@ pub mod push;
 pub mod queue_routes;
 pub mod reaper;
 pub(crate) mod recorded;
+pub mod repo_adds;
 pub mod routes;
 pub mod server;
 pub mod state;

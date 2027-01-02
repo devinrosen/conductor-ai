@@ -1870,7 +1870,12 @@ pub enum RepoCommands {
         /// GitHub org login, or omit to list available orgs
         owner: Option<String>,
     },
-    /// Unregister a repository
+    /// Unregister a repository, with its tickets, worktree records and runs. The folders on
+    /// disk stay.
+    ///
+    /// Refused (exit 38) while the repo has a queue item that isn't finished, or a workflow or
+    /// agent run that hasn't ended, one at a gate or paused included: let them finish or cancel
+    /// them first. Finished queue items go with the repo.
     Unregister {
         /// Repo slug
         slug: String,

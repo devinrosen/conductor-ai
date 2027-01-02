@@ -100,10 +100,14 @@ impl TestServer {
         let conn = conductor_core::db::open_database(&db_path).expect("open temp db");
         setup(&conn);
 
-        // A ticket sync never runs `gh` here.
-        let state = AppState::new(conn, config, db_path.clone(), 64).with_ticket_fetch(
-            std::sync::Arc::new(conductor_core::test_helpers::StubTicketFetch::default()),
-        );
+        // A ticket sync never runs `gh` here, and neither do the GitHub routes.
+        let state = AppState::new(conn, config, db_path.clone(), 64)
+            .with_ticket_fetch(std::sync::Arc::new(
+                conductor_core::test_helpers::StubTicketFetch::default(),
+            ))
+            .with_github(std::sync::Arc::new(
+                conductor_core::test_helpers::StubGithub::default(),
+            ));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -568,6 +572,8 @@ const REPO_KEYS: &[&str] = &[
     "created_at",
     "model",
     "allow_agent_issue_creation",
+    "has_workflows",
+    "unfinished_queue_items",
 ];
 
 const WORKTREE_KEYS: &[&str] = &[
@@ -3688,6 +3694,12 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/caller"),
     ("get", "/api/events"),
     ("get", "/api/repos"),
+    ("post", "/api/repos"),
+    ("get", "/api/repos/adding"),
+    ("get", "/api/repos/{id}/removal"),
+    ("delete", "/api/repos/{id}"),
+    ("get", "/api/github/owners"),
+    ("get", "/api/github/repos"),
     ("get", "/api/repos/{id}/worktrees"),
     ("get", "/api/worktrees/{id}"),
     ("get", "/api/queue"),
@@ -4140,10 +4152,12 @@ async fn a_machine_key_may_only_read_and_a_person_key_may_do_everything() {
 /// The app over the database file `db` behind the checks in front of every route, the key check
 /// included, as `main.rs` wires it on port 3000.
 fn checked_app_over(db: &Path, conn: Connection) -> axum::Router {
-    // A ticket sync never runs `gh` here.
-    let state = AppState::new(conn, Config::default(), db.to_path_buf(), 64).with_ticket_fetch(
-        Arc::new(conductor_core::test_helpers::StubTicketFetch::default()),
-    );
+    // A ticket sync never runs `gh` here, and neither do the GitHub routes.
+    let state = AppState::new(conn, Config::default(), db.to_path_buf(), 64)
+        .with_ticket_fetch(Arc::new(
+            conductor_core::test_helpers::StubTicketFetch::default(),
+        ))
+        .with_github(Arc::new(conductor_core::test_helpers::StubGithub::default()));
     let config = http_config(3000, &[]);
     let keys = key_check(db, None);
     let routes = runkon_routes(db, &config, &keys);
@@ -4650,11 +4664,9 @@ async fn removed_routes_answer_the_json_404() {
     let server = TestServer::spawn(seed_repo_and_worktree).await;
     let client = reqwest::Client::new();
     for (method, path) in [
-        ("DELETE", "/api/repos/r1"),
         ("PATCH", "/api/repos/r1/model"),
         ("PATCH", "/api/repos/r1/settings"),
         ("GET", "/api/github/orgs"),
-        ("GET", "/api/github/repos"),
         ("GET", "/api/repos/r1/prs"),
         ("GET", "/api/worktrees"),
         ("GET", "/api/repos/r1/worktrees/w1"),
@@ -4739,7 +4751,6 @@ async fn removed_methods_on_kept_paths_answer_405() {
     let server = TestServer::spawn(seed_repo_and_worktree).await;
     let client = reqwest::Client::new();
     for (method, path) in [
-        ("POST", "/api/repos"),
         ("POST", "/api/repos/r1/worktrees"),
         ("DELETE", "/api/worktrees/w1"),
         ("POST", "/api/workflows/runs"),
@@ -4782,13 +4793,13 @@ async fn a_wrong_method_answers_the_error_shape_and_keeps_allow() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 405);
-    assert_eq!(resp.headers()["allow"], "GET,HEAD");
+    assert_eq!(resp.headers()["allow"], "GET,HEAD,POST");
     let body: Value = resp.json().await.unwrap();
     assert_eq!(
         body,
         error_body(
             "method_not_allowed",
-            "PUT isn't allowed on /api/repos. Allowed: GET, HEAD."
+            "PUT isn't allowed on /api/repos. Allowed: GET, HEAD, POST."
         )
     );
 }

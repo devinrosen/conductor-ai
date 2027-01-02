@@ -59,8 +59,19 @@ pub enum ConductorError {
     #[error("repo not found: {slug}")]
     RepoNotFound { slug: String },
 
-    #[error("repo already exists: {slug}")]
-    RepoAlreadyExists { slug: String },
+    /// The name, or (with `remote`) the remote, is registered already, as the repo `repo_id`.
+    #[error("{}", repo_already_exists_message(.slug, .remote.as_deref()))]
+    RepoAlreadyExists {
+        slug: String,
+        repo_id: String,
+        /// The remote that is registered, when the remote is what is taken (#4586); `None` when
+        /// the name is.
+        remote: Option<String>,
+    },
+
+    /// A removal of a repo that is in use (#4586). Nothing was changed.
+    #[error("{}", .0.message())]
+    RepoInUse(Box<crate::refusals::RepoInUse>),
 
     #[error("worktree not found: {slug}")]
     WorktreeNotFound { slug: String },
@@ -215,6 +226,14 @@ pub enum ConductorError {
     RemoteKeyRefused(String),
 }
 
+/// The text of [`ConductorError::RepoAlreadyExists`].
+fn repo_already_exists_message(slug: &str, remote: Option<&str>) -> String {
+    match remote {
+        None => format!("repo already exists: {slug}"),
+        Some(remote) => format!("{remote} is already registered as {slug}"),
+    }
+}
+
 impl From<runkon_runtimes::RuntimeError> for ConductorError {
     fn from(err: runkon_runtimes::RuntimeError) -> Self {
         match err {
@@ -305,7 +324,7 @@ impl ConductorError {
     ///   30-39  = subprocess / external tool failures (33 = entity state / precondition error,
     ///            35 = an agent's issue in a repo that doesn't allow them; the command exits 1, so
     ///            no process returns it; 36 = another conductor server didn't answer, 37 = it
-    ///            refused the key)
+    ///            refused the key, 38 = a repo in use can't be removed)
     ///   40-49  = configuration errors (43 = unknown/invalid config value type)
     ///   50-59  = agent subsystem
     ///   60-69  = workflow subsystem
@@ -340,6 +359,7 @@ impl ConductorError {
             Self::AgentIssuesNotAllowed { .. } => 35,
             Self::RemoteUnavailable(_) => 36,
             Self::RemoteKeyRefused(_) => 37,
+            Self::RepoInUse(_) => 38,
             Self::Config(_) => 40,
             Self::AgentConfig(_) => 41,
             Self::Schema(_) => 42,
@@ -380,7 +400,15 @@ mod tests {
             ConductorError::Database(rusqlite::Error::InvalidQuery),
             ConductorError::Io(std::io::Error::other("io")),
             ConductorError::RepoNotFound { slug: "r".into() },
-            ConductorError::RepoAlreadyExists { slug: "r".into() },
+            ConductorError::RepoAlreadyExists {
+                slug: "r".into(),
+                repo_id: "id".into(),
+                remote: None,
+            },
+            ConductorError::RepoInUse(Box::new(crate::refusals::RepoInUse {
+                slug: "r".into(),
+                blockers: vec![],
+            })),
             ConductorError::WorktreeNotFound { slug: "w".into() },
             ConductorError::WorktreeAlreadyExists { slug: "w".into() },
             ConductorError::IssueSourceAlreadyExists {
@@ -504,6 +532,26 @@ mod tests {
         let refused = ConductorError::RemoteKeyRefused("studio refused the key".into());
         assert_eq!(refused.exit_code(), 37);
         assert_eq!(refused.to_string(), "studio refused the key");
+    }
+
+    #[test]
+    fn a_taken_name_keeps_its_text_and_a_taken_remote_names_the_repo() {
+        let name = ConductorError::RepoAlreadyExists {
+            slug: "my-app".into(),
+            repo_id: "r1".into(),
+            remote: None,
+        };
+        assert_eq!(name.to_string(), "repo already exists: my-app");
+        let remote = ConductorError::RepoAlreadyExists {
+            slug: "my-app".into(),
+            repo_id: "r1".into(),
+            remote: Some("https://github.com/acme/my-app".into()),
+        };
+        assert_eq!(
+            remote.to_string(),
+            "https://github.com/acme/my-app is already registered as my-app"
+        );
+        assert_eq!(remote.exit_code(), 21);
     }
 
     #[test]
