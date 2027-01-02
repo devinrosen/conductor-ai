@@ -134,7 +134,7 @@ The installed conductor refuses a base whose `min_conductor` is newer than itsel
 - `conductor pipeline bump`, before it fetches the repo's origin or creates the worktree.
 
 The same check applies to an unreleased base from `CONDUCTOR_PIPELINE_BASE_DIR` / `--base-dir`.
-Listings (TUI, web, `pipeline drift`) don't check. Every entry point gives one message:
+Listings (the API, `pipeline drift`) don't check. Every entry point gives one message:
 
 ```
 pipeline base 0.30.0 needs conductor 0.30.0 or later, but this conductor is 0.29.1. Upgrade it:
@@ -344,7 +344,7 @@ like any script step.
 
 - **Fetch on first use.** A run start, `conductor workflow run` and `conductor workflow
   validate` (including `--dry-run`) fetch the pinned version if it isn't cached. Listings
-  (TUI, web, `workflow list`) read the cache only, never download, and skip the base's
+  (the API, `workflow list`) read the cache only, never download, and skip the base's
   workflows with a warning when the pin isn't cached.
 - **One resolution per run.** The run resolves its base once at start and records the base
   version, the base tarball's SHA-256 and the repo files shadowing base files on its
@@ -410,7 +410,7 @@ seconds; that is no old name, so it keeps working and isn't listed.
 - **`conductor pipeline drift` and `conductor workflow validate` list the old names a repo uses,**
   each with its new name, and still pass. A run doesn't warn about them.
 - **Upgrade first, then rename.** An older conductor refuses a file with a key it doesn't know.
-  Upgrade every installed binary (`./install-cli.sh` on each machine, the MCP server, the TUI and the
+  Upgrade every installed binary (`./install-cli.sh` on each machine, the MCP server and the
   API server) to 0.49.0 or later, and the pipeline base the repo pins, before the repo writes a new
   name.
 
@@ -474,7 +474,7 @@ model, or one with whitespace, is an error naming the file.
 
 The model an agent step runs on is, highest first:
 
-1. the run-level model: `--model` on `workflow run` or resume, the TUI model picker, MCP `model`;
+1. the run-level model: `--model` on `workflow run` or resume, MCP `model`;
 2. `[repos.<slug>.models]` in `~/.conductor/config.toml` (the local experiment beats the
    committed choice);
 3. `[models]` in `.conductor/pipeline.toml`: the worktree's file if it exists, else the repo's
@@ -483,9 +483,7 @@ The model an agent step runs on is, highest first:
    always);
 5. the runtime's default model.
 
-The TUI model picker pre-fills a run-level model from the worktree, repo or global
-`defaults.model`; accepting one beats every per-agent override, as it beats every brief's
-frontmatter. CLI, MCP and queue runs pass no run-level model unless asked.
+CLI, MCP and queue runs pass no run-level model unless asked.
 
 - **Read live.** Unlike the pin, the tables aren't recorded at the run's start: each agent step
   reads them, so a `[models]` change in a PR's worktree applies to that PR's own run.
@@ -661,7 +659,7 @@ other committing actors) with `cache_ttl: 1h`. Reviewers get five minutes by rol
   never fails a step. In `pipeline.toml`, a `[cache_ttl]` value other than `"5m"` or `"1h"`,
   an empty agent name or a `short_cache` that isn't a TOML bool makes the file invalid, an
   error naming it, which fails the steps that read it as any invalid `pipeline.toml` does.
-- **Only workflow agent steps.** `conductor agent run` launched by hand, the TUI and
+- **Only workflow agent steps.** `conductor agent run` launched by hand and
   interactive sessions keep one hour.
 - **Checking it.** The step's log line says which applies (`step '<name>': prompt cache 5m
   (<setting>)`). In a step's stream-json log, the final `result` event's
@@ -865,7 +863,7 @@ workflow = "qa-handoff"   # optional: run this workflow on the item's worktree f
   failed merge, as an invalid `hold_merge` rule does. So does a `workflow` that doesn't load from
   the item's worktree, the repo or its pipeline base.
 - **It needs conductor 0.46.0 or later on every installed binary:** `[queue]` refuses an unknown
-  key, so an older binary (the MCP server, the TUI, the API server, the `conductor` that script
+  key, so an older binary (the MCP server, the API server, the `conductor` that script
   steps call) refuses a `pipeline.toml` that has `finish_on_approve`. Upgrade them all before
   committing a rule. No base script reads it.
 
@@ -4514,7 +4512,7 @@ branch is never pushed: the release commit goes to `release/X.Y.Z` as a fast-for
 
 ### Steps
 
-Each step is separate and named, so the TUI and the iPhone app show where a run is and what
+Each step is separate and named, so `conductor workflow show` and the iPhone app show where a run is and what
 stopped it.
 
 | Step | What it does |

@@ -26,6 +26,6 @@
 2026-12-23T05:24:51.7319864Z    [1m[94m= [0m[1mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
 2026-12-23T05:24:51.7320693Z [1m[96mhelp[0m: consider removing the dependency on `notify`
 2026-12-23T05:24:51.7321436Z [1m[33mwarning[0m: `conductor-core` (manifest) generated 1 warning
-2026-12-23T05:24:51.7645901Z [31;1merror[0m: command `[1m/home/runner/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo '--color=always' test --no-run '--message-format=json-render-diagnostics' '--package=conductor-core' '--package=conductor-cli' '--package=conductor-tui' '--package=conductor-web'[0m` exited with code [1m101[0m
+2026-12-23T05:24:51.7645901Z [31;1merror[0m: command `[1m/home/runner/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo '--color=always' test --no-run '--message-format=json-render-diagnostics' '--package=conductor-core' '--package=conductor-cli' '--package=conductor-server' '--package=conductor-web'[0m` exited with code [1m101[0m
 2026-12-23T05:24:51.7670772Z ##[error]Process completed with exit code 101.
 2026-12-23T05:24:51.7802647Z Post job cleanup.

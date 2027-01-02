@@ -7,8 +7,9 @@ command -v jq >/dev/null 2>&1 || die "jq is required"
 command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is required"
 
 # finish.sh runs with a scratch HOME (FHOME, new per clone), and none of the developer's conductor
-# settings, so its backup never reads or writes the real ~/.conductor (#4698).
-unset CONDUCTOR_HOME CONDUCTOR_DB_PATH FINISH_BACKUP_DIR FINISH_BACKUP_KEEP
+# settings, so its backup never reads or writes the real ~/.conductor (#4698), and no CARGO_HOME,
+# so the TUI it backs up and removes is the scratch home's ~/.cargo/bin/conductor-tui.
+unset CONDUCTOR_HOME CONDUCTOR_DB_PATH FINISH_BACKUP_DIR FINISH_BACKUP_KEEP CARGO_HOME
 
 FINISH="$REPO_ROOT/scripts/release/finish.sh"
 NEW_MARKER='NEW finish.sh args=$* reexec=${FINISH_SH_REEXEC:-}'
@@ -308,7 +309,7 @@ esac
 echo "systemctl $*" >> "$CALLS"
 exit 0
 STUBEOF
-# The backup (#4698). conductor-tui: an installed TUI, so no case copies the developer's own.
+# The backup (#4698). An installed TUI is put in the scratch home's ~/.cargo/bin by install_tui.
 # sqlite3 runs the real one ($REAL_SQLITE3), but with SQLITE_BACKUP_FAIL=1 a `.backup` fails and
 # with SQLITE_QUICK_CHECK_FAIL=1 a quick_check reports a corrupt page. Like macOS's sqlite3, a
 # `-readonly` open of a database in WAL mode (header byte 18 is 2) with no -shm file fails with
@@ -320,7 +321,6 @@ STUBEOF
 REAL_SQLITE3=$(command -v sqlite3)
 REAL_DF=$(command -v df) || die "df not found"
 export REAL_SQLITE3 REAL_DF
-printf '#!/bin/sh\necho "conductor-tui 0.9.8"\n' > "$RSTUB/conductor-tui"
 cat > "$RSTUB/sqlite3" <<'STUBEOF'
 #!/bin/sh
 if [ -n "${BACKUP_PROBE:-}" ] && [ -f "$BACKUP_PROBE/conductor.db" ] && [ ! -f "$CALLS.backup-sum" ]; then
@@ -393,7 +393,7 @@ esac
 exit 1
 STUBEOF
 chmod +x "$RSTUB/gh" "$RSTUB/claude" "$RSTUB/conductor" "$RSTUB/tmux" "$RSTUB/launchctl" "$RSTUB/ps" "$RSTUB/systemctl" \
-  "$RSTUB/conductor-tui" "$RSTUB/sqlite3" "$RSTUB/df" "$NEW_BUILD_STUB"
+  "$RSTUB/sqlite3" "$RSTUB/df" "$NEW_BUILD_STUB"
 EMPTY_PROC=$(scratch_dir)
 export FINISH_PROC_ROOT="$EMPTY_PROC"
 ASSETS="conductor-pipeline-base-0.9.9.tar.gz conductor-pipeline-base-0.9.9.tar.gz.sha256"
@@ -1348,13 +1348,23 @@ seed_home() {
   echo 'token = "secret"' > "$FHOME/.conductor/config.toml"
 }
 
-# backup_case — new_release_clone, new CALLS, a seeded home; BK is the default backups folder and
-# BACKUP_PROBE the new backup's folder in it.
+# install_tui — an installed conductor-tui 0.9.8 in the scratch home's cargo bin folder; TUI is
+# its path.
+install_tui() {
+  TUI=$FHOME/.cargo/bin/conductor-tui
+  mkdir -p "$FHOME/.cargo/bin"
+  printf '#!/bin/sh\necho "conductor-tui 0.9.8"\n' > "$TUI"
+  chmod +x "$TUI"
+}
+
+# backup_case [notui] — new_release_clone, new CALLS, a seeded home and, unless `notui`, an
+# installed TUI; BK is the default backups folder and BACKUP_PROBE the new backup's folder in it.
 backup_case() {
   new_release_clone
   CALLS=$(scratch_dir)/calls
   export CALLS
   seed_home
+  [ "${1:-}" = notui ] || install_tui
   BK=$FHOME/.conductor/backups
   BACKUP_PROBE=$BK/0.9.8
   export BACKUP_PROBE
@@ -1437,7 +1447,8 @@ GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
 assert_exit 0
 assert_stdout_contains "[dry-run] would back up conductor 0.9.8 to $BK/0.9.8:"
 assert_stdout_contains "[dry-run]   $RSTUB/conductor ("
-assert_stdout_contains "[dry-run]   $RSTUB/conductor-tui ("
+assert_stdout_contains "[dry-run]   $TUI ("
+assert_stdout_contains "[dry-run] would remove the TUI at $TUI"
 assert_stdout_contains "[dry-run]   $FHOME/.conductor/config.toml ("
 assert_stdout_contains "[dry-run]   $FHOME/.conductor/conductor.db, through sqlite3's backup"
 assert_stdout_contains "try its migration on a copy of the database"
@@ -1488,6 +1499,43 @@ kill "$holder" 2>/dev/null
 wait "$holder" 2>/dev/null
 assert_exit 0
 assert_eq "1" "$(db_value "$BK/0.9.8/conductor.db" "SELECT count(*) FROM marker WHERE v = 'wal-only'")" "the WAL-only row in the backup"
+end_backup_case
+
+case_begin "TUI: an installed conductor-tui is removed after the backup holds a copy"
+backup_case
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_eq "conductor-tui 0.9.8" "$("$BK/0.9.8/conductor-tui")" "the backup's copy of the TUI"
+[ ! -e "$TUI" ] || fail "the TUI is still installed"
+assert_stdout_contains "removed the TUI ($TUI): it was removed in 0.56.0, and an old one can't open the new database; the backup holds a copy: $BK/0.9.8"
+backup_line=$(printf '%s\n' "$STDOUT" | grep -n -m1 "^backup of conductor 0.9.8" | cut -d: -f1)
+removed_line=$(printf '%s\n' "$STDOUT" | grep -n -m1 "^removed the TUI" | cut -d: -f1)
+[ -n "$backup_line" ] && [ -n "$removed_line" ] && [ "$backup_line" -lt "$removed_line" ] \
+  || fail "the TUI wasn't removed after the backup: $STDOUT"
+end_backup_case
+
+case_begin "TUI: with none installed, finish.sh says nothing about it"
+backup_case notui
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+installed || fail "didn't install: $(cat "$CALLS")"
+if printf '%s\n%s\n' "$STDOUT" "$STDERR" | grep -i tui >/dev/null; then
+  fail "the output names the TUI: $STDOUT $STDERR"
+fi
+[ ! -e "$BK/0.9.8/conductor-tui" ] || fail "the backup has a TUI"
+GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+if printf '%s\n%s\n' "$STDOUT" "$STDERR" | grep -i tui >/dev/null; then
+  fail "the dry run names the TUI: $STDOUT $STDERR"
+fi
+end_backup_case
+
+case_begin "TUI: --no-backup removes it too, without naming a backup"
+backup_case
+GH_ASSETS="$ASSETS" run_release_finish --no-backup 0.9.9
+assert_exit 0
+[ ! -e "$TUI" ] || fail "the TUI is still installed"
+assert_stdout_contains "removed the TUI ($TUI): it was removed in 0.56.0, and an old one can't open the new database"
+assert_stdout_not_contains "the backup holds a copy"
 end_backup_case
 
 case_begin "backup: the folder is 700, the binaries 700, and the config, the database and the mark 600"
@@ -1948,6 +1996,24 @@ CARGO_LIST="$NEW_CLI" run_install
 assert_exit 0
 assert_eq "cargo install --path conductor-cli --locked --force" "$(cat "$CALLS")" "cargo calls"
 
+case_begin "install-cli.sh uninstalls an installed conductor-tui after the install"
+CARGO_LIST="$NEW_CLI
+conductor-tui v0.55.0 (/repo/conductor-tui):
+    conductor-tui" run_install
+assert_exit 0
+assert_eq "cargo install --path conductor-cli --locked --force
+cargo uninstall conductor-tui" "$(cat "$CALLS")" "cargo calls"
+assert_stdout_contains "==> Uninstalling conductor-tui: the TUI was removed in 0.56.0"
+
+case_begin "install-cli.sh removes a conductor-tui in cargo's bin folder that cargo doesn't list"
+printf '#!/bin/sh\necho "conductor-tui 0.9.8"\n' > "$IHOME/bin/conductor-tui"
+CARGO_LIST="$NEW_CLI" run_install
+assert_exit 0
+[ ! -e "$IHOME/bin/conductor-tui" ] || fail "the TUI is still there"
+assert_eq "cargo install --path conductor-cli --locked --force" "$(cat "$CALLS")" "cargo calls"
+assert_stdout_contains "==> Removing $IHOME/bin/conductor-tui: the TUI was removed in 0.56.0"
+rm -f "$IHOME/bin/conductor-tui"
+
 case_begin "install-cli.sh --web is refused before anything is installed"
 CARGO_LIST="$NEW_CLI" run_install --web
 assert_exit 2
@@ -1959,9 +2025,14 @@ r=$(scratch_dir)/root
 mkdir -p "$r/bin"
 printf '#!/bin/sh\necho "conductor 0.9.9 (abc1234 x)"\n' > "$r/bin/conductor"
 chmod +x "$r/bin/conductor"
+printf '#!/bin/sh\necho "conductor-tui 0.9.8"\n' > "$IHOME/bin/conductor-tui"
 CARGO_LIST="$NEW_CLI
 conductor-web v0.42.0 (/repo/conductor-web):
-    conductor-web" run_install --root "$r"
+    conductor-web
+conductor-tui v0.55.0 (/repo/conductor-tui):
+    conductor-tui" run_install --root "$r"
+[ -e "$IHOME/bin/conductor-tui" ] || fail "--root removed the TUI"
+rm -f "$IHOME/bin/conductor-tui"
 assert_exit 0
 assert_eq "cargo install --path conductor-cli --locked --force --root $r" "$(cat "$CALLS")" "cargo calls"
 assert_stdout_contains "==> Built: conductor 0.9.9 (abc1234 x)"

@@ -28,8 +28,6 @@ conductor --version
 
 This builds the `main` branch and installs `conductor` in `~/.cargo/bin`, which has to be on your `PATH`. The same binary is the CLI, the MCP server, the API server and the queue runner. To update, pull and run `./install-cli.sh` again.
 
-The terminal UI is optional: `cargo install --path conductor-tui --locked`.
-
 ## 3. Connect Claude Code
 
 ```bash

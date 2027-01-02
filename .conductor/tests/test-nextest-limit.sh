@@ -33,9 +33,9 @@ cat > "$parts/2.xml" <<'XML'
 </testsuite></testsuites>
 XML
 cat > "$parts/3.xml" <<'XML'
-<testsuites><testsuite name="tui">
-<testcase classname="conductor-tui" name="c::five"/>
-<testcase classname="conductor-tui" name="c::six"><skipped/></testcase>
+<testsuites><testsuite name="server">
+<testcase classname="conductor-server" name="c::five"/>
+<testcase classname="conductor-server" name="c::six"><skipped/></testcase>
 </testsuite></testsuites>
 XML
 out=$(python3 -I "$REPO_ROOT/scripts/passed-tests.py" "$parts/lists" "$parts/1.xml" "$parts/2.xml" "$parts/3.xml") \
@@ -44,7 +44,7 @@ assert_eq "4 tests passed, 1 failed" "$out" "summary line"
 assert_eq "conductor-cli b::four
 conductor-core a::one
 conductor-core a::two
-conductor-tui c::five" "$(cat "$parts/lists/passed-tests.txt")" "passed tests"
+conductor-server c::five" "$(cat "$parts/lists/passed-tests.txt")" "passed tests"
 assert_eq "conductor-core b::three" "$(cat "$parts/lists/failed-tests.txt")" "failed tests"
 case_end
 

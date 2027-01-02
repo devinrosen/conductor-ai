@@ -52,7 +52,7 @@
 #      waits for a person, and the queue looks after it). When a queue runner is up,
 #      `conductor queue stop` and wait up to FINISH_RUNNER_STOP_SECS (default 120) for it to
 #      exit. Then the backup (lib-finish-backup.sh, #4698): the installed `conductor` (and
-#      `conductor-tui` when installed), config.toml and the database (sqlite3's online backup,
+#      `conductor-tui` when an old one is still in cargo's bin folder), config.toml and the database (sqlite3's online backup,
 #      checked with `PRAGMA quick_check`) go to <root>/<installed version>, where <root> is
 #      FINISH_BACKUP_DIR, else ~/.conductor/backups; folder 700, files 700 or 600. It is made in
 #      <installed version>.partial (one left by an earlier try is replaced), marked with
@@ -70,7 +70,9 @@
 #      (mcp_swap_since), or whose version can't be read, won't switch to the new build by
 #      itself, and step 5 names it (#4699). Then `./install-cli.sh`, which
 #      installs the CLI with the MCP and API servers and uninstalls conductor-web, the separate
-#      server of 0.42 and older. Right after it, `conductor queue status --json` opens the
+#      server of 0.42 and older, and conductor-tui. Then an installed `conductor-tui` that is
+#      left is removed, with a line that names the backup holding its copy (remove_tui): the TUI
+#      was removed in 0.56.0, and an old one can't open the new database. Right after it, `conductor queue status --json` opens the
 #      database with the new build, which migrates it. When that fails with a migration or
 #      schema error, it stops: the migration rolled back, so the database is unchanged, and it
 #      prints how to go back to the version installed before (`git checkout v<prev> &&
@@ -1002,6 +1004,7 @@ if [[ $dry == 1 ]]; then
   fi
   read_mcp_servers
   echo "[dry-run] would run: ./install-cli.sh"
+  dry_run_tui
   echo "[dry-run] would open the database with the new build (conductor queue status --json)"
   dry_run_agent
   dry_run_stale_servers
@@ -1110,6 +1113,7 @@ else
   fi
   read_mcp_servers
   ./install-cli.sh
+  remove_tui
   check_migration "$prev_version"
   [[ $no_backup == 1 || $db_checked == 0 ]] || prune_backups
   update_agent

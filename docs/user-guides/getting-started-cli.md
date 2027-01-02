@@ -1,6 +1,6 @@
 # Getting Started with the Conductor CLI
 
-This guide is for teams that want to use `conductor` as a standalone command-line tool — running workflows, managing worktrees, and interacting with agents — without the TUI or API server running.
+This guide is for teams that want to use `conductor` as a standalone command-line tool — running workflows, managing worktrees, and interacting with agents — without the API server running.
 
 For every command, argument and option, see the [CLI reference](../cli/README.md), generated from the `--help` text.
 
@@ -54,7 +54,7 @@ conductor tickets sync               # every registered repo
 conductor tickets sync your-repo     # one repo
 ```
 
-This pulls the repo's issues (and their dependency links) into conductor. The MCP tool `conductor_sync_tickets` and the TUI's background sync do the same. `tickets sync` and the MCP tool's full sync also ask the API server to sync the milestones of each GitHub repo they synced, which the background syncs don't.
+This pulls the repo's issues (and their dependency links) into conductor. The MCP tool `conductor_sync_tickets` and the API server's background sync do the same. `tickets sync` and the MCP tool's full sync also ask the API server to sync the milestones of each GitHub repo they synced, which the background syncs don't.
 
 **A repo renamed on GitHub.** At the start of a full sync, conductor asks GitHub for the repo's current name (`gh api repos/<owner>/<repo>`, which follows a rename or transfer). If the name changed, ignoring case, it:
 
@@ -369,7 +369,7 @@ A run whose process died can be resumed too, about a minute later, although it s
 
 ## Embedding conductor in a project
 
-If your team wants to run conductor workflows directly from a project repo without setting up the TUI or API server:
+If your team wants to run conductor workflows directly from a project repo without setting up the API server:
 
 1. **Add a `.conductor/` directory** to your repo with your workflows and agents:
    ```
@@ -444,7 +444,7 @@ Without a worktree it opens the repo's main checkout (its registered `local_path
 
 A fresh session is launched with `claude --name <slug>`, so you can recognise it in the Claude app's session list: the worktree slug, or the repo slug for the main checkout. `--window` doesn't change that name, and a resumed session keeps the name it has.
 
-Other flags: `--prompt <text>`, `--window <name>` (default: the ticket key, or the worktree slug; the repo slug for the main checkout), `--no-focus` and `--json`. Inside tmux it switches to the window unless `--no-focus` is given (for scripts, or a manager session launching on someone's behalf); elsewhere, or with `--no-focus`, it prints `tmux attach -t work \; select-window -t <window>`. In the TUI, press `C` on a worktree. The `conductor_open_session` MCP tool does the same (omit `slug` for the main checkout) but never switches focus.
+Other flags: `--prompt <text>`, `--window <name>` (default: the ticket key, or the worktree slug; the repo slug for the main checkout), `--no-focus` and `--json`. Inside tmux it switches to the window unless `--no-focus` is given (for scripts, or a manager session launching on someone's behalf); elsewhere, or with `--no-focus`, it prints `tmux attach -t work \; select-window -t <window>`. The `conductor_open_session` MCP tool does the same (omit `slug` for the main checkout) but never switches focus.
 
 Configure it in `~/.conductor/config.toml`; a repo's `.conductor/config.toml` can override the two templates:
 
@@ -465,12 +465,12 @@ When a workflow agent is stuck, step into its conversation instead of starting a
 conductor session take-over <run-id>            # [--window <name>] [--json]
 ```
 
-This launches `claude --resume <session_id>` in the run's worktree, in a tmux window, the same way `session open` does. The session keeps its name. In the TUI, press `O` on a worktree's latest agent run, or on a workflow step's agent run. The `conductor_take_over_session` MCP tool does the same but never switches focus.
+This launches `claude --resume <session_id>` in the run's worktree, in a tmux window, the same way `session open` does. The session keeps its name. The `conductor_take_over_session` MCP tool does the same but never switches focus.
 
-- **Finished runs only.** Only `completed`, `failed` and `cancelled` runs can be taken over. A running run is refused: stop it first (`x` in the TUI).
+- **Finished runs only.** Only `completed`, `failed` and `cancelled` runs can be taken over. A running run is refused: stop it first (`conductor workflow cancel` for a workflow's agent; `conductor agent run` stops in its terminal).
 - **Your own permission mode.** The session starts in your normal interactive mode. It doesn't inherit `agent_permission_mode` or any flag the headless run used.
-- **A new interactive run** records the takeover, with the same `session_id` and the headless run as its parent. The headless run keeps its own history, cost and status. The TUI shows "taken over → interactive session" on the headless run and "from step '<name>'" on the interactive one.
-- **Headless never resumes it again.** Once a human has continued a session, no headless path (the structured-output correction, finishing an unfinished turn, the TUI and web prompts) resumes that `session_id`. They start a fresh session instead.
+- **A new interactive run** records the takeover, with the same `session_id` and the headless run as its parent. The headless run keeps its own history, cost and status.
+- **Headless never resumes it again.** Once a human has continued a session, no headless path (the structured-output correction, finishing an unfinished turn, the web prompts) resumes that `session_id`. They start a fresh session instead.
 - Taking over a step's run doesn't change the workflow's state. If the run was already taken over and that session is live, the command focuses it.
 
 ## Checking Claude usage
@@ -499,7 +499,7 @@ auto_resume_max = 3     # most automatic resumes per run
 
 ### Admission check before a run starts
 
-`workflow run` and `workflow resume` (and `conductor_run_workflow` / `conductor_resume_run`, the TUI, and a resume through the API server) check that the run fits in the usage window before it starts. The run's size is the median agent cost of the workflow's last `size_runs` completed top-level runs, in the same repo, else in all repos, else `default_run_cost_usd`. The projection is the current estimate plus `k` x that size. A run is refused when the 5-hour projection is over `five_hour_max` and the window doesn't reset before the run would end, or when the 7-day estimate is over `seven_day_max`. The 7-day cap applies even when there is no 5-hour reading, as on an account without a 5-hour window; a run under it is then admitted (`no_five_hour_reading`). Dry runs, smokes, child workflows and workflows with no agent steps are never checked (the waiter below does check), and an unknown usage (no reading for either window and no probe result) is admitted.
+`workflow run` and `workflow resume` (and `conductor_run_workflow` / `conductor_resume_run`, and a resume through the API server) check that the run fits in the usage window before it starts. The run's size is the median agent cost of the workflow's last `size_runs` completed top-level runs, in the same repo, else in all repos, else `default_run_cost_usd`. The projection is the current estimate plus `k` x that size. A run is refused when the 5-hour projection is over `five_hour_max` and the window doesn't reset before the run would end, or when the 7-day estimate is over `seven_day_max`. The 7-day cap applies even when there is no 5-hour reading, as on an account without a 5-hour window; a run under it is then admitted (`no_five_hour_reading`). Dry runs, smokes, child workflows and workflows with no agent steps are never checked (the waiter below does check), and an unknown usage (no reading for either window and no probe result) is admitted.
 
 A refusal names the current estimate, the run's projected points, the threshold and when the window resets (local time):
 
@@ -509,7 +509,7 @@ Not starting 'ticket-to-pr': 5-hour usage is ~72% now; this run is projected at 
 
 ### Resuming a run after a usage limit
 
-When a top-level run fails because Claude hit a usage limit, conductor records `resume_after` (the rejected window's reset time) on the run. `workflow run-show`, `workflow active` (under "Waiting for a usage reset"), `conductor_get_run` and the TUI show it. A run with no known reset time stays an ordinary failure.
+When a top-level run fails because Claude hit a usage limit, conductor records `resume_after` (the rejected window's reset time) on the run. `workflow run-show`, `workflow active` (under "Waiting for a usage reset") and `conductor_get_run` show it. A run with no known reset time stays an ordinary failure.
 
 With `[usage] auto_resume = true`, conductor also starts a detached waiter, `conductor workflow resume <id> --after <ts>` (`--after` takes RFC 3339 or epoch seconds). The waiter records its PID on the run, sleeps until the reset time plus up to `auto_resume_jitter_secs`, runs the admission check and resumes the run from its failed step. If the check refuses, it waits for the next reset. It exits without resuming if the run was resumed, cancelled or deleted in the meantime. A run that keeps hitting the limit is resumed at most `auto_resume_max` times. The waiter's output goes to `<conductor dir>/logs/usage-waiter-<run id>.log`.
 

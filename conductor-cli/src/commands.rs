@@ -502,7 +502,7 @@ pub enum DevCommands {
         #[arg(long)]
         reset: bool,
     },
-    /// Rebuild and install the CLI (with the API server) and TUI from this checkout, then list conductor processes that need a restart
+    /// Rebuild and install the CLI (with the MCP and API servers) from this checkout, uninstall an old TUI, then list conductor processes that need a restart
     Reinstall {
         /// Only report: installed build vs. checkout HEAD / origin/main, and stale processes. Build nothing.
         #[arg(long)]

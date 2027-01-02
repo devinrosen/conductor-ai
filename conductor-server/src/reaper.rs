@@ -1,5 +1,6 @@
-//! The periodic reaper: every 30 seconds it ends orphaned runs, cleans up stale and merged
-//! worktrees, and fires the notifications of runs that ended.
+//! The periodic reaper: every 30 seconds it ends orphaned runs, ends the workflow steps whose
+//! agent run has ended, cleans up stale and merged worktrees, and fires the notifications of runs
+//! that ended.
 //!
 //! A tick runs `gh` and `git` and can take minutes on a slow network. It opens its own database
 //! connection and never takes `AppState::db`, so the API answers meanwhile (#4305).
@@ -141,6 +142,13 @@ fn reap(
             Ok(_) => {}
             Err(e) => tracing::warn!("cleanup_merged_worktrees failed: {e}"),
         }
+    }
+    // Before the orphaned workflow runs, so a step whose agent run has ended ends with that run's
+    // status rather than as a failure of its workflow run.
+    match conductor_core::workflow::recover_stuck_steps_from_db(conn, db_path) {
+        Ok(n) if n > 0 => tracing::info!("Recovered {n} stuck workflow step(s)"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("recover_stuck_steps_from_db failed: {e}"),
     }
     conductor_core::workflow::reap_orphaned_workflow_runs(conn)?;
     conductor_core::workflow::reap_orphaned_script_steps(conn)?;
@@ -414,6 +422,50 @@ mod tests {
     fn a_tick_is_slow_above_ten_seconds() {
         assert!(!is_slow(Duration::from_secs(10)));
         assert!(is_slow(Duration::from_millis(10_001)));
+    }
+
+    #[tokio::test]
+    async fn a_tick_ends_a_running_step_whose_agent_run_has_ended() {
+        let (_db_file, state) = seeded_state();
+        let conn = conductor_core::db::open_database(&state.db_path).unwrap();
+        let agent_mgr = AgentManager::new(&conn);
+        let parent = agent_mgr.create_run(None, "workflow", None).unwrap();
+        conn.execute(
+            "INSERT INTO workflow_runs \
+             (id, workflow_name, worktree_id, parent_run_id, status, dry_run, trigger, \
+              started_at, parent_workflow_run_id) \
+             VALUES ('stuck-run', 'deploy', NULL, :parent_run_id, 'running', 0, 'manual', \
+                     '2025-01-01T00:00:00Z', NULL)",
+            rusqlite::named_params! { ":parent_run_id": parent.id },
+        )
+        .unwrap();
+        let child = agent_mgr.create_run(None, "step prompt", None).unwrap();
+        conn.execute(
+            "UPDATE agent_runs SET status = 'completed', result_text = 'done' WHERE id = :id",
+            rusqlite::named_params! { ":id": child.id },
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workflow_run_steps \
+             (id, workflow_run_id, step_name, role, position, status, iteration, \
+              started_at, child_run_id) \
+             VALUES ('s1', 'stuck-run', 'code-review', 'actor', 0, 'running', 0, \
+                     '2020-01-01T00:00:00Z', :child_run_id)",
+            rusqlite::named_params! { ":child_run_id": child.id },
+        )
+        .unwrap();
+
+        tick(state.clone(), Seen::default(), nothing_merged).await;
+
+        let (status, ended_at): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, ended_at FROM workflow_run_steps WHERE id = 's1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+        assert!(ended_at.is_some(), "the step has an end time");
     }
 
     #[tokio::test]

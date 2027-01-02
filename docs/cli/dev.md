@@ -9,7 +9,7 @@ Usage: conductor dev <COMMAND>
 
 Commands:
   seed       Populate the current database with realistic test fixtures
-  reinstall  Rebuild and install the CLI (with the API server) and TUI from this checkout, then list conductor processes that need a restart
+  reinstall  Rebuild and install the CLI (with the MCP and API servers) from this checkout, uninstall an old TUI, then list conductor processes that need a restart
   processes  List registered conductor processes (MCP servers, TUI, API server, foreground workflows) and flag stale ones (--json for a machine-readable list)
   help       Print this message or the help of the given subcommand(s)
 
@@ -36,7 +36,7 @@ Options:
 ## conductor dev reinstall
 
 ```text
-Rebuild and install the CLI (with the API server) and TUI from this checkout, then list conductor processes that need a restart
+Rebuild and install the CLI (with the MCP and API servers) from this checkout, uninstall an old TUI, then list conductor processes that need a restart
 
 Usage: conductor dev reinstall [OPTIONS]
 

@@ -7,7 +7,7 @@
 #
 # The backup of version P (the installed conductor's) goes to <root>/P, where <root> is
 # $FINISH_BACKUP_DIR, else ${CONDUCTOR_HOME:-~/.conductor}/backups. It holds the installed
-# `conductor`, `conductor-tui` when installed (mode 700), config.toml and conductor.db (600);
+# `conductor`, `conductor-tui` when an old one is still installed in cargo's bin folder (mode 700), config.toml and conductor.db (600);
 # the database through sqlite3's online backup, so what is only in the WAL is in it. It is made
 # in <root>/P.partial (700), which an earlier unfinished try may have left and which is replaced;
 # `PRAGMA quick_check` must say ok, then made-by-finish.json ({"version","time"}) is written last
@@ -15,8 +15,9 @@
 # is kept, without it the run stops. Only folders with the mark count for the retention, which
 # keeps the newest backup_keep by the mark's time.
 #
-#   backup_init PREV       — sets bk_root, bk_dir, bk_partial, bk_db, bk_cfg, the sources and
-#                            their sizes (bk_srcs, bk_kb, bk_db_kb).
+#   backup_init PREV       — sets bk_root, bk_dir, bk_partial, bk_db, bk_cfg, bk_tui (the
+#                            installed TUI, or empty), the sources and their sizes (bk_srcs,
+#                            bk_kb, bk_db_kb).
 #   compute_trial NEW      — before the pause: compares the schema versions the new build NEW
 #                            supports with the database's; sets trial (0/1) and trial_why, and
 #                            newer (0/1) and newer_why: a version higher than the database's,
@@ -33,7 +34,12 @@
 #                            (#4813); a failed reading names sqlite's reason, and the run goes on.
 #   prune_backups          — after a clean install and database check: keeps the newest
 #                            backup_keep folders with the mark and removes the older ones.
+#   remove_tui             — after the install: removes an installed conductor-tui, which was
+#                            removed in 0.56.0 and can't open a newer database, and says so,
+#                            naming the backup that holds its copy. Prints nothing when none is
+#                            installed; a failed removal is only a warning. Also with --no-backup.
 #   dry_run_backup PREV    — prints what the above would do; writes and builds nothing.
+#   dry_run_tui            — prints whether remove_tui would remove a TUI.
 
 bk_mark=made-by-finish.json
 bk_kept=0
@@ -69,8 +75,12 @@ free_kb() {
   df -Pk "$d" 2>/dev/null | awk 'NR == 2 { print $4 }'
 }
 
+# tui_path — where an installed conductor-tui is: cargo's bin folder. Never another one on PATH,
+# so the backup and the removal name the same file.
+tui_path() { printf '%s/bin/conductor-tui' "${CARGO_HOME:-$HOME/.cargo}"; }
+
 backup_init() {
-  local prev=$1 p name
+  local prev=$1 p
   bk_root=${FINISH_BACKUP_DIR:-${CONDUCTOR_HOME:-$HOME/.conductor}/backups}
   bk_dir=$bk_root/$prev
   bk_partial=$bk_dir.partial
@@ -79,12 +89,18 @@ backup_init() {
   # Sources, one "name<TAB>path" each; the database is copied apart, through sqlite3.
   bk_srcs=()
   bk_kb=0
-  for name in conductor conductor-tui; do
-    p=$(command -v "$name" 2>/dev/null) || continue
-    [[ $p == /* ]] || continue
-    bk_srcs+=("$name	$p")
+  p=$(command -v conductor 2>/dev/null) || p=
+  if [[ $p == /* ]]; then
+    bk_srcs+=("conductor	$p")
     bk_kb=$(( bk_kb + $(file_kb "$p") ))
-  done
+  fi
+  bk_tui=$(tui_path)
+  if [[ -f $bk_tui ]]; then
+    bk_srcs+=("conductor-tui	$bk_tui")
+    bk_kb=$(( bk_kb + $(file_kb "$bk_tui") ))
+  else
+    bk_tui=
+  fi
   [[ ! -f $bk_cfg ]] || { bk_srcs+=("config.toml	$bk_cfg"); bk_kb=$(( bk_kb + $(file_kb "$bk_cfg") )); }
   bk_db_kb=0
   # The database and its WAL: an upper bound of the copy's size.
@@ -277,6 +293,24 @@ prune_backups() {
   else
     echo "kept the backups $(join_and "${kept[@]}") (FINISH_BACKUP_KEEP=$backup_keep)"
   fi
+}
+
+remove_tui() {
+  local p copy=
+  p=$(tui_path)
+  [[ -f $p || -L $p ]] || return 0
+  [[ -z ${bk_dir:-} || ! -f $bk_dir/conductor-tui ]] || copy="; the backup holds a copy: $bk_dir"
+  if rm -f -- "$p"; then
+    echo "removed the TUI ($p): it was removed in 0.56.0, and an old one can't open the new database$copy"
+  else
+    echo "warning: could not remove the TUI at $p; remove it by hand: it was removed in 0.56.0, and an old one can't open the new database"
+  fi
+}
+
+dry_run_tui() {
+  local p
+  p=$(tui_path)
+  [[ ! -f $p && ! -L $p ]] || echo "[dry-run] would remove the TUI at $p: it was removed in 0.56.0"
 }
 
 # runkon_lock REF — the runkon-* crates and versions in Cargo.lock at REF.
