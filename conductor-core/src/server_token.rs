@@ -1,7 +1,7 @@
 //! The optional bearer token of conductor's API server, from before the named keys.
 //!
 //! The token comes from `CONDUCTOR_SERVER_TOKEN` or the file `~/.conductor/server-token` (mode
-//! 0600), and the variable wins. `conductor server token` creates and rotates the file.
+//! 0600), and the variable wins. `conductor server token`, which made and rotated the file, is gone.
 //! `conductor server run` reads the token once at startup and stores it as the key
 //! `server-token` ([`crate::server_keys::adopt_token`]), so a rotated token takes effect when it
 //! restarts.
@@ -118,7 +118,7 @@ fn read_file(path: &Path) -> Result<String> {
     let token = private_file::read(path, WHAT)?.trim().to_string();
     if token.is_empty() {
         return Err(ConductorError::Config(format!(
-            "the server token file {} is empty; run `conductor server token --rotate`",
+            "the server token file {} is empty; delete it, and make a key with `conductor server key create <name>`",
             path.display()
         )));
     }

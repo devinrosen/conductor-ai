@@ -36,7 +36,6 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const LOCALHOST: &str = "127.0.0.1:4000";
-const OTHER_MACHINE: &str = "192.168.1.100:4000";
 
 /// The API over a database, by default a freshly seeded fixture one.
 struct Server<F = QueueFixture> {
@@ -945,10 +944,6 @@ async fn refused_retries() {
         // The recommended one closes the issue too, which this route doesn't.
         case("retry-close", fx::ALREADY_FIXED, retry, 409),
         Refused {
-            peer: OTHER_MACHINE,
-            ..case("retry-not-localhost", fx::FAILED, retry, 403)
-        },
-        Refused {
             item: None,
             ..case("fix-from-note-not-found", "", note, 404)
         },
@@ -957,15 +952,6 @@ async fn refused_retries() {
         case("fix-from-note-needs-sign-off", fx::SIGN_OFF, note, 409),
         case("fix-from-note-unavailable", fx::FAILED, note, 409),
         case("close-as-fixed-unavailable", fx::FAILED, close, 409),
-        Refused {
-            peer: OTHER_MACHINE,
-            ..case(
-                "close-as-fixed-not-localhost",
-                fx::ALREADY_FIXED,
-                close,
-                403,
-            )
-        },
     ];
     let mut goldens = goldens();
     for case in cases {
@@ -1087,12 +1073,6 @@ async fn recheck_queue_item() {
         ("recheck-started", Some(fx::RUNNING), LOCALHOST, 409),
         ("recheck-finished", Some(fx::MERGED), LOCALHOST, 409),
         ("recheck-not-found", None, LOCALHOST, 404),
-        (
-            "recheck-not-localhost",
-            Some(fx::NOT_READY),
-            OTHER_MACHINE,
-            403,
-        ),
     ] {
         let server = Server::new();
         goldens.know(&server.fixture.names);

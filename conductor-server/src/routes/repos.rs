@@ -2,15 +2,14 @@
 //! can be added.
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::{Extension, Json};
+use axum::Json;
 use conductor_core::github::DiscoveredRepo;
 use conductor_core::queue::{ActionRecord, QueueActionKind};
 use conductor_core::repo::{
     AddRepoRequest, AddRules, GithubOwners, RepoManager, RepoRemoval, RepoWithUse,
 };
-use conductor_core::server_keys::Access;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ErrorResponse};
@@ -79,30 +78,22 @@ pub async fn get_removal(
     params(("id" = String, Path, description = "The repo's id")),
     responses(
         (status = 200, description = "The repo is removed; `deletes` is what went with it. The folders on disk stay", body = RepoRemoval),
-        (status = 400, description = "Without a server key, not called from localhost", body = ErrorResponse),
         (status = 404, description = "No repo has this id (`not_found`)", body = ErrorResponse),
         (status = 409, description = "The repo is in use (`repo_in_use`): `blockers` says by what. Nothing was changed", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "repos",
-    extensions(("x-localhost-only" = json!(true))),
 )]
 /// Remove a repo, with its tickets, worktree records, and workflow and agent runs.
 ///
 /// Refused with 409 `repo_in_use` while the repo has a queue item that isn't finished, or a
 /// workflow or agent run that hasn't ended, one at a gate or paused included; there is no way to
 /// force it. Its finished queue items go with it. Sends `repos_changed`.
-///
-/// Without a server key, only requests from localhost are accepted. With one, a key in use may
-/// call it from any machine.
 pub async fn remove_repo(
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    access: Option<Extension<Access>>,
     State(state): State<AppState>,
     RequestCaller(caller): RequestCaller,
     Path(id): Path<String>,
 ) -> Result<Json<RepoRemoval>, ApiError> {
-    super::ensure_local_without_key(access.as_deref(), peer, "removing a repo")?;
     let removed = on_database(state.db_path.clone(), move |conn| {
         let visibility = conductor_core::private_names::GhVisibility::default_cache();
         let removed = conductor_core::repo::remove_repo(
@@ -142,13 +133,12 @@ pub struct AddRepoBody {
     request_body = AddRepoBody,
     responses(
         (status = 202, description = "The add started; the entry of `GET /api/repos/adding`", body = AddEntry),
-        (status = 400, description = "A source that isn't taken, or a name that isn't valid, and why (`invalid_request`); or, without a server key, not called from localhost", body = ErrorResponse),
+        (status = 400, description = "A source that isn't taken, or a name that isn't valid, and why (`invalid_request`)", body = ErrorResponse),
         (status = 409, description = "The name or the remote is registered (`repo_already_registered`, with `repo_id`), or being added (`repo_being_added`). Nothing was changed", body = ErrorResponse),
         (status = 422, description = "A body that can't be read", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "repos",
-    extensions(("x-localhost-only" = json!(true))),
 )]
 /// Add a repo.
 ///
@@ -158,17 +148,11 @@ pub struct AddRepoBody {
 /// the add until the repo is registered, and a failed one with git's message;
 /// `repos_changed` says when it changed. A failed clone registers nothing, and removes only the
 /// folders it made.
-///
-/// Without a server key, only requests from localhost are accepted. With one, a key in use may
-/// call it from any machine.
 pub async fn add_repo(
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    access: Option<Extension<Access>>,
     State(state): State<AppState>,
     RequestCaller(caller): RequestCaller,
     body: Result<Json<AddRepoBody>, JsonRejection>,
 ) -> Result<(StatusCode, Json<AddEntry>), ApiError> {
-    super::ensure_local_without_key(access.as_deref(), peer, "adding a repo")?;
     let Json(body) = body.map_err(|e| ApiError::UnprocessableEntity(e.body_text()))?;
     let request = AddRepoRequest {
         source: body.source,

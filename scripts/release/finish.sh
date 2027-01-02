@@ -84,6 +84,10 @@
 #      and --allow-plain-http it had when it still runs conductor-web. Its server must then run
 #      the new build; a failure is left over with the command to run, and doesn't keep the queue
 #      paused (`conductor server status` and `restart` need launchd, so they stay macOS only).
+#      Then the server's keys (#4538): when `conductor server key list --json` succeeds with no
+#      keys, and there is no server-token or web-token file in CONDUCTOR_HOME (else ~/.conductor),
+#      it warns that the server takes no changes and answers only this machine, and step 5 says
+#      to make a key for each device; a failure of the command, or other output, says nothing.
 #      Then each running server outside that agent
 #      that predates the install (`conductor dev processes --json`, kind server or web, stale)
 #      is reported as a manual restart step with its PID, where it runs (launchd job, systemd
@@ -135,6 +139,7 @@
 # what the backup would copy (and its sizes and the free space) and whether there would be a
 # migration trial; it creates no backup folder and builds nothing.
 # It reads the running MCP servers as step 4 does, and step 5 names the ones to reconnect.
+# It reads the server's keys as step 4 does, and warns the same way when there are none.
 # It lists the running servers it would report as needing a restart (when
 # the installed conductor predates `dev processes --json`, it says so), and the systemd user
 # unit restart it would run (it calls only `systemctl --user show`), and reads the queue
@@ -525,6 +530,18 @@ dry_run_agent() {
     agent_pid=$(jq -r '.pid // empty' <<<"$agent")
     echo "[dry-run] would run: conductor ${agent_cmd[*]}, and check the server's build"
   fi
+}
+
+# Warn when the server has never had a key and there is no old token (#4538): it then takes
+# no changes, and answers only this machine. Reads only; says nothing when the keys can't be read.
+warn_no_key() {
+  local keys home=${CONDUCTOR_HOME:-$HOME/.conductor}
+  command -v conductor >/dev/null || return 0
+  keys=$(conductor server key list --json 2>/dev/null) || return 0
+  jq -e 'type == "object" and .keys == []' >/dev/null 2>&1 <<<"$keys" || return 0
+  [[ ! -e $home/server-token && ! -e $home/web-token ]] || return 0
+  echo "warning: the conductor server has no key, so it takes no changes now, and answers only this machine"
+  manual_step "make a key for each device: conductor server key create <name>"
 }
 
 # --- The queue hold (step 4) -------------------------------------------------
@@ -1004,6 +1021,7 @@ if [[ $dry == 1 ]]; then
   echo "[dry-run] would run: ./install-cli.sh"
   echo "[dry-run] would open the database with the new build (conductor queue status --json)"
   dry_run_agent
+  warn_no_key
   dry_run_stale_servers
   [[ $q_running == false ]] || echo "[dry-run] would run: conductor queue run"
   if [[ $base_ok == 1 ]]; then
@@ -1113,6 +1131,7 @@ else
   check_migration "$prev_version"
   [[ $no_backup == 1 || $db_checked == 0 ]] || prune_backups
   update_agent
+  warn_no_key
   report_stale_servers
   if [[ $runner_stopped == 1 ]]; then
     if conductor queue run; then
