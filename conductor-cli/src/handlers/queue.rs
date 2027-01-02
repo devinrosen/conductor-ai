@@ -801,7 +801,10 @@ fn brief_lines(rows: &[StatusRow], painter: Painter) -> Vec<String> {
 /// A refused `--release` action exits with the code of its error, 27 for invalid input, adding
 /// or removing nothing (#4454). Other errors pass through.
 fn release_refusal(error: conductor_core::error::ConductorError) -> anyhow::Error {
-    if matches!(error, conductor_core::error::ConductorError::InvalidInput(_)) {
+    if matches!(
+        error,
+        conductor_core::error::ConductorError::InvalidInput(_)
+    ) {
         eprintln!("Error: {error:#}");
         std::process::exit(error.exit_code());
     }
