@@ -7,6 +7,7 @@ use crate::queue::{edit_item, get_item, insert_item, QueueItem, QueueState};
 use crate::test_helpers::{
     create_test_conn, insert_test_repo, insert_test_wf_run, insert_test_worktree,
 };
+use crate::waits::WaitSource;
 use crate::workflow::RunReplacement;
 
 /// Repo `r1` (`alpha`) with the worktree `w1`, and the item of ticket 1 in it. Returns the item.
@@ -124,6 +125,37 @@ fn a_done_items_newer_run_replaces_the_run() {
     });
     assert!(get_item(&conn, &id).unwrap().state.is_finished());
     assert_eq!(replaced_by(&conn, "t1"), by("t2"));
+}
+
+/// The list of failed runs (#4637) leaves such a run out: it would offer a resume that is refused.
+#[test]
+fn a_run_that_a_done_items_newer_run_replaced_is_not_listed_as_failed() {
+    let (conn, id) = db();
+    let of_item = get_item(&conn, &id).unwrap();
+    run(&conn, "t1", &of_item.workflow, "failed", 1);
+    run(&conn, "t2", &of_item.workflow, "completed", 2);
+    // Another worktree than the newer run's, so that only the item ties them.
+    conn.execute(
+        "UPDATE workflow_runs SET worktree_id = NULL, ticket_id = ?1 WHERE id = 't1'",
+        [&of_item.ticket_id],
+    )
+    .unwrap();
+    let (started, ended) = ("2026-01-01T01:00:00Z", "2026-12-31T09:00:00Z");
+    crate::test_helpers::set_test_wf_run_times(&conn, "t1", started, Some(ended));
+    let listed = || {
+        let now = "2026-12-31T12:00:00Z".parse().unwrap();
+        crate::waits::FailedRunSource::new(now)
+            .waits(&conn)
+            .unwrap()
+            .len()
+    };
+    item(&conn, &id, QueueState::Merged, |_| {});
+    assert_eq!(listed(), 1);
+    item(&conn, &id, QueueState::Merged, |item| {
+        item.workflow_run_id = Some("t2".into());
+    });
+    assert_eq!(replaced_by(&conn, "t1"), by("t2"));
+    assert_eq!(listed(), 0);
 }
 
 #[test]
