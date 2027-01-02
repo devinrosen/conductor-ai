@@ -3,17 +3,16 @@
 <!-- Generated from the clap definitions: don't edit. Run `cargo run --bin gen-cli-docs` instead. -->
 
 ```text
-The API server behind the iPhone app: run it, install it as a service, or print its token
+The API server behind the iPhone app: run it, install it as a service, and manage its keys
 
 Usage: conductor server <COMMAND>
 
 Commands:
   run        Serve the API in the foreground, on 127.0.0.1:3000 by default
   install    Run the server as a launchd user agent: now, at every login, and again when it exits (macOS)
-  uninstall  Stop the launchd agent and remove it. The log and the token stay
+  uninstall  Stop the launchd agent and remove it. The log and the server's keys stay
   status     Show whether the launchd agent is installed and running, its address, build and log
   restart    Restart the launchd agent, and wait up to 30 seconds until the new server answers /health. When it doesn't, this fails with the end of its log
-  token      Print the server's API token, creating it (~/.conductor/server-token, mode 0600) on first use. The server requires it as a bearer token on every route but /health
   key        Make, list and revoke the server's named keys: one for each device or machine
   remote     Connect to other conductor servers, to read their queues from this machine
   help       Print this message or the help of the given subcommand(s)
@@ -55,7 +54,7 @@ Run the server as a launchd user agent: now, at every login, and again when it e
 
 Writes ~/Library/LaunchAgents/com.devinrosen.conductor-server.plist, starts the agent and waits until it answers /health. It replaces an agent with that name, also one set up by hand, and refuses while another conductor server runs.
 
-The agent stores the options, a PATH, and CONDUCTOR_HOME when it is set, but no other variable. When it replaces an agent that has others, it names them and says how to set one again. Installing again without the address options goes back to their defaults. The server's token stays in its file (`conductor server token`).
+The agent stores the options, a PATH, and CONDUCTOR_HOME when it is set, but no other variable. When it replaces an agent that has others, it names them and says how to set one again. Installing again without the address options goes back to their defaults. The server's keys stay in the database.
 
 The PATH is that of the replaced agent, or a list of standard folders for a new one. A folder of your own PATH is added only when gh, git, claude or tmux is found nowhere else.
 
@@ -83,7 +82,7 @@ Options:
 ## conductor server uninstall
 
 ```text
-Stop the launchd agent and remove it. The log and the token stay
+Stop the launchd agent and remove it. The log and the server's keys stay
 
 Usage: conductor server uninstall
 
@@ -119,27 +118,12 @@ Options:
           Print help
 ```
 
-## conductor server token
-
-```text
-Print the server's API token, creating it (~/.conductor/server-token, mode 0600) on first use. The server requires it as a bearer token on every route but /health
-
-Usage: conductor server token [OPTIONS]
-
-Options:
-      --rotate
-          Replace the token with a new one. Restart the server to use it
-
-  -h, --help
-          Print help
-```
-
 ## conductor server key
 
 ```text
 Make, list and revoke the server's named keys: one for each device or machine
 
-A `person` key may do everything, a `machine` key only read. Only a key's SHA-256 digest is stored. Once the server has had a key, every route but /health needs one in use; the server stores its token as the key `server-token` when it starts.
+A `person` key may do everything, a `machine` key only read. Only a key's SHA-256 digest is stored. A server that never had a key takes no changes, and answers reads only from its own machine. Once it has had a key, every route but /health needs one in use; the server stores its token as the key `server-token` when it starts.
 
 Usage: conductor server key <COMMAND>
 
@@ -161,7 +145,7 @@ Make a key and print it once
 
 The key alone goes to stdout, so `conductor server key create iPhone | pbcopy` keeps it off the screen; the words go to stderr. It isn't shown again. A name is unique among the keys in use, and the first key in use must be a person key. Refused in an agent's shell (CLAUDECODE=1), with exit 74.
 
-The first key closes the server to every caller without one, so it asks first, on stderr, unless a server token is set up already. Without a terminal it makes no key and exits 1 unless `--yes` is given.
+The first key closes the server to every caller without one, reads from this machine too, so it asks first, on stderr, unless a server token is set up already. Without a terminal it makes no key and exits 1 unless `--yes` is given.
 
 A person key sends `server_key.created` to the notification hooks, a machine key none. The command waits for those hooks after printing the key; a failing one doesn't fail it.
 

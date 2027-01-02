@@ -2,7 +2,8 @@
 //! key, adds exactly one row to `queue_actions` with the key's id and name. The same call with a
 //! machine key is refused and adds none, and so does a call that the route itself refuses. A
 //! gate's step has the key that answered it, `gate_approved_key`, and keeps it after the key is
-//! revoked or its name is used again.
+//! revoked or its name is used again. A server that never had a key takes no change (#4538), so
+//! nothing is recorded there.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -20,7 +21,7 @@ use conductor_core::test_helpers::{
     insert_test_approval_gate, insert_test_pushback_gate, insert_test_worktree, make_machine_key,
     make_person_key, open_test_db_file, revoke_key, StubTicketFetch,
 };
-use conductor_server::auth::{with_auth, KeyCheck};
+use conductor_server::auth::{with_auth, KeyCheck, NO_KEY_MESSAGE, SERVER_HAS_NO_KEY};
 use conductor_server::fallback::app_router;
 use conductor_server::openapi::ApiDoc;
 use conductor_server::state::AppState;
@@ -44,14 +45,23 @@ struct Server {
     fixture: QueueFixture,
     state: AppState,
     now: DateTime<Utc>,
-    /// The secret of the person key `iPhone`.
+    /// The secret of the person key `iPhone`; empty on a server [`Server::without_keys`].
     person: String,
-    /// The secret of the machine key `Build PC`.
+    /// The secret of the machine key `Build PC`; empty on a server [`Server::without_keys`].
     machine: String,
 }
 
 impl Server {
     fn new() -> Self {
+        Self::with_keys(true)
+    }
+
+    /// The API over the queue fixture on a server that never had a key.
+    fn without_keys() -> Self {
+        Self::with_keys(false)
+    }
+
+    fn with_keys(keys: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("conductor.db");
         let now = Utc::now();
@@ -69,8 +79,12 @@ impl Server {
         // A ticket sync never runs `gh` here.
         let state = AppState::new(state_conn, config, db_path.clone(), 64)
             .with_ticket_fetch(std::sync::Arc::new(StubTicketFetch::default()));
-        let person = make_person_key(&db_path, "iPhone");
-        let machine = make_machine_key(&db_path, "Build PC");
+        let (person, machine) = if keys {
+            let person = make_person_key(&db_path, "iPhone");
+            (person, make_machine_key(&db_path, "Build PC"))
+        } else {
+            (String::new(), String::new())
+        };
         Server {
             _dir: dir,
             conn,
@@ -97,14 +111,27 @@ impl Server {
 
     /// The status and body of `method path` with `body`, from this machine, with the key `secret`.
     async fn send(&self, method: &str, path: &str, body: &str, secret: &str) -> (u16, String) {
+        self.send_as(method, path, body, Some(secret)).await
+    }
+
+    /// The status and body of `method path` with `body`, from this machine, with the key `secret`
+    /// if any.
+    async fn send_as(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        secret: Option<&str>,
+    ) -> (u16, String) {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
             .header("host", LOCALHOST)
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {secret}"))
-            .body(Body::from(body.to_string()))
-            .unwrap();
+            .header("content-type", "application/json");
+        if let Some(secret) = secret {
+            request = request.header("authorization", format!("Bearer {secret}"));
+        }
+        let mut request = request.body(Body::from(body.to_string())).unwrap();
         let peer: SocketAddr = LOCALHOST.parse().unwrap();
         request.extensions_mut().insert(ConnectInfo(peer));
         let response = self.app().oneshot(request).await.unwrap();
@@ -656,8 +683,9 @@ async fn a_hold_that_retries_a_parked_item_adds_one_row() {
     assert_eq!((rows[0].1.clone(), rows[0].2.clone()), iphone);
 }
 
+/// A gate answered outside the API, as `conductor` answers it, has no key.
 #[tokio::test]
-async fn a_gate_answered_without_a_key_has_none() {
+async fn a_gate_answered_outside_the_api_has_no_key() {
     let server = Server::new();
     server.gate();
     let approve = GateAnswer::Approve {
@@ -676,6 +704,45 @@ async fn a_gate_answered_without_a_key_has_none() {
     let step = server.gate_step().await;
     assert!(step["gate_approved_key"].is_null(), "{step}");
     assert_eq!(step["gate_approved_by"], "sam", "{step}");
+}
+
+/// On a server that never had a key a gate answer is a change, refused also from this machine
+/// (#4538): the gate stays unanswered, and nothing is recorded.
+#[tokio::test]
+async fn a_gate_answer_on_a_server_without_a_key_is_refused_and_recorded_nowhere() {
+    let refused = json!({
+        "code": SERVER_HAS_NO_KEY,
+        "message": NO_KEY_MESSAGE,
+        "ids": [],
+        "error": NO_KEY_MESSAGE,
+    });
+    for (action, feedback) in [("approve", None), ("reject", Some("no"))] {
+        let server = Server::without_keys();
+        server.gate();
+        let before = server.last_row();
+        let path = format!("/api/workflows/runs/{GATE_RUN}/gate/{action}");
+        let answer = json!({"step_id": GATE_STEP, "feedback": feedback}).to_string();
+        let (status, reply) = server.send_as("POST", &path, &answer, None).await;
+        assert_eq!(status, 401, "{action}: {reply}");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply, refused, "{action}");
+        assert!(server.rows_after(before).is_empty(), "{action}: refused");
+
+        // A read from this machine is answered: the gate is still waiting, answered by no one.
+        let steps = format!("/api/workflows/runs/{GATE_RUN}/steps");
+        let (status, steps) = server.send_as("GET", &steps, "", None).await;
+        assert_eq!(status, 200, "{action}: {steps}");
+        let steps: Value = serde_json::from_str(&steps).unwrap();
+        let step = steps
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"] == GATE_STEP)
+            .unwrap_or_else(|| panic!("{steps}"));
+        assert!(step["gate_approved_by"].is_null(), "{action}: {step}");
+        assert!(step["gate_approved_key"].is_null(), "{action}: {step}");
+        assert_eq!(step["status"], "waiting", "{action}: {step}");
+    }
 }
 
 #[tokio::test]

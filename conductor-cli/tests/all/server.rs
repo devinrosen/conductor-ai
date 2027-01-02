@@ -150,7 +150,7 @@ fn an_old_config_section_is_refused_naming_the_file_and_line() {
 fn the_old_command_and_install_option_fail_naming_what_replaced_them() {
     let home = tempfile::tempdir().unwrap();
     for (args, expected) in [
-        (&["web", "token"][..], "conductor server token"),
+        (&["web", "token"][..], "conductor server key create"),
         (&["web", "--help"], "conductor server run"),
         (&["web"], "conductor server run"),
         (
@@ -167,21 +167,6 @@ fn the_old_command_and_install_option_fail_naming_what_replaced_them() {
     // Nothing ran: no token, no database.
     assert!(!home.path().join("server-token").exists());
     assert!(!home.path().join("conductor.db").exists());
-}
-
-#[test]
-fn server_token_warns_about_an_old_token_file_beside_the_new_one() {
-    let home = tempfile::tempdir().unwrap();
-    let old = put_token(home.path(), "web-token", "old");
-    put_token(home.path(), "server-token", "new");
-    let out = conductor_cmd(home.path())
-        .args(["server", "token"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "new\n");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains(&old.display().to_string()), "{stderr}");
 }
 
 /// The whole of it: the server answers `/health`, a route and the live events, with the token a
@@ -970,6 +955,32 @@ fn token_keys(home: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// A change nothing can carry out: the cancel of a run that doesn't exist.
+const A_CHANGE: &str = "/api/workflows/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV/cancel";
+
+/// The status code of an empty `POST path`, and everything after the status line.
+fn post(port: u16, path: &str, token: Option<&str>) -> (String, String) {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Content-Length: 0\r\n\
+         Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    let status = status_of(&mut reader);
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest).unwrap();
+    (status, rest)
+}
+
+/// The body of a response, after its headers.
+fn body_of(response: &str) -> &str {
+    response.split_once("\r\n\r\n").map_or("", |(_, body)| body)
+}
+
 #[test]
 fn a_token_file_goes_on_working_as_the_key_server_token() {
     let home = tempfile::tempdir().unwrap();
@@ -978,6 +989,14 @@ fn a_token_file_goes_on_working_as_the_key_server_token() {
     assert_eq!(fetch(port, "/api/repos", Some("paired")).0, "200");
     assert_eq!(fetch(port, "/api/repos", None).0, "401");
     assert_eq!(fetch(port, "/api/repos", Some("wrong")).0, "401");
+    // The token is a key, so a change with it gets past the check (and finds no run), and one
+    // without it gets the empty 401 of a server with keys, not `server_has_no_key`.
+    let (status, response) = post(port, A_CHANGE, Some("paired"));
+    assert_ne!(status, "401", "{response}");
+    assert!(!response.contains("server_has_no_key"), "{response}");
+    let (status, response) = post(port, A_CHANGE, None);
+    assert_eq!(status, "401", "{response}");
+    assert_eq!(body_of(&response), "", "{response}");
     drop(running);
 
     let keys = token_keys(home.path());
@@ -1034,11 +1053,16 @@ fn revoking_server_token_deletes_the_file_and_a_variable_doesnt_bring_it_back() 
     assert!(keys[0]["revoked_at"].is_string(), "{keys:?}");
 }
 
+/// A server that never had a key answers a read from this machine, refuses a change with
+/// `server_has_no_key` (#4538), and logs the warning.
 #[test]
 fn a_server_without_a_key_or_token_answers_and_logs_the_warning() {
     let home = tempfile::tempdir().unwrap();
     let (running, port, log, _dir) = start_logged(home.path(), &[]);
     assert_eq!(fetch(port, "/api/repos", None).0, "200");
+    let (status, response) = post(port, A_CHANGE, None);
+    assert_eq!(status, "401", "{response}");
+    assert!(response.contains("\"server_has_no_key\""), "{response}");
     drop(running);
     let log = std::fs::read_to_string(log).unwrap();
     let warning = log
@@ -1048,8 +1072,8 @@ fn a_server_without_a_key_or_token_answers_and_logs_the_warning() {
     assert!(warning.contains("WARN"), "{warning}");
     assert!(
         warning.contains(
-            "no server key: callers aren't checked. Make the first one with \
-             `conductor server key create <name>`"
+            "no server key: the server takes no changes, and answers reads only from this \
+             machine. Make the first one with `conductor server key create <name>`"
         ),
         "{warning}"
     );
@@ -1062,6 +1086,8 @@ fn a_server_with_a_key_doesnt_log_the_warning_and_refuses_without_one() {
     let (running, port, log, _dir) = start_logged(home.path(), &[]);
     assert_eq!(fetch(port, "/api/repos", None).0, "401");
     assert_eq!(fetch(port, "/api/repos", Some(key.trim())).0, "200");
+    let (status, response) = post(port, A_CHANGE, Some(key.trim()));
+    assert_ne!(status, "401", "{response}");
     drop(running);
     let log = std::fs::read_to_string(log).unwrap();
     assert!(!log.contains("no server key"), "{log}");

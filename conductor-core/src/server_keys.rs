@@ -289,7 +289,8 @@ pub struct KeyHolder {
 /// What [`check`] decided about a caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Access {
-    /// The server never had a key: every caller is let in, as before keys.
+    /// The server never had a key: it takes no changes, and answers reads only from its own
+    /// machine (the API server decides which requests those are).
     Open,
     /// A key in use.
     Key(KeyHolder),

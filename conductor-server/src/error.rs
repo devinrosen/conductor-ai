@@ -28,7 +28,8 @@ pub struct ErrorResponse {
     /// refused or replaced) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being
     /// cancelled). A dismiss: `run_not_dismissable`. An answer to a Claude session's permission
     /// request, which only the session answers: `answered_in_session`. A `machine` key on a route
-    /// that changes something: `role_not_allowed`.
+    /// that changes something: `role_not_allowed`. The 401 of a server that has never had a key,
+    /// for any change and for a read from another machine: `server_has_no_key`.
     code: &'static str,
     /// What went wrong, in words for a person. The wording may change in any release.
     message: String,

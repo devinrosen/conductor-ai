@@ -182,6 +182,15 @@ Not in the generated table: `/api/docs` and `/api/openapi.json` need a key of ei
 
 ## What is still possible afterwards
 
+On a server without a key (one that never had one, and no old token) nobody can change anything over the API, also from its own machine, and only its own machine can read: a loopback peer, a `localhost` or loopback `Host`, and no `Forwarded`, `X-Forwarded-For` or `X-Forwarded-Host` header. Anyone else, a proxy on the same machine included, gets a 401 with the code `server_has_no_key`. `/health` answers everyone.
+
+| Server | Caller | Read | Change |
+|---|---|---|---|
+| without a key | its own machine | 200 | 401 `server_has_no_key` |
+| without a key | elsewhere, or through a proxy | 401 `server_has_no_key` | 401 `server_has_no_key` |
+| with keys | no key, unknown or revoked | 401, empty | 401, empty |
+| with keys | a `machine` key | 200 | 403 `role_not_allowed` |
+
 On a server with keys:
 
 | Who | Can | Can't |
@@ -204,13 +213,13 @@ On a server with keys:
 2. Every app goes on working with what it has. An app sends a key exactly as it sent the token, so **an app that isn't updated keeps working, with old tokens and new keys.**
 3. The owner makes a key for each device and pastes it into the app's Token field.
 4. `conductor server key list` shows when `server-token` was last used. Once nothing uses it, the owner revokes it, which also deletes the file. A revoked digest is never stored again, so a variable that is still set doesn't bring it back.
-5. `conductor server token` goes on printing the file for one minor release, with a note that names `server key create`. Then it is removed.
+5. `conductor server token` went on printing the file for one minor release, with a note that named `server key create`. It is removed since part 7 (#4538): with or without `--rotate` it fails with exit 27 and names `conductor server key create <name>`. An adopted `server-token` key goes on working until it is revoked.
 
 **A server without a token:**
 
 1. After the upgrade everything works as before. The server logs a warning at each start, and `conductor server status` shows it too, with the command that makes the first key.
 2. The first key closes the server. From then on an app without a key gets a 401, which the apps already show as a refused token. `create` says this and asks before it goes on (`--yes` skips the question).
-3. **One minor release later, a server without a key refuses every change,** also from localhost. Reads from localhost still work without a key until the first one is made, so a new user can try the server.
+3. **One minor release later, a server without a key refuses every change,** also from localhost. Reads from its own machine still work without a key until the first one is made, so a new user can try the server. Done in part 7 (#4538): see [What is still possible afterwards](#what-is-still-possible-afterwards). `scripts/release/finish.sh` warns when the machine's server has no key.
 
 ## Implementation tickets
 
@@ -222,7 +231,7 @@ On a server with keys:
 | 4 | Every change over the API is recorded with the key's name, and a gate shows it | 3 | no | no | no |
 | 5 | A notification for a new `person` key, and streams that close after a revoke | 2 | no | no | no |
 | 6 | Apps: say "key" instead of "token", explain a 403, and hide what a `machine` key can't do | 3 | no | yes | no |
-| 7 | One minor release later: no changes without a key, and `server token` is removed | 3, 6 | no | no | no |
+| 7 | One minor release later: no changes without a key, and `server token` is removed (done, #4538) | 3, 6 | no | no | no |
 
 Tickets 1 to 5 belong in one minor release, since ticket 1 has the migration. Each updates the user guide for its part. Changing watch modes over the API ([#4479](https://github.com/devinrosen/conductor-ai/issues/4479)) can start after ticket 3.
 

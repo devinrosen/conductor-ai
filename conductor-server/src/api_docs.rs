@@ -18,10 +18,6 @@ pub const REGENERATE: &str = "cargo run --bin gen-api-docs";
 /// it out of date.
 const PLACEHOLDER_VERSION: &str = "unversioned";
 
-/// The extension that marks an operation that accepts only requests from localhost, on a server
-/// that never had a key.
-pub const LOCALHOST_ONLY: &str = "x-localhost-only";
-
 /// The extension that names the role an operation needs: `machine` for one that either kind of
 /// key may call, `person` for one only a person key may. `/health` has none.
 pub const ROLE: &str = "x-role";
@@ -84,19 +80,21 @@ fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
          The routes of `conductor server run`. Parameters, bodies and errors are in \
          [openapi.json](openapi.json). Both files are generated with `{REGENERATE}`.\n\
          \n\
-         - **No login until the first key:** anyone who can reach the server's port can call the \
-         API while the server has never had a server key. By default the server listens on \
-         127.0.0.1 only.\n\
+         - **Nothing changes until the first key:** a server that has never had a server key \
+         takes no change from anyone, and answers a read only from its own machine. By default \
+         the server listens on 127.0.0.1 only.\n\
          - **A key:** once the server has had one (`conductor server key create <name>`), every \
          route but `/health` needs a key in use (`Authorization: Bearer <key>`).\n\
          - **Role:** a `person` key may call every route. A `machine` key may only read (`GET`), \
          and gets a 403 with the code `role_not_allowed` on any other method. `GET /api/caller` \
          says which key a caller holds.\n\
-         - **Without a key:** who may call the route while the server has never had a key. \
-         **Localhost only** refuses a request whose connection comes from another machine; a \
-         proxy on the same machine, such as `tailscale serve`, connects from localhost, so the \
-         requests it forwards are accepted. With a key, a request that brings a key in use may \
-         come from any machine.\n\
+         - **Without a key:** who may call the route while the server has never had a key. A \
+         change gets a 401 with the code `server_has_no_key` from everyone. A read is answered \
+         only to **this machine**: a connection from a loopback address, a `Host` that is \
+         `localhost` or a loopback address, and no `Forwarded`, `X-Forwarded-For` or \
+         `X-Forwarded-Host` header. Any other read gets the same 401, also one that a proxy on \
+         the same machine, such as `tailscale serve`, forwards. With a key, a request that \
+         brings a key in use may come from any machine.\n\
          \n\
          | Method | Path | What it does | Effect | Role | Without a key |\n\
          |---|---|---|---|---|---|\n"
@@ -114,10 +112,12 @@ fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
             Some("person") => "`person`",
             _ => "no key",
         };
-        let callers = if op.value[LOCALHOST_ONLY] != true {
+        let callers = if op.path == "/health" {
             "anyone who can reach the server"
+        } else if op.method == "get" {
+            "this machine only"
         } else {
-            "**localhost only**"
+            "**no one**"
         };
         writeln!(
             out,
@@ -243,22 +243,22 @@ mod tests {
         };
         let read = row("| GET | `/api/repos` |");
         assert!(
-            read.ends_with("| reads | `machine` or `person` | anyone who can reach the server |"),
+            read.ends_with("| reads | `machine` or `person` | this machine only |"),
             "{read}"
         );
-        let local = row("| POST | `/api/workflows/runs/{id}/gate/approve` |");
+        let gate = row("| POST | `/api/workflows/runs/{id}/gate/approve` |");
         assert!(
-            local.ends_with("| **changes** | `person` | **localhost only** |"),
-            "{local}"
+            gate.ends_with("| **changes** | `person` | **no one** |"),
+            "{gate}"
         );
         let queue = row("| PUT | `/api/queue/pause` |");
         assert!(
-            queue.ends_with("| **changes** | `person` | **localhost only** |"),
+            queue.ends_with("| **changes** | `person` | **no one** |"),
             "{queue}"
         );
         let push = row("| POST | `/api/push/devices` |");
         assert!(
-            push.ends_with("| **changes** | `person` | anyone who can reach the server |"),
+            push.ends_with("| **changes** | `person` | **no one** |"),
             "{push}"
         );
         let health = row("| GET | `/health` |");

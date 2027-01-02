@@ -4,8 +4,14 @@
 //! `Authorization: Bearer` value among the server keys ([`conductor_core::server_keys::check`]) on
 //! each request, so a key made or revoked counts at the next one. Once the server has ever had a
 //! key, a revoked one included, a request without a key in use gets an empty 401 with
-//! `WWW-Authenticate: Bearer`; so does one whose keys can't be read. A server that never had a
-//! key lets every request in. The caller ([`Access`]) goes into the request's extensions.
+//! `WWW-Authenticate: Bearer`; so does one whose keys can't be read. The caller ([`Access`]) goes
+//! into the request's extensions.
+//!
+//! A server that never had a key (and no old token, which its start stores as a key) takes no
+//! change from anyone, and answers a read only from its own machine ([`from_this_machine`]):
+//! anything else gets a 401 with `WWW-Authenticate: Bearer`, the API's error body and the code
+//! [`SERVER_HAS_NO_KEY`]. The rule is here, so it covers every route, runkon's pool and queue
+//! routes and `/api/events` included.
 //!
 //! The one rule of the roles is here too, so it covers every route, runkon's pool and queue
 //! routes included: a `machine` key may only read (`GET`, and `HEAD`, which the GET handler
@@ -15,12 +21,12 @@
 //! The old server token is one of the keys: the server stores it at its start
 //! ([`conductor_core::server_keys::adopt_token`]).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Request, State};
-use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
@@ -28,8 +34,8 @@ use conductor_core::server_keys::{self, Access, KeyHolder, KeyRole};
 use rusqlite::Connection;
 
 /// What the server logs at its start, at `WARN`, while it has never had a key.
-pub const NO_KEY_WARNING: &str = "no server key: callers aren't checked. Make the first one with \
-    `conductor server key create <name>`";
+pub const NO_KEY_WARNING: &str = "no server key: the server takes no changes, and answers reads \
+    only from this machine. Make the first one with `conductor server key create <name>`";
 
 /// The lookup of a request's key, on a connection of its own, so that it never waits for the
 /// shared one behind the API.
@@ -65,7 +71,8 @@ impl KeyCheck {
 
     /// The caller of a request: the one the check in front of every route put in `extensions`,
     /// else (a router served without [`with_auth`]) a lookup of the key in `headers`. A blocking
-    /// read when it looks up.
+    /// read when it looks up. An [`Access::Open`] here was let through by that check (a read from
+    /// this machine), or comes from a router served alone, which only tests do.
     pub(crate) fn caller_of(&self, headers: &HeaderMap, extensions: &Extensions) -> Access {
         match extensions.get::<Access>() {
             Some(access) => access.clone(),
@@ -108,6 +115,75 @@ pub(crate) fn role_refused(name: &str) -> Response {
     (StatusCode::FORBIDDEN, axum::Json(body)).into_response()
 }
 
+/// The code of the 401 on a server that never had a key, for a change or a read from elsewhere.
+pub const SERVER_HAS_NO_KEY: &str = "server_has_no_key";
+
+/// What the 401 [`SERVER_HAS_NO_KEY`] says.
+pub const NO_KEY_MESSAGE: &str = "This server has no key yet, so it takes no changes, and answers \
+    only its own machine. Run `conductor server key create <name>` there and use that key.";
+
+/// The headers a proxy adds, which make a request one from elsewhere.
+const FORWARDING_HEADERS: [&str; 3] = ["forwarded", "x-forwarded-for", "x-forwarded-host"];
+
+/// Whether a request comes from this machine: its peer is a loopback address, its `Host` (or,
+/// without one, the authority of `uri`) is `localhost` or a loopback address, and it has no
+/// `Forwarded`, `X-Forwarded-For` or `X-Forwarded-Host` header. Anything that can't be read
+/// counts as elsewhere: this only ever refuses a caller, and no header lets one in.
+pub(crate) fn from_this_machine(headers: &HeaderMap, uri: &Uri, peer: Option<SocketAddr>) -> bool {
+    if !peer.is_some_and(|peer| peer.ip().is_loopback()) {
+        return false;
+    }
+    if FORWARDING_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return false;
+    }
+    let host = match headers.get(header::HOST) {
+        Some(value) => match value.to_str() {
+            Ok(host) => host,
+            Err(_) => return false,
+        },
+        None => match uri.authority() {
+            Some(authority) => authority.host(),
+            None => return false,
+        },
+    };
+    is_loopback_host(host)
+}
+
+/// Whether `host`, with or without a port, is `localhost` (in any case) or a loopback address.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((v6, after)) if after.is_empty() || after.starts_with(':') => v6,
+            _ => return false,
+        }
+    } else {
+        match host.rsplit_once(':') {
+            // More than one colon without brackets: an IPv6 address without a port.
+            Some((name, _)) if !name.contains(':') => name,
+            Some(_) => host,
+            None => host,
+        }
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The 401 of a server that never had a key: `WWW-Authenticate: Bearer` and the API's error body
+/// with the code [`SERVER_HAS_NO_KEY`].
+pub(crate) fn no_key_refused() -> Response {
+    let body = crate::error::ErrorResponse::new(SERVER_HAS_NO_KEY, NO_KEY_MESSAGE.to_string());
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+        axum::Json(body),
+    )
+        .into_response()
+}
+
 pub(crate) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -117,7 +193,8 @@ pub(crate) fn unauthorized() -> Response {
 }
 
 /// Middleware: refuse every request but `/health` that the keys don't let in, refuse a `machine`
-/// key anything but a read, and put the caller of the others in the request's extensions.
+/// key anything but a read, refuse on a server that never had a key every change and every read
+/// from elsewhere, and put the caller of the others in the request's extensions.
 pub async fn require_key(
     State(keys): State<Arc<KeyCheck>>,
     mut req: Request,
@@ -136,6 +213,22 @@ pub async fn require_key(
             return unauthorized();
         }
     };
+    if let Access::Open = &caller {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(peer)| *peer);
+        let is_read = only_reads(req.method());
+        if !is_read || !from_this_machine(req.headers(), req.uri(), peer) {
+            tracing::warn!(
+                method = %req.method(),
+                path = req.uri().path(),
+                "refused: the server has no key, so it takes no changes and answers only this \
+                 machine"
+            );
+            return no_key_refused();
+        }
+    }
     if let Access::Key(holder) = &caller {
         if !role_allows(holder, req.method()) {
             tracing::warn!(
@@ -163,10 +256,11 @@ where
 /// What the startup check found about the bind address and whether callers are checked.
 #[derive(Debug, PartialEq, Eq)]
 pub enum BindCheck {
-    /// Loopback, and callers aren't checked: nothing to say.
+    /// Loopback, and the server has no key: nothing to say here (the start warns that it takes
+    /// no changes).
     Ok,
-    /// A non-loopback bind, and callers aren't checked: anyone who reaches the port can call the
-    /// API.
+    /// A non-loopback bind, and the server has no key: it takes no changes, and answers reads
+    /// only from this machine, so other machines get nothing from it until it has one.
     WarnUnchecked,
     /// Callers are checked (a server token or a server key), and the bind is loopback.
     AuthOn,
@@ -182,10 +276,10 @@ impl BindCheck {
             BindCheck::WarnUnchecked => tracing::warn!(
                 host = %host,
                 "the server is bound to a non-loopback address (--host or CONDUCTOR_HOST) and has \
-                 no server token or server key: anyone who can reach this host can call the \
-                 conductor API. Use 127.0.0.1 (the default), or make a key with `conductor server \
-                 key create <name>` and put a TLS terminator (tailscale serve, Caddy) in front of \
-                 this server."
+                 no server key: it takes no changes, and answers reads only from this machine, so \
+                 other machines get nothing from it. Make a key with `conductor server key create \
+                 <name>` and put a TLS terminator (tailscale serve, Caddy) in front of this server, \
+                 or use 127.0.0.1 (the default)."
             ),
             BindCheck::AuthOn => {
                 tracing::info!("callers are checked: every route but /health needs a server key")
@@ -277,14 +371,160 @@ mod tests {
         assert!(body(resp).await.is_empty());
     }
 
+    /// A request from this machine: a loopback peer and `Host: localhost:3000`.
+    fn local(req: axum::http::request::Builder) -> axum::http::request::Builder {
+        req.header(header::HOST, "localhost:3000")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41000))))
+    }
+
+    async fn local_call(app: Router, method: Method, path: &str) -> Response {
+        let req = local(axum::http::Request::builder().method(method).uri(path));
+        app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    async fn assert_no_key_refused(resp: Response) {
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        let json: serde_json::Value = serde_json::from_str(&body(resp).await).unwrap();
+        assert_eq!(
+            json,
+            crate::error::error_body(SERVER_HAS_NO_KEY, NO_KEY_MESSAGE)
+        );
+    }
+
     #[tokio::test]
-    async fn a_server_that_never_had_a_key_passes_everything_as_open() {
+    async fn a_server_that_never_had_a_key_answers_a_read_only_from_this_machine() {
         let (db, _conn) = TestDb::open();
-        let resp = status(app(&db), "/api/repos", None).await;
+        let resp = local_call(app(&db), Method::GET, "/api/repos").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body(resp).await, "open");
-        let resp = status(app(&db), "/api/repos", Some("Bearer whatever")).await;
+        // No peer at all is not this machine.
+        assert_no_key_refused(status(app(&db), "/api/repos", None).await).await;
+        assert_no_key_refused(status(app(&db), "/api/repos", Some("Bearer whatever")).await)
+            .await;
+        let req = axum::http::Request::builder()
+            .uri("/api/repos")
+            .header(header::HOST, "localhost:3000")
+            .extension(ConnectInfo(SocketAddr::from(([192, 168, 1, 100], 41000))));
+        let resp = app(&db)
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_no_key_refused(resp).await;
+        // `/health` answers everyone.
+        let resp = status(app(&db), "/health", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn the_message_of_a_server_without_a_key_is_the_one_the_apps_show() {
+        assert_eq!(
+            NO_KEY_MESSAGE,
+            "This server has no key yet, so it takes no changes, and answers only its own \
+             machine. Run `conductor server key create <name>` there and use that key."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_token_taken_over_as_a_key_goes_on_working_and_never_counts_as_no_key() {
+        let (db, conn) = TestDb::open();
+        server_keys::adopt_token(&conn, "old", chrono::Utc::now()).unwrap();
+        // A keyless request, even from this machine, gets the empty 401.
+        assert_refused(status(app(&db), "/api/repos", None).await).await;
+        let resp = local_call(app(&db), Method::POST, "/api/repos").await;
+        assert_refused(resp).await;
+        for method in [Method::GET, Method::POST] {
+            let resp = call(app(&db), method.clone(), Some("Bearer old")).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{method}");
+        }
+        revoke_key(db.path(), "server-token");
+        assert_refused(status(app(&db), "/api/repos", Some("Bearer old")).await).await;
+        assert_refused(status(app(&db), "/api/repos", None).await).await;
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    fn peer(s: &str) -> Option<SocketAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn this_machine_is_a_loopback_peer_with_a_loopback_host() {
+        let uri = Uri::from_static("/api/repos");
+        for host in [
+            "localhost",
+            "localhost:3000",
+            "LOCALHOST:3000",
+            "127.0.0.1",
+            "127.0.0.1:3000",
+            "127.1.2.3:3000",
+            "[::1]",
+            "[::1]:3000",
+            "::1",
+        ] {
+            let h = headers(&[("host", host)]);
+            assert!(from_this_machine(&h, &uri, peer("127.0.0.1:5000")), "{host}");
+            assert!(from_this_machine(&h, &uri, peer("[::1]:5000")), "{host}");
+        }
+    }
+
+    #[test]
+    fn another_peer_or_no_peer_is_elsewhere() {
+        let uri = Uri::from_static("/api/repos");
+        let h = headers(&[("host", "localhost:3000")]);
+        assert!(!from_this_machine(&h, &uri, peer("192.168.1.100:5000")));
+        assert!(!from_this_machine(&h, &uri, peer("[fd00::5]:5000")));
+        assert!(!from_this_machine(&h, &uri, None));
+    }
+
+    #[test]
+    fn another_host_or_none_is_elsewhere() {
+        let uri = Uri::from_static("/api/repos");
+        for host in [
+            "my-mac.tailnet.ts.net",
+            "my-mac.tailnet.ts.net:443",
+            "192.168.1.100:3000",
+            "[fd00::5]:3000",
+            "localhost.example.com",
+            "[::1",
+            "",
+        ] {
+            let h = headers(&[("host", host)]);
+            assert!(!from_this_machine(&h, &uri, peer("127.0.0.1:5000")), "{host:?}");
+        }
+        assert!(!from_this_machine(&HeaderMap::new(), &uri, peer("127.0.0.1:5000")));
+    }
+
+    #[test]
+    fn without_a_host_header_the_authority_of_the_uri_counts() {
+        let h = HeaderMap::new();
+        let local = Uri::from_static("http://localhost:3000/api/repos");
+        assert!(from_this_machine(&h, &local, peer("127.0.0.1:5000")));
+        let other = Uri::from_static("http://my-mac.tailnet.ts.net/api/repos");
+        assert!(!from_this_machine(&h, &other, peer("127.0.0.1:5000")));
+    }
+
+    #[test]
+    fn a_forwarding_header_is_elsewhere() {
+        let uri = Uri::from_static("/api/repos");
+        for name in [
+            "Forwarded",
+            "X-Forwarded-For",
+            "x-forwarded-host",
+            "X-FORWARDED-FOR",
+        ] {
+            let h = headers(&[("host", "localhost:3000"), (name, "127.0.0.1")]);
+            assert!(!from_this_machine(&h, &uri, peer("127.0.0.1:5000")), "{name}");
+        }
     }
 
     #[tokio::test]
@@ -353,7 +593,7 @@ mod tests {
     async fn a_key_made_or_revoked_while_running_counts_at_the_next_request() {
         let (db, _conn) = TestDb::open();
         let app = app(&db);
-        let resp = status(app.clone(), "/api/repos", None).await;
+        let resp = local_call(app.clone(), Method::GET, "/api/repos").await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         let secret = make_person_key(db.path(), "iPhone");
@@ -440,20 +680,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_server_that_never_had_a_key_lets_every_change_in() {
+    async fn a_server_that_never_had_a_key_refuses_every_change_also_from_this_machine() {
         let (db, _conn) = TestDb::open();
-        for method in [Method::POST, Method::PUT, Method::DELETE] {
+        for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+            let resp = local_call(app(&db), method.clone(), "/api/repos").await;
+            assert_no_key_refused(resp).await;
             let resp = call(app(&db), method.clone(), None).await;
-            assert_eq!(resp.status(), StatusCode::OK, "{method}");
+            assert_no_key_refused(resp).await;
         }
     }
 
     #[test]
-    fn the_start_warning_names_the_command_that_makes_the_first_key() {
+    fn the_start_warning_says_the_server_takes_no_changes_and_names_the_command() {
         assert_eq!(
             NO_KEY_WARNING,
-            "no server key: callers aren't checked. Make the first one with \
-             `conductor server key create <name>`"
+            "no server key: the server takes no changes, and answers reads only from this \
+             machine. Make the first one with `conductor server key create <name>`"
         );
     }
 

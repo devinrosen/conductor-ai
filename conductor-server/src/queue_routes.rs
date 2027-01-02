@@ -51,8 +51,8 @@ struct Parts {
     access: WebAccess,
 }
 
-/// The routes, which need a key in use once the server has had one (`keys`). On a server that
-/// never had a key, only this machine may change the queue. `pools` are the ones
+/// The routes, which need a key in use once the server has had one (`keys`). A server that never
+/// had a key takes no change of the queue ([`crate::auth`]). `pools` are the ones
 /// [`crate::pools::router`] serves; runkon's routes are made with them, but only the queue's are
 /// reachable here. `POST /api/tickets/sync` is here too: it has the queue's
 /// rule, and `POST /api/queue` syncs through the same [`crate::ticket_sync::TicketSyncs`].
@@ -60,7 +60,7 @@ pub fn router(pools: PoolOps, config: HttpConfig, keys: Arc<KeyCheck>) -> Router
     let parts = Parts {
         pools,
         config,
-        access: WebAccess::to_queue(Arc::clone(&keys)),
+        access: WebAccess::new(Arc::clone(&keys)),
     };
     let forward = move |State(state): State<AppState>, request: Request| {
         forward(parts.clone(), state, request)
@@ -497,7 +497,7 @@ async fn take_retry_max_turns(
     }
     let may_change = parts
         .access
-        .check(request.headers(), request.extensions(), false)
+        .check(request.headers(), request.extensions())
         .is_ok();
     let (head, body) = request.into_parts();
     let bytes = to_bytes(body, LIST_LIMIT)
@@ -638,7 +638,7 @@ async fn sync_unknown_before_add(
     }
     if parts
         .access
-        .check(request.headers(), request.extensions(), false)
+        .check(request.headers(), request.extensions())
         .is_err()
     {
         return Ok(request);
@@ -753,7 +753,7 @@ async fn refuse_unresumable_default_retry(
     };
     if parts
         .access
-        .check(request.headers(), request.extensions(), false)
+        .check(request.headers(), request.extensions())
         .is_err()
     {
         return Ok(request);

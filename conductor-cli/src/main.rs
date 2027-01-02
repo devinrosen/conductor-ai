@@ -184,8 +184,8 @@ fn main() -> Result<()> {
         return exit_with_core_code(handlers::remote::handle_read(cli.command));
     }
 
-    // No `server` command but `run`, `key` and `remote` opens the database: `token` reads and
-    // writes only the token file, and the others only the launchd agent. `run` installs its own
+    // No `server` command but `run`, `key` and `remote` opens the database: the removed `token`
+    // only says so and exits, and the others touch only the launchd agent. `run` installs its own
     // tracing subscriber and starts the async runtime. So dispatch them all before tracing and the
     // database. `key` works on the `server_keys` table, so it takes the normal path below, where
     // the database is opened and migrated and an agent's refused `create` or `revoke` exits 74.

@@ -26,7 +26,7 @@ use crate::state::AppState;
 /// The three retries, the recheck and the setting of the watch mode, which need a key in use once
 /// the server has had one (`keys`), by the rule of the queue's other changes.
 pub fn router(keys: Arc<KeyCheck>) -> Router<AppState> {
-    let access = Arc::new(WebAccess::to_queue(keys));
+    let access = Arc::new(WebAccess::new(keys));
     with_error_shape(retries().route_layer(middleware::from_fn_with_state(access, check)))
 }
 
@@ -55,7 +55,7 @@ pub(crate) async fn check(
     request: Request,
     next: Next,
 ) -> Response {
-    match access.check(request.headers(), request.extensions(), false) {
+    match access.check(request.headers(), request.extensions()) {
         Ok(_) => next.run(request).await,
         Err(refusal) => access.refusal_response(refusal),
     }
@@ -271,14 +271,13 @@ pub struct QueueRetryResponse {
     ),
     responses(
         (status = 200, description = "The issue is closed and the item is `closed`. `message` says what happens now", body = QueueRetryResponse),
-        (status = 403, description = "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 403, description = "By a page of another origin, or under a `Host` the server doesn't answer for", body = ErrorResponse),
         (status = 404, description = "No queue item has this ID (`code` is `queue_item_not_found`)", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (its run didn't find it already fixed) or `queue_item_changed` (it changed meanwhile: fetch the queue again; the issue may already be closed, which `error` says)", body = ErrorResponse),
         (status = 502, description = "The GitHub issue couldn't be closed; nothing changed", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
-    extensions(("x-localhost-only" = json!(true))),
 )]
 /// Close an item whose run found its ticket already fixed, and the ticket's GitHub issue.
 ///
@@ -301,13 +300,12 @@ pub async fn close_queue_item_as_fixed(
     ),
     responses(
         (status = 200, description = "The retry is recorded, and the queue runner picks it up. `message` says what happens, also when no runner is running", body = QueueRetryResponse),
-        (status = 403, description = "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 403, description = "By a page of another origin, or under a `Host` the server doesn't answer for", body = ErrorResponse),
         (status = 404, description = "No queue item has this ID (`code` is `queue_item_not_found`)", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (no person rejected its gate with a note) or `queue_item_changed` (it changed meanwhile: fetch the queue again)", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
-    extensions(("x-localhost-only" = json!(true))),
 )]
 /// Fix a PR from the note a person rejected its gate with, then run its merge again.
 ///
@@ -330,13 +328,12 @@ pub async fn fix_queue_item_from_note(
     ),
     responses(
         (status = 200, description = "The item is back to `running` on its completed run, and the queue runner reads the run's result. `message` says what happens, also when no runner is running", body = QueueRetryResponse),
-        (status = 403, description = "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 403, description = "By a page of another origin, or under a `Host` the server doesn't answer for", body = ErrorResponse),
         (status = 404, description = "No queue item has this ID (`code` is `queue_item_not_found`)", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (it wasn't parked in its ticket run, its run didn't complete after the park, or its PR wasn't open when the runner last looked) or `queue_item_changed` (it changed meanwhile: fetch the queue again)", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
-    extensions(("x-localhost-only" = json!(true))),
 )]
 /// Take a parked item on from its own ticket run, which completed after the item was parked.
 ///
@@ -413,13 +410,12 @@ pub struct QueueRecheckResponse {
     ),
     responses(
         (status = 200, description = "The ticket's check is due, or it already was or is running, which `status` says. `message` says what happens now, also when no runner is running", body = QueueRecheckResponse),
-        (status = 403, description = "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 403, description = "By a page of another origin, or under a `Host` the server doesn't answer for", body = ErrorResponse),
         (status = 404, description = "No queue item has this ID (`code` is `queue_item_not_found`)", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed, and `error` says why. `code` is `queue_item_started` (it has started, or failed after it did), `queue_item_finished`, `queue_item_not_checked` (it was added without the check), `queue_check_off` (its repo has `queue_check = false`), `queue_check_skipped` (its ticket had a worktree or a PR already) or `queue_item_changed` (it changed meanwhile: fetch the queue again)", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
-    extensions(("x-localhost-only" = json!(true))),
 )]
 /// Check a ticket that hasn't started again.
 ///
@@ -466,12 +462,11 @@ pub struct WatchModeRequest {
     responses(
         (status = 200, description = "The mode is set and in force at once", body = queue::watch::WatchModeStatus),
         (status = 400, description = "An unknown mode, which `error` names with the modes there are, or a `for` that isn't a duration", body = ErrorResponse),
-        (status = 403, description = "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 403, description = "By a page of another origin, or under a `Host` the server doesn't answer for", body = ErrorResponse),
         (status = 422, description = "The body isn't a mode, or has an unknown field", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
-    extensions(("x-localhost-only" = json!(true))),
 )]
 /// Set the watch mode.
 ///

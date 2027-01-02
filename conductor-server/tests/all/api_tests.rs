@@ -18,8 +18,7 @@ use utoipa::OpenApi;
 use crate::common;
 use common::{get_raw, gunzip, key_check, raw_client};
 
-use conductor_server::api_docs::LOCALHOST_ONLY;
-use conductor_server::auth::KeyCheck;
+use conductor_server::auth::{KeyCheck, NO_KEY_MESSAGE, SERVER_HAS_NO_KEY};
 use conductor_server::checks::with_checks;
 use conductor_server::fallback::app_router;
 use conductor_server::openapi::ApiDoc;
@@ -65,28 +64,51 @@ struct TestServer {
     db_path: PathBuf,
 }
 
+/// Who calls a [`TestServer`] when a request brings no `Authorization` of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultCaller {
+    /// The holder of the person key [`TEST_PERSON_KEY`], which the server has from its start:
+    /// a server without a key takes no changes, so the tests of the routes call as a person.
+    Person,
+    /// Nobody: the request goes as it was sent.
+    AsSent,
+}
+
+/// The name of the person key a [`TestServer`] calls with by default.
+const TEST_PERSON_KEY: &str = "tests";
+
 impl TestServer {
     /// Uses a file-backed SQLite database so that `db_path` on `AppState` points to a
     /// live file — routes that open their own connection inside `spawn_blocking` will
     /// see the same data as the shared `db` handle.
+    ///
+    /// The server has the person key [`TEST_PERSON_KEY`], and a request without an
+    /// `Authorization` of its own brings it, as an app with that key does.
     async fn spawn(setup: impl Fn(&Connection)) -> Self {
-        Self::spawn_inner(setup, None, &[], Config::default()).await
+        Self::spawn_inner(setup, None, &[], Config::default(), DefaultCaller::Person).await
+    }
+
+    /// A test server that has never had a key, whose requests go as they were sent.
+    async fn spawn_without_key(setup: impl Fn(&Connection)) -> Self {
+        Self::spawn_inner(setup, None, &[], Config::default(), DefaultCaller::AsSent).await
     }
 
     /// A test server that requires `token` as a bearer token, as `main.rs` builds it when one
     /// is configured.
     async fn spawn_with_token(token: &str) -> Self {
-        Self::spawn_inner(|_| {}, Some(token.to_string()), &[], Config::default()).await
+        let token = Some(token.to_string());
+        Self::spawn_inner(|_| {}, token, &[], Config::default(), DefaultCaller::AsSent).await
     }
 
-    /// A test server that also answers for `hosts`, as for `[server] hosts`.
-    async fn spawn_with_hosts(hosts: &[&str]) -> Self {
-        Self::spawn_inner(|_| {}, None, hosts, Config::default()).await
+    /// A test server that also answers for `hosts`, as for `[server] hosts`, called as
+    /// [`TestServer::spawn`], or as sent with [`DefaultCaller::AsSent`].
+    async fn spawn_with_hosts(hosts: &[&str], caller: DefaultCaller) -> Self {
+        Self::spawn_inner(|_| {}, None, hosts, Config::default(), caller).await
     }
 
-    /// A test server with `config` in place of the default one.
+    /// A test server with `config` in place of the default one, called as [`TestServer::spawn`].
     async fn spawn_with_config(config: Config) -> Self {
-        Self::spawn_inner(|_| {}, None, &[], config).await
+        Self::spawn_inner(|_| {}, None, &[], config, DefaultCaller::Person).await
     }
 
     async fn spawn_inner(
@@ -94,6 +116,7 @@ impl TestServer {
         token: Option<String>,
         hosts: &[&str],
         config: Config,
+        caller: DefaultCaller,
     ) -> Self {
         let tmp = TestDb::new();
         let db_path = tmp.path().to_path_buf();
@@ -121,6 +144,14 @@ impl TestServer {
             state.timings.clone(),
         )
         .with_state(state);
+        let app = match caller {
+            DefaultCaller::Person => {
+                let secret = conductor_core::test_helpers::make_person_key(&db_path, TEST_PERSON_KEY);
+                let auth = axum::http::HeaderValue::from_str(&format!("Bearer {secret}")).unwrap();
+                app.layer(axum::middleware::from_fn_with_state(auth, send_key))
+            }
+            DefaultCaller::AsSent => app,
+        };
 
         tokio::spawn(async move {
             // Keep `tmp` alive for the lifetime of the server so its folder is not
@@ -145,6 +176,20 @@ impl TestServer {
     fn conn(&self) -> Connection {
         conductor_core::db::open_database(&self.db_path).unwrap()
     }
+}
+
+/// Middleware in front of a [`TestServer`] with [`DefaultCaller::Person`]: a request without an
+/// `Authorization` brings `auth`, as if the client had sent it.
+async fn send_key(
+    axum::extract::State(auth): axum::extract::State<axum::http::HeaderValue>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let headers = request.headers_mut();
+    if !headers.contains_key(axum::http::header::AUTHORIZATION) {
+        headers.insert(axum::http::header::AUTHORIZATION, auth);
+    }
+    next.run(request).await
 }
 
 #[tokio::test]
@@ -3163,24 +3208,25 @@ async fn status_for_another_machine(
     response.status().as_u16()
 }
 
-/// Like a gate answer, a retry from another machine is refused, the queue's with a 403.
+/// Like a gate answer, a retry from another machine is refused on a server without a key, with
+/// the 401 `server_has_no_key`.
 #[tokio::test]
 async fn contract_queue_retry_from_another_machine_changes_nothing() {
     let tmp = TestDb::new();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let (item, _) = seed_failed_item(&conn);
     let before = whole_row(&conn, &item);
-    let app = app_over(tmp.path(), conn);
-    for (path, expected) in [
-        (format!("/api/queue/{item}/retry"), 403),
-        (format!("/api/queue/{item}/fix-from-note"), 403),
-        (format!("/api/queue/{item}/close-as-fixed"), 403),
-        (format!("/api/queue/{item}/use-finished-run"), 403),
-        (format!("/api/queue/{item}/recheck"), 403),
-        ("/api/workflows/runs/nope/gate/reject".to_string(), 400),
+    let app = checked_app_over(tmp.path(), conn);
+    for path in [
+        format!("/api/queue/{item}/retry"),
+        format!("/api/queue/{item}/fix-from-note"),
+        format!("/api/queue/{item}/close-as-fixed"),
+        format!("/api/queue/{item}/use-finished-run"),
+        format!("/api/queue/{item}/recheck"),
+        "/api/workflows/runs/nope/gate/reject".to_string(),
     ] {
         let status = status_for_another_machine(&app, "POST", &path, &json!({})).await;
-        assert_eq!(status, expected, "{path}");
+        assert_eq!(status, 401, "{path}");
     }
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     assert_eq!(whole_row(&conn, &item), before);
@@ -3393,16 +3439,16 @@ async fn contract_queue_move_two_placements_is_refused() {
     assert_moves_refused(&bodies, &server).await;
 }
 
-/// Like a retry, a move from another machine is refused with a 403.
+/// Like a retry, a move from another machine is refused with the 401 `server_has_no_key`.
 #[tokio::test]
 async fn contract_queue_move_from_another_machine_changes_nothing() {
     let tmp = TestDb::new();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let ids = seed_three_queued(&conn);
-    let app = app_over(tmp.path(), conn);
+    let app = checked_app_over(tmp.path(), conn);
     let body = json!({"items": [ids[2]], "place": "first"});
     let status = status_for_another_machine(&app, "POST", "/api/queue/move", &body).await;
-    assert_eq!(status, 403);
+    assert_eq!(status, 401);
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     assert_eq!(queued_tickets(&conn), ["1", "2", "3"]);
 }
@@ -3553,7 +3599,8 @@ async fn contract_queue_pause_bad_body_is_refused() {
     }
 }
 
-/// Like a move, a pause or resume from another machine is refused with a 403.
+/// Like a move, a pause or resume from another machine is refused with the 401
+/// `server_has_no_key`.
 #[tokio::test]
 async fn contract_queue_pause_from_another_machine_changes_nothing() {
     let tmp = TestDb::new();
@@ -3569,11 +3616,11 @@ async fn contract_queue_pause_from_another_machine_changes_nothing() {
         conductor_core::test_helpers::t0(),
     )
     .unwrap();
-    let app = app_over(tmp.path(), conn);
+    let app = checked_app_over(tmp.path(), conn);
     let other = json!({"reason": "other"});
     for (method, body) in [("PUT", other), ("DELETE", json!({}))] {
         let status = status_for_another_machine(&app, method, "/api/queue/pause", &body).await;
-        assert_eq!(status, 403, "{method}");
+        assert_eq!(status, 401, "{method}");
     }
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     assert_eq!(queue::read_pause(&conn).unwrap(), Some(held));
@@ -3966,78 +4013,140 @@ async fn kept_routes_are_served() {
     }
 }
 
-/// The document's `x-localhost-only` marks are on exactly the routes that refuse a request from
-/// another machine, on a server without a token.
-#[tokio::test]
-async fn localhost_only_marks_match_the_server() {
+/// A request to `app` with `body`, from `peer`, under `host`, with the extra `headers`.
+async fn send_from(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    peer: &str,
+    host: &str,
+    headers: &[(&str, &str)],
+) -> axum::response::Response {
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::Request;
-    use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", host)
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let mut request = request.body(Body::from("{}")).unwrap();
+    let peer: SocketAddr = peer.parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(peer));
+    app.clone().oneshot(request).await.unwrap()
+}
+
+/// Assert that `response` is the 401 of a server without a key, in full. `case` names it.
+async fn assert_no_key_refusal(response: axum::response::Response, case: &str) {
+    use http_body_util::BodyExt;
+
+    assert_eq!(response.status(), 401, "{case}");
+    assert_eq!(response.headers()["www-authenticate"], "Bearer", "{case}");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("{case}: {e}: {}", String::from_utf8_lossy(&bytes)));
+    assert_eq!(body, error_body(SERVER_HAS_NO_KEY, NO_KEY_MESSAGE), "{case}");
+}
+
+/// `path` of [`KEPT_ROUTES`] as a request can name it: an ID runkon can read, which no item has.
+fn uri_of(path: &str) -> String {
+    path.replace("{item_id}", &conductor_core::new_id())
+        .replace(['{', '}'], "")
+}
+
+/// This machine, another one, and the `Host` a request from this machine names.
+const THIS_MACHINE: &str = "127.0.0.1:41000";
+const ANOTHER_MACHINE: &str = "192.168.1.100:41000";
+const LOCAL_HOST: &str = "localhost:3000";
+
+/// On a server that has never had a key, every route that changes something refuses a call from
+/// this machine and from another one, with the 401 `server_has_no_key`, and the database doesn't
+/// change.
+#[tokio::test]
+async fn without_a_key_every_change_is_refused_from_this_machine_and_elsewhere() {
     let tmp = TestDb::new();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
-    let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
-    let app = app_router()
-        .merge(runkon_routes(
-            tmp.path(),
-            &http_config(3000, &[]),
-            &key_check(tmp.path(), None),
-        ))
-        .with_state(state);
-    let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
-    let doc = api_document();
+    seed_failed_item(&conn);
+    let app = checked_app_over(tmp.path(), conn);
+    // `data_version` changes on this connection when another one commits.
+    let watch = conductor_core::db::open_database(tmp.path()).unwrap();
+    let data_version = || -> i64 {
+        watch
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = data_version();
 
-    for (method, path) in KEPT_ROUTES {
-        // A valid body, so that the request gets as far as the localhost check.
-        let body = if path.ends_with("/respond") {
-            json!({"response": "x"})
-        } else {
-            json!({})
-        };
-        let mut request = Request::builder()
-            .method(method.to_uppercase().as_str())
-            // An ID runkon can read, which no item has.
-            .uri(
-                path.replace("{item_id}", &conductor_core::new_id())
-                    .replace(['{', '}'], ""),
-            )
-            .header("host", "localhost:3000")
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        request.extensions_mut().insert(ConnectInfo(other_machine));
-        let response = app.clone().oneshot(request).await.unwrap();
-
-        let status = response.status().as_u16();
-        assert!(
-            status != 415 && status != 422,
-            "{method} {path} answered {status} before any localhost check: send it a valid body"
-        );
-        // The event stream never ends, so only an error's body is read.
-        let refused = status >= 400 && {
-            let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            String::from_utf8_lossy(&bytes).contains("is only permitted from localhost")
-        };
-        let marked = doc["paths"][path][method][LOCALHOST_ONLY] == true;
-        assert_eq!(
-            refused, marked,
-            "{method} {path}: left: refused, right: marked {LOCALHOST_ONLY}"
-        );
-        if refused {
-            // The pool and queue routes are runkon's, which answers a refused caller with a 403.
-            // Conductor's own beside them do the same, and so does the ticket sync, which has the
-            // queue's rule.
-            let queue_rule = path.starts_with("/api/queue") || *path == "/api/tickets/sync";
-            let expected = if path.starts_with("/api/pool") || queue_rule {
-                403
-            } else {
-                400
-            };
-            assert_eq!(status, expected, "{method} {path}");
+    let mut checked = 0;
+    for (method, path) in KEPT_ROUTES.iter().filter(|(method, _)| *method != "get") {
+        let uri = uri_of(path);
+        for peer in [THIS_MACHINE, "[::1]:41000", ANOTHER_MACHINE] {
+            let case = format!("{method} {path} from {peer}");
+            let method = method.to_uppercase();
+            let response = send_from(&app, &method, &uri, peer, LOCAL_HOST, &[]).await;
+            assert_no_key_refusal(response, &case).await;
         }
+        checked += 1;
     }
+    assert!(checked > 20, "only {checked} changes");
+    assert_eq!(data_version(), before, "a refused change wrote to the database");
+    assert!(!conductor_core::server_keys::ever_had_key(&watch).unwrap());
+}
+
+/// On a server that has never had a key, a read is answered only to this machine: a loopback
+/// peer, a loopback `Host` and no forwarding header. Another peer, a `Host` listed in
+/// `[server] hosts`, or any of `Forwarded`, `X-Forwarded-For` and `X-Forwarded-Host` gets the
+/// 401 `server_has_no_key`. `/health` answers all of them.
+#[tokio::test]
+async fn without_a_key_a_read_is_answered_only_to_this_machine() {
+    const LISTED: &str = "my-mac.tailnet.ts.net";
+    let tmp = TestDb::new();
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    let app = checked_app_with_hosts(tmp.path(), conn, &[LISTED]);
+
+    let mut checked = 0;
+    for (_, path) in KEPT_ROUTES.iter().filter(|(method, _)| *method == "get") {
+        let uri = uri_of(path);
+        let health = *path == "/health";
+        // From this machine. Only the status is read: the event stream never ends.
+        for (peer, host) in [
+            (THIS_MACHINE, LOCAL_HOST),
+            (THIS_MACHINE, "localhost"),
+            ("[::1]:41000", "127.0.0.1:3000"),
+            (THIS_MACHINE, "[::1]:3000"),
+        ] {
+            let response = send_from(&app, "GET", &uri, peer, host, &[]).await;
+            let status = response.status().as_u16();
+            assert_ne!(status, 401, "GET {path} from {peer} under {host}");
+            if health {
+                assert_eq!(status, 200, "GET {path} from {peer} under {host}");
+            }
+        }
+        // From elsewhere, or through a proxy on this machine.
+        let elsewhere: [(&str, &str, &[(&str, &str)]); 5] = [
+            (ANOTHER_MACHINE, LOCAL_HOST, &[]),
+            (THIS_MACHINE, LISTED, &[]),
+            (THIS_MACHINE, LOCAL_HOST, &[("forwarded", "for=192.168.1.100")]),
+            (THIS_MACHINE, LOCAL_HOST, &[("x-forwarded-for", "192.168.1.100")]),
+            (THIS_MACHINE, LOCAL_HOST, &[("x-forwarded-host", LISTED)]),
+        ];
+        for (peer, host, headers) in elsewhere {
+            let case = format!("GET {path} from {peer} under {host} with {headers:?}");
+            let response = send_from(&app, "GET", &uri, peer, host, headers).await;
+            if health {
+                assert_eq!(response.status(), 200, "{case}");
+            } else {
+                assert_no_key_refusal(response, &case).await;
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked > 20, "only {checked} reads");
 }
 
 // ── The roles of the keys ────────────────────────────────────────────
@@ -4062,7 +4171,7 @@ impl TestServer {
     /// A test server with a person key and a machine key ([`make_keys`]). The key check reads the
     /// keys at each request, so they count although the server started before them.
     async fn spawn_with_keys() -> (Self, Keys) {
-        let server = Self::spawn(|_| {}).await;
+        let server = Self::spawn_without_key(|_| {}).await;
         let keys = make_keys(&server.db_path);
         (server, keys)
     }
@@ -4139,11 +4248,17 @@ async fn a_machine_key_may_only_read_and_a_person_key_may_do_everything() {
 /// The app over the database file `db` behind the checks in front of every route, the key check
 /// included, as `main.rs` wires it on port 3000.
 fn checked_app_over(db: &Path, conn: Connection) -> axum::Router {
+    checked_app_with_hosts(db, conn, &[])
+}
+
+/// [`checked_app_over`] that also answers for `hosts`, as for `[server] hosts`.
+fn checked_app_with_hosts(db: &Path, conn: Connection, hosts: &[&str]) -> axum::Router {
     // A ticket sync never runs `gh` here.
     let state = AppState::new(conn, Config::default(), db.to_path_buf(), 64).with_ticket_fetch(
         Arc::new(conductor_core::test_helpers::StubTicketFetch::default()),
     );
-    let config = http_config(3000, &[]);
+    let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
+    let config = http_config(3000, &hosts);
     let keys = key_check(db, None);
     let routes = runkon_routes(db, &config, &keys);
     let timings = state.timings.clone();
@@ -4217,53 +4332,52 @@ async fn a_person_key_approves_a_gate_from_another_machine() {
     assert_eq!(gate(), "completed");
 }
 
-/// The mirror of `localhost_only_marks_match_the_server` on a server with keys: a person key from
-/// another machine gets past the localhost check of every operation marked `x-localhost-only`.
+/// The mirror of `without_a_key_every_change_is_refused_from_this_machine_and_elsewhere` on a
+/// server with keys: a person key from another machine gets past the key check of every route
+/// that changes something.
 #[tokio::test]
-async fn a_person_key_passes_every_localhost_only_check_from_another_machine() {
+async fn a_person_key_passes_the_key_check_of_every_change_from_another_machine() {
     let tmp = TestDb::new();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let keys = make_keys(tmp.path());
     let app = checked_app_over(tmp.path(), conn);
-    let doc = api_document();
-    let marked: Vec<(String, String)> = doc["paths"]
-        .as_object()
-        .unwrap()
+    let changes: Vec<&(&str, &str)> = KEPT_ROUTES
         .iter()
-        .flat_map(|(path, item)| {
-            let ops = item.as_object().unwrap().iter();
-            ops.filter(|(_, op)| op[LOCALHOST_ONLY] == true)
-                .map(move |(method, _)| (method.clone(), path.clone()))
-        })
+        .filter(|(method, _)| *method != "get")
         .collect();
-    assert!(marked.len() > 10, "{marked:?}");
-    for (method, path) in marked {
+    assert!(changes.len() > 10, "{changes:?}");
+    for (method, path) in changes {
         let case = format!("{method} {path}");
         let body = json!({});
-        let uri = path
-            .replace("{item_id}", &conductor_core::new_id())
-            .replace(['{', '}'], "");
+        let uri = uri_of(path);
         let method = method.to_uppercase();
         let (status, reply) =
             answer_for_another_machine(&app, &method, &uri, &body, &keys.person).await;
         assert_ne!(status, 401, "{case}");
-        assert!(
-            !reply.contains("is only permitted from localhost"),
-            "{case}: {status} {reply}"
-        );
+        assert!(!reply.contains(SERVER_HAS_NO_KEY), "{case}: {status} {reply}");
         assert!(!reply.contains("role_not_allowed"), "{case}: {reply}");
     }
 }
 
 /// `GET /api/caller` names the key with the id `conductor server key list` shows, for either
-/// role, and says `open_server` on a server that never had a key.
+/// role, and says `open_server` on a server that never had a key, to this machine only.
 #[tokio::test]
 async fn get_caller_answers_the_key_or_open_server() {
-    let server = TestServer::spawn(|_| {}).await;
+    let server = TestServer::spawn_without_key(|_| {}).await;
     let url = format!("{}/api/caller", server.base);
     let (status, body) = get_json(url.clone()).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, json!({"kind": "open_server"}));
+    // Through a proxy on this machine, it is refused.
+    let resp = reqwest::Client::new()
+        .get(&url)
+        .header("x-forwarded-for", "192.168.1.100")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body, error_body(SERVER_HAS_NO_KEY, NO_KEY_MESSAGE));
 
     let keys = make_keys(&server.db_path);
     let listed = conductor_core::server_keys::list(&server.conn()).unwrap();
@@ -4959,10 +5073,10 @@ async fn push_not_configured_is_not_configured() {
     );
 }
 
-/// A change of the queue from another machine, refused by conductor's own route: a 403 with
-/// today's text and the code of its status.
+/// A change of the queue from another machine, on a server without a key, refused in front of
+/// conductor's own route: the 401 `server_has_no_key`.
 #[tokio::test]
-async fn a_queue_change_from_another_machine_is_forbidden() {
+async fn a_queue_change_from_another_machine_without_a_key_is_refused() {
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::Request;
@@ -4971,7 +5085,7 @@ async fn a_queue_change_from_another_machine_is_forbidden() {
 
     let tmp = TestDb::new();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
-    let app = app_over(tmp.path(), conn);
+    let app = checked_app_over(tmp.path(), conn);
     let mut request = Request::post("/api/queue/nope/close-as-fixed")
         .header("host", "localhost:3000")
         .header("content-type", "application/json")
@@ -4980,17 +5094,11 @@ async fn a_queue_change_from_another_machine_is_forbidden() {
     let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
     request.extensions_mut().insert(ConnectInfo(other_machine));
     let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), 403);
+    assert_eq!(response.status(), 401);
+    assert_eq!(response.headers()["www-authenticate"], "Bearer");
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        body,
-        error_body(
-            "forbidden",
-            "without a server key, a queue change is only permitted from localhost; make one \
-             with `conductor server key create <name>`"
-        )
-    );
+    assert_eq!(body, error_body(SERVER_HAS_NO_KEY, NO_KEY_MESSAGE));
 }
 
 // ── Bearer token ────────────────────────────────────────────────────────
@@ -5063,6 +5171,36 @@ async fn token_guards_the_openapi_document_and_the_fallback() {
     assert_unauthorized(get_with_token(&server.base, "/api/x", None).await).await;
     let resp = get_with_token(&server.base, "/api/x", Some(TEST_TOKEN)).await;
     assert_eq!(resp.status(), 404);
+}
+
+/// A server with an old token, stored as the key `server-token`, is never one without a key: a
+/// request without a key, also a change from this machine, gets the empty 401, never
+/// `server_has_no_key`. The token goes on working for reads and changes until it is revoked.
+#[tokio::test]
+async fn an_old_token_goes_on_working_as_a_key_and_never_counts_as_no_key() {
+    let server = TestServer::spawn_with_token(TEST_TOKEN).await;
+    let client = reqwest::Client::new();
+    // A change the key check lets through gets the route's own answer: this run doesn't exist.
+    let change = format!("{}/api/workflows/runs/nope/gate/approve", server.base);
+    let post = |token: Option<&str>| {
+        let mut req = client.post(&change).json(&json!({"step_id": "g1"}));
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        req.send()
+    };
+
+    assert_unauthorized(get_with_token(&server.base, "/api/repos", None).await).await;
+    assert_unauthorized(post(None).await.unwrap()).await;
+    let resp = get_with_token(&server.base, "/api/repos", Some(TEST_TOKEN)).await;
+    assert_eq!(resp.status(), 200);
+    let resp = post(Some(TEST_TOKEN)).await.unwrap();
+    assert_eq!(resp.status(), 404, "{}", resp.text().await.unwrap());
+
+    conductor_core::test_helpers::revoke_key(&server.db_path, "server-token");
+    assert_unauthorized(get_with_token(&server.base, "/api/repos", Some(TEST_TOKEN)).await).await;
+    assert_unauthorized(post(Some(TEST_TOKEN)).await.unwrap()).await;
+    assert_unauthorized(post(None).await.unwrap()).await;
 }
 
 // ── Cross-origin browser writes ─────────────────────────────────────────
@@ -5292,7 +5430,7 @@ async fn a_foreign_host_is_refused_on_every_route() {
 #[tokio::test]
 async fn listed_hosts_are_answered() {
     const LISTED: &str = "mac.example.ts.net";
-    let server = TestServer::spawn_with_hosts(&[LISTED]).await;
+    let server = TestServer::spawn_with_hosts(&[LISTED], DefaultCaller::Person).await;
     let port = server.base.rsplit(':').next().unwrap().to_string();
     for host in [
         format!("localhost:{port}"),
@@ -5604,8 +5742,10 @@ fn statements_to_open(db: &Path) -> u64 {
 
 /// The statements that one `GET path` runs, less those of opening its connection, on a fresh
 /// server over the database that `seed` makes. `route` is the template the timings report has.
+/// The server has no key, and the reads come from this machine, so a key's bookkeeping isn't
+/// counted.
 async fn statements_of(path: &str, route: &str, seed: impl Fn(&Connection)) -> u64 {
-    let server = TestServer::spawn(seed).await;
+    let server = TestServer::spawn_without_key(seed).await;
     let client = reqwest::Client::new();
     let resp = client
         .get(format!("{}{path}", server.base))

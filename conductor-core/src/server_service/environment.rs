@@ -183,11 +183,11 @@ impl Caller {
         [
             (
                 server_token::ENV_VAR,
-                "the service uses the token file (`conductor server token`)",
+                "the service uses the token file (~/.conductor/server-token), or a server key",
             ),
             (
                 server_token::OLD_ENV_VAR,
-                "the service uses the token file (`conductor server token`)",
+                "the service uses the token file (~/.conductor/server-token), or a server key",
             ),
             ("CONDUCTOR_HOST", USE_THE_FLAG),
             ("CONDUCTOR_PORT", USE_THE_FLAG),

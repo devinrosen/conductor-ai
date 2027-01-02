@@ -1345,7 +1345,7 @@
         "type": "object"
       },
       "CallerResponseOpenServer": {
-        "description": "The server has never had a key: every caller is let in.",
+        "description": "The server has never had a key: answered only to its own machine, since it takes no\nchanges and answers reads only from there.",
         "properties": {
           "kind": {
             "enum": [
@@ -1802,7 +1802,7 @@
             "description": "The usage check that refused the run. Only on the 409 of a refused resume."
           },
           "code": {
-            "description": "What went wrong, for a program to decide by. A release may add codes.\n\nBy status, for an error that isn't one of the refusals below: 400, 413, 415 and 422\n`invalid_request`, 403 `forbidden`, 404 `not_found` (`no_such_route` for a path that\ndoesn't exist), 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501\n`not_configured` and 502 `upstream_failed`.\n\nA refused gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled,\nrefused or replaced) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being\ncancelled). A dismiss: `run_not_dismissable`. An answer to a Claude session's permission\nrequest, which only the session answers: `answered_in_session`. A `machine` key on a route\nthat changes something: `role_not_allowed`.",
+            "description": "What went wrong, for a program to decide by. A release may add codes.\n\nBy status, for an error that isn't one of the refusals below: 400, 413, 415 and 422\n`invalid_request`, 403 `forbidden`, 404 `not_found` (`no_such_route` for a path that\ndoesn't exist), 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501\n`not_configured` and 502 `upstream_failed`.\n\nA refused gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled,\nrefused or replaced) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being\ncancelled). A dismiss: `run_not_dismissable`. An answer to a Claude session's permission\nrequest, which only the session answers: `answered_in_session`. A `machine` key on a route\nthat changes something: `role_not_allowed`. The 401 of a server that has never had a key,\nfor any change and for a read from another machine: `server_has_no_key`.",
             "type": "string"
           },
           "error": {
@@ -11017,7 +11017,7 @@
     }
   },
   "info": {
-    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. Once the server has ever had a server key (`conductor server key create <name>`), a revoked one included, every route but `/health` needs `Authorization: Bearer <key>` with a key in use; a missing, unknown or revoked key gets 401 with an empty body. The server stores a server token (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`) as the key `server-token` when it starts. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Roles.** A key has a role. A `person` key may call every route. A `machine` key may only read: any method but GET and HEAD gets a 403 with the code `role_not_allowed`. `x-role` names the role an operation needs: `machine` for one that either kind of key may call, `person` for one only a person key may. `GET /api/caller` says which key the caller holds.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine, but only while the server has never had a key. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. With a key, a request that brings a key in use may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not the server has a key. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Every error with a body is JSON with `code`, `message` and `ids`: decide by `code`, which is stable, show `message`, whose wording may change, and find what the error is about in `ids`. On conductor's own routes `ids` is empty, and the body also has `error`, the same text as `message`. `error` is deprecated: a later release removes it. An error that has no code of its own gets the code of its status: 400, 413, 415 and 422 `invalid_request`, 403 `forbidden`, 404 `not_found`, 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501 `not_configured` and 502 `upstream_failed`. A path under `/api` that no route has is a 404 with the code `no_such_route`. A path, query string or body that can't be read keeps its status (400, 413, 415 or 422), and a wrong method (405) its `Allow` header. The exceptions: a 401 has no body, and a wrong method on a route of runkon's, the pool routes (`/api/pools`) and those of the queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, which has no `error`. Nine queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, its old path `/api/queue/report` (deprecated), `/api/queue/trends`, `/api/queue/recap`, `/api/queue/watch-mode`, and `close-as-fixed`, `fix-from-note`, `use-finished-run` and `recheck` of an item.\n\n**Values that may grow.** Every enum, text values included, may get more values in a later release: a client must accept a value, a `type` or `kind`, or a variant it doesn't know, and must not fail the whole answer for one. Each enum's description says so too. A tagged enum has a `discriminator` and a named schema for each variant. An optional field that is `null` when empty is an `anyOf` with `null`; one that is left out when empty is not in `required`.",
+    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only. Once the server has ever had a server key (`conductor server key create <name>`), a revoked one included, every route but `/health` needs `Authorization: Bearer <key>` with a key in use; a missing, unknown or revoked key gets 401 with an empty body. The server stores an old server token (a `server-token` file, or `CONDUCTOR_SERVER_TOKEN`) as the key `server-token` when it starts, so a server with one always has a key. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Roles.** A key has a role. A `person` key may call every route. A `machine` key may only read: any method but GET and HEAD gets a 403 with the code `role_not_allowed`. `x-role` names the role an operation needs: `machine` for one that either kind of key may call, `person` for one only a person key may. `GET /api/caller` says which key the caller holds.\n\n**Without a key.** A server that has never had a key takes no change (any method but GET and HEAD) from anyone, and answers a read only from its own machine: a connection from a loopback address, a `Host` that is `localhost` or a loopback address, and no `Forwarded`, `X-Forwarded-For` or `X-Forwarded-Host` header. A read through a proxy on this machine, such as `tailscale serve`, is from elsewhere. Every other request gets a 401 with `WWW-Authenticate: Bearer` and an `ErrorResponse` whose code is `server_has_no_key`. `/health` answers everyone. \n\n| Server | Caller | Read | Change |\n|---|---|---|---|\n| without a key | its own machine | 200 | 401 `server_has_no_key` |\n| without a key | elsewhere, or through a proxy | 401 `server_has_no_key` | 401 `server_has_no_key` |\n| with keys | no key, unknown or revoked | 401, empty | 401, empty |\n| with keys | a `machine` key | 200 | 403 `role_not_allowed` |\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not the server has a key. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Every error with a body is JSON with `code`, `message` and `ids`: decide by `code`, which is stable, show `message`, whose wording may change, and find what the error is about in `ids`. On conductor's own routes `ids` is empty, and the body also has `error`, the same text as `message`. `error` is deprecated: a later release removes it. An error that has no code of its own gets the code of its status: 400, 413, 415 and 422 `invalid_request`, 403 `forbidden`, 404 `not_found`, 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501 `not_configured` and 502 `upstream_failed`. A path under `/api` that no route has is a 404 with the code `no_such_route`. A path, query string or body that can't be read keeps its status (400, 413, 415 or 422), and a wrong method (405) its `Allow` header. The exceptions: a 401 has no body but on a server without a key (`server_has_no_key`), and a wrong method on a route of runkon's, the pool routes (`/api/pools`) and those of the queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, which has no `error`. Nine queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, its old path `/api/queue/report` (deprecated), `/api/queue/trends`, `/api/queue/recap`, `/api/queue/watch-mode`, and `close-as-fixed`, `fix-from-note`, `use-finished-run` and `recheck` of an item.\n\n**Values that may grow.** Every enum, text values included, may get more values in a later release: a client must accept a value, a `type` or `kind`, or a variant it doesn't know, and must not fail the whole answer for one. Each enum's description says so too. A tagged enum has a `discriminator` and a named schema for each variant. An optional field that is `null` when empty is an `anyOf` with `null`; one that is left out when empty is not in `required`.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -11290,7 +11290,7 @@
                 }
               }
             },
-            "description": "The key the request brings (`kind` is `key`, with its `id`, `name` and `role`), or `{\"kind\": \"open_server\"}` on a server that has never had a key"
+            "description": "The key the request brings (`kind` is `key`, with its `id`, `name` and `role`), or `{\"kind\": \"open_server\"}` only to this machine, on a server that has never had a key (anyone else gets a 401 `server_has_no_key`)"
           },
           "500": {
             "content": {
@@ -11312,7 +11312,7 @@
     },
     "/api/debug/timings": {
       "get": {
-        "description": "Per route template and method: the count, the median, slowest 5% and largest time, the median\nand largest answer size and the SQLite statements per request. The live-event stream is\nreported apart: how many are open, events and bytes sent. Then the requests per minute per\nclient (the first product of `User-Agent`), page (a `Referer` of `conductor://<page>`) and route,\nand the repeats: the same client asking for the same path again within 5 seconds. Without a\nserver key, only requests from localhost are accepted; with one, a key in use may read it from\nany machine.",
+        "description": "Per route template and method: the count, the median, slowest 5% and largest time, the median\nand largest answer size and the SQLite statements per request. The live-event stream is\nreported apart: how many are open, events and bytes sent. Then the requests per minute per\nclient (the first product of `User-Agent`), page (a `Referer` of `conductor://<page>`) and route,\nand the repeats: the same client asking for the same path again within 5 seconds. Without a\nserver key, only this machine may read it ([`crate::auth`]); with one, a key in use may read it\nfrom any machine.",
         "operationId": "get_timings",
         "responses": {
           "200": {
@@ -11324,23 +11324,12 @@
               }
             },
             "description": "The timings since the server started"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Without a server key, not called from localhost"
           }
         },
         "summary": "What the requests since the server started cost, per route, and who asked.",
         "tags": [
           "debug"
         ],
-        "x-localhost-only": true,
         "x-role": "machine"
       }
     },
@@ -11543,7 +11532,7 @@
     },
     "/api/pool-assignments": {
       "delete": {
-        "description": "Without a server key, only requests from localhost are accepted. Same as `conductor queue\npool unassign`.",
+        "description": "Same as `conductor queue pool unassign`.",
         "operationId": "unassign",
         "parameters": [
           {
@@ -11603,7 +11592,7 @@
                 }
               }
             },
-            "description": "Without a server key, not called from localhost; by a page of another origin, or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
+            "description": "By a page of another origin, or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
           },
           "404": {
             "content": {
@@ -11630,7 +11619,6 @@
         "tags": [
           "pools"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       },
       "get": {
@@ -11675,7 +11663,7 @@
         "x-role": "machine"
       },
       "put": {
-        "description": "For the runs that start from now on. Without a server key, only requests from localhost are\naccepted. Same as `conductor queue pool assign`.",
+        "description": "For the runs that start from now on. Same as `conductor queue pool assign`.",
         "operationId": "assign",
         "requestBody": {
           "content": {
@@ -11716,7 +11704,7 @@
                 }
               }
             },
-            "description": "Without a server key, not called from localhost; by a page of another origin, or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
+            "description": "By a page of another origin, or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
           },
           "404": {
             "content": {
@@ -11743,7 +11731,6 @@
         "tags": [
           "pools"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -12057,7 +12044,6 @@
         "tags": [
           "pools"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       },
       "put": {
@@ -12274,7 +12260,6 @@
         "tags": [
           "pools"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -12718,7 +12703,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -13012,7 +12996,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -13106,7 +13089,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       },
       "put": {
@@ -13292,7 +13274,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -13586,7 +13567,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -13761,7 +13741,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -13855,7 +13834,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -13949,7 +13927,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -14071,7 +14048,7 @@
                 }
               }
             },
-            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
+            "description": "By a page of another origin, or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
           },
           "422": {
             "content": {
@@ -14098,7 +14075,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -14387,7 +14363,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       },
       "post": {
@@ -14638,7 +14613,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -14676,7 +14650,7 @@
                 }
               }
             },
-            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
+            "description": "By a page of another origin, or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
           },
           "404": {
             "content": {
@@ -14723,7 +14697,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -14761,7 +14734,7 @@
                 }
               }
             },
-            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
+            "description": "By a page of another origin, or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
           },
           "404": {
             "content": {
@@ -14798,7 +14771,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -14956,7 +14928,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       },
       "post": {
@@ -15193,7 +15164,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -15231,7 +15201,7 @@
                 }
               }
             },
-            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
+            "description": "By a page of another origin, or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
           },
           "404": {
             "content": {
@@ -15268,7 +15238,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -15507,7 +15476,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -15545,7 +15513,7 @@
                 }
               }
             },
-            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
+            "description": "By a page of another origin, or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
           },
           "404": {
             "content": {
@@ -15582,7 +15550,6 @@
         "tags": [
           "queue"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -15815,7 +15782,7 @@
                 }
               }
             },
-            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
+            "description": "By a page of another origin, or under a `Host` the server doesn't answer for, or a `machine` key (`role_not_allowed`)"
           },
           "404": {
             "content": {
@@ -15842,7 +15809,6 @@
         "tags": [
           "tickets"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -16165,7 +16131,7 @@
     },
     "/api/workflows/runs/{id}/dismiss": {
       "post": {
-        "description": "Run lists asked to leave out dismissed runs (`exclude_dismissed=true`) drop a dismissed run.\nOnly an ended run (completed, failed, stopped, needs_resume or cancelled) can be dismissed.\nThe run keeps its status and history, and a dismissed run can't be resumed until the\ndismissal is undone. `undo=true` clears the flag, in any status.\n\nWithout a server key, only requests from localhost are accepted. With one, a key in use\nmay call it from any machine.",
+        "description": "Run lists asked to leave out dismissed runs (`exclude_dismissed=true`) drop a dismissed run.\nOnly an ended run (completed, failed, stopped, needs_resume or cancelled) can be dismissed.\nThe run keeps its status and history, and a dismissed run can't be resumed until the\ndismissal is undone. `undo=true` clears the flag, in any status.",
         "operationId": "dismiss_workflow_run",
         "parameters": [
           {
@@ -16209,7 +16175,7 @@
                 }
               }
             },
-            "description": "Without a server key, not called from localhost, or a malformed query string"
+            "description": "A malformed query string"
           },
           "403": {
             "content": {
@@ -16256,13 +16222,12 @@
         "tags": [
           "workflows"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
     "/api/workflows/runs/{id}/gate/approve": {
       "post": {
-        "description": "The body names the gate by its step ID, so an answer can't land on a later gate, and the\nfirst answer to a gate is kept.\n\nWithout a server key, only requests from localhost are accepted. With one, a key in use\nmay call it from any machine.",
+        "description": "The body names the gate by its step ID, so an answer can't land on a later gate, and the\nfirst answer to a gate is kept.",
         "operationId": "approve_gate",
         "parameters": [
           {
@@ -16305,7 +16270,7 @@
                 }
               }
             },
-            "description": "Without a server key, not called from localhost, or the body is not valid JSON"
+            "description": "The body is not valid JSON"
           },
           "403": {
             "content": {
@@ -16372,7 +16337,6 @@
         "tags": [
           "workflows"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
@@ -16442,7 +16406,7 @@
     },
     "/api/workflows/runs/{id}/gate/reject": {
       "post": {
-        "description": "The body names the gate by its step ID, so an answer can't land on a later gate, and the\nfirst answer to a gate is kept.\n\nWithout a server key, only requests from localhost are accepted. With one, a key in use\nmay call it from any machine.",
+        "description": "The body names the gate by its step ID, so an answer can't land on a later gate, and the\nfirst answer to a gate is kept.",
         "operationId": "reject_gate",
         "parameters": [
           {
@@ -16476,16 +16440,6 @@
               }
             },
             "description": "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection. `waiting_for_merge` is true instead when it merges the item's PR and another merge finishes first"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Without a server key, not called from localhost"
           },
           "403": {
             "content": {
@@ -16542,7 +16496,6 @@
         "tags": [
           "workflows"
         ],
-        "x-localhost-only": true,
         "x-role": "person"
       }
     },
