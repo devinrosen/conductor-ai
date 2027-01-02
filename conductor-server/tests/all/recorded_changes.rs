@@ -8,9 +8,6 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
-use axum::body::Body;
-use axum::extract::ConnectInfo;
-use axum::http::Request;
 use chrono::{DateTime, Utc};
 use conductor_core::agent::AgentManager;
 use conductor_core::config::Config;
@@ -21,7 +18,7 @@ use conductor_core::test_helpers::{
     insert_test_approval_gate, insert_test_pushback_gate, insert_test_worktree, make_machine_key,
     make_person_key, open_test_db_file, revoke_key, StubTicketFetch,
 };
-use conductor_server::auth::{with_auth, KeyCheck, NO_KEY_MESSAGE, SERVER_HAS_NO_KEY};
+use conductor_server::auth::{with_auth, KeyCheck};
 use conductor_server::fallback::app_router;
 use conductor_server::openapi::ApiDoc;
 use conductor_server::state::AppState;
@@ -29,7 +26,6 @@ use conductor_server::{pool_assignments, pools, queue_routes};
 use http_body_util::BodyExt;
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use tower::ServiceExt;
 use utoipa::OpenApi;
 
 const LOCALHOST: &str = "127.0.0.1:4000";
@@ -123,18 +119,21 @@ impl Server {
         body: &str,
         secret: Option<&str>,
     ) -> (u16, String) {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", LOCALHOST)
-            .header("content-type", "application/json");
-        if let Some(secret) = secret {
-            request = request.header("authorization", format!("Bearer {secret}"));
+        let auth = secret.map(|secret| format!("Bearer {secret}"));
+        let mut headers = vec![("host", LOCALHOST)];
+        if let Some(auth) = &auth {
+            headers.push(("authorization", auth));
         }
-        let mut request = request.body(Body::from(body.to_string())).unwrap();
         let peer: SocketAddr = LOCALHOST.parse().unwrap();
-        request.extensions_mut().insert(ConnectInfo(peer));
-        let response = self.app().oneshot(request).await.unwrap();
+        let response = crate::common::send_request(
+            &self.app(),
+            method,
+            path,
+            Some(peer),
+            &headers,
+            Some(body),
+        )
+        .await;
         let status = response.status().as_u16();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8_lossy(&bytes).to_string())
@@ -719,12 +718,7 @@ async fn a_gate_answered_outside_the_api_has_no_key() {
 /// (#4538): the gate stays unanswered, and nothing is recorded.
 #[tokio::test]
 async fn a_gate_answer_on_a_server_without_a_key_is_refused_and_recorded_nowhere() {
-    let refused = json!({
-        "code": SERVER_HAS_NO_KEY,
-        "message": NO_KEY_MESSAGE,
-        "ids": [],
-        "error": NO_KEY_MESSAGE,
-    });
+    let refused = crate::common::no_key_body();
     for (action, feedback) in [("approve", None), ("reject", Some("no"))] {
         let server = Server::without_keys();
         server.gate();
