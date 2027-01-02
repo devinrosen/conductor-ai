@@ -1,10 +1,9 @@
-use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::{Extension, Json};
+use axum::extract::{Path, Query, State};
+use axum::Json;
 use serde::Deserialize;
 
 use conductor_core::queue::{ActionRecord, QueueActionKind};
 use conductor_core::repo::RepoManager;
-use conductor_core::server_keys::Access;
 use conductor_core::worktree::{
     DeleteWorktree, WorktreeKey, WorktreeManager, WorktreeRemoval, WorktreeWithStatus,
 };
@@ -142,18 +141,12 @@ pub struct DeleteWorktreeQuery {
 /// and `worktree_already_removed` for one that is `merged` or `abandoned` already. The first two
 /// carry `removal`, as `GET /api/worktrees/{id}/removal` gives it. `worktrees_changed` follows a
 /// delete.
-///
-/// Without a server key, only requests from localhost are accepted. With one, a key in use may
-/// call it from any machine.
 pub async fn delete_worktree(
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    access: Option<Extension<Access>>,
     State(state): State<AppState>,
     RequestCaller(caller): RequestCaller,
     Path(id): Path<String>,
     Query(query): Query<DeleteWorktreeQuery>,
 ) -> Result<Json<WorktreeWithStatus>, ApiError> {
-    super::ensure_local_without_key(access.as_deref(), peer, "deleting a worktree")?;
     let config = state.config.read().await.clone();
     let before = state.before_worktree_delete.clone();
     let deleted = on_database(state.db_path.clone(), move |conn| {
